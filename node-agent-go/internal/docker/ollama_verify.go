@@ -154,6 +154,10 @@ type OllamaVerifyResult struct {
 	// (RFC 3339, UTC); absent when none runs. A slow hash is then told apart
 	// from a stalled loop.
 	CheckingSince string `json:"checking_since,omitempty"`
+	// RepairStarted: a repair (which removes the wrong blobs, then pulls)
+	// began for this check, so a deadline that cuts it may have left blobs
+	// removed. A cut during the hash alone leaves the store untouched.
+	RepairStarted bool `json:"-"`
 	// Blob is the offending digest of a mismatch (not on the wire: it is in
 	// Reason already).
 	Blob string `json:"-"`
@@ -622,6 +626,7 @@ func (v *OllamaVerifier) Verify(ctx context.Context, model string) OllamaVerifyR
 	if v.repair == nil {
 		return v.refuse(res, model, f, verb, errors.New("no repair path on this agent"))
 	}
+	res.RepairStarted = true
 	if rerr := v.repair(ctx, model, a.kind, f.bad); rerr != nil {
 		if errors.Is(rerr, errOllamaContainerDown) {
 			// Only the container's absence stopped the repair: say nothing

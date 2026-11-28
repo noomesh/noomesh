@@ -41,7 +41,9 @@ import (
 // already there). The store is then where a crash mid-repair would have left
 // it, and says so; until a later check verifies it, the model is reported
 // absent (unroutable) exactly as a refused one is, since its blobs may be
-// gone. After ollamaVerifyMaxCuts consecutive cuts of the same model it is
+// gone. That holds only when the repair had begun (RepairStarted): a cut
+// during the hash alone is a plain verify-err, the model stays present, and
+// it counts toward nothing. After ollamaVerifyMaxCuts consecutive cuts of the same model it is
 // REFUSED, naming `noo models pull <model>`, so the loop is bounded. A model
 // that was already REFUSED stays refused.
 //
@@ -71,11 +73,17 @@ const ollamaVerifyBudget = 90 * time.Minute
 const ollamaVerifySlowAfter = ollamaVerifyEvery
 
 // ollamaVerifyMaxSlow caps the checks running past ollamaVerifySlowAfter: a
-// further slow check keeps the slot, so the load stays bounded.
+// further slow check keeps the slot and tries again each slowAfter, handing
+// it on as soon as a seat frees, so the load stays bounded. A check that
+// ignores its context (a hung docker exec) holds its seat until it returns
+// (its deadline does not free it); the busy Warn saying the cap is reached
+// is the signal.
 const ollamaVerifyMaxSlow = 3
 
-// ollamaVerifyMaxCuts is how many consecutive deadline cuts of one model turn
-// into a refusal.
+// ollamaVerifyMaxCuts is how many consecutive deadline cuts DURING A REPAIR of
+// one model turn into a refusal. A cut during the hash alone (a slow disk)
+// does not count: it leaves the blobs intact, so the model stays routable and
+// is warned about, never refused for being slow.
 const ollamaVerifyMaxCuts = 3
 
 type ollamaVerifyLoop struct {
@@ -310,18 +318,28 @@ func (l *ollamaVerifyLoop) runPass(ctx context.Context, models []string, lane st
 		// handed/ended are guarded by l.mu: the timer hands the place on
 		// only while the check runs and the cap allows it.
 		handed, ended := false, false
-		timer := time.AfterFunc(l.slowAfter, func() {
+		var timer *time.Timer
+		l.mu.Lock()
+		timer = time.AfterFunc(l.slowAfter, func() {
 			l.mu.Lock()
-			ok := !ended && l.slow < l.maxSlow
+			if ended {
+				l.mu.Unlock()
+				return
+			}
+			ok := l.slow < l.maxSlow
 			if ok {
 				l.slow++
 				handed = true
+			} else {
+				// Capped: look again when a seat may have freed.
+				timer.Reset(l.slowAfter)
 			}
 			l.mu.Unlock()
 			if ok {
 				release()
 			}
 		})
+		l.mu.Unlock()
 		wg.Add(1)
 		go func(m string) {
 			defer wg.Done()
@@ -384,6 +402,23 @@ func (l *ollamaVerifyLoop) checkModel(ctx context.Context, m, lane string) {
 		// left as ensureOllamaModels read it.
 		slog.Info("reconcile.ollama_verify_deferred", "model", m,
 			"detail", "the backend is not running; will verify once the backend is up")
+		return
+	}
+	if cut && !res.RepairStarted && (res.State == dockerpkg.OllamaRefused || res.State == dockerpkg.OllamaVerifyErr) {
+		// Cut while hashing: nothing was removed, so the model stays
+		// routable and this counts toward no refusal. A warning row, and
+		// the check is retried next tick.
+		slog.Warn("reconcile.ollama_verify_deadline", "model", m, "budget", l.budget.String(),
+			"detail", "the hash did not finish in time (a slow disk?); the model is left routable and checked again on the next tick")
+		l.mu.Lock()
+		prev, had := l.results[m]
+		if !(had && prev.State == dockerpkg.OllamaRefused) {
+			l.results[m] = stampChecked(dockerpkg.OllamaVerifyResult{Model: m, State: dockerpkg.OllamaVerifyErr, Anchor: res.Anchor,
+				ModelLayer: res.ModelLayer, Lane: res.Lane,
+				Reason: fmt.Sprintf("could not be checked: the hash did not finish within %s (checked again on the next tick)", l.budget)}, l.now())
+		}
+		l.mu.Unlock()
+		l.publishRefusal()
 		return
 	}
 	if cut && (res.State == dockerpkg.OllamaRefused || res.State == dockerpkg.OllamaVerifyErr) {

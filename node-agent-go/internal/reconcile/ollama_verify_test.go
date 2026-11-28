@@ -614,7 +614,7 @@ func TestOllamaVerifyDeadlineDuringARepairLeavesTheDocumentedState(t *testing.T)
 		// The repair is under way when the deadline falls: the pull's
 		// context error becomes a refusal in the verifier.
 		<-ctx.Done()
-		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaRefused, Reason: "the rebuild: " + ctx.Err().Error()}
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaRefused, RepairStarted: true, Reason: "the rebuild: " + ctx.Err().Error()}
 	}, nil)
 	l.budget = 30 * time.Millisecond
 	lane := dockerpkg.OllamaLaneContainer
@@ -646,7 +646,7 @@ func TestOllamaVerifyDeadlineDuringARepairLeavesTheDocumentedState(t *testing.T)
 func cutLoop(budget time.Duration) *ollamaVerifyLoop {
 	l := newOllamaVerifyLoop(func(ctx context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
 		<-ctx.Done()
-		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaRefused, Reason: "the rebuild: " + ctx.Err().Error()}
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaRefused, RepairStarted: true, Reason: "the rebuild: " + ctx.Err().Error()}
 	}, nil)
 	l.budget = budget
 	return l
@@ -795,5 +795,107 @@ func TestOllamaVerifyMarkAllDueDuringACheckLeavesTheModelDue(t *testing.T) {
 	waitIdle(t, l)
 	if len(l.dueLocked([]string{"m:1b"})) != 1 {
 		t.Fatal("the check's lastRun undid the backend start's re-check request")
+	}
+}
+
+// i1408: a deadline that cuts only the HASH (no repair began, blobs intact)
+// leaves the model present and counts toward no refusal, however often.
+func TestOllamaVerifyAHashOnlyCutLeavesTheModelRoutable(t *testing.T) {
+	refusals.Reset()
+	modelpresence.Reset()
+	t.Cleanup(func() { refusals.Reset(); modelpresence.Reset() })
+	captureLog(t)
+	l := newOllamaVerifyLoop(func(ctx context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		<-ctx.Done()
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaVerifyErr, Reason: "hash blob: " + ctx.Err().Error()}
+	}, nil)
+	l.budget = 10 * time.Millisecond
+	r := &Reconciler{ollamaVerify: l, hashWaits: map[string]int{}}
+	rows := []placement{{Backend: "ollama", Model: "slowdisk:1b", Role: "chat", DesiredState: "running"}}
+	for i := 0; i < 5; i++ {
+		modelpresence.Set("ollama", modelpresence.Entry{Model: "slowdisk:1b", Role: "chat", Present: true})
+		r.verifyOllamaModels(context.Background(), rows, dockerpkg.OllamaLaneContainer)
+		waitIdle(t, l)
+	}
+	modelpresence.Set("ollama", modelpresence.Entry{Model: "slowdisk:1b", Role: "chat", Present: true})
+	r.verifyOllamaModels(context.Background(), rows, dockerpkg.OllamaLaneContainer)
+	if !modelpresence.Report()["ollama"].Present || l.unroutable("slowdisk:1b") {
+		t.Fatal("a hash-only cut made a healthy model unroutable")
+	}
+	waitIdle(t, l)
+	if got := backendStartRefusals(); len(got) != 0 {
+		t.Fatalf("a slow disk refused a model: %+v", got)
+	}
+	row := reportedRow(t, l, "slowdisk:1b")
+	if row.State != dockerpkg.OllamaVerifyErr || !strings.Contains(row.Reason, "hash did not finish") {
+		t.Fatalf("row = %+v, want a verify-err saying the hash did not finish", row)
+	}
+	if len(l.dueLocked([]string{"slowdisk:1b"})) != 1 {
+		t.Fatal("the cut model is not due on the next tick")
+	}
+}
+
+// i1408: a capped slow check hands its place on as soon as a seat frees, and
+// never more than maxSlow checks run past slowAfter.
+func TestOllamaVerifyACappedCheckHandsOffWhenASeatFrees(t *testing.T) {
+	captureLog(t)
+	rel := map[string]chan struct{}{"a:1b": make(chan struct{}), "b:1b": make(chan struct{}), "c:1b": make(chan struct{})}
+	t.Cleanup(func() {
+		for _, c := range rel {
+			select {
+			case <-c:
+			default:
+				close(c)
+			}
+		}
+	})
+	l := newOllamaVerifyLoop(func(_ context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		if c, ok := rel[model]; ok {
+			<-c
+		}
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaVerified}
+	}, nil)
+	l.slowAfter = 10 * time.Millisecond
+	l.maxSlow = 1
+	var over atomic.Bool
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			l.mu.Lock()
+			if l.slow > l.maxSlow {
+				over.Store(true)
+			}
+			l.mu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	isRunning := func(m string) bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		_, ok := l.running[m]
+		return ok
+	}
+	l.schedule(context.Background(), []string{"a:1b", "b:1b", "c:1b", "d:1b"}, dockerpkg.OllamaLaneContainer)
+	waitFor(t, "b to start", func() bool { return isRunning("b:1b") })
+	time.Sleep(60 * time.Millisecond)
+	if isRunning("c:1b") {
+		t.Fatal("c started with the cap full")
+	}
+	close(rel["a:1b"]) // a seat frees: b (capped) hands off, c starts
+	waitFor(t, "c to start after a seat freed", func() bool { return isRunning("c:1b") })
+	time.Sleep(60 * time.Millisecond)
+	if _, ok := storedResult(l, "d:1b"); ok {
+		t.Fatal("d ran with the cap full")
+	}
+	close(rel["b:1b"]) // another seat: c hands off, d starts and finishes
+	waitFor(t, "d's result", func() bool { _, ok := storedResult(l, "d:1b"); return ok })
+	if over.Load() {
+		t.Fatal("more checks ran past slowAfter than the cap")
 	}
 }
