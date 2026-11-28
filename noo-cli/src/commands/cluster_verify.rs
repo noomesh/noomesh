@@ -1160,7 +1160,7 @@ pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
 /// within this bound.
 const OLLAMA_VERIFY_STALE_SECS: i64 = 90 * 60 + 2 * 10 * 60;
 
-/// [`ollama_models_check`] at unix time `now`.
+/// The `ollama models` row at unix time `now`.
 fn ollama_models_check_at(id: &str, n: &Value, now: i64) -> Option<Check> {
     // `noo models pull` acts on the gateway's Ollama: the controller's own
     // node only. Elsewhere the model is staged and imported onto that node.
