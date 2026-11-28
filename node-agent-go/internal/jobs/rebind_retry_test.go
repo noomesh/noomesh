@@ -183,12 +183,15 @@ func TestBoundStaysPromptWhileARebindWaits(t *testing.T) {
 	go func() { done <- exec.bindSubscriptionsCtx(ctx) }()
 	time.Sleep(150 * time.Millisecond) // the rebind is now in its retry wait
 
-	start := time.Now()
-	if exec.Bound() {
-		t.Fatal("reported bound while the rebind is refused")
-	}
-	if d := time.Since(start); d > 500*time.Millisecond {
-		t.Fatalf("Bound() took %v while a rebind waited; /health must not stall", d)
+	boundCh := make(chan bool, 1)
+	go func() { boundCh <- exec.Bound() }()
+	select {
+	case b := <-boundCh:
+		if b {
+			t.Fatal("reported bound while the rebind is refused")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Bound() stalled while a rebind waited; /health must not block")
 	}
 	cancel()
 	select {
@@ -267,4 +270,121 @@ func TestQueuedRebinderDoesNotTearDownAFreshBinding(t *testing.T) {
 	if gen != 2 { // the heldBinding setup bind, then exactly one rebind
 		t.Fatalf("the queued rebinder rebound again over a fresh binding (generation %d, want 2)", gen)
 	}
+}
+
+func TestReconnectDuringARebindIsNotSkippedByAQueuedRebinder(t *testing.T) {
+	shrinkRebindBounds(t, 10*time.Millisecond, 50*time.Millisecond, 5*time.Second)
+	exec, holder := heldBinding(t, "epoch")
+
+	bump := func() {
+		exec.subMu.Lock()
+		exec.epoch++
+		exec.subMu.Unlock()
+	}
+	bump() // reconnect-1
+	a := make(chan error, 1)
+	go func() { a <- exec.bindSubscriptions() }() // A serves epoch 1, held
+	time.Sleep(100 * time.Millisecond)
+	bump() // reconnect-2, after A started
+	b := make(chan error, 1)
+	go func() { b <- exec.bindSubscriptions() }() // B queues serving epoch 2
+	time.Sleep(50 * time.Millisecond)
+	holder.Unsubscribe()
+
+	if err := <-a; err != nil {
+		t.Fatalf("A: %v", err)
+	}
+	if err := <-b; err != nil {
+		t.Fatalf("B: %v", err)
+	}
+	exec.subMu.Lock()
+	gen, bound := exec.bindGen, exec.boundEpoch
+	exec.subMu.Unlock()
+	if gen != 3 || bound != 2 { // setup bind, A, then B rebinding for reconnect-2
+		t.Fatalf("B skipped over a binding made before reconnect-2 (generation %d, bound epoch %d; want 3, 2)", gen, bound)
+	}
+}
+
+func TestPushWatchActsOnlyOnTwoQuietFalseTicks(t *testing.T) {
+	var w pushWatch
+	if w.observe(false, 5) {
+		t.Fatal("one false sample must not rebind")
+	}
+	if w.observe(false, 6) {
+		t.Fatal("false twice but messages were delivered in between: still flowing")
+	}
+	if !w.observe(false, 6) {
+		t.Fatal("two consecutive false ticks with nothing delivered must rebind")
+	}
+	var h pushWatch
+	h.observe(false, 1)
+	h.observe(true, 1)
+	if h.observe(false, 1) {
+		t.Fatal("a true sample must reset the streak")
+	}
+}
+
+func TestHealthyBindingReportsPushBound(t *testing.T) {
+	exec := NewExecutor(bindTestBus(t, "pb"), nil, http.DefaultClient, "https", "https://127.0.0.1:1", "pb")
+	if err := exec.bindSubscriptions(); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	ci, err := exec.dispatchSub.ConsumerInfo()
+	if err != nil || !ci.PushBound {
+		t.Fatalf("a legitimately bound sub reads push_bound=%v (err %v): the watchdog would loop", ci != nil && ci.PushBound, err)
+	}
+}
+
+func TestCancelledLifetimeTouchesNothing(t *testing.T) {
+	shrinkRebindBounds(t, 10*time.Millisecond, 50*time.Millisecond, 5*time.Second)
+	nodeID := "shutdown"
+	c := bindTestBus(t, nodeID)
+	exec := NewExecutor(c, nil, http.DefaultClient, "https", "https://127.0.0.1:1", nodeID)
+	if err := exec.bindSubscriptions(); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	d, cn := exec.dispatchSub, exec.cancelSub
+	ctx, cancel := context.WithCancel(context.Background())
+	exec.SetLifetime(ctx)
+	cancel()
+
+	var attempts int
+	if _, err := bindWithRetry(ctx, func() (*nats.Subscription, error) { attempts++; return nil, nil }); !errors.Is(err, context.Canceled) || attempts != 0 {
+		t.Fatalf("bindWithRetry attempted %d times on a cancelled context (err %v)", attempts, err)
+	}
+	// What the reconnect hook runs.
+	if err := exec.bindSubscriptionsCtx(exec.lifetime()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("rebind on a cancelled lifetime returned %v", err)
+	}
+	if exec.dispatchSub != d || exec.cancelSub != cn || !d.IsValid() || !cn.IsValid() {
+		t.Fatal("a rebind after shutdown tore down the existing subscriptions")
+	}
+	exec.cancelSub = nil
+	exec.ensureCancelBound(ctx)
+	if exec.cancelSub != nil {
+		t.Fatal("ensureCancelBound bound after shutdown")
+	}
+}
+
+func TestWatchdogSkipsATickWhileARebindIsInFlight(t *testing.T) {
+	old := rebindInterval
+	rebindInterval = 20 * time.Millisecond
+	defer func() { rebindInterval = old }()
+	nodeID := "wd-inflight"
+	c := bindTestBus(t, nodeID)
+	exec := NewExecutor(c, nil, http.DefaultClient, "https", "https://127.0.0.1:1", nodeID)
+
+	exec.bindMu.Lock() // a rebind in flight
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { exec.EnsureBound(ctx); close(done) }()
+	time.Sleep(120 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		exec.bindMu.Unlock()
+		t.Fatal("the watchdog blocked behind an in-flight rebind")
+	}
+	exec.bindMu.Unlock()
 }

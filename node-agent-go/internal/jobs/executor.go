@@ -49,6 +49,13 @@ type Executor struct {
 	// another can tell the binding it would tear down is fresh.
 	bindMu  sync.Mutex
 	bindGen uint64
+	// epoch counts reconnects (bumped by the hook); boundEpoch is the epoch
+	// the current dispatch binding was made to serve. A queued rebinder may
+	// skip only over a binding made for an epoch >= its own, so a reconnect
+	// that happened after the earlier rebinder started is never skipped.
+	// Guarded by subMu.
+	epoch      uint64
+	boundEpoch uint64
 	// lifeCtx bounds retries started from the reconnect hook; set by
 	// SetLifetime, Background until then.
 	lifeCtx context.Context
@@ -127,6 +134,9 @@ func (e *Executor) Subscribe() error {
 	e.subMu.Unlock()
 	if register {
 		e.nats.OnReconnect(func() {
+			e.subMu.Lock()
+			e.epoch++
+			e.subMu.Unlock()
 			if err := e.bindSubscriptionsCtx(e.lifetime()); err != nil {
 				slog.Error("job dispatch resubscribe failed", "error", err, "node_id", e.nodeID)
 			} else {
@@ -231,6 +241,7 @@ var rebindInterval = 30 * time.Second
 func (e *Executor) EnsureBound(ctx context.Context) {
 	ticker := time.NewTicker(rebindInterval)
 	defer ticker.Stop()
+	var deaf pushWatch
 
 	for {
 		select {
@@ -240,6 +251,12 @@ func (e *Executor) EnsureBound(ctx context.Context) {
 		}
 
 		if !e.nats.IsConnected() {
+			continue
+		}
+		// A rebind in flight owns the binding and may be waiting out the
+		// server's release for seconds: skip this tick (try-lock probe)
+		// rather than block this goroutine, and so shutdown, behind it.
+		if e.rebindInFlight() {
 			continue
 		}
 		if e.Bound() {
@@ -255,20 +272,62 @@ func (e *Executor) EnsureBound(ctx context.Context) {
 			sub := e.dispatchSub
 			e.subMu.Unlock()
 			if sub != nil {
-				if _, err := sub.ConsumerInfo(); err == nil {
-					e.ensureCancelBound(ctx) // truly bound, server agrees
-					continue
+				ci, err := sub.ConsumerInfo()
+				if err == nil {
+					delivered, _ := sub.Delivered()
+					if !deaf.observe(ci.PushBound, delivered) {
+						e.ensureCancelBound(ctx) // truly bound, server agrees
+						continue
+					}
+					slog.Warn("job dispatch has no bound interest SERVER-side — re-binding",
+						"node_id", e.nodeID)
+				} else {
+					slog.Warn("job dispatch consumer missing SERVER-side — re-binding",
+						"node_id", e.nodeID)
 				}
-				slog.Warn("job dispatch consumer missing SERVER-side — re-binding",
-					"node_id", e.nodeID)
 			}
 		}
+		deaf = pushWatch{}
 		if err := e.bindSubscriptionsCtx(ctx); err != nil {
 			slog.Warn("job dispatch still unbound — retrying", "node_id", e.nodeID, "error", err)
 		} else {
 			slog.Info("job dispatch re-bound by watchdog", "node_id", e.nodeID)
 		}
 	}
+}
+
+// pushWatch decides when a consumer that exists SERVER-side but reports
+// push_bound=false is really deaf. The server reports push_bound for a push
+// consumer with a deliver subject as "interest exists on it", so a healthy
+// binding reads true; but one sample can land in a gap (interest is
+// re-established asynchronously), and acting on it would rebind a healthy
+// sub every tick. So: act only when push_bound is false on two consecutive
+// ticks AND the client delivered nothing in between (messages flowing proves
+// the interest exists whatever the report says).
+type pushWatch struct {
+	falseTicks int
+	delivered  int64
+}
+
+func (w *pushWatch) observe(pushBound bool, delivered int64) bool {
+	if pushBound {
+		*w = pushWatch{}
+		return false
+	}
+	if w.falseTicks >= 1 && delivered == w.delivered {
+		return true
+	}
+	w.falseTicks, w.delivered = 1, delivered
+	return false
+}
+
+// rebindInFlight reports whether a rebind holds bindMu right now.
+func (e *Executor) rebindInFlight() bool {
+	if e.bindMu.TryLock() {
+		e.bindMu.Unlock()
+		return false
+	}
+	return true
 }
 
 // bindSubscriptions (re)creates the dispatch + cancel subscriptions,
@@ -311,6 +370,9 @@ func bindWithRetry(ctx context.Context, bind func() (*nats.Subscription, error))
 	deadline := time.Now().Add(rebindBudget)
 	wait := rebindBackoffStart
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		sub, err := bind()
 		if err == nil || !isBindingHeld(err) {
 			return sub, err
@@ -336,17 +398,25 @@ func bindWithRetry(ctx context.Context, bind func() (*nats.Subscription, error))
 }
 
 func (e *Executor) bindSubscriptionsCtx(ctx context.Context) error {
+	// Shutting down: touch nothing, not even the existing subscriptions.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	e.subMu.Lock()
-	genBefore := e.bindGen
+	genBefore, myEpoch := e.bindGen, e.epoch
 	e.subMu.Unlock()
 
 	e.bindMu.Lock()
 	defer e.bindMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	// Another rebinder finished while this one queued: its binding is fresh,
-	// so do not tear it down and rebind again.
+	// Another rebinder finished while this one queued and its binding serves
+	// this rebinder's reconnect epoch or a later one: it is fresh, so do not
+	// tear it down and rebind again.
 	e.subMu.Lock()
-	fresh := e.bindGen != genBefore && e.dispatchSub != nil && e.dispatchSub.IsValid()
+	fresh := e.bindGen != genBefore && e.boundEpoch >= myEpoch && e.dispatchSub != nil && e.dispatchSub.IsValid()
 	var oldDispatch, oldCancel *nats.Subscription
 	if !fresh {
 		oldDispatch, oldCancel = e.dispatchSub, e.cancelSub
@@ -387,6 +457,7 @@ func (e *Executor) bindSubscriptionsCtx(ctx context.Context) error {
 	e.subMu.Lock()
 	e.dispatchSub = sub
 	e.bindGen++
+	e.boundEpoch = myEpoch
 	e.subMu.Unlock()
 	slog.Info("job dispatch subscribed", "node_id", e.nodeID)
 
@@ -417,6 +488,9 @@ func (e *Executor) bindCancelLocked(ctx context.Context) {
 
 // ensureCancelBound re-binds only the cancel durable when it is missing.
 func (e *Executor) ensureCancelBound(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	e.subMu.Lock()
 	missing := e.cancelSub == nil
 	e.subMu.Unlock()
