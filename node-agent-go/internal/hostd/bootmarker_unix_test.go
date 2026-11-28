@@ -14,6 +14,15 @@ import (
 	"time"
 )
 
+// noBootFactCache: the fact is cached for a minute in production; a test that
+// changes what Docker says between two calls needs every call evaluated.
+func noBootFactCache(t *testing.T) {
+	t.Helper()
+	ttl := bootFactTTL
+	bootFactTTL = 0
+	t.Cleanup(func() { bootFactTTL = ttl })
+}
+
 func readMarker(t *testing.T, f *bootFixture) (BootRestoreFact, bool) {
 	t.Helper()
 	b, err := os.ReadFile(f.e.bootMarkerPath())
@@ -66,8 +75,9 @@ func TestBootRestoreCleanRunClearsAnOldMarker(t *testing.T) {
 // The fact is true only while a named container is down: running again, or
 // gone, clears the marker; a probe that cannot answer keeps it.
 func TestBootRestoreFactClearsWhenTheContainersRun(t *testing.T) {
+	noBootFactCache(t)
 	root := t.TempDir()
-	run := &fakeRunner{stdout: map[string]string{"inspect -f {{.State.Running}} api": "true", "inspect -f {{.State.Running}} db": "false"}}
+	run := &fakeRunner{stdout: map[string]string{"-f {{.State.Running}} -- api": "true", "-f {{.State.Running}} -- db": "false"}}
 	e := &Engine{Root: root, Runner: run, Logf: func(string, ...any) {}}
 	body := `{"at":"2026-11-28T10:00:00Z","kind":"containers_down","down":["api","db"],"remedy":"noo stack restart"}`
 	if err := os.WriteFile(e.bootMarkerPath(), []byte(body), 0o644); err != nil {
@@ -77,7 +87,7 @@ func TestBootRestoreFactClearsWhenTheContainersRun(t *testing.T) {
 	if got == nil || strings.Join(got.Down, ",") != "db" {
 		t.Fatalf("fact = %+v, want only db still down", got)
 	}
-	run.stdout["inspect -f {{.State.Running}} db"] = "true"
+	run.stdout["-f {{.State.Running}} -- db"] = "true"
 	if e.bootRestoreFact(context.Background()) != nil {
 		t.Fatal("fact still reported with every container running")
 	}
@@ -89,6 +99,7 @@ func TestBootRestoreFactClearsWhenTheContainersRun(t *testing.T) {
 // Docker never answered: the marker names the core services the run meant to
 // start and clears only when EVERY one runs, not when any container does.
 func TestBootRestoreDockerUnansweredClearsOnlyWhenEveryCoreServiceRuns(t *testing.T) {
+	noBootFactCache(t)
 	f := newBootFixture(t)
 	f.hang(t, "ps.ps", 0)
 	bootListWindow = 5 * time.Second
@@ -115,14 +126,16 @@ func TestBootRestoreDockerUnansweredClearsOnlyWhenEveryCoreServiceRuns(t *testin
 // No project resolved: nothing to check against, so the marker is kept even
 // though some container runs.
 func TestBootRestoreUnansweredMarkerWithoutAListIsKept(t *testing.T) {
+	noBootFactCache(t)
 	root := t.TempDir()
 	run := &fakeRunner{stdout: map[string]string{"ps -q": "abc"}}
 	e := &Engine{Root: root, Runner: run, Logf: func(string, ...any) {}}
 	if err := os.WriteFile(e.bootMarkerPath(), []byte(`{"at":"2026-11-28T10:00:00Z","kind":"docker_unanswered"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if e.bootRestoreFact(context.Background()) == nil {
-		t.Fatal("the marker was cleared on 'something runs'")
+	got := e.bootRestoreFact(context.Background())
+	if got == nil || !strings.Contains(got.Note, "next boot") {
+		t.Fatalf("fact = %+v, want it kept and saying it clears at the next boot", got)
 	}
 }
 
@@ -130,5 +143,123 @@ func TestBootDownNamesReadsTheSummaryLine(t *testing.T) {
 	in := "boot-restore: started 2; still down: noo-nats (exited 1 12:03), api (exited 137 12:04); not handled (left alone): bbb, ccc and the rest (out of time)\n"
 	if got := strings.Join(bootDownNames(in), ","); got != "noo-nats,api,bbb" {
 		t.Fatalf("names = %q", got)
+	}
+}
+
+func writeRaw(t *testing.T, e *Engine, body string) {
+	t.Helper()
+	if err := os.WriteFile(e.bootMarkerPath(), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The marker is untrusted input: a hostile or oversized file is reported as
+// unreadable, nothing from it is echoed, and Docker is never asked.
+func TestBootRestoreHostileMarkerIsUnreadableAndNotEchoed(t *testing.T) {
+	noBootFactCache(t)
+	for name, body := range map[string]string{
+		"option-like name": `{"at":"2026-11-28T10:00:00Z","kind":"containers_down","down":["--privileged"]}`,
+		"shell in name":    `{"at":"2026-11-28T10:00:00Z","kind":"containers_down","down":["a;rm -rf /"]}`,
+		"bad kind":         `{"at":"2026-11-28T10:00:00Z","kind":"evil","down":["a"]}`,
+		"bad time":         `{"at":"yesterday","kind":"containers_down","down":["a"]}`,
+		"bad project":      `{"at":"2026-11-28T10:00:00Z","kind":"docker_unanswered","project":"p q","services":["a"]}`,
+		"too many names":   `{"at":"2026-11-28T10:00:00Z","kind":"containers_down","down":["` + strings.Repeat(`a","`, 40) + `a"]}`,
+		"oversized":        `{"at":"2026-11-28T10:00:00Z","kind":"containers_down","down":["a"],"pad":"` + strings.Repeat("x", 9000) + `"}`,
+		"not json":         `not json`,
+	} {
+		run := &fakeRunner{}
+		e := &Engine{Root: t.TempDir(), Runner: run, Logf: func(string, ...any) {}}
+		writeRaw(t, e, body)
+		got := e.bootRestoreFact(context.Background())
+		if got == nil || got.Kind != bootKindUnreadable || len(got.Down) != 0 || got.Project != "" || got.Remedy != bootRestoreRemedy {
+			t.Errorf("%s: fact = %+v, want an empty unreadable fact", name, got)
+		}
+		if len(run.calls) != 0 {
+			t.Errorf("%s: docker was asked about an unreadable marker: %v", name, run.calls)
+		}
+	}
+}
+
+// The remedy is the constant whatever the file says, and the time is re-formatted.
+func TestBootRestoreFactTakesNoRemedyFromTheFile(t *testing.T) {
+	noBootFactCache(t)
+	run := &fakeRunner{stdout: map[string]string{"-- db": "false"}}
+	e := &Engine{Root: t.TempDir(), Runner: run, Logf: func(string, ...any) {}}
+	writeRaw(t, e, `{"at":"2026-11-28T12:00:00+02:00","kind":"containers_down","down":["db"],"remedy":"rm -rf /"}`)
+	got := e.bootRestoreFact(context.Background())
+	if got == nil || got.Remedy != "noo stack restart" || got.At != "2026-11-28T10:00:00Z" {
+		t.Fatalf("fact = %+v", got)
+	}
+	for _, c := range run.calls {
+		if strings.Join(c, " ") != "docker inspect --type container -f {{.State.Running}} -- db" {
+			t.Errorf("unexpected docker call %v", c)
+		}
+	}
+}
+
+// A container the operator removed on purpose ends the marker. The real runner
+// returns empty stdout on a failure, so "gone" is decided from the list.
+func TestBootRestoreRemovedContainerEndsTheMarkerButAFailedListKeepsIt(t *testing.T) {
+	noBootFactCache(t)
+	body := `{"at":"2026-11-28T10:00:00Z","kind":"containers_down","down":["old"]}`
+	run := &fakeRunner{rc: map[string]int{"inspect --type container": 1}}
+	e := &Engine{Root: t.TempDir(), Runner: run, Logf: func(string, ...any) {}}
+	writeRaw(t, e, body)
+	if got := e.bootRestoreFact(context.Background()); got != nil {
+		t.Fatalf("a removed container still counted as down: %+v", got)
+	}
+	if _, err := os.Stat(e.bootMarkerPath()); err == nil {
+		t.Fatal("the marker was not cleared")
+	}
+	// Inspect and the list both fail: unknown, so still down.
+	run = &fakeRunner{rc: map[string]int{"inspect --type container": 1, "ps -a -q": 1}}
+	e = &Engine{Root: t.TempDir(), Runner: run, Logf: func(string, ...any) {}}
+	writeRaw(t, e, body)
+	if got := e.bootRestoreFact(context.Background()); got == nil || len(got.Down) != 1 {
+		t.Fatalf("an unknown container was dropped: %+v", got)
+	}
+}
+
+// hungRunner blocks every docker call until released (ignoring the context, the
+// worst case: only the overall deadline can free the caller).
+type hungDocker struct {
+	release chan struct{}
+	started chan struct{}
+}
+
+func (h *hungDocker) Run(context.Context, string, []string, string, ...string) (int, string) {
+	return 0, ""
+}
+func (h *hungDocker) Capture(context.Context, string, string, ...string) (int, string) {
+	select {
+	case h.started <- struct{}{}:
+	default:
+	}
+	<-h.release
+	return 1, ""
+}
+
+// One deadline for the whole evaluation; a second caller does not queue behind
+// the first; both report the marker as written with a note.
+func TestBootRestoreFactHungDockerReturnsWithinTheCapAndDoesNotBlockASecondCaller(t *testing.T) {
+	noBootFactCache(t)
+	c := bootFactCap
+	bootFactCap = 300 * time.Millisecond
+	t.Cleanup(func() { bootFactCap = c })
+	h := &hungDocker{release: make(chan struct{}), started: make(chan struct{}, 1)}
+	t.Cleanup(func() { close(h.release) })
+	e := &Engine{Root: t.TempDir(), Runner: h, Logf: func(string, ...any) {}}
+	writeRaw(t, e, `{"at":"2026-11-28T10:00:00Z","kind":"containers_down","down":["a","b","c","d","e"]}`)
+	t0 := time.Now()
+	got := e.bootRestoreFact(context.Background())
+	if el := time.Since(t0); el > 3*time.Second {
+		t.Fatalf("returned after %s, want about the %s cap (not one per container)", el, bootFactCap)
+	}
+	if got == nil || got.Kind != bootKindDown || got.Note == "" || len(got.Down) != 5 {
+		t.Fatalf("fact = %+v, want the marker as written with a note", got)
+	}
+	t0 = time.Now()
+	if second := e.bootRestoreFact(context.Background()); second == nil || time.Since(t0) > time.Second {
+		t.Fatalf("a second caller stalled (%s) or got %+v", time.Since(t0), second)
 	}
 }
