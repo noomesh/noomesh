@@ -342,6 +342,17 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "boot_restore",
+        name: "boot restore",
+        scope: Scope::Node,
+        verdicts: &[Verdict::Warn],
+        meaning: "Whether the controller's boot-time restart of its containers gave up with some left down (Docker answered late or not at all); printed only then, naming the containers, or saying Docker never answered.",
+        clears: "Run `noo stack restart` on the controller (`noo stack start` if that does not); the row clears once the containers run, or at the next boot's restore.",
+        findings: &[],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "bundle_fetch",
         name: "bundle fetch",
         scope: Scope::Node,
