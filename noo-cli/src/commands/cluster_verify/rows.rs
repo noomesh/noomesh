@@ -1303,7 +1303,7 @@ pub(crate) const ROWS: &[Row] = &[
         name: "ollama models",
         scope: Scope::Node,
         verdicts: &[Verdict::Warn, Verdict::Fail],
-        meaning: "Whether each Ollama model on the node matches the controller's record of it, so the weights served are the controller's. A result the agent has not re-checked for 30 minutes (3 times its 10-minute interval) is a WARN.",
+        meaning: "Whether each Ollama model on the node matches the controller's record of it, so the weights served are the controller's. A result the agent has not re-checked for 110 minutes (its 90-minute per-model deadline plus two 10-minute intervals), with no check running, is a WARN.",
         clears: "Re-pull through noo: `noo models pull <model>` on the controller's own node, else `noo models fetch ollama:<tag>` then `noo cluster import-model <node> ollama:<tag>`.",
         findings: &[],
         shown_as: None,
