@@ -150,6 +150,10 @@ type OllamaVerifyResult struct {
 	// on a pending row (never checked), so a reader can age every result
 	// that has one.
 	CheckedAt string `json:"checked_at,omitempty"`
+	// CheckingSince is when a check of this model that is running now began
+	// (RFC 3339, UTC); absent when none runs. A slow hash is then told apart
+	// from a stalled loop.
+	CheckingSince string `json:"checking_since,omitempty"`
 	// Blob is the offending digest of a mismatch (not on the wire: it is in
 	// Reason already).
 	Blob string `json:"-"`

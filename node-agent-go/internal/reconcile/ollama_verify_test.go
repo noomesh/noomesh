@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -639,5 +640,160 @@ func TestOllamaVerifyDeadlineDuringARepairLeavesTheDocumentedState(t *testing.T)
 	l.runPass(context.Background(), []string{"repair:1b"}, lane)
 	if r, _ := storedResult(l, "repair:1b"); r.State != dockerpkg.OllamaRebuilt {
 		t.Fatalf("the retry = %+v", r)
+	}
+}
+
+func cutLoop(budget time.Duration) *ollamaVerifyLoop {
+	l := newOllamaVerifyLoop(func(ctx context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		<-ctx.Done()
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaRefused, Reason: "the rebuild: " + ctx.Err().Error()}
+	}, nil)
+	l.budget = budget
+	return l
+}
+
+// i1408: a model whose check the deadline cut is reported absent (as a
+// refused one is) until a later check verifies it.
+func TestOllamaVerifyDeadlineCutModelIsReportedAbsent(t *testing.T) {
+	refusals.Reset()
+	modelpresence.Reset()
+	t.Cleanup(func() { refusals.Reset(); modelpresence.Reset() })
+	captureLog(t)
+	l := cutLoop(20 * time.Millisecond)
+	r := &Reconciler{ollamaVerify: l, hashWaits: map[string]int{}}
+	rows := []placement{{Backend: "ollama", Model: "harrier", Role: "chat", DesiredState: "running"}}
+	modelpresence.Set("ollama", modelpresence.Entry{Model: "harrier", Role: "chat", Present: true})
+	r.verifyOllamaModels(context.Background(), rows, dockerpkg.OllamaLaneContainer)
+	waitIdle(t, l)
+	if !l.unroutable("harrier") {
+		t.Fatal("a cut model is routable")
+	}
+	modelpresence.Set("ollama", modelpresence.Entry{Model: "harrier", Role: "chat", Present: true})
+	r.verifyOllamaModels(context.Background(), rows, dockerpkg.OllamaLaneContainer)
+	if modelpresence.Report()["ollama"].Present {
+		t.Fatal("a deadline-cut model is still reported present")
+	}
+	waitIdle(t, l)
+	// A later check that verifies it makes it routable again.
+	l.verify = func(_ context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaVerified}
+	}
+	l.markAllDue()
+	l.runPass(context.Background(), []string{"harrier"}, dockerpkg.OllamaLaneContainer)
+	if l.unroutable("harrier") {
+		t.Fatal("a verified model is still unroutable")
+	}
+}
+
+// i1408: the same model cut three times running is refused, naming the model
+// and `noo models pull <model>`: the loop is bounded.
+func TestOllamaVerifyThreeDeadlineCutsRefuseTheModel(t *testing.T) {
+	refusals.Reset()
+	t.Cleanup(refusals.Reset)
+	captureLog(t)
+	l := cutLoop(10 * time.Millisecond)
+	for i := 1; i <= 3; i++ {
+		if got := backendStartRefusals(); len(got) != 0 {
+			t.Fatalf("refused after %d cuts: %+v", i-1, got)
+		}
+		l.runPass(context.Background(), []string{"repair:1b"}, dockerpkg.OllamaLaneContainer)
+	}
+	got := backendStartRefusals()
+	if len(got) != 1 || !strings.Contains(got[0].Reason, "repair:1b") || !strings.Contains(got[0].Reason, "noo models pull repair:1b") {
+		t.Fatalf("refusal after three cuts = %+v", got)
+	}
+}
+
+// i1408: a check that ends for a model that left the report's set stores
+// nothing.
+func TestOllamaVerifyAModelRemovedMidCheckStoresNothing(t *testing.T) {
+	captureLog(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	l := newOllamaVerifyLoop(func(_ context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		close(started)
+		<-release
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaVerified}
+	}, nil)
+	l.schedule(context.Background(), []string{"gone:1b"}, dockerpkg.OllamaLaneContainer)
+	<-started
+	l.retain(nil)
+	close(release)
+	waitIdle(t, l)
+	l.mu.Lock()
+	_, hasResult := l.results["gone:1b"]
+	_, hasLastRun := l.lastRun["gone:1b"]
+	l.mu.Unlock()
+	if hasResult || hasLastRun {
+		t.Fatalf("a removed model's check stored: result=%v lastRun=%v", hasResult, hasLastRun)
+	}
+}
+
+// i1408: at most maxSlow checks hand their place on; beyond that the slot
+// stays held and the busy line says so.
+func TestOllamaVerifySlowChecksAreCapped(t *testing.T) {
+	logs := captureLog(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	l := newOllamaVerifyLoop(func(_ context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		if model != "c:1b" {
+			<-release
+		}
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaVerified}
+	}, nil)
+	l.slowAfter = 10 * time.Millisecond
+	l.maxSlow = 1
+	var off atomic.Int64
+	base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	l.now = func() time.Time { return base.Add(time.Duration(off.Load())) }
+	models := []string{"a:1b", "b:1b", "c:1b"}
+	l.schedule(context.Background(), models, dockerpkg.OllamaLaneContainer)
+	// a hands its place to b; b may not hand it on, so c never starts.
+	waitFor(t, "b to start", func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		_, ok := l.running["b:1b"]
+		return ok
+	})
+	time.Sleep(100 * time.Millisecond)
+	if _, ok := storedResult(l, "c:1b"); ok {
+		t.Fatal("a third slow check was handed a place past the cap")
+	}
+	off.Store(int64(11 * time.Minute))
+	l.schedule(context.Background(), models, dockerpkg.OllamaLaneContainer)
+	if !strings.Contains(logs.String(), "cap of slow checks") {
+		t.Fatalf("the busy line does not mention the cap: %s", logs.String())
+	}
+}
+
+// i1408: a backend start (markAllDue) during a check is not undone when the
+// check stores its result; and the report says a check is running.
+func TestOllamaVerifyMarkAllDueDuringACheckLeavesTheModelDue(t *testing.T) {
+	captureLog(t)
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	l := newOllamaVerifyLoop(func(_ context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		if calls.Add(1) == 2 {
+			close(started)
+			<-release
+		}
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaVerified}
+	}, nil)
+	l.runPass(context.Background(), []string{"m:1b"}, dockerpkg.OllamaLaneContainer)
+	if r := reportedRow(t, l, "m:1b"); r.CheckingSince != "" {
+		t.Fatalf("checking_since on an idle model: %+v", r)
+	}
+	l.markAllDue()
+	l.schedule(context.Background(), []string{"m:1b"}, dockerpkg.OllamaLaneContainer)
+	<-started
+	if r := reportedRow(t, l, "m:1b"); r.CheckingSince == "" {
+		t.Fatalf("no checking_since while a check runs: %+v", r)
+	}
+	l.markAllDue() // the backend started while the check ran
+	close(release)
+	waitIdle(t, l)
+	if len(l.dueLocked([]string{"m:1b"})) != 1 {
+		t.Fatal("the check's lastRun undid the backend start's re-check request")
 	}
 }
