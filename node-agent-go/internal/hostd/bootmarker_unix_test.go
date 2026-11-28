@@ -8,6 +8,7 @@ package hostd
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -141,7 +142,8 @@ func TestBootRestoreUnansweredMarkerWithoutAListIsKept(t *testing.T) {
 
 func TestBootDownNamesReadsTheSummaryLine(t *testing.T) {
 	in := "boot-restore: started 2; still down: noo-nats (exited 1 12:03), api (exited 137 12:04); not handled (left alone): bbb, ccc and the rest (out of time)\n"
-	if got := strings.Join(bootDownNames(in), ","); got != "noo-nats,api,bbb" {
+	names, more := bootDownNames(in)
+	if got := strings.Join(names, ","); got != "noo-nats,api,bbb" || more != 0 {
 		t.Fatalf("names = %q", got)
 	}
 }
@@ -261,5 +263,101 @@ func TestBootRestoreFactHungDockerReturnsWithinTheCapAndDoesNotBlockASecondCalle
 	t0 = time.Now()
 	if second := e.bootRestoreFact(context.Background()); second == nil || time.Since(t0) > time.Second {
 		t.Fatalf("a second caller stalled (%s) or got %+v", time.Since(t0), second)
+	}
+}
+
+// A give-up that names nothing is not "all running": the marker is kept and
+// says so, and Docker is not asked.
+func TestBootRestoreContainersDownWithNoNamesIsKept(t *testing.T) {
+	noBootFactCache(t)
+	run := &fakeRunner{}
+	e := &Engine{Root: t.TempDir(), Runner: run, Logf: func(string, ...any) {}}
+	writeRaw(t, e, `{"at":"2026-11-28T10:00:00Z","kind":"containers_down"}`)
+	got := e.bootRestoreFact(context.Background())
+	if got == nil || got.Kind != bootKindDown || got.Note != "the containers could not be named" {
+		t.Fatalf("fact = %+v, want containers_down saying the containers could not be named", got)
+	}
+	if _, err := os.Stat(e.bootMarkerPath()); err != nil {
+		t.Fatal("the marker was cleared")
+	}
+}
+
+// More than 32 names: the first 32 are kept, the rest counted, and the marker
+// does not clear when the kept ones run.
+func TestBootRestoreTruncatedListIsCountedAndDoesNotClearOnTheKeptNames(t *testing.T) {
+	noBootFactCache(t)
+	var toks []string
+	for i := 0; i < 40; i++ {
+		toks = append(toks, fmt.Sprintf("c%02d", i))
+	}
+	names, more := bootDownNames("boot-restore: started 1; still down: " + strings.Join(toks, ", ") + "\n")
+	if len(names) != 32 || more != 8 || names[0] != "c00" {
+		t.Fatalf("names %d more %d, want the first 32 and 8 more", len(names), more)
+	}
+	run := &fakeRunner{stdout: map[string]string{"-f {{.State.Running}}": "true"}} // every kept name runs
+	e := &Engine{Root: t.TempDir(), Runner: run, Logf: func(string, ...any) {}}
+	b, _ := json.Marshal(BootRestoreFact{At: "2026-11-28T10:00:00Z", Kind: bootKindDown, Down: names, More: more})
+	writeRaw(t, e, string(b))
+	got := e.bootRestoreFact(context.Background())
+	if got == nil || got.More != 8 || !strings.Contains(got.Note, "8 more") || !strings.Contains(got.Note, "next boot") {
+		t.Fatalf("fact = %+v, want it kept, counting 8 more", got)
+	}
+	if _, err := os.Stat(e.bootMarkerPath()); err != nil {
+		t.Fatal("the marker was cleared on the kept names")
+	}
+}
+
+type panicDocker struct{}
+
+func (panicDocker) Run(context.Context, string, []string, string, ...string) (int, string) {
+	return 0, ""
+}
+
+func (panicDocker) Capture(context.Context, string, string, ...string) (int, string) { panic("boom") }
+
+// A panic in the evaluation is logged, frees the slot and leaves the last known
+// fact; the next call evaluates again instead of being stuck "in flight".
+func TestBootRestoreEvaluationPanicFreesTheSlot(t *testing.T) {
+	noBootFactCache(t)
+	var logged []string
+	e := &Engine{Root: t.TempDir(), Runner: panicDocker{}, Logf: func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }}
+	writeRaw(t, e, `{"at":"2026-11-28T10:00:00Z","kind":"containers_down","down":["a"]}`)
+	for i := 0; i < 2; i++ {
+		if got := e.bootRestoreFact(context.Background()); got == nil || got.Kind != bootKindDown {
+			t.Fatalf("call %d: fact = %+v, want the marker as written", i, got)
+		}
+	}
+	if len(logged) != 2 || !strings.Contains(logged[0], "panicked") {
+		t.Fatalf("logs = %v, want a panic line per call (so the slot was free the second time)", logged)
+	}
+	e.bootFact.mu.Lock()
+	inflight := e.bootFact.inflight
+	e.bootFact.mu.Unlock()
+	if inflight {
+		t.Fatal("inflight stuck after a panic")
+	}
+}
+
+// A panic in the facts collection must not leave the facts lock held.
+func TestCachedHostFactsReleasesTheLockOnAPanic(t *testing.T) {
+	hostFactsCache.mu.Lock()
+	saved, savedAt := hostFactsCache.last, hostFactsCache.at
+	hostFactsCache.last = nil
+	hostFactsCache.mu.Unlock()
+	t.Cleanup(func() {
+		hostFactsCache.mu.Lock()
+		hostFactsCache.last, hostFactsCache.at = saved, savedAt
+		hostFactsCache.mu.Unlock()
+	})
+	func() {
+		defer func() { _ = recover() }()
+		cachedHostFacts(context.Background(), panicDocker{}) // CollectHostFacts runs commands through it
+	}()
+	locked := make(chan struct{})
+	go func() { hostFactsCache.mu.Lock(); hostFactsCache.mu.Unlock(); close(locked) }()
+	select {
+	case <-locked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the facts lock is still held after a panic")
 	}
 }

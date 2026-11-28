@@ -141,16 +141,22 @@ func (e *Engine) currentHostFacts(ctx context.Context) *HostFacts {
 		}
 		return f
 	}
-	hostFactsCache.mu.Lock()
-	if hostFactsCache.last == nil || time.Since(hostFactsCache.at) >= factsTTL(hostFactsCache.last) {
-		hostFactsCache.last, hostFactsCache.at = CollectHostFacts(ctx, "/", e.Runner), time.Now()
-	}
-	f := *hostFactsCache.last // a copy: the cached facts stay shared
-	hostFactsCache.mu.Unlock()
+	f := cachedHostFacts(ctx, e.Runner) // the lock is released when this returns
 	// boot-restore's marker is judged OUTSIDE the lock (it may ask Docker, within
 	// its own deadline and cache), so a slow Docker never holds the facts cache.
 	f.BootRestore = e.bootRestoreFact(ctx)
 	return &f
+}
+
+// cachedHostFacts returns a copy of the cached facts, recollecting when stale.
+// The lock is a defer: a panic in the collection cannot leave it held.
+func cachedHostFacts(ctx context.Context, r Runner) HostFacts {
+	hostFactsCache.mu.Lock()
+	defer hostFactsCache.mu.Unlock()
+	if hostFactsCache.last == nil || time.Since(hostFactsCache.at) >= factsTTL(hostFactsCache.last) {
+		hostFactsCache.last, hostFactsCache.at = CollectHostFacts(ctx, "/", r), time.Now()
+	}
+	return *hostFactsCache.last // a copy: the cached facts stay shared
 }
 
 // CollectHostFacts reads the facts from the filesystem under root (so tests
