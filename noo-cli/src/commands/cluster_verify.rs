@@ -3559,10 +3559,18 @@ pub(crate) fn boot_restore_check(id: &str, host: &Value) -> Option<Check> {
         Some("docker_unanswered") => Some(warn(NAME, format!("boot-restore ended before Docker answered; the stack may be partly down{note}"), remedy)),
         Some("containers_down") => {
             let names: Vec<&str> = f["down"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let more = f["more"].as_u64().unwrap_or(0);
             if names.is_empty() {
-                return Some(unreadable());
+                // Nothing named: only hostd's own note (the containers could not
+                // be named) makes this a report; without one the fact is unreadable.
+                if note.is_empty() {
+                    return Some(unreadable());
+                }
+                return Some(warn(NAME, format!("boot-restore left containers down since {at}{note}"), remedy));
             }
-            Some(warn(NAME, format!("boot-restore left {} container(s) down since {at}: {}{note}", names.len(), names.join(", ")), remedy))
+            let extra = if more > 0 { format!(" and {more} more") } else { String::new() };
+            let total = names.len() as u64 + more;
+            Some(warn(NAME, format!("boot-restore left {total} container(s) down since {at}: {}{extra}{note}", names.join(", ")), remedy))
         }
         _ => Some(unreadable()),
     }
@@ -12575,6 +12583,18 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Warn);
         assert_eq!(r.detail, "boot-restore ended before Docker answered; the stack may be partly down");
         assert_eq!(r.remedy.as_deref(), Some("on host2: noo stack restart"));
+    }
+
+    #[test]
+    fn boot_restore_row_counts_a_truncated_list_and_a_list_with_no_names() {
+        let mut h = host8_host();
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "containers_down", "down": ["a", "b"], "more": 8, "note": "8 more were not checked; this clears at the next boot"});
+        let r = boot_restore_check("host2", &h).expect("no row");
+        assert_eq!(r.detail, "boot-restore left 10 container(s) down since 2026-11-28T10:00:00Z: a, b and 8 more (8 more were not checked; this clears at the next boot)");
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "containers_down", "note": "the containers could not be named"});
+        let r = boot_restore_check("host2", &h).expect("no row");
+        assert_eq!(r.verdict, Verdict::Warn);
+        assert_eq!(r.detail, "boot-restore left containers down since 2026-11-28T10:00:00Z (the containers could not be named)");
     }
 
     #[test]

@@ -6,6 +6,7 @@ package hostd
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -63,6 +64,10 @@ type BootRestoreFact struct {
 	At   string   `json:"at"`
 	Kind string   `json:"kind"`
 	Down []string `json:"down,omitempty"` // names (or ids) still not running
+	// More counts names past the first bootMarkerMaxList that were not kept.
+	// A marker with More > 0 does not clear when the kept names run (it cannot
+	// speak for the rest): it clears at the next BootRestore run.
+	More int `json:"more,omitempty"`
 	// Project and Services: for docker_unanswered, the compose project and the
 	// core services the run meant to start (the only containers it can name
 	// without Docker). The marker clears only when every one runs. Empty when
@@ -85,8 +90,9 @@ const bootRestoreRemedy = "noo stack restart"
 // bootDownNames reads the container names out of the script's summary line:
 // "started N; still down: a (exited 1 12:03), b (...); not handled (left
 // alone): c, d and the rest (out of time)".
-func bootDownNames(stderr string) []string {
+func bootDownNames(stderr string) ([]string, int) {
 	var names []string
+	more := 0
 	for _, line := range strings.Split(stderr, "\n") {
 		for _, key := range []string{"still down: ", "not handled (left alone): "} {
 			i := strings.Index(line, key)
@@ -105,13 +111,18 @@ func bootDownNames(stderr string) []string {
 				if k := strings.Index(tok, " and the rest"); k >= 0 {
 					continue // not a container: the run ran out of time
 				}
-				if bootNameRe.MatchString(tok) && len(names) < bootMarkerMaxList {
+				if !bootNameRe.MatchString(tok) {
+					continue
+				}
+				if len(names) < bootMarkerMaxList {
 					names = append(names, tok)
+				} else {
+					more++
 				}
 			}
 		}
 	}
-	return names
+	return names, more
 }
 
 // bootCoreServices reads the script's "core services (project P): a b c" line.
@@ -145,7 +156,8 @@ func (e *Engine) bootMarkerPath() string { return filepath.Join(e.Root, bootRest
 // directory (a fixed temp name could be pre-planted). Best effort: a failure
 // is logged, the WARN line already says the same.
 func (e *Engine) writeBootMarker(stderr string) {
-	f := BootRestoreFact{At: nowUTC().Format(time.RFC3339), Kind: bootKindDown, Down: bootDownNames(stderr), Remedy: bootRestoreRemedy}
+	f := BootRestoreFact{At: nowUTC().Format(time.RFC3339), Kind: bootKindDown, Remedy: bootRestoreRemedy}
+	f.Down, f.More = bootDownNames(stderr)
 	if strings.Contains(stderr, "did not answer the container list") {
 		f.Kind = bootKindDockerUnanswered
 		f.Project, f.Services = bootCoreServices(stderr)
@@ -197,7 +209,7 @@ func validBootNames(in []string) bool {
 // the constant).
 func parseBootMarker(b []byte) (BootRestoreFact, bool) {
 	var in BootRestoreFact
-	if len(b) > bootMarkerMaxBytes || json.Unmarshal(b, &in) != nil {
+	if len(b) > bootMarkerMaxBytes || json.Unmarshal(b, &in) != nil || in.More < 0 || in.More > 1<<20 {
 		return BootRestoreFact{}, false
 	}
 	at, err := time.Parse(time.RFC3339, in.At)
@@ -207,7 +219,7 @@ func parseBootMarker(b []byte) (BootRestoreFact, bool) {
 	if !validBootNames(in.Down) || !validBootNames(in.Services) || (in.Project != "" && !bootNameRe.MatchString(in.Project)) {
 		return BootRestoreFact{}, false
 	}
-	return BootRestoreFact{At: at.UTC().Format(time.RFC3339), Kind: in.Kind, Down: in.Down, Project: in.Project, Services: in.Services, Remedy: bootRestoreRemedy}, true
+	return BootRestoreFact{At: at.UTC().Format(time.RFC3339), Kind: in.Kind, Down: in.Down, More: in.More, Project: in.Project, Services: in.Services, Remedy: bootRestoreRemedy}, true
 }
 
 // bootFactCache: the last evaluation, so a heartbeat never waits on Docker
@@ -276,14 +288,33 @@ func (e *Engine) bootRestoreFact(ctx context.Context) *BootRestoreFact {
 	dctx, cancel := context.WithTimeout(ctx, bootFactCap)
 	defer cancel()
 	go func() {
-		f := e.judgeBootMarker(dctx, marker)
-		c.mu.Lock()
-		c.raw, c.at, c.fact, c.inflight = raw, time.Now(), f, false
-		c.mu.Unlock()
-		if cur, err := os.ReadFile(e.bootMarkerPath()); f == nil && err == nil && string(cur) == raw {
-			e.clearBootMarker() // only the marker that was judged, not a newer one
-		}
-		done <- f
+		var f *BootRestoreFact
+		judged := false
+		// Always: free the slot, cache what was judged, and answer the caller.
+		// A panic in the evaluation is logged and leaves the last known fact.
+		defer func() {
+			r := recover()
+			c.mu.Lock()
+			if judged {
+				c.raw, c.at, c.fact = raw, time.Now(), f
+			}
+			c.inflight = false
+			if !judged {
+				f = fallback()
+			}
+			c.mu.Unlock()
+			if r != nil {
+				e.logf("BOOT-RESTORE: judging %s panicked: %v (the last known fact is kept)", bootRestoreMarker, r)
+			}
+			if judged && f == nil {
+				if cur, err := os.ReadFile(e.bootMarkerPath()); err == nil && string(cur) == raw {
+					e.clearBootMarker() // only the marker that was judged, not a newer one
+				}
+			}
+			done <- f
+		}()
+		f = e.judgeBootMarker(dctx, marker)
+		judged = true
 	}()
 	select {
 	case f := <-done:
@@ -324,6 +355,11 @@ func (e *Engine) judgeBootMarker(ctx context.Context, f BootRestoreFact) *BootRe
 		f.Down = missing
 		return &f
 	}
+	if len(f.Down) == 0 {
+		// A give-up that names nothing is not "all running": keep it.
+		f.Note = "the containers could not be named"
+		return &f
+	}
 	var still []string
 	for _, n := range f.Down {
 		rc, out := probe("inspect", "--type", "container", "-f", "{{.State.Running}}", "--", n)
@@ -346,9 +382,15 @@ func (e *Engine) judgeBootMarker(ctx context.Context, f BootRestoreFact) *BootRe
 		}
 		still = append(still, n)
 	}
+	f.Down = still
+	if f.More > 0 {
+		// The kept names are only the first of a longer list: never clear on
+		// them. (A removed or running container just leaves the list shorter.)
+		f.Note = fmt.Sprintf("%d more were not checked; this clears at the next boot", f.More)
+		return &f
+	}
 	if len(still) == 0 {
 		return nil
 	}
-	f.Down = still
 	return &f
 }
