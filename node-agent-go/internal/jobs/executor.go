@@ -42,6 +42,17 @@ type Executor struct {
 	cancelSub      *nats.Subscription
 	hookRegistered bool
 
+	// bindMu serialises rebinders. It is held across the retry waits, which
+	// subMu must not be: Bound() (and so /health) takes subMu and must stay
+	// prompt while a rebind waits for the server. bindGen counts completed
+	// dispatch binds (guarded by subMu) so a rebinder that queued behind
+	// another can tell the binding it would tear down is fresh.
+	bindMu  sync.Mutex
+	bindGen uint64
+	// lifeCtx bounds retries started from the reconnect hook; set by
+	// SetLifetime, Background until then.
+	lifeCtx context.Context
+
 	// chatContext is the controller's decided chat context for a model on
 	// this node's Ollama (desired-config `chat_contexts`, i802); 0 = not
 	// known. nil until the reconciler exists. Guarded by mu.
@@ -116,7 +127,7 @@ func (e *Executor) Subscribe() error {
 	e.subMu.Unlock()
 	if register {
 		e.nats.OnReconnect(func() {
-			if err := e.bindSubscriptions(); err != nil {
+			if err := e.bindSubscriptionsCtx(e.lifetime()); err != nil {
 				slog.Error("job dispatch resubscribe failed", "error", err, "node_id", e.nodeID)
 			} else {
 				slog.Info("job dispatch resubscribed after reconnect", "node_id", e.nodeID)
@@ -134,6 +145,23 @@ func (e *Executor) Subscribe() error {
 		return err
 	}
 	return nil
+}
+
+// SetLifetime sets the context that ends the reconnect hook's retries (the
+// agent's run context). Call before Subscribe.
+func (e *Executor) SetLifetime(ctx context.Context) {
+	e.subMu.Lock()
+	e.lifeCtx = ctx
+	e.subMu.Unlock()
+}
+
+func (e *Executor) lifetime() context.Context {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	if e.lifeCtx == nil {
+		return context.Background()
+	}
+	return e.lifeCtx
 }
 
 // Bound reports whether the dispatch durable is currently bound. Used by
@@ -228,7 +256,8 @@ func (e *Executor) EnsureBound(ctx context.Context) {
 			e.subMu.Unlock()
 			if sub != nil {
 				if _, err := sub.ConsumerInfo(); err == nil {
-					continue // truly bound, server agrees
+					e.ensureCancelBound(ctx) // truly bound, server agrees
+					continue
 				}
 				slog.Warn("job dispatch consumer missing SERVER-side — re-binding",
 					"node_id", e.nodeID)
@@ -246,7 +275,7 @@ func (e *Executor) EnsureBound(ctx context.Context) {
 // dropping any previous client-side bindings first so the durable can be
 // re-bound cleanly.
 func (e *Executor) bindSubscriptions() error {
-	return e.bindSubscriptionsCtx(context.Background())
+	return e.bindSubscriptionsCtx(e.lifetime())
 }
 
 // Bounds on waiting for the server to release a previous binding. The server
@@ -263,7 +292,7 @@ var (
 // errBindingHeld: the server still counts a previous subscription on the
 // durable (a reconnect or address change whose old connection it has not yet
 // dropped).
-var errBindingHeld = errors.New("the previous binding is still held by the server (a reconnect or address change)")
+var errBindingHeld = errors.New("the previous binding is still held by the server (a reconnect or address change still releasing, or another agent using this node id)")
 
 // errDeliverMismatch: the durable exists but delivers somewhere else.
 var errDeliverMismatch = errors.New("durable delivers to a different subject")
@@ -308,20 +337,33 @@ func bindWithRetry(ctx context.Context, bind func() (*nats.Subscription, error))
 
 func (e *Executor) bindSubscriptionsCtx(ctx context.Context) error {
 	e.subMu.Lock()
-	defer e.subMu.Unlock()
+	genBefore := e.bindGen
+	e.subMu.Unlock()
+
+	e.bindMu.Lock()
+	defer e.bindMu.Unlock()
+
+	// Another rebinder finished while this one queued: its binding is fresh,
+	// so do not tear it down and rebind again.
+	e.subMu.Lock()
+	fresh := e.bindGen != genBefore && e.dispatchSub != nil && e.dispatchSub.IsValid()
+	var oldDispatch, oldCancel *nats.Subscription
+	if !fresh {
+		oldDispatch, oldCancel = e.dispatchSub, e.cancelSub
+		e.dispatchSub, e.cancelSub = nil, nil
+	}
+	e.subMu.Unlock()
+	if fresh {
+		return nil
+	}
+	if oldDispatch != nil {
+		oldDispatch.Unsubscribe()
+	}
+	if oldCancel != nil {
+		oldCancel.Unsubscribe()
+	}
 
 	js := e.nats.JS()
-
-	if e.dispatchSub != nil {
-		e.dispatchSub.Unsubscribe()
-		e.dispatchSub = nil
-	}
-	if e.cancelSub != nil {
-		e.cancelSub.Unsubscribe()
-		e.cancelSub = nil
-	}
-
-	// Subscribe to dispatch for this node
 	subject := fmt.Sprintf("tasks.dispatch.%s", e.nodeID)
 	durable := fmt.Sprintf("node_%s_dispatch", e.nodeID)
 
@@ -342,23 +384,53 @@ func (e *Executor) bindSubscriptionsCtx(ctx context.Context) error {
 	default:
 		return fmt.Errorf("subscribe dispatch %s: %w", durable, err)
 	}
+	e.subMu.Lock()
 	e.dispatchSub = sub
+	e.bindGen++
+	e.subMu.Unlock()
 	slog.Info("job dispatch subscribed", "node_id", e.nodeID)
 
-	cancelSubject := "events.job.cancel"
+	e.bindCancelLocked(ctx)
+	return nil
+}
+
+// bindCancelLocked binds the cancel durable with the same bounded retry as
+// dispatch. A failure stays non-fatal (jobs run to completion) and is warned;
+// the watchdog retries it through ensureCancelBound. Caller holds bindMu.
+func (e *Executor) bindCancelLocked(ctx context.Context) {
+	js := e.nats.JS()
 	cancelDurable := fmt.Sprintf("node_%s_cancel", e.nodeID)
-	csub, err := bindDurable(js, "EVENTS", cancelSubject, cancelDurable, deliverSubject(e.nodeID, "cancel"), func(msg *natsMsg) {
-		msg.Ack()
-		e.handleCancel(msg.Data)
+	csub, err := bindWithRetry(ctx, func() (*nats.Subscription, error) {
+		return bindDurable(js, "EVENTS", "events.job.cancel", cancelDurable, deliverSubject(e.nodeID, "cancel"), func(msg *natsMsg) {
+			msg.Ack()
+			e.handleCancel(msg.Data)
+		})
 	})
 	if err != nil {
 		slog.Warn("cancel subscription failed", "error", err)
-		// Non-fatal — jobs will just run to completion
-	} else {
-		e.cancelSub = csub
+		return
 	}
+	e.subMu.Lock()
+	e.cancelSub = csub
+	e.subMu.Unlock()
+}
 
-	return nil
+// ensureCancelBound re-binds only the cancel durable when it is missing.
+func (e *Executor) ensureCancelBound(ctx context.Context) {
+	e.subMu.Lock()
+	missing := e.cancelSub == nil
+	e.subMu.Unlock()
+	if !missing {
+		return
+	}
+	e.bindMu.Lock()
+	defer e.bindMu.Unlock()
+	e.subMu.Lock()
+	missing = e.cancelSub == nil
+	e.subMu.Unlock()
+	if missing {
+		e.bindCancelLocked(ctx)
+	}
 }
 
 func (e *Executor) handleDispatch(data []byte) {
