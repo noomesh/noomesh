@@ -51,6 +51,9 @@ type HostFacts struct {
 	BootLoader     string `json:"boot_loader"`
 	DefaultKernel  string `json:"default_kernel"`
 	FallbackKernel string `json:"fallback_kernel"`
+	// BootRestore is set while boot-restore's WARN end left containers down
+	// (bootmarker.go). Controller only; absent when nothing is left down.
+	BootRestore *BootRestoreFact `json:"boot_restore,omitempty"`
 	// NvidiaModule reports, per kernel named above, whether an NVIDIA kernel
 	// module is installed for it. Present only when an NVIDIA driver package
 	// is installed on this node.
@@ -140,12 +143,14 @@ func (e *Engine) currentHostFacts(ctx context.Context) *HostFacts {
 	}
 	hostFactsCache.mu.Lock()
 	defer hostFactsCache.mu.Unlock()
-	if hostFactsCache.last != nil && time.Since(hostFactsCache.at) < factsTTL(hostFactsCache.last) {
-		return hostFactsCache.last
+	if hostFactsCache.last == nil || time.Since(hostFactsCache.at) >= factsTTL(hostFactsCache.last) {
+		hostFactsCache.last, hostFactsCache.at = CollectHostFacts(ctx, "/", e.Runner), time.Now()
 	}
-	f := CollectHostFacts(ctx, "/", e.Runner)
-	hostFactsCache.last, hostFactsCache.at = f, time.Now()
-	return f
+	// boot-restore's marker is read every beat (a file read; docker is asked
+	// only while a marker exists), on a copy: the cached facts stay shared.
+	f := *hostFactsCache.last
+	f.BootRestore = e.bootRestoreFact(ctx)
+	return &f
 }
 
 // CollectHostFacts reads the facts from the filesystem under root (so tests
