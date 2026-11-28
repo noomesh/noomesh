@@ -171,6 +171,10 @@ while :; do
   [ "$rc" = 0 ] && break
   if [ "$SECONDS" -ge "$_noo_t_listwindow" ] || [ "$SECONDS" -ge "$_noo_budget" ]; then
     echo "boot-restore: Docker did not answer the container list (exit $rc, $_noo_try tries over ${SECONDS}s); the secret files are written but NO container was started" >&2
+    # What this run meant to start and could not name: the core services
+    # (known from the compose files without Docker); the marker clears when
+    # each one runs again (bootmarker.go).
+    echo "boot-restore: core services (project ${proj:-?}):$core" >&2
     exit 4
   fi
   echo "boot-restore: Docker did not answer the container list (exit $rc, try $_noo_try, ${SECONDS}s of ${_noo_t_listwindow}s); retrying" >&2

@@ -37,6 +37,13 @@ type BootRestoreFact struct {
 	At   string   `json:"at"`
 	Kind string   `json:"kind"`
 	Down []string `json:"down,omitempty"` // names (or ids) still not running
+	// Project and Services: for docker_unanswered, the compose project and the
+	// core services the run meant to start (the only containers it can name
+	// without Docker). The marker clears only when every one runs. Empty when
+	// the project could not be resolved: then the marker stays until the next
+	// BootRestore run (a new boot) clears it.
+	Project  string   `json:"project,omitempty"`
+	Services []string `json:"services,omitempty"`
 	// Remedy is the command that brings them up; it needs no sudo on the host
 	// (noo-hostd's own ops do the privileged part).
 	Remedy string `json:"remedy"`
@@ -76,6 +83,22 @@ func bootDownNames(stderr string) []string {
 	return names
 }
 
+// bootCoreServices reads the script's "core services (project P): a b c" line.
+func bootCoreServices(stderr string) (string, []string) {
+	const key = "boot-restore: core services (project "
+	for _, line := range strings.Split(stderr, "\n") {
+		if !strings.HasPrefix(line, key) {
+			continue
+		}
+		proj, rest, ok := strings.Cut(line[len(key):], "):")
+		if !ok || proj == "" || proj == "?" {
+			return "", nil
+		}
+		return proj, strings.Fields(rest)
+	}
+	return "", nil
+}
+
 func (e *Engine) bootMarkerPath() string { return filepath.Join(e.Root, bootRestoreMarker) }
 
 // writeBootMarker records the exit-4 end. Best effort: a failure is logged,
@@ -84,6 +107,7 @@ func (e *Engine) writeBootMarker(stderr string) {
 	f := BootRestoreFact{At: nowUTC().Format(time.RFC3339), Kind: bootKindDown, Down: bootDownNames(stderr), Remedy: bootRestoreRemedy}
 	if strings.Contains(stderr, "did not answer the container list") {
 		f.Kind = bootKindDockerUnanswered
+		f.Project, f.Services = bootCoreServices(stderr)
 	}
 	b, _ := json.Marshal(f)
 	tmp := e.bootMarkerPath() + ".tmp"
@@ -121,13 +145,27 @@ func (e *Engine) bootRestoreFact(ctx context.Context) *BootRestoreFact {
 		return rc, out
 	}
 	if f.Kind == bootKindDockerUnanswered {
-		// Docker answers and something runs: the restart policy (or an
-		// operator) brought the stack up. A half-up stack is not detectable
-		// from here; the remedy is harmless on one.
-		if rc, out := probe("ps", "-q"); rc == 0 && strings.TrimSpace(out) != "" {
+		// Clear only when every core service the run meant to start has a
+		// running container. With no list (project unresolved) the marker is
+		// kept until the next BootRestore run: "something runs" proves nothing
+		// about a half-up stack.
+		if f.Project == "" || len(f.Services) == 0 {
+			return &f
+		}
+		var missing []string
+		for _, svc := range f.Services {
+			rc, out := probe("ps", "-q", "--filter", "status=running",
+				"--filter", "label=com.docker.compose.project="+f.Project,
+				"--filter", "label=com.docker.compose.service="+svc)
+			if rc != 0 || strings.TrimSpace(out) == "" {
+				missing = append(missing, svc)
+			}
+		}
+		if len(missing) == 0 {
 			e.clearBootMarker()
 			return nil
 		}
+		f.Down = missing
 		return &f
 	}
 	var still []string

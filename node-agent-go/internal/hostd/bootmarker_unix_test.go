@@ -86,6 +86,46 @@ func TestBootRestoreFactClearsWhenTheContainersRun(t *testing.T) {
 	}
 }
 
+// Docker never answered: the marker names the core services the run meant to
+// start and clears only when EVERY one runs, not when any container does.
+func TestBootRestoreDockerUnansweredClearsOnlyWhenEveryCoreServiceRuns(t *testing.T) {
+	f := newBootFixture(t)
+	f.hang(t, "ps.ps", 0)
+	bootListWindow = 5 * time.Second
+	if err := os.WriteFile(f.e.Root+"/docker-compose.cluster.yml", []byte("services:\n  gateway:\n    profiles: [\"controller\"]\n  noo-nats:\n    profiles: [\"controller\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.run(t)
+	m, ok := readMarker(t, f)
+	if !ok || m.Kind != bootKindDockerUnanswered || m.Project != "noomesh" || strings.Join(m.Services, ",") != "gateway,noo-nats" {
+		t.Fatalf("marker = %+v (present %v), want the project and both core services recorded", m, ok)
+	}
+	run := &fakeRunner{stdout: map[string]string{"service=gateway": "abc"}}
+	e := &Engine{Root: f.e.Root, Runner: run, Logf: func(string, ...any) {}}
+	got := e.bootRestoreFact(context.Background())
+	if got == nil || strings.Join(got.Down, ",") != "noo-nats" {
+		t.Fatalf("fact = %+v, want noo-nats still missing while gateway runs", got)
+	}
+	run.stdout["service=noo-nats"] = "def"
+	if e.bootRestoreFact(context.Background()) != nil {
+		t.Fatal("fact still reported with every core service running")
+	}
+}
+
+// No project resolved: nothing to check against, so the marker is kept even
+// though some container runs.
+func TestBootRestoreUnansweredMarkerWithoutAListIsKept(t *testing.T) {
+	root := t.TempDir()
+	run := &fakeRunner{stdout: map[string]string{"ps -q": "abc"}}
+	e := &Engine{Root: root, Runner: run, Logf: func(string, ...any) {}}
+	if err := os.WriteFile(e.bootMarkerPath(), []byte(`{"at":"2026-11-28T10:00:00Z","kind":"docker_unanswered"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if e.bootRestoreFact(context.Background()) == nil {
+		t.Fatal("the marker was cleared on 'something runs'")
+	}
+}
+
 func TestBootDownNamesReadsTheSummaryLine(t *testing.T) {
 	in := "boot-restore: started 2; still down: noo-nats (exited 1 12:03), api (exited 137 12:04); not handled (left alone): bbb, ccc and the rest (out of time)\n"
 	if got := strings.Join(bootDownNames(in), ","); got != "noo-nats,api,bbb" {

@@ -3355,6 +3355,7 @@ pub(crate) fn host_checks_with(id: &str, host: &Value, hostd_alive: bool, onboar
     }
 
     out.push(host_telemetry_check(id, host));
+    out.extend(boot_restore_check(id, host));
 
     // Tailscale's control plane, not just its data paths.
     let online = host["tailscale_online"].as_bool();
@@ -3532,6 +3533,37 @@ pub(crate) fn host_telemetry_check(id: &str, host: &Value) -> Check {
         return fail(NAME, detail.join("; "), remedy.unwrap_or_default());
     }
     warn(NAME, detail.join("; "), remedy)
+}
+
+/// The `boot restore` row (noomesh-internal i1416). boot-restore is not
+/// retried after it gives up (exit 4), so noo-hostd leaves a marker and reports
+/// it as `host.boot_restore` until the containers it left down run again. Pure
+/// over `hostd.host`. Absent (null) is a node with nothing left down, or an
+/// older hostd: no row. Present, it WARNs: with the containers named
+/// (`containers_down`), or with "Docker never answered" (`docker_unanswered`),
+/// or, for a fact this CLI cannot read, saying so (never a panic, never a pass).
+pub(crate) fn boot_restore_check(id: &str, host: &Value) -> Option<Check> {
+    const NAME: &str = "boot restore";
+    let f = &host["boot_restore"];
+    if f.is_null() {
+        return None;
+    }
+    let remedy = Some(format!("on {id}: noo stack restart"));
+    let unreadable = || warn(NAME, "boot-restore left a report this CLI cannot read (not an object with a time and a kind); the stack may be partly down", Some(format!("on {id}: noo stack restart")));
+    let Some(at) = f["at"].as_str().filter(|a| !a.is_empty()) else {
+        return Some(unreadable());
+    };
+    match f["kind"].as_str() {
+        Some("docker_unanswered") => Some(warn(NAME, "boot-restore ended before Docker answered; the stack may be partly down", remedy)),
+        Some("containers_down") => {
+            let names: Vec<&str> = f["down"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            if names.is_empty() {
+                return Some(unreadable());
+            }
+            Some(warn(NAME, format!("boot-restore left {} container(s) down since {at}: {}", names.len(), names.join(", ")), remedy))
+        }
+        _ => Some(unreadable()),
+    }
 }
 
 /// The `boot partition` row (2026-10-01, the controller): the ESP was 100%
@@ -12517,6 +12549,41 @@ mod tests {
         let r = tunnel_row_of(&n, now);
         assert_eq!(r.verdict, Verdict::Warn);
         assert!(r.detail.contains("NOO_NODE_TUNNEL"), "{}", r.detail);
+    }
+
+    /// i1416: boot-restore's give-up is a WARN with the containers and the
+    /// command; absent is no row at all (a healthy node's rows are unchanged).
+    #[test]
+    fn boot_restore_row_names_the_containers_left_down() {
+        let mut h = host8_host();
+        assert!(!host_checks("host2", &h, true).iter().any(|c| c.name == "boot restore"), "a node with nothing left down must print no row");
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "containers_down", "down": ["noo-nats", "api"], "remedy": "noo stack restart"});
+        let c = host_checks("host2", &h, true);
+        let r = c.iter().find(|c| c.name == "boot restore").expect("no boot restore row");
+        assert_eq!(r.verdict, Verdict::Warn);
+        assert_eq!(r.detail, "boot-restore left 2 container(s) down since 2026-11-28T10:00:00Z: noo-nats, api");
+        assert_eq!(r.remedy.as_deref(), Some("on host2: noo stack restart"));
+    }
+
+    #[test]
+    fn boot_restore_row_says_when_docker_never_answered() {
+        let mut h = host8_host();
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "docker_unanswered"});
+        let r = boot_restore_check("host2", &h).expect("no row");
+        assert_eq!(r.verdict, Verdict::Warn);
+        assert_eq!(r.detail, "boot-restore ended before Docker answered; the stack may be partly down");
+        assert_eq!(r.remedy.as_deref(), Some("on host2: noo stack restart"));
+    }
+
+    #[test]
+    fn boot_restore_row_with_an_unreadable_fact_warns_and_does_not_panic() {
+        for bad in [serde_json::json!("oops"), serde_json::json!(7), serde_json::json!({}), serde_json::json!({"at": "t", "kind": "containers_down"}), serde_json::json!({"at": "t", "kind": "new_kind"})] {
+            let mut h = host8_host();
+            h["boot_restore"] = bad.clone();
+            let r = boot_restore_check("host2", &h).unwrap_or_else(|| panic!("no row for {bad}"));
+            assert_eq!(r.verdict, Verdict::Warn, "{bad}");
+            assert!(r.detail.contains("cannot read"), "{}", r.detail);
+        }
     }
 
     #[test]
