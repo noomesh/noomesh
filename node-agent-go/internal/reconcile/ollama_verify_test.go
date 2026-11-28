@@ -5,8 +5,10 @@ package reconcile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -478,4 +480,164 @@ func waitIdle(t *testing.T, l *ollamaVerifyLoop) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("the verify pass did not end")
+}
+
+// waitFor polls cond for up to 2 s.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func storedResult(l *ollamaVerifyLoop, model string) (dockerpkg.OllamaVerifyResult, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, ok := l.results[model]
+	return r, ok
+}
+
+// i1408: a check that never returns for one model does not hold another
+// model's check, nor its log line. The wedged check ignores its context, as a
+// hung docker exec does.
+func TestOllamaVerifyAStuckModelDoesNotHoldAnother(t *testing.T) {
+	logs := captureLog(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	l := newOllamaVerifyLoop(func(_ context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		if model == "stuck:1b" {
+			<-release
+		}
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaVerified}
+	}, nil)
+	l.slowAfter = 20 * time.Millisecond
+	l.schedule(context.Background(), []string{"stuck:1b", "other:1b"}, dockerpkg.OllamaLaneContainer)
+	waitFor(t, "the other model's result", func() bool { _, ok := storedResult(l, "other:1b"); return ok })
+	if _, ok := storedResult(l, "stuck:1b"); ok {
+		t.Fatal("the stuck model has a result")
+	}
+	if !strings.Contains(logs.String(), "model=other:1b") {
+		t.Fatalf("no log line for the other model: %s", logs.String())
+	}
+	// The stuck one is not checked twice at once, and the other is not due.
+	l.schedule(context.Background(), []string{"stuck:1b", "other:1b"}, dockerpkg.OllamaLaneContainer)
+	if r := reportedRow(t, l, "stuck:1b"); r.State != dockerpkg.OllamaPending {
+		t.Fatalf("stuck row = %+v, want pending", r)
+	}
+}
+
+// i1408: every stored result carries checked_at (RFC 3339, UTC, the loop's
+// clock); a model never checked is pending with no time, absent on the wire.
+func TestOllamaVerifyResultsCarryCheckedAtAndPendingDoesNot(t *testing.T) {
+	l := newOllamaVerifyLoop(func(_ context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaVerified, CheckedAt: "from-the-verifier"}
+	}, nil)
+	l.now = func() time.Time { return time.Date(2026, 11, 28, 13, 0, 0, 0, time.FixedZone("x", 3600)) }
+	l.list([]string{"done:1b", "waiting:1b"}, dockerpkg.OllamaLaneContainer)
+	l.runPass(context.Background(), []string{"done:1b"}, dockerpkg.OllamaLaneContainer)
+	if r := reportedRow(t, l, "done:1b"); r.CheckedAt != "2026-11-28T12:00:00Z" {
+		t.Fatalf("checked_at = %q, want the loop's clock in UTC", r.CheckedAt)
+	}
+	p := reportedRow(t, l, "waiting:1b")
+	if p.State != dockerpkg.OllamaPending || p.CheckedAt != "" {
+		t.Fatalf("pending row = %+v", p)
+	}
+	b, err := json.Marshal(l.report())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(b), `"checked_at"`); n != 1 {
+		t.Fatalf("checked_at on the wire %d times, want once (not on the pending row): %s", n, b)
+	}
+}
+
+// i1408: a schedule that finds a due model still being checked past its own
+// interval says so once per interval, with how long it has been running.
+func TestOllamaVerifySkippedScheduleLogsOncePerInterval(t *testing.T) {
+	logs := captureLog(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	l := newOllamaVerifyLoop(func(_ context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		<-release
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaVerified}
+	}, nil)
+	at := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	l.now = func() time.Time { return at }
+	sched := func(after time.Duration) {
+		at = time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC).Add(after)
+		l.schedule(context.Background(), []string{"m:1b"}, dockerpkg.OllamaLaneContainer)
+	}
+	count := func() int { return strings.Count(logs.String(), "reconcile.ollama_verify_busy") }
+	sched(0)
+	sched(5 * time.Minute)
+	if count() != 0 {
+		t.Fatalf("logged before the check outlived its interval: %s", logs.String())
+	}
+	sched(11 * time.Minute)
+	sched(12 * time.Minute)
+	sched(15 * time.Minute)
+	if count() != 1 || !strings.Contains(logs.String(), "busy_for=11m0s") {
+		t.Fatalf("want one line saying 11m0s, got %d: %s", count(), logs.String())
+	}
+	sched(22 * time.Minute)
+	if count() != 2 || !strings.Contains(logs.String(), "busy_for=22m0s") {
+		t.Fatalf("want a second line a full interval later, got %d: %s", count(), logs.String())
+	}
+}
+
+// i1408: a deadline that cuts a repair short is not a refusal: the model is
+// "verify-err", due again on the next tick, and a model already refused stays
+// refused.
+func TestOllamaVerifyDeadlineDuringARepairLeavesTheDocumentedState(t *testing.T) {
+	refusals.Reset()
+	t.Cleanup(refusals.Reset)
+	captureLog(t)
+	calls := map[string]int{}
+	var mu sync.Mutex
+	l := newOllamaVerifyLoop(func(ctx context.Context, model string, _ string) dockerpkg.OllamaVerifyResult {
+		mu.Lock()
+		calls[model]++
+		n := calls[model]
+		mu.Unlock()
+		switch {
+		case model == "was-refused:1b" && n == 1:
+			return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaRefused, Reason: "blob mismatch"}
+		case model == "repair:1b" && n == 2:
+			return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaRebuilt}
+		}
+		// The repair is under way when the deadline falls: the pull's
+		// context error becomes a refusal in the verifier.
+		<-ctx.Done()
+		return dockerpkg.OllamaVerifyResult{Model: model, State: dockerpkg.OllamaRefused, Reason: "the rebuild: " + ctx.Err().Error()}
+	}, nil)
+	l.budget = 30 * time.Millisecond
+	lane := dockerpkg.OllamaLaneContainer
+
+	l.runPass(context.Background(), []string{"was-refused:1b"}, lane)
+	l.markAllDue()
+	l.runPass(context.Background(), []string{"repair:1b", "was-refused:1b"}, lane)
+
+	r, _ := storedResult(l, "repair:1b")
+	if r.State != dockerpkg.OllamaVerifyErr || !strings.Contains(r.Reason, "did not finish within 30ms") || r.CheckedAt == "" {
+		t.Fatalf("repair cut short = %+v, want verify-err saying so", r)
+	}
+	if got := backendStartRefusals(); len(got) != 1 || strings.Contains(got[0].Reason, "repair:1b") {
+		t.Fatalf("the cut repair was refused, or the earlier refusal lost: %+v", got)
+	}
+	if w, _ := storedResult(l, "was-refused:1b"); w.State != dockerpkg.OllamaRefused {
+		t.Fatalf("an already refused model became %q", w.State)
+	}
+	if len(l.dueLocked([]string{"repair:1b"})) != 1 {
+		t.Fatal("the cut model is not due on the next tick")
+	}
+	// The next check finds it repairable again and repairs it.
+	l.runPass(context.Background(), []string{"repair:1b"}, lane)
+	if r, _ := storedResult(l, "repair:1b"); r.State != dockerpkg.OllamaRebuilt {
+		t.Fatalf("the retry = %+v", r)
+	}
 }
