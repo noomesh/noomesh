@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -188,32 +189,35 @@ func (g *gatedVerify) waitIdle(t *testing.T) {
 	t.Fatal("the verify pass never ended")
 }
 
-// A model that became due while a pass was busy (an import finished during
-// another model's first hash) is checked after that pass, not at the next
-// interval: the pass ends with ONE nudge.
+// A model that became due while another model's check was running (an import
+// finished during another model's first hash) is checked in the same go, not
+// at the next interval; the check that ended nudges reconcile ONCE for the
+// due model it skipped.
 func TestVerifySkippedWhileBusy_NudgesAfterPass(t *testing.T) {
 	g := newGatedVerify()
 	ctx := context.Background()
 	g.l.schedule(ctx, []string{"llama3.2:1b"}, dockerpkg.OllamaLaneContainer)
-	// The next ticks, while that pass runs: a new model is due.
+	// The next ticks, while that check runs: a new model is due, and the
+	// running one is skipped.
 	g.l.schedule(ctx, []string{"llama3.2:1b", "qwen2.5:0.5b"}, dockerpkg.OllamaLaneContainer)
 	g.l.schedule(ctx, []string{"llama3.2:1b", "qwen2.5:0.5b"}, dockerpkg.OllamaLaneContainer)
 	close(g.release)
 	g.waitIdle(t)
 	if n := g.nudgeCount(); n != 1 {
-		t.Fatalf("nudges = %d after a pass that skipped a due model, want exactly 1", n)
+		t.Fatalf("nudges = %d after a schedule that skipped a due model, want exactly 1", n)
 	}
-	// The nudged tick starts the waiting model's pass.
+	// Both were checked, each once, and the next tick finds nothing due.
 	g.l.schedule(ctx, []string{"llama3.2:1b", "qwen2.5:0.5b"}, dockerpkg.OllamaLaneContainer)
 	g.waitIdle(t)
 	g.mu.Lock()
 	checked := append([]string(nil), g.checked...)
 	g.mu.Unlock()
-	if len(checked) != 2 || checked[1] != "qwen2.5:0.5b" {
-		t.Fatalf("checked = %v, want the waiting model on the nudged tick", checked)
+	sort.Strings(checked)
+	if len(checked) != 2 || checked[0] != "llama3.2:1b" || checked[1] != "qwen2.5:0.5b" {
+		t.Fatalf("checked = %v, want each model once", checked)
 	}
 	if n := g.nudgeCount(); n != 1 {
-		t.Fatalf("nudges = %d, want still 1: the second pass skipped nothing", n)
+		t.Fatalf("nudges = %d, want still 1: the last schedule skipped nothing", n)
 	}
 
 	// Wired in production: the loop New builds nudges the reconciler.

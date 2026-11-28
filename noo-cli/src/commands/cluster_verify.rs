@@ -1139,7 +1139,26 @@ pub(crate) fn model_stores_check(id: &str, n: &Value) -> Option<Check> {
 /// never a mismatch. That line leads with the re-pull through noo (our Ollama
 /// image writes the store 755/644, so a re-pull rewrites the files readable)
 /// and gives the agent's `sudo chmod` only as the fallback.
+///
+/// A result carries `checked_at` (RFC 3339, UTC: when the agent last checked
+/// that model). One older than 3 x the agent's 10-minute verify interval is a
+/// WARN, "not re-checked since <time>": the loop that re-checks it has
+/// stalled, and what the row shows may be old. A result with no `checked_at`
+/// (an older agent, or a pending model) is judged as before.
 pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    ollama_models_check_at(id, n, now)
+}
+
+/// A result's age (seconds) past which it is "not re-checked": 3 x the agent's
+/// `ollamaVerifyEvery` (10 minutes).
+const OLLAMA_VERIFY_STALE_SECS: i64 = 3 * 10 * 60;
+
+/// [`ollama_models_check`] at unix time `now`.
+fn ollama_models_check_at(id: &str, n: &Value, now: i64) -> Option<Check> {
     // `noo models pull` acts on the gateway's Ollama: the controller's own
     // node only. Elsewhere the model is staged and imported onto that node.
     // harrier is an artifact, never a registry tag: its path wins on every
@@ -1171,6 +1190,8 @@ pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
     let mut fails = Vec::new();
     // Held, not checked yet: never a problem, never a verdict.
     let mut pending: Vec<String> = Vec::new();
+    // Results older than OLLAMA_VERIFY_STALE_SECS (those that carry a time).
+    let mut stale: Vec<String> = Vec::new();
     let mut remedies: Vec<String> = Vec::new();
     // Remedies that are not a re-pull (an unreadable store): their own line.
     let mut read_fixes: Vec<String> = Vec::new();
@@ -1185,6 +1206,13 @@ pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
         let layer = short(raw_layer);
         let reason = r["reason"].as_str().unwrap_or("");
         let pull = || ollama_remedy(id, n, model);
+        let stale_at = r["checked_at"].as_str().filter(|at| {
+            r["state"].as_str() != Some("pending")
+                && parse_rfc3339_unix(at).is_some_and(|t| now - t > OLLAMA_VERIFY_STALE_SECS)
+        });
+        if let Some(at) = stale_at {
+            stale.push(format!("{model}: not re-checked since {at}"));
+        }
         // Compared only for harrier, with a reported layer and a release pin.
         let release_gguf = release_gguf.filter(|_| model.split(':').next() == Some("harrier") && !raw_layer.is_empty());
         if let Some(want) = release_gguf {
@@ -1244,6 +1272,7 @@ pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
             }
         }
     }
+    warns.extend(stale);
     let mut lines: Vec<String> = Vec::new();
     if !remedies.is_empty() { lines.push(format!("on {id}: {}", remedies.join(" && "))); }
     for fix in &read_fixes {
@@ -19423,6 +19452,56 @@ mod ollama_models_tests {
         let c = ollama_models_check("node-mac", &n).unwrap();
         assert_eq!(c.verdict, Verdict::Warn);
         assert!(c.detail.contains("not repaired here"), "{}", c.detail);
+    }
+
+    /// 2026-11-28T12:00:00Z.
+    const NOW: i64 = 1_795_867_200;
+
+    fn verified_at(at: Option<&str>) -> Value {
+        let mut row = json!({"model": "harrier", "state": "verified", "anchor": "gguf"});
+        if let Some(at) = at {
+            row["checked_at"] = at.into();
+        }
+        json!({"ollama_verify": [row]})
+    }
+
+    /// i1408: a result not re-checked for over 3 x the verify interval is a
+    /// WARN that says since when; the verified list still follows.
+    #[test]
+    fn a_result_not_re_checked_for_over_three_intervals_warns() {
+        let c = ollama_models_check_at("n", &verified_at(Some("2026-11-28T11:00:00Z")), NOW).unwrap();
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.contains("harrier: not re-checked since 2026-11-28T11:00:00Z"), "{}", c.detail);
+        assert!(c.detail.contains("verified: harrier"), "{}", c.detail);
+        assert!(c.remedy.is_none(), "{:?}", c.remedy);
+    }
+
+    /// Fresh, and exactly 3 x the interval, are not stale.
+    #[test]
+    fn a_recent_result_is_ok() {
+        for at in ["2026-11-28T11:45:00Z", "2026-11-28T11:30:00Z", "2026-11-28T12:05:00Z"] {
+            let c = ollama_models_check_at("n", &verified_at(Some(at)), NOW).unwrap();
+            assert_eq!(c.verdict, Verdict::Ok, "{at}: {}", c.detail);
+        }
+    }
+
+    /// An older agent sends no `checked_at` (or an empty one): the row is
+    /// exactly what it was.
+    #[test]
+    fn a_result_without_checked_at_is_judged_as_before() {
+        for n in [verified_at(None), verified_at(Some("")), verified_at(Some("not a time"))] {
+            let c = ollama_models_check_at("n", &n, NOW).unwrap();
+            assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+            assert_eq!(c.detail, "verified against the controller: harrier (gguf anchor)");
+        }
+    }
+
+    /// A pending model has no check to age.
+    #[test]
+    fn a_pending_model_is_never_stale() {
+        let n = json!({"ollama_verify": [{"model": "m:1b", "state": "pending", "checked_at": "2026-11-28T01:00:00Z"}]});
+        let c = ollama_models_check_at("n", &n, NOW).unwrap();
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
     }
 }
 

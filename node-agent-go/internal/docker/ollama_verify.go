@@ -145,8 +145,11 @@ type OllamaVerifyResult struct {
 	Remedy     string `json:"remedy,omitempty"`
 	// Lane is the verifier's lane when it is an adopted one ("native",
 	// "stack"), so the verify row can say who repairs a mismatch.
-	Lane      string `json:"lane,omitempty"`
-	CheckedAt string `json:"checked_at"`
+	Lane string `json:"lane,omitempty"`
+	// CheckedAt is when the agent stored this result (RFC 3339, UTC); absent
+	// on a pending row (never checked), so a reader can age every result
+	// that has one.
+	CheckedAt string `json:"checked_at,omitempty"`
 	// Blob is the offending digest of a mismatch (not on the wire: it is in
 	// Reason already).
 	Blob string `json:"-"`
