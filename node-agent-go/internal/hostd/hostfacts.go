@@ -142,13 +142,13 @@ func (e *Engine) currentHostFacts(ctx context.Context) *HostFacts {
 		return f
 	}
 	hostFactsCache.mu.Lock()
-	defer hostFactsCache.mu.Unlock()
 	if hostFactsCache.last == nil || time.Since(hostFactsCache.at) >= factsTTL(hostFactsCache.last) {
 		hostFactsCache.last, hostFactsCache.at = CollectHostFacts(ctx, "/", e.Runner), time.Now()
 	}
-	// boot-restore's marker is read every beat (a file read; docker is asked
-	// only while a marker exists), on a copy: the cached facts stay shared.
-	f := *hostFactsCache.last
+	f := *hostFactsCache.last // a copy: the cached facts stay shared
+	hostFactsCache.mu.Unlock()
+	// boot-restore's marker is judged OUTSIDE the lock (it may ask Docker, within
+	// its own deadline and cache), so a slow Docker never holds the facts cache.
 	f.BootRestore = e.bootRestoreFact(ctx)
 	return &f
 }

@@ -3549,18 +3549,20 @@ pub(crate) fn boot_restore_check(id: &str, host: &Value) -> Option<Check> {
         return None;
     }
     let remedy = Some(format!("on {id}: noo stack restart"));
-    let unreadable = || warn(NAME, "boot-restore left a report this CLI cannot read (not an object with a time and a kind); the stack may be partly down", Some(format!("on {id}: noo stack restart")));
+    let unreadable = || warn(NAME, "boot-restore left a marker this node could not read; the stack may be partly down", Some(format!("on {id}: noo stack restart")));
     let Some(at) = f["at"].as_str().filter(|a| !a.is_empty()) else {
         return Some(unreadable());
     };
+    // A note noo-hostd adds (its own constants): what it could not tell, or when this clears.
+    let note = f["note"].as_str().filter(|n| !n.is_empty()).map(|n| format!(" ({n})")).unwrap_or_default();
     match f["kind"].as_str() {
-        Some("docker_unanswered") => Some(warn(NAME, "boot-restore ended before Docker answered; the stack may be partly down", remedy)),
+        Some("docker_unanswered") => Some(warn(NAME, format!("boot-restore ended before Docker answered; the stack may be partly down{note}"), remedy)),
         Some("containers_down") => {
             let names: Vec<&str> = f["down"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             if names.is_empty() {
                 return Some(unreadable());
             }
-            Some(warn(NAME, format!("boot-restore left {} container(s) down since {at}: {}", names.len(), names.join(", ")), remedy))
+            Some(warn(NAME, format!("boot-restore left {} container(s) down since {at}: {}{note}", names.len(), names.join(", ")), remedy))
         }
         _ => Some(unreadable()),
     }
@@ -12576,13 +12578,21 @@ mod tests {
     }
 
     #[test]
+    fn boot_restore_row_carries_hostds_note() {
+        let mut h = host8_host();
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "docker_unanswered", "note": "no service list was recorded; this clears at the next boot"});
+        let r = boot_restore_check("host2", &h).expect("no row");
+        assert!(r.detail.ends_with("(no service list was recorded; this clears at the next boot)"), "{}", r.detail);
+    }
+
+    #[test]
     fn boot_restore_row_with_an_unreadable_fact_warns_and_does_not_panic() {
-        for bad in [serde_json::json!("oops"), serde_json::json!(7), serde_json::json!({}), serde_json::json!({"at": "t", "kind": "containers_down"}), serde_json::json!({"at": "t", "kind": "new_kind"})] {
+        for bad in [serde_json::json!("oops"), serde_json::json!(7), serde_json::json!({}), serde_json::json!({"at": "t", "kind": "containers_down"}), serde_json::json!({"at": "t", "kind": "new_kind"}), serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "unreadable", "remedy": "noo stack restart"})] {
             let mut h = host8_host();
             h["boot_restore"] = bad.clone();
             let r = boot_restore_check("host2", &h).unwrap_or_else(|| panic!("no row for {bad}"));
             assert_eq!(r.verdict, Verdict::Warn, "{bad}");
-            assert!(r.detail.contains("cannot read"), "{}", r.detail);
+            assert!(r.detail.contains("could not read"), "{}", r.detail);
         }
     }
 

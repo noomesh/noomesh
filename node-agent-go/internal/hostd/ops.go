@@ -75,6 +75,8 @@ type Engine struct {
 
 	// fetch is the Mac fetch job's re-arm state (fetch_rearm.go).
 	fetch fetchRearm
+	// bootFact is the cached boot-restore fact (bootmarker.go).
+	bootFact bootFactCache
 }
 
 func (e *Engine) logf(format string, args ...any) {
