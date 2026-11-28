@@ -234,7 +234,7 @@ func (e *Executor) EnsureBound(ctx context.Context) {
 					"node_id", e.nodeID)
 			}
 		}
-		if err := e.bindSubscriptions(); err != nil {
+		if err := e.bindSubscriptionsCtx(ctx); err != nil {
 			slog.Warn("job dispatch still unbound — retrying", "node_id", e.nodeID, "error", err)
 		} else {
 			slog.Info("job dispatch re-bound by watchdog", "node_id", e.nodeID)
@@ -246,6 +246,67 @@ func (e *Executor) EnsureBound(ctx context.Context) {
 // dropping any previous client-side bindings first so the durable can be
 // re-bound cleanly.
 func (e *Executor) bindSubscriptions() error {
+	return e.bindSubscriptionsCtx(context.Background())
+}
+
+// Bounds on waiting for the server to release a previous binding. The server
+// drops the old push interest asynchronously after Unsubscribe, so a rebind
+// refused as "already bound" is retried with a doubling backoff, at most
+// rebindBudget in total; past that the watchdog's next tick takes over.
+// Variables so tests can shrink them.
+var (
+	rebindBackoffStart = 100 * time.Millisecond
+	rebindBackoffMax   = 2 * time.Second
+	rebindBudget       = 10 * time.Second
+)
+
+// errBindingHeld: the server still counts a previous subscription on the
+// durable (a reconnect or address change whose old connection it has not yet
+// dropped).
+var errBindingHeld = errors.New("the previous binding is still held by the server (a reconnect or address change)")
+
+// errDeliverMismatch: the durable exists but delivers somewhere else.
+var errDeliverMismatch = errors.New("durable delivers to a different subject")
+
+// isBindingHeld reports whether err is the server refusing a second push
+// binding. nats.go returns that as a plain error, so the text is the only
+// handle on the subscribe path; bindDurable also checks PushBound first.
+func isBindingHeld(err error) bool {
+	return errors.Is(err, errBindingHeld) ||
+		(err != nil && strings.Contains(err.Error(), "already bound to a subscription"))
+}
+
+// bindWithRetry runs bind, retrying only while the server holds the old
+// binding, within rebindBudget and until ctx is done.
+func bindWithRetry(ctx context.Context, bind func() (*nats.Subscription, error)) (*nats.Subscription, error) {
+	deadline := time.Now().Add(rebindBudget)
+	wait := rebindBackoffStart
+	for {
+		sub, err := bind()
+		if err == nil || !isBindingHeld(err) {
+			return sub, err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("%w; still refused after %s: %v", errBindingHeld, rebindBudget, err)
+		}
+		if wait > remaining {
+			wait = remaining
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, fmt.Errorf("%w; gave up waiting: %v", errBindingHeld, ctx.Err())
+		case <-t.C:
+		}
+		if wait *= 2; wait > rebindBackoffMax {
+			wait = rebindBackoffMax
+		}
+	}
+}
+
+func (e *Executor) bindSubscriptionsCtx(ctx context.Context) error {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
 
@@ -264,14 +325,22 @@ func (e *Executor) bindSubscriptions() error {
 	subject := fmt.Sprintf("tasks.dispatch.%s", e.nodeID)
 	durable := fmt.Sprintf("node_%s_dispatch", e.nodeID)
 
-	sub, err := bindDurable(js, "TASKS", subject, durable, deliverSubject(e.nodeID, "dispatch"), func(msg *natsMsg) {
-		msg.Ack()
-		e.handleDispatch(msg.Data)
+	sub, err := bindWithRetry(ctx, func() (*nats.Subscription, error) {
+		return bindDurable(js, "TASKS", subject, durable, deliverSubject(e.nodeID, "dispatch"), func(msg *natsMsg) {
+			msg.Ack()
+			e.handleDispatch(msg.Data)
+		})
 	})
-	if err != nil {
-		return fmt.Errorf("subscribe dispatch (if the durable %s exists with a "+
-			"different deliver subject, the GATEWAY must delete it — this node's "+
+	switch {
+	case err == nil:
+	case errors.Is(err, errDeliverMismatch):
+		return fmt.Errorf("subscribe dispatch (the durable %s exists with a "+
+			"different deliver subject, so the GATEWAY must delete it — this node's "+
 			"grant denies CONSUMER.DELETE): %w", durable, err)
+	case isBindingHeld(err):
+		return fmt.Errorf("subscribe dispatch: durable %s: %w", durable, err)
+	default:
+		return fmt.Errorf("subscribe dispatch %s: %w", durable, err)
 	}
 	e.dispatchSub = sub
 	slog.Info("job dispatch subscribed", "node_id", e.nodeID)
@@ -785,7 +854,10 @@ func bindDurable(js nats.JetStreamContext, stream, subject, durable, deliver str
 	switch {
 	case err == nil:
 		if info.Config.DeliverSubject != deliver {
-			return nil, fmt.Errorf("durable %s delivers to %q, not this node's %q", durable, info.Config.DeliverSubject, deliver)
+			return nil, fmt.Errorf("durable %s delivers to %q, not this node's %q: %w", durable, info.Config.DeliverSubject, deliver, errDeliverMismatch)
+		}
+		if info.PushBound {
+			return nil, fmt.Errorf("durable %s: %w", durable, errBindingHeld)
 		}
 	case errors.Is(err, nats.ErrConsumerNotFound):
 		if _, err := js.AddConsumer(stream, &nats.ConsumerConfig{
