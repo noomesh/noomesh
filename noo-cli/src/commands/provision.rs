@@ -5119,18 +5119,28 @@ fn wait_applied_timed_via(
     let mut slow_warned = vec![false; pending.len()];
     let started = std::time::Instant::now();
     let names: Vec<&str> = pending.iter().map(|p| p.node.as_str()).collect();
-    let mut poll = ui::Poll::start(&format!(
+    let wait_msg = format!(
         "waiting for {} {noun}(s) to pull, apply and report (up to {}m): {}",
-        pending.len(), budget_secs / 60, names.join(", ")));
-    // Printing over a live spinner line would leave its tail behind.
+        pending.len(), budget_secs / 60, names.join(", "));
+    // On a terminal: one STEPS line (k of n applied, the node being read),
+    // each node's result line above it. Anywhere else: the `→` line, the
+    // per-minute `still waiting`, and the same result lines, unchanged.
+    let steps = std::cell::RefCell::new(crate::progress::Steps::new(&format!("{noun}s applied"), pending.len(), crate::progress::live_on_stderr()));
+    let live = steps.borrow().live();
+    let mut poll = (!live).then(|| ui::Poll::start(&wait_msg));
     let say = |line: String| {
-        if ui::stderr_is_tty() { ui::clear_line(); }
-        if !ui::quiet() { println!("{}", ui::sub(&line)); }
+        if live {
+            steps.borrow_mut().note(&ui::sub(&line));
+        } else {
+            if ui::stderr_is_tty() { ui::clear_line(); }
+            if !ui::quiet() { println!("{}", ui::sub(&line)); }
+        }
     };
     while started.elapsed().as_secs() < budget_secs && ends.iter().any(|e| e.is_none()) {
         let elapsed = started.elapsed().as_secs();
         for (i, p) in pending.iter().enumerate() {
             if ends[i].is_some() { continue; }
+            if live { steps.borrow_mut().current(&p.node); }
             let st = crate::http::get_json_opt(g, &status_path(&p.node), true, 10);
             if let Some(st) = &st {
                 match judge_bundle_status(st, &p.sha) {
@@ -5142,6 +5152,7 @@ fn wait_applied_timed_via(
                         });
                         ends[i] = Some(ApplyEnd::Applied { rc, msg, refusal });
                         took[i] = started.elapsed().as_secs();
+                        if live { steps.borrow_mut().advance(); }
                         continue;
                     }
                     BundleVerdict::Fetched if !fetched[i] => {
@@ -5156,6 +5167,7 @@ fn wait_applied_timed_via(
                     "{}: applied without confirmation — this node's fetcher predates apply reports; the next restage confirms", p.node)));
                 ends[i] = Some(ApplyEnd::LegacyUnconfirmed);
                 took[i] = started.elapsed().as_secs();
+                if live { steps.borrow_mut().advance(); }
                 continue;
             }
             if !fetched[i] && !slow_warned[i] && elapsed >= SLOW_TIMER_WARN_SECS {
@@ -5165,10 +5177,12 @@ fn wait_applied_timed_via(
             }
         }
         if ends.iter().all(|e| e.is_some()) { break; }
-        poll.tick(started.elapsed().as_secs());
+        if let Some(p) = poll.as_mut() { p.tick(started.elapsed().as_secs()); }
+        if live { steps.borrow_mut().current(""); }
         std::thread::sleep(std::time::Duration::from_secs(every_secs));
     }
     drop(poll);
+    steps.borrow_mut().clear();
     let whole = started.elapsed().as_secs();
     pending.iter().zip(ends).zip(fetched).zip(took).map(|(((p, end), f), t)| match end {
         Some(end) => (p.node.clone(), end, t),

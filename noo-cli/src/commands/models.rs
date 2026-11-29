@@ -212,7 +212,7 @@ pub fn models_pull(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         println!("{}", ui::phase("Pull"));
         print!("{}", ui::kv(&[("model", model.clone()), ("backend", backend.clone())]));
     }
-    let stderr_tty = ui::stderr_is_tty();
+    let live_bar = !g.json && crate::progress::live_on_stderr();
     let mut last: Option<serde_json::Value> = None;
     let mut last_status = String::new();
     // One in-place bar per layer (its label is the layer's status); inert
@@ -261,9 +261,9 @@ pub fn models_pull(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         let completed = v["completed"].as_u64().unwrap_or(0);
         // Progress → stderr (stdout stays data-only in both modes).
         if !g.json {
-            if stderr_tty && total > 0 && completed > 0 {
+            if live_bar && total > 0 && completed > 0 {
                 if bar_label != stat {
-                    bar = crate::progress::Bar::stderr(&stat, true);
+                    bar = crate::progress::Bar::stderr(&stat, live_bar);
                     bar_label.clone_from(&stat);
                 }
                 bar.update(completed, Some(total));

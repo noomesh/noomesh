@@ -1574,10 +1574,15 @@ pub(crate) fn stage_selection(g: &Globals, images: &[String], arches: &[String],
         let (lock, prefix, tag) = read_controller_lock(g);
         sum = stage_lock(g, &lock, &prefix, &tag, arches, all, &on_demand_from_gateway(g));
     }
+    // On a terminal: one STEPS line (k of n, the image being staged). Anywhere
+    // else (and under --json): the `→ staging <image> (<arch>)` lines, as before.
+    let mut steps = crate::progress::Steps::new("staging images", images.len() * arches.len(), !g.json && crate::progress::live_on_stderr());
     for img in images {
         for arch in arches {
             let label = format!("{img} ({arch})");
-            if !g.json {
+            if steps.live() {
+                steps.current(&label);
+            } else if !g.json {
                 ui::step(&format!("staging {label}"));
             }
             match stage_and_record(g, img, arch, source) {
@@ -1585,8 +1590,10 @@ pub(crate) fn stage_selection(g: &Globals, images: &[String], arches: &[String],
                 Err(e) if no_variant_is_skip(img, arch, &e) => sum.skipped.push(format!("{label}: not published for {arch}")),
                 Err(e) => sum.failed.push(format!("{label}: {e}")),
             }
+            steps.advance();
         }
     }
+    steps.clear();
     sum
 }
 
