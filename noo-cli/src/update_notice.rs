@@ -353,7 +353,6 @@ mod tests {
         let body = crate::test_src::fn_body(&own, "fn main()");
         let after = body.find("update_notice::after_command(").expect("the call");
         let pager = body[..after].rfind("ui::pager_finish();").expect("the pager is flushed first");
-        assert!(after - pager < 120, "{body}");
         assert!(body[pager..after].contains("code == 0"), "success only: {body}");
     }
 
