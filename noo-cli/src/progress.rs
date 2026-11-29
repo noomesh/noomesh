@@ -6,7 +6,7 @@
 //! | state | when | on a terminal (stderr) | off a terminal / `--json` / `--quiet` / `NO_COLOR` |
 //! |---|---|---|---|
 //! | BYTES: [`Bar`], [`render`] | a transfer with bytes done of a total (or no total) | one bar: percent, size, rate, ETA | nothing from the bar; a site that printed `  45%  ...` lines keeps them via [`percent_line`] (5% steps), byte for byte |
-//! | STEPS: [`Steps`], [`render_steps`] | k of n known units (nodes, files, images) | one bar `3 of 5  current: x`; each finished unit's own line prints above it | exactly one line per finished unit: the line the caller passes to `complete` |
+//! | STEPS: [`Steps`], [`render_steps`] | k of n known units (nodes, files, images) | one bar `3 of 5  current: x`; each finished unit's own line prints above it | exactly the lines the site printed before (its per-unit result lines through `note`, or its own step lines) |
 //! | WAIT: [`Poll`] | an open-ended wait with a deadline | one spinner line: elapsed of limit and the current reason, rewritten in place | the first `→` line, then `still waiting (Nm)` once a minute, then the outcome; [`Poll::live_only`] prints nothing and the caller keeps its own lines |
 //!
 //! Rules every state shares: stderr only for live frames; at most one live
@@ -696,8 +696,8 @@ pub(crate) fn render_steps(label: &str, k: usize, n: usize, current: &str, elaps
 
 /// The STEPS state: k of n known units (nodes applied, images staged, files
 /// uploaded). On a terminal one live line; every finished step's own line
-/// (`complete`) prints above it. Off a terminal the bar is inert and
-/// `complete` prints exactly the line the caller passes, one per step.
+/// (`note`) prints above it. Off a terminal the bar is inert and the site
+/// prints exactly the lines it printed before.
 pub(crate) struct Steps<W: Write> {
     bar: Bar<W>,
     n: usize,
@@ -716,16 +716,6 @@ impl<W: Write> Steps<W> {
     /// Name the unit being worked on now.
     pub(crate) fn current(&mut self, name: &str) {
         name.clone_into(&mut self.current);
-        self.draw();
-    }
-
-    /// One unit is finished: its final line (`ui::done(..)`'s text, as the
-    /// command printed it before) goes to stdout, above the live line.
-    pub(crate) fn complete(&mut self, line: &str) {
-        self.bar.lift();
-        crate::ui::say(line);
-        self.k = (self.k + 1).min(self.n);
-        self.current.clear();
         self.draw();
     }
 
