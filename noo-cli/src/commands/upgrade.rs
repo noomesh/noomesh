@@ -4821,13 +4821,24 @@ pub(crate) fn resolve_latest(g: &Globals) -> Result<String, String> {
 /// rule). None (and the API lanes run) when the redirect is missing, does not
 /// name a final noo-cli tag, or the repo is private (github.com answers 404).
 fn latest_via_redirect() -> Option<String> {
+    latest_final_at(&format!("https://github.com/{}/releases/latest", repo()), Duration::from_secs(20))
+}
+
+/// The same redirect lane `--check` uses, bounded to `within` for connect and
+/// read together: the unprompted update notice's one request. Nothing but a
+/// bare HEAD of the public URL is sent.
+pub(crate) fn latest_final_within(within: Duration) -> Option<String> {
+    latest_final_at(&format!("https://github.com/{}/releases/latest", repo()), within)
+}
+
+pub(crate) fn latest_final_at(url: &str, within: Duration) -> Option<String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(within))
         .http_status_as_error(false)
         .max_redirects(0)
         .build()
         .into();
-    let r = agent.head(&format!("https://github.com/{}/releases/latest", repo())).call().ok()?;
+    let r = agent.head(url).call().ok()?;
     if !r.status().is_redirection() {
         return None;
     }
