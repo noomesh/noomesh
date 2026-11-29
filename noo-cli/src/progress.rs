@@ -24,7 +24,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use crate::ui::{
-    brand, clear_line, failed, glyph, muted, quiet, rewrite_line, sentence_case, status_line, stderr_is_tty, styled, Glyph,
+    brand, clear_line, failed, glyph, muted, quiet, rewrite_line, sentence_case, status_line, Glyph,
 };
 
 /// Carriage return + erase to end of line: what leaves the row clean.
@@ -45,6 +45,7 @@ pub struct Poll {
     live_only: bool,
     limit: Option<u64>,
     reason: String,
+    last_draw: Option<Instant>,
     last_minute: u64,
     frame: usize,
     /// Two-space indent when the poll sits under an `item` label.
@@ -63,11 +64,11 @@ impl Poll {
     }
 
     fn begin(msg: &str, indent: &'static str) -> Poll {
-        let live = !quiet() && styled() && stderr_is_tty();
+        let live = live_on_stderr();
         if !live && !quiet() {
             println!("{indent}{}", status_line(Glyph::Step, msg));
         }
-        Poll { msg: msg.to_string(), live, live_only: false, limit: None, reason: String::new(), last_minute: 0, frame: 0, indent }
+        Poll { msg: msg.to_string(), live, live_only: false, limit: None, reason: String::new(), last_draw: None, last_minute: 0, frame: 0, indent }
     }
 
     /// A wait whose off-terminal lines are the caller's own: on a terminal
@@ -80,6 +81,7 @@ impl Poll {
             live_only: true,
             limit: None,
             reason: String::new(),
+            last_draw: None,
             last_minute: 0,
             frame: 0,
             indent: "",
@@ -125,18 +127,15 @@ impl Poll {
             return;
         }
         if self.live {
+            // A reason that changes every poll still redraws at most 10 times a second.
+            if self.last_draw.is_some_and(|t| t.elapsed() < REDRAW_EVERY) {
+                return;
+            }
+            self.last_draw = Some(Instant::now());
             const FRAMES: [&str; 4] = ["⠋", "⠙", "⠸", "⠴"];
             let f = FRAMES[self.frame % FRAMES.len()];
             self.frame += 1;
-            let clock = wait_clock(elapsed_secs, self.limit, &self.reason);
-            rewrite_line(&format!(
-                "{}{} {} {}  {}",
-                self.indent,
-                brand(f),
-                glyph(Glyph::Step),
-                sentence_case(&self.msg),
-                muted(&clock)
-            ));
+            rewrite_line(&wait_frame(self.indent, f, &self.msg, elapsed_secs, self.limit, &self.reason));
         } else if !self.live_only {
             let minute = elapsed_secs / 60;
             if minute > self.last_minute {
@@ -180,6 +179,17 @@ impl Drop for Poll {
     }
 }
 
+
+/// The live line of a wait, in whatever style the process has.
+pub(crate) fn wait_frame(indent: &str, spinner: &str, msg: &str, elapsed: u64, limit: Option<u64>, reason: &str) -> String {
+    format!(
+        "{indent}{} {} {}  {}",
+        brand(spinner),
+        glyph(Glyph::Step),
+        sentence_case(msg),
+        muted(&wait_clock(elapsed, limit, reason))
+    )
+}
 
 /// The live clock of a wait: `0:42`, or with a deadline and a reason
 /// `1m05s of 15m  (node restarting)`.
@@ -240,24 +250,71 @@ pub(crate) fn fmt_eta(secs: u64) -> String {
 /// The label cut to `max` columns, keeping its tail (the file name is the
 /// part that tells transfers apart): `…ma-3.2-1b-q4.gguf`.
 fn cut_label(label: &str, max: usize) -> String {
-    let n = label.chars().count();
-    if n <= max {
+    if display_width(label) <= max {
         return label.to_string();
     }
     if max == 0 {
         return String::new();
     }
-    let tail: Vec<char> = label.chars().rev().take(max - 1).collect();
+    let mut tail: Vec<char> = Vec::new();
+    let mut w = 0;
+    for c in label.chars().rev() {
+        let cw = char_width(c);
+        if w + cw > max - 1 {
+            break;
+        }
+        w += cw;
+        tail.push(c);
+    }
     std::iter::once('…').chain(tail.into_iter().rev()).collect()
+}
+
+/// Columns one character takes on a terminal. Conservative, no dependency:
+/// combining marks, zero-width and control characters take 0; East Asian
+/// wide and fullwidth forms and the emoji blocks take 2; the rest 1.
+pub(crate) fn char_width(c: char) -> usize {
+    match c as u32 {
+        0x0000..=0x001F | 0x007F..=0x009F | 0x0300..=0x036F | 0x200B..=0x200F | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F => 0,
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F680..=0x1F6FF
+        | 0x1F900..=0x1FAFF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// Terminal columns of `s` (see [`char_width`]).
+pub(crate) fn display_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
 }
 
 /// Cut a finished line to `cols` columns (one `…` marks the cut).
 fn hard_cut(s: &str, cols: usize) -> String {
-    if s.chars().count() <= cols {
+    if display_width(s) <= cols {
         return s.to_string();
     }
     let keep = cols.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = char_width(c);
+        if w + cw > keep {
+            break;
+        }
+        w += cw;
+        out.push(c);
+    }
     if cols > 0 {
         out.push('…');
     }
@@ -306,7 +363,7 @@ pub(crate) fn render(s: &Snap, width: usize, unicode: bool) -> String {
     } else {
         &[(false, true, false), (false, false, false)]
     };
-    let label_len = s.label.chars().count();
+    let label_len = display_width(s.label);
     for &(bar, with_rate, with_eta) in tiers {
         let mut tail = String::new();
         if let Some(p) = &pct {
@@ -324,7 +381,7 @@ pub(crate) fn render(s: &Snap, width: usize, unicode: bool) -> String {
             }
         }
         // "  " lead + the tail + (when drawn) "  [" and "]".
-        let fixed = 2 + tail.chars().count() + if bar { 4 } else { 0 };
+        let fixed = 2 + display_width(&tail) + if bar { 4 } else { 0 };
         let Some(budget) = cols.checked_sub(fixed) else { continue };
         if bar {
             let (lw, bw) = if budget >= label_len + 8 {
@@ -393,7 +450,12 @@ impl Bar<std::io::Stderr> {
 /// on (so `NO_COLOR` and a dumb terminal keep their line output) and the
 /// command is not `--quiet`/`--json`.
 pub(crate) fn live_on_stderr() -> bool {
-    !crate::ui::quiet() && crate::ui::styled() && crate::ui::stderr_is_tty()
+    live_rule(crate::ui::quiet(), crate::ui::styled(), crate::ui::stderr_is_tty())
+}
+
+/// The rule itself, pure: no site decides liveness on its own.
+pub(crate) fn live_rule(quiet: bool, styled: bool, stderr_is_tty: bool) -> bool {
+    !quiet && styled && stderr_is_tty
 }
 
 impl<W: Write> Bar<W> {
@@ -450,15 +512,22 @@ impl<W: Write> Bar<W> {
             return;
         }
         let line = hard_cut(&format!("  {}  {text}", self.label), self.width_now().saturating_sub(1).max(1));
-        self.paint(&line, Instant::now());
+        self.paint_throttled(&line, Instant::now());
     }
 
-    /// Paint a frame the caller rendered (no throttle: the caller redraws on
-    /// events, not on a byte stream).
+    /// Paint a frame the caller rendered, at most ten times a second (a
+    /// `lift` first makes the next one immediate).
     pub(crate) fn raw_line(&mut self, line: &str) {
         if self.live {
-            self.paint(line, Instant::now());
+            self.paint_throttled(line, Instant::now());
         }
+    }
+
+    fn paint_throttled(&mut self, line: &str, now: Instant) {
+        if self.last_draw.is_some_and(|t| now.saturating_duration_since(t) < REDRAW_EVERY) {
+            return;
+        }
+        self.paint(line, now);
     }
 
     pub(crate) fn width_now(&self) -> usize {
@@ -467,8 +536,7 @@ impl<W: Write> Bar<W> {
 
     fn paint(&mut self, line: &str, now: Instant) {
         if !self.hooked && self.out_is_real() {
-            install_clear_on_interrupt();
-            self.hooked = true;
+            self.hooked = install_hooks();
         }
         let _ = write!(self.out, "\r{line}\x1b[K");
         let _ = self.out.flush();
@@ -498,10 +566,7 @@ impl<W: Write> Bar<W> {
     pub(crate) fn clear(&mut self) {
         self.lift();
         if self.hooked {
-            // SAFETY: restoring the default disposition of our own process.
-            unsafe {
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-            }
+            remove_hooks();
             self.hooked = false;
         }
     }
@@ -513,29 +578,85 @@ impl<W: Write> Drop for Bar<W> {
     }
 }
 
-/// Ctrl-C ends the process without unwinding, so no destructor runs: clear
-/// the row from a signal handler (one async-signal-safe `write`), then die
-/// of the signal with the default action so the exit status is SIGINT's.
-fn install_clear_on_interrupt() {
-    extern "C" fn clear_and_die(sig: libc::c_int) {
-        // SAFETY: write(2) of a static buffer, signal(2) and raise(3) are
-        // async-signal-safe.
+const HOOKED_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+/// Marks a signal we did not take over (it was ignored).
+const NOT_OURS: usize = usize::MAX;
+static PREVIOUS: [std::sync::atomic::AtomicUsize; 3] = [
+    std::sync::atomic::AtomicUsize::new(NOT_OURS),
+    std::sync::atomic::AtomicUsize::new(NOT_OURS),
+    std::sync::atomic::AtomicUsize::new(NOT_OURS),
+];
+static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Put `handler` (a function address, `SIG_DFL` or `SIG_IGN`) on `sig`;
+/// returns what was there. Async-signal-safe (sigaction only).
+fn set_disposition(sig: libc::c_int, handler: usize) -> Option<usize> {
+    // SAFETY: sigaction on our own process with a zeroed, then filled, struct.
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = handler;
+        libc::sigemptyset(&mut act.sa_mask);
+        act.sa_flags = libc::SA_RESTART;
+        let mut old: libc::sigaction = std::mem::zeroed();
+        (libc::sigaction(sig, &act, &mut old) == 0).then_some(old.sa_sigaction)
+    }
+}
+
+/// Ctrl-C, SIGTERM and SIGHUP end the process without unwinding, so no
+/// destructor runs: clear the row from a signal handler, then hand the
+/// signal to whatever was installed before (another restore hook, or the
+/// default action), so the exit status is the signal's and nothing else's
+/// clean-up is lost. A signal that was ignored stays ignored.
+fn install_hooks() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    extern "C" fn clear_and_chain(sig: libc::c_int) {
+        let i = HOOKED_SIGNALS.iter().position(|s| *s == sig).unwrap_or(0);
+        // SAFETY: write(2), sigaction(2) and raise(3) are async-signal-safe.
         unsafe {
             libc::write(2, CLEAR.as_ptr().cast(), CLEAR.len());
-            libc::signal(sig, libc::SIG_DFL);
+        }
+        let prev = PREVIOUS[i].load(SeqCst);
+        set_disposition(sig, if prev == NOT_OURS { libc::SIG_DFL } else { prev });
+        HOOKED.store(false, SeqCst);
+        // SAFETY: re-raise with the previous disposition now in place.
+        unsafe {
             libc::raise(sig);
         }
     }
-    // SAFETY: installing a handler on our own process.
-    unsafe {
-        libc::signal(libc::SIGINT, clear_and_die as *const () as libc::sighandler_t);
+    if HOOKED.swap(true, SeqCst) {
+        return false;
+    }
+    for (i, sig) in HOOKED_SIGNALS.iter().enumerate() {
+        let old = set_disposition(*sig, clear_and_chain as *const () as usize);
+        match old {
+            Some(prev) if prev == libc::SIG_IGN => {
+                set_disposition(*sig, prev);
+                PREVIOUS[i].store(NOT_OURS, SeqCst);
+            }
+            Some(prev) => PREVIOUS[i].store(prev, SeqCst),
+            None => PREVIOUS[i].store(NOT_OURS, SeqCst),
+        }
+    }
+    true
+}
+
+/// Give every signal back exactly what [`install_hooks`] found.
+fn remove_hooks() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !HOOKED.swap(false, SeqCst) {
+        return;
+    }
+    for (i, sig) in HOOKED_SIGNALS.iter().enumerate() {
+        let prev = PREVIOUS[i].load(SeqCst);
+        if prev != NOT_OURS {
+            set_disposition(*sig, prev);
+        }
     }
 }
 
 /// `  label  [████████░░░░]  3 of 5  current: node_b  00:42` for a terminal
 /// `width` columns wide (never wider than `width - 1`). Narrow terminals
 /// shed the clock, then the current name, then the bar.
-#[allow(dead_code)]
 pub(crate) fn render_steps(label: &str, k: usize, n: usize, current: &str, elapsed: u64, width: usize, unicode: bool) -> String {
     let cols = width.saturating_sub(1).max(1);
     let count = format!("{k} of {n}");
@@ -550,9 +671,9 @@ pub(crate) fn render_steps(label: &str, k: usize, n: usize, current: &str, elaps
         if with_clock {
             tail.push_str(&format!("  {clock}"));
         }
-        let fixed = 2 + tail.chars().count() + if bar { 4 } else { 0 };
+        let fixed = 2 + display_width(&tail) + if bar { 4 } else { 0 };
         let Some(budget) = cols.checked_sub(fixed) else { continue };
-        let label_len = label.chars().count();
+        let label_len = display_width(label);
         if bar {
             let (lw, bw) = if budget >= label_len + 8 {
                 (label_len, (budget - label_len).min(30))
@@ -577,7 +698,6 @@ pub(crate) fn render_steps(label: &str, k: usize, n: usize, current: &str, elaps
 /// uploaded). On a terminal one live line; every finished step's own line
 /// (`complete`) prints above it. Off a terminal the bar is inert and
 /// `complete` prints exactly the line the caller passes, one per step.
-#[allow(dead_code)] // first sites are the follow-ups listed in the PR inventory
 pub(crate) struct Steps<W: Write> {
     bar: Bar<W>,
     n: usize,
@@ -586,14 +706,12 @@ pub(crate) struct Steps<W: Write> {
     started: Instant,
 }
 
-#[allow(dead_code)]
 impl Steps<std::io::Stderr> {
     pub(crate) fn new(label: &str, n: usize, live: bool) -> Self {
         Steps { bar: Bar::stderr(label, live), n, k: 0, current: String::new(), started: Instant::now() }
     }
 }
 
-#[allow(dead_code)]
 impl<W: Write> Steps<W> {
     /// Name the unit being worked on now.
     pub(crate) fn current(&mut self, name: &str) {
@@ -606,6 +724,13 @@ impl<W: Write> Steps<W> {
     pub(crate) fn complete(&mut self, line: &str) {
         self.bar.lift();
         crate::ui::say(line);
+        self.k = (self.k + 1).min(self.n);
+        self.current.clear();
+        self.draw();
+    }
+
+    /// One unit is finished and has no line of its own to print.
+    pub(crate) fn advance(&mut self) {
         self.k = (self.k + 1).min(self.n);
         self.current.clear();
         self.draw();
@@ -648,7 +773,7 @@ mod tests {
     }
 
     fn cols(s: &str) -> usize {
-        s.chars().count()
+        display_width(s)
     }
 
     #[test]
@@ -886,13 +1011,20 @@ mod tests {
         assert_eq!(percent_line(9 * G / 2, Some(10 * G), &mut l3).as_deref(), Some("   45%  4.50 GB / 10.00 GB"));
     }
 
-    /// The module is the only way the CLI reports progress: a raw percentage
-    /// or "still waiting" print outside it fails this test. The allow-list
-    /// is every site that still matches and why; it only ever shrinks (a
-    /// count above its row fails, and so does a new file).
+    /// The module is the only way the CLI reports progress: a raw progress
+    /// print outside it fails this test. A line counts when it, in production
+    /// code (comments and `#[cfg(test)]` items are dropped), holds
+    /// "still waiting", a `}%` (`{pct}%`, `{:.0}%`), "% done", or a print
+    /// macro with a literal `N%`.
+    ///
+    /// `ALLOWED` is EXACT: the count per file must equal its row, so a
+    /// stale allowance fails as loudly as a new print. To convert a site:
+    /// move it onto `Bar`/`Steps`/`Poll`, then lower (or delete) its row.
+    /// A row that is legitimately not progress (a utilisation column, help
+    /// text) says so.
     #[test]
     fn no_new_raw_progress_prints_outside_this_module() {
-        // (file under src/, matching lines at most, what they are)
+        // (file under src/, exactly this many matching lines, what they are)
         const ALLOWED: &[(&str, usize, &str)] = &[
             ("commands/approval.rs", 1, "help text, not progress"),
             ("commands/heartbeat.rs", 1, "help text, not progress"),
@@ -901,7 +1033,7 @@ mod tests {
             ("commands/memory.rs", 3, "report values, not progress"),
             ("commands/voice.rs", 1, "a report value, not progress"),
             ("commands/cluster.rs", 2, "usage text and a policy value"),
-            ("commands/cluster_verify.rs", 3, "verdict text, not progress"),
+            ("commands/cluster_verify.rs", 3, "verdict text: utilisation percentages, not progress"),
             ("commands/roll_stagger.rs", 1, "the roll's off-terminal still-waiting line, kept byte-identical beside the live Wait"),
             ("commands/cluster_vendor.rs", 1, "TODO convert: vendor artefact download (bytes), 30 s cadence"),
         ];
@@ -915,23 +1047,121 @@ mod tests {
                 }
             }
         }
+        fn digit_percent(l: &str) -> bool {
+            const PRINTS: [&str; 4] = ["println!(", "eprintln!(", "print!(", "eprint!("];
+            PRINTS.iter().any(|m| l.contains(m)) && l.as_bytes().windows(2).any(|w| w[0].is_ascii_digit() && w[1] == b'%')
+        }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         walk(&root, &mut files);
         assert!(files.len() > 50, "found {} files: the walk is stale", files.len());
+        let mut wrong = Vec::new();
         for f in files {
             let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
             if rel == "progress.rs" {
                 continue;
             }
             let code = crate::test_src::own_code(&std::fs::read_to_string(&f).unwrap());
-            let n = code.lines().filter(|l| l.contains("still waiting") || l.contains("}%")).count();
+            let n = code
+                .lines()
+                .filter(|l| l.contains("still waiting") || l.contains("}%") || l.contains("% done") || digit_percent(l))
+                .count();
             let allowed = ALLOWED.iter().find(|(p, _, _)| *p == rel).map_or(0, |(_, n, _)| *n);
-            assert!(
-                n <= allowed,
-                "{rel}: {n} raw progress print(s), {allowed} allowed. Report progress through crate::progress \
-                 (Bar/Steps/Poll); see CLI_STYLE_GUIDE.md \"Progress\""
-            );
+            if n != allowed {
+                wrong.push(format!("{rel}: {n} raw progress print(s), exactly {allowed} allowed"));
+            }
         }
+        assert!(
+            wrong.is_empty(),
+            "report progress through crate::progress (Bar/Steps/Poll; CLI_STYLE_GUIDE.md \"Progress\"); \
+             fix ALLOWED when a site is converted:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn no_site_decides_liveness_itself() {
+        for f in ["commands/models.rs", "commands/models_fetch.rs", "commands/ollama_stage.rs", "commands/roll_stagger.rs"] {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(f);
+            let code = crate::test_src::own_code(&std::fs::read_to_string(root).unwrap());
+            assert!(!code.contains("Bar::stderr(&stat, true)") && !code.contains("stderr_is_tty()"), "{f} decides liveness itself");
+        }
+        // The rule, in full.
+        for (q, st, tty, want) in [
+            (false, true, true, true),
+            (true, true, true, false),
+            (false, false, true, false), // NO_COLOR / dumb terminal
+            (false, true, false, false), // a pipe or a log file
+        ] {
+            assert_eq!(live_rule(q, st, tty), want, "quiet={q} styled={st} tty={tty}");
+        }
+    }
+
+    #[test]
+    fn widths_are_display_columns_not_chars() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("日本語"), 6);
+        assert_eq!(display_width("🦙x"), 3);
+        assert_eq!(display_width("e\u{301}"), 1);
+        for (label, w) in [("日本語のモデル-q4_k_m.gguf", 80), ("日本語のモデル-q4_k_m.gguf", 40), ("🦙🦙🦙-llama-3.2-1b-instruct-q4.gguf", 80), ("🦙🦙🦙-llama-3.2-1b-instruct-q4.gguf", 40)] {
+            let s = render(&Snap { label, done: G, total: Some(2 * G), rate: Some(10.0 * M as f64) }, w, true);
+            assert!(display_width(&s) < w, "w={w}: {s} is {} columns", display_width(&s));
+            let t = render_steps(label, 1, 3, label, 5, w, true);
+            assert!(display_width(&t) < w, "w={w}: {t}");
+        }
+        let cut = cut_label("日本語のモデル", 7);
+        assert!(display_width(&cut) <= 7 && cut.starts_with('…'), "{cut}");
+    }
+
+    #[test]
+    fn status_and_raw_lines_are_throttled_like_updates() {
+        let mut b = bar(true);
+        for i in 0..50 {
+            b.status(&format!("reason {i}"));
+            b.raw_line(&format!("frame {i}"));
+        }
+        // All inside one 100 ms window: the first paint only.
+        assert_eq!(text(&b).matches('\r').count(), 1, "{:?}", text(&b));
+    }
+
+    #[test]
+    fn the_hooks_give_back_exactly_the_dispositions_they_found() {
+        extern "C" fn mine(_: libc::c_int) {}
+        let before = set_disposition(libc::SIGHUP, mine as *const () as usize).unwrap();
+        assert!(install_hooks());
+        assert!(!install_hooks(), "a second bar does not install again");
+        let during = set_disposition(libc::SIGHUP, mine as *const () as usize).unwrap();
+        assert_ne!(during, mine as *const () as usize, "the module's handler is on SIGHUP");
+        set_disposition(libc::SIGHUP, during); // put the module's own back
+        remove_hooks();
+        let after = set_disposition(libc::SIGHUP, before).unwrap();
+        assert_eq!(after, mine as *const () as usize, "the previous handler is restored, not SIG_DFL");
+    }
+
+    /// The three states, once, at 80 columns: the samples in the PR body.
+    #[test]
+    fn the_three_states_at_80_columns() {
+        let bytes = render(&Snap { label: "ollama:gemma4:12b", done: 2468 * M, total: Some(5 * G + 737 * M), rate: Some(39.0 * M as f64) }, 80, true);
+        let steps = render_steps("upgrade", 3, 5, "node_b", 42, 80, true);
+        let wait = crate::ui::plain(&wait_frame("", "⠹", "waiting for chat-default to be served", 65, Some(900), "node_a restarting"));
+        println!("{bytes}\n{steps}\n{wait}");
+        assert_eq!(bytes, "  ollama:gemma4:12b  [████░░░░░░]  42%  2.41 GB / 5.72 GB  39.0 MB/s  ETA 1m27s");
+        assert_eq!(steps, "  upgrade  [██████████████████░░░░░░░░░░░░]  3 of 5  current: node_b  00:42");
+        assert_eq!(wait, format!("⠹ {} Waiting for chat-default to be served  1m05s of 15m  (node_a restarting)", crate::ui::plain(&glyph(Glyph::Step))));
+        for l in [&bytes, &steps, &wait] {
+            assert!(display_width(l) <= 79);
+        }
+    }
+
+    #[test]
+    fn steps_advance_counts_without_a_line() {
+        let mut s = Steps { bar: bar(true), n: 2, k: 0, current: String::new(), started: Instant::now() };
+        s.current("a");
+        s.advance();
+        s.bar.lift();
+        s.advance();
+        assert_eq!(s.k, 2);
+        s.advance();
+        assert_eq!(s.k, 2, "never past n");
     }
 }

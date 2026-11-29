@@ -389,9 +389,7 @@ pub(crate) fn wait_for_node_warmup(g: &Globals, ids: &[String]) {
                 node_still_starting(&n, now)
             }))
     };
-    let settled = wait_until_settled(&mut starting, WAIT_CAP_SECS, &super::now_unix, &mut |s| {
-        std::thread::sleep(std::time::Duration::from_secs(s))
-    });
+    let settled = settle_with_live_line("waiting for node backends to finish starting", &mut starting);
     if !g.json && !settled {
         println!("{}", crate::ui::status_line(crate::ui::Glyph::Warn, &format!(
             "a node backend is still starting after {WAIT_CAP_SECS}s — judging now; a door stuck past its warm-up fails and names its backend")));
@@ -477,13 +475,25 @@ pub(crate) fn wait_until_settled(
     }
 }
 
+/// [`wait_until_settled`] with the one live WAIT line on a terminal (`elapsed
+/// of cap`); off a terminal it prints nothing, as before.
+fn settle_with_live_line(msg: &str, starting: &mut dyn FnMut() -> bool) -> bool {
+    let mut poll = crate::progress::Poll::live_only(msg);
+    poll.set_limit(WAIT_CAP_SECS as u64);
+    let t0 = std::time::Instant::now();
+    let settled = wait_until_settled(starting, WAIT_CAP_SECS, &super::now_unix, &mut |s| {
+        poll.tick(t0.elapsed().as_secs());
+        std::thread::sleep(std::time::Duration::from_secs(s))
+    });
+    poll.clear();
+    settled
+}
+
 /// `cluster verify --wait`: hold the verdict until no warm-up row is
 /// starting, or the cap. Prints one line either way (never in `--json`).
 pub(crate) fn wait_for_warmup(g: &Globals, lean: bool) {
     let mut starting = || warmup_pending(lean, || loki_row(g, super::now_unix(), lean));
-    let settled = wait_until_settled(&mut starting, WAIT_CAP_SECS, &super::now_unix, &mut |s| {
-        std::thread::sleep(std::time::Duration::from_secs(s))
-    });
+    let settled = settle_with_live_line("waiting for services to finish starting", &mut starting);
     if !g.json && !settled {
         println!("{}", crate::ui::status_line(crate::ui::Glyph::Warn, &format!(
             "still starting after {WAIT_CAP_SECS}s — judging now; a row stuck past its warm-up fails and names its container")));
