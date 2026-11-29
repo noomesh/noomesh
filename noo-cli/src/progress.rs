@@ -561,7 +561,7 @@ pub(crate) fn render_steps(label: &str, k: usize, n: usize, current: &str, elaps
             } else {
                 continue;
             };
-            let filled = if n == 0 { 0 } else { (k.min(n) * bw) / n };
+            let filled = (k.min(n) * bw).checked_div(n).unwrap_or(0);
             let (on, off) = if unicode { ('█', '░') } else { ('#', '-') };
             let cells: String = std::iter::repeat_n(on, filled).chain(std::iter::repeat_n(off, bw - filled)).collect();
             return format!("  {}  [{cells}]{tail}", cut_label(label, lw));
