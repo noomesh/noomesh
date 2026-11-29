@@ -139,6 +139,7 @@ Every native command accepts these (`print_native_help` in
 | `--json` | the result as JSON on stdout (the gateway's body, plus `next` / `warnings` / `summary` where the text guides) — for scripts and agents |
 | `--quiet`, `-q` | captured values only (ids, secrets, paths) |
 | `--color MODE` | `auto` \| `always` \| `never`; persist with `noo config set cli '{"color":"never"}'` |
+| (`cli.json`) `update_check` | `false` turns off a controller's once-a-day "newer release" line (`noo config set cli '{"update_check":false}'`); see [upgrade](setup-and-host.md#upgrade) |
 | `--watch [S]`, `-w` | redraw a status command every S seconds (`stack status`, `cluster status`, `jobs list`) |
 | `-G`, `--gateway URL` | target another gateway |
 | `--instance NAME` | target a named instance (see [multi-instance](../getting-started/multi-instance.md)) |

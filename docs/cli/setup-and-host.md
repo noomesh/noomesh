@@ -168,6 +168,23 @@ noo upgrade --all            # binary + stack + nodes, waiting for gateway healt
 noo upgrade --stack --recreate   # the roll, recreating every stack container (the escape)
 ```
 
+**The "newer release" line.** On a **controller**, a command run at a terminal
+that succeeds can end with one line on stderr, `noo 0.6.32 is available (this
+is 0.6.31): noo upgrade --all`, at most once per 24 h per release. It is read
+from a cache (`update_check.json`, next to `cli.json` in `~/.config/mesh`);
+at most once a day, after the command has finished, the CLI refreshes that
+cache with one request bounded to 2 s: the same `releases/latest` redirect
+`noo upgrade --check` reads, a bare request that carries no identifier, no
+version and nothing about the install. Any failure is silent and waits a day.
+It never appears with `--json` or `--quiet`, when stdout or stderr is not a
+terminal, or inside `noo upgrade`. A final never names a release candidate; a
+release candidate is told about its final. Nodes, seats and a laptop's CLI
+never contact the release host for this and print nothing: a node's CLI comes
+from the controller's bundle, so it updates with the node's next bundle. It is
+on by default, because it is the question `noo upgrade --check` already asks
+the same host, asked for you; turn it off with
+`noo config set cli '{"update_check":false}'`.
+
 The binary swap prints `noo upgraded 0.3.9 → 0.3.11` (or `no change: noo
 … is already current`), then re-execs the **new** binary for anything
 after it, so `--stack` always uses the new release's assets and its baked
