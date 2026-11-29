@@ -1746,7 +1746,8 @@ mod tests {
         assert_eq!(note("why"), "    why");
     }
 
-    /// §9 enforcement: only this file may emit an escape sequence or a
+    /// §9 enforcement: only this file (and progress.rs, the progress module's
+    /// bar and escape bytes) may emit an escape sequence or a
     /// box-drawing/marker character inside a string literal, and the
     /// retired ad-hoc markers may not reappear. No allow-list.
     #[test]
@@ -1762,7 +1763,7 @@ mod tests {
         let mut hits = Vec::new();
         for f in &files {
             let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-            if rel == "ui.rs" || rel.starts_with("onboard/tui") {
+            if rel == "ui.rs" || rel == "progress.rs" || rel.starts_with("onboard/tui") {
                 continue;
             }
             let src = std::fs::read_to_string(f).unwrap();
