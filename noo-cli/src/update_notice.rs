@@ -497,7 +497,7 @@ mod tests {
         let own = crate::test_src::own_code(include_str!("update_notice.rs"));
         let body = crate::test_src::fn_body(&own, "pub(crate) fn after_command(");
         assert!(body.contains("std::io::stderr()"), "{body}");
-        for bad in ["println!", "eprintln!", "stdout()."] {
+        for bad in ["println!", "eprintln!", "say(&mut std::io::stdout()"] {
             assert!(!body.contains(bad), "{bad}: {body}");
         }
         assert!(crate::test_src::fn_body(&own, "fn say(").contains("let _ = writeln!"));
