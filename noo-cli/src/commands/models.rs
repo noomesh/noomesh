@@ -215,15 +215,16 @@ pub fn models_pull(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let stderr_tty = ui::stderr_is_tty();
     let mut last: Option<serde_json::Value> = None;
     let mut last_status = String::new();
-    let mut progressed = false; // whether a \r progress line is open on stderr
+    // One in-place bar per layer (its label is the layer's status); inert
+    // off a terminal, where only the status lines print.
+    let mut bar = crate::progress::Bar::stderr("", false);
+    let mut bar_label = String::new();
     let reader = std::io::BufReader::new(resp.body_mut().as_reader());
     for line in reader.lines() {
         let line = match line {
             Ok(l) => l,
             Err(e) => {
-                if progressed {
-                    eprintln!();
-                }
+                bar.clear();
                 fail(
                     g.json,
                     ExitCode::Generic,
@@ -242,9 +243,7 @@ pub fn models_pull(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             continue;
         };
         if let Some(err) = v["error"].as_str() {
-            if progressed {
-                eprintln!();
-            }
+            bar.clear();
             if let Some(reason) = crate::commands::pull_retry::classify_pull_failure(&format!("Error: {err}")) {
                 if let Some(d) = crate::commands::pull_retry::next_delay(tried, waited) {
                     say_retry(g, &crate::commands::pull_retry::retry_line(&reason, d, tried + 1));
@@ -263,13 +262,14 @@ pub fn models_pull(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // Progress → stderr (stdout stays data-only in both modes).
         if !g.json {
             if stderr_tty && total > 0 && completed > 0 {
-                crate::ui::rewrite_line(&format!("  {stat} — {}%", completed * 100 / total));
-                progressed = true;
-            } else if !stat.is_empty() && stat != last_status {
-                if progressed {
-                    eprintln!();
-                    progressed = false;
+                if bar_label != stat {
+                    bar = crate::progress::Bar::stderr(&stat, true);
+                    bar_label.clone_from(&stat);
                 }
+                bar.update(completed, Some(total));
+            } else if !stat.is_empty() && stat != last_status {
+                bar.clear();
+                bar_label.clear();
                 ui::step(&stat);
             }
         } else if g.verbose {
@@ -283,9 +283,7 @@ pub fn models_pull(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             break;
         }
     }
-    if progressed {
-        eprintln!();
-    }
+    bar.clear();
     break last;
     };
     let finished = last

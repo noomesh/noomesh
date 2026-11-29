@@ -61,8 +61,9 @@ Rules:
 
 - **Errors are always stderr**, in every mode, so `2>/dev/null` and exit
   codes keep working. An error is a `✗` line followed by its guidance.
-- **Progress rewriting** (spinners, in-place percent lines) is stderr and
-  only on a TTY; it never appears in a redirect or a log.
+- **Progress rewriting** (spinners, bars) is stderr and only on a TTY; it
+  never appears in a redirect or a log. It all goes through
+  `src/progress.rs` (see "Progress" below), never a raw `eprint!("\r..")`.
 - **The captured value** is whatever a script would want from the
   command: job id, task id, minted secret, written path, the model's
   answer. In default mode it is printed on its own line so it is still
@@ -354,7 +355,7 @@ between units the reader needs air.
 - **Details hang under their line.** At most three muted notes under a
   `✓`; more becomes a key-value block.
 - **Waiting is one line.** A poll shows one live line on a TTY with the
-  elapsed time (`ui::Poll`), and off a TTY prints one line per minute,
+  elapsed time (`ui::Poll`, the module's WAIT state), and off a TTY prints one line per minute,
   never every few seconds.
 - **Subprocess output is ours to frame.** A child's stdout is captured
   and summarised (`✓ 12 images pulled in 29s`), or shown under a muted
@@ -551,3 +552,35 @@ ui::failed(msg, hint: Option<&str>)
 Piped (`| cat`), the same text with `+ - |` boxes, `+`/`!` glyphs and no
 colour. `--quiet`: nothing (status has no captured value). `--json`: one
 object.
+
+## Progress
+
+One module, `noo-cli/src/progress.rs`, owns every progress display. Pick the
+state by what the code knows:
+
+| State | Use when | Live line (80 columns) |
+|---|---|---|
+| BYTES (`Bar`) | bytes done of a total, or of an unknown total | `  gemma4:12b  [████████████░░░░░░░░]  42%  2.41 GB / 5.72 GB  39.0 MB/s  ETA 1m27s` |
+| STEPS (`Steps`) | k of n known units: nodes, files, images, blobs | `  upgrade  [██████████████████░░░░░░░░░░░░]  3 of 5  current: node_b  00:42` |
+| WAIT (`Poll`) | open-ended, bounded by a deadline | `⠹ → Waiting for chat-default to be served  1m05s of 15m  (node_a restarting)` |
+
+- **A live line is only on a terminal.** stderr is a TTY, styling is on
+  (`NO_COLOR` or `TERM=dumb` keeps the lines), and the run is not `--json` or
+  `--quiet`. Anywhere else the module draws nothing and the site keeps its
+  line output unchanged, so logs and the rehearsal's selectors read the same
+  text they always did: BYTES keeps its `  45%  ...` lines (5% steps), STEPS
+  prints one line per finished unit, WAIT prints the `→` line then
+  `still waiting (Nm)` once a minute.
+- **Narrow terminals shed parts in order:** ETA, then rate, then the bar.
+  An unknown total shows bytes and rate, no percentage.
+- **One live line at a time.** Phases that finish leave their own `✓` line
+  above; do not stack two live lines.
+- **The bar is replaced, not left behind.** Finish by clearing the row and
+  printing the command's ordinary success line; on an error, call `clear()`
+  before `fail` (it exits without destructors). Ctrl-C clears the row too.
+- **Wording:** the label is the thing moving (a file, a tag, a node), not a
+  sentence; the reason on a WAIT is what it is waiting on right now, and it
+  updates in place instead of printing a new line.
+- **New progress output goes through this module.** A source guard fails the
+  build on a raw percentage or "still waiting" print elsewhere; its allow-list
+  names the sites not yet converted.
