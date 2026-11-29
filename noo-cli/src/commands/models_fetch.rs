@@ -702,25 +702,6 @@ pub(crate) enum Fetching {
     Verifying(u64),
 }
 
-/// `4.10 GB / 15.59 GB · 38.2 MB/s · ETA 5:01`: the live line of a download.
-/// The rate counts only this run's bytes (`done - from` over `secs`), so a
-/// resume does not read as a burst; no rate or ETA until a second has passed.
-pub(crate) fn progress_text(done: u64, total: Option<u64>, from: u64, secs: f64) -> String {
-    let mut s = match total {
-        Some(t) if t > 0 => format!("{} / {}", human(done), human(t)),
-        _ => human(done),
-    };
-    if secs >= 1.0 {
-        let rate = done.saturating_sub(from) as f64 / secs;
-        s.push_str(&format!(" · {}/s", human(rate as u64)));
-        if let Some(t) = total.filter(|t| *t > done && rate > 0.0) {
-            let eta = ((t - done) as f64 / rate).round() as u64;
-            s.push_str(&format!(" · ETA {}:{:02}", eta / 60, eta % 60));
-        }
-    }
-    s
-}
-
 /// `6m12s` / `41s`.
 fn took(secs: u64) -> String {
     if secs >= 60 { format!("{}m{:02}s", secs / 60, secs % 60) } else { format!("{secs}s") }
@@ -728,15 +709,14 @@ fn took(secs: u64) -> String {
 
 /// The progress display `noo models fetch` and `noo models stage` share
 /// (i570's live-line style). On a terminal (not `--json`/`--quiet`): one
-/// `ui::Poll` line, rewritten at most ten times a second. Anywhere else: no
+/// `progress::Bar` line, rewritten at most ten times a second. Anywhere else: no
 /// per-chunk lines. Both say `resuming from N` and the sha256 pass, and end
 /// with one plain line of what this run transferred.
 pub(crate) struct DownloadLine {
     name: String,
-    poll: Option<ui::Poll>,
+    bar: crate::progress::Bar<std::io::Stderr>,
     show: bool,
     started: std::time::Instant,
-    drawn: Option<std::time::Instant>,
     from: u64,
     last: u64,
 }
@@ -744,22 +724,19 @@ pub(crate) struct DownloadLine {
 impl DownloadLine {
     pub(crate) fn new(name: &str, json: bool) -> DownloadLine {
         let show = !json && !ui::quiet();
-        let live = show && ui::styled() && ui::stderr_is_tty();
+        let live = show && crate::progress::live_on_stderr();
         DownloadLine {
             name: name.to_string(),
-            poll: live.then(|| ui::Poll::start_under(name)),
+            bar: crate::progress::Bar::stderr(name, live),
             show,
             started: std::time::Instant::now(),
-            drawn: None,
             from: 0,
             last: 0,
         }
     }
 
-    fn note(&self, text: &str) {
-        if let Some(p) = &self.poll {
-            p.lift();
-        }
+    fn note(&mut self, text: &str) {
+        self.bar.lift();
         println!("    {}", ui::muted(text));
     }
 
@@ -771,18 +748,12 @@ impl DownloadLine {
             Fetching::Resuming(n) => {
                 self.from = n;
                 self.last = n;
+                self.bar.set_baseline(n);
                 self.note(&format!("resuming from {} (a partial download from an earlier run)", human(n)));
             }
             Fetching::Bytes { done, total } => {
                 self.last = done;
-                let Some(p) = self.poll.as_mut() else { return };
-                if self.drawn.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
-                    return;
-                }
-                let secs = self.started.elapsed().as_secs_f64();
-                p.set_msg(&format!("{}  {}", self.name, progress_text(done, total, self.from, secs)));
-                p.tick(self.started.elapsed().as_secs());
-                self.drawn = Some(std::time::Instant::now());
+                self.bar.update(done, total);
             }
             Fetching::Retrying { attempt, of, at, wait_secs } => {
                 self.note(&format!(
@@ -790,19 +761,14 @@ impl DownloadLine {
                     human(at)
                 ));
             }
-            Fetching::Verifying(n) => match self.poll.as_mut() {
-                Some(p) => {
-                    p.set_msg(&format!("{}  verifying sha256 ({})", self.name, human(n)));
-                    p.tick(self.started.elapsed().as_secs());
-                }
-                None => self.note(&format!("{}: verifying sha256 ({})", self.name, human(n))),
-            },
+            Fetching::Verifying(n) if self.bar.live() => self.bar.status(&format!("verifying sha256 ({})", human(n))),
+            Fetching::Verifying(n) => self.note(&format!("{}: verifying sha256 ({})", self.name, human(n))),
         }
     }
 
     /// Clear the live line; say what this run transferred, if anything.
     pub(crate) fn finish(&mut self) {
-        self.poll = None;
+        self.bar.clear();
         let moved = self.last.saturating_sub(self.from);
         if self.show && moved > 0 {
             let secs = self.started.elapsed().as_secs();
@@ -1299,19 +1265,6 @@ mod tests {
         let a = parse_args(&s(&["o/n", "absent.gguf"])).unwrap();
         let err = fetch_to_store(&hf.base, None, &a, &tmpdir("absent"), &mut |_| {}).unwrap_err();
         assert!(matches!(err, FetchErr::NotFound), "{err}");
-    }
-
-    /// i570 (stage progress): the live line's text. The rate is this run's
-    /// bytes only, so a resume is not a burst; no rate or ETA in the first
-    /// second; no total, no ETA.
-    #[test]
-    fn the_progress_text_counts_only_this_runs_bytes() {
-        const G: u64 = 1 << 30;
-        assert_eq!(progress_text(4 * G, Some(16 * G), 0, 0.5), "4.00 GB / 16.00 GB");
-        // 1 GB moved in 10 s after resuming from 3 GB: 102.4 MB/s, 12 GB left.
-        assert_eq!(progress_text(4 * G, Some(16 * G), 3 * G, 10.0), "4.00 GB / 16.00 GB · 102.4 MB/s · ETA 2:00");
-        assert_eq!(progress_text(G, None, 0, 10.0), "1.00 GB · 102.4 MB/s");
-        assert_eq!(progress_text(G, Some(G), 0, 10.0), "1.00 GB / 1.00 GB · 102.4 MB/s", "done: no ETA");
     }
 
     /// i570 (stage progress): a resumed download says so before it asks for
