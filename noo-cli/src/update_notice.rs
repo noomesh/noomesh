@@ -6,27 +6,36 @@
 //! `noo upgrade --check` answers the question when asked; this answers it
 //! when a person is simply using the CLI. The rules, each with a test:
 //!
-//! * It never slows or fails a command. The line comes from a CACHED answer
-//!   (`update_check.json`, next to `cli.json`). The cache is refreshed at
-//!   most once per 24 h, AFTER the command's own work and after the line is
-//!   printed, by one request bounded to [`BOUND`] (connect + read). Any
-//!   error is silent. The attempt is stamped BEFORE the request, so a failure
-//!   (or a cache that cannot be written) waits a day instead of retrying on
-//!   every command.
+//! * The line comes from a CACHE (`update_check.json`, next to `cli.json`)
+//!   and is printed after the command's output is complete. The cache is
+//!   refreshed at most once a day, after the line: that one request can hold
+//!   the shell prompt for up to 2 s ([`BOUND`], connect + read together), once
+//!   a day. Any error is silent. The attempt is stamped BEFORE the request, so
+//!   a failure, or a cache that cannot be written, waits a day instead of
+//!   retrying on every command; a `.checking` file makes shells that start
+//!   together send ONE request.
+//! * The line is printed only when the write that records it succeeded: a
+//!   cache that can be read but not written (a root-owned file, a read-only
+//!   home, a symlink) never nags on every command.
 //! * Only when a person is looking: stderr, only when stderr and stdout are
 //!   both terminals, never with `--json` or `--quiet`, never inside
 //!   `noo upgrade`, never for a hidden/internal command, once per 24 h per
-//!   release.
-//! * Only a CONTROLLER's CLI asks the release source. Nodes and seats get
-//!   their CLI from the controller's bundle and never contact the vendor
-//!   host; a laptop's CLI says nothing. No normal command's response carries
-//!   the controller's version, so a node says nothing either.
-//! * The request is the one `noo upgrade --check` makes (github.com's
-//!   `releases/latest` redirect): nothing about the user or install is sent.
+//!   release. A failed write of the line never changes the exit code.
+//! * Only a CONTROLLER's CLI asks the release source, and "controller" means
+//!   the install's own marker (`~/.noo` or `$NOO_HOME` carrying
+//!   `.noo-standalone` and `docker-compose.cluster.yml`, the same fact
+//!   `noo upgrade --stack` requires), never the current directory: a node, a
+//!   seat, a laptop, or a laptop standing in a checkout gets no check, and a
+//!   checkout-only developer tree gets none either. No normal command's
+//!   response carries the controller's version, so a node says nothing.
+//! * The request is an unauthenticated HEAD of github.com's `releases/latest`
+//!   page, the redirect `noo upgrade --check` reads, with the generic
+//!   User-Agent `noo` (no version) and, as with any request, the caller's IP
+//!   address. Nothing about the install or the user is sent.
 //! * Off switch: `noo config set cli '{"update_check":false}'`.
 //! * A final never advertises a pre-release; an rc advertises a newer final
 //!   ([`crate::commands::upgrade::cmp_cli_semver`] orders them); no downgrade
-//!   notices; a corrupt, future-dated or unwritable cache is ignored.
+//!   notices; a corrupt or future-dated cache is ignored.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -88,11 +97,67 @@ fn read_cache(path: &Path, now: u64) -> Option<Cache> {
     (c.checked_at <= now && c.notified_at <= now).then_some(c)
 }
 
+/// Atomic and private: a 0600 temp file in the same directory, renamed over
+/// the cache. A symlink at the final path is never followed or replaced.
 fn write_cache(path: &Path, c: &Cache) -> bool {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return false;
     }
-    serde_json::to_string(c).ok().is_some_and(|s| std::fs::write(path, s).is_ok())
+    let Some(dir) = path.parent() else { return false };
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join(format!(".update_check.{}.tmp", std::process::id()));
+    let ok = serde_json::to_string(c).ok().is_some_and(|s| write_private(&tmp, s.as_bytes()).is_ok() && std::fs::rename(&tmp, path).is_ok());
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    ok
+}
+
+fn write_private(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let _ = std::fs::remove_file(tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(tmp)?;
+    f.write_all(bytes)
+}
+
+/// `<cache>.checking`, created exclusively for the life of one refresh. One
+/// held for a minute or more is a dead shell's and is replaced.
+struct Lock(PathBuf);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn take_lock(cache: &Path) -> Option<Lock> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let p = cache.with_extension("checking");
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p) {
+            Ok(_) => return Some(Lock(p)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let held_for = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                if held_for.is_some_and(|d| d < Duration::from_secs(60)) {
+                    return None;
+                }
+                let _ = std::fs::remove_file(&p);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn stale(c: &Cache, now: u64) -> bool {
+    c.checked_at == 0 || now >= c.checked_at + DAY
+}
+
+/// A controller install: the marker pair `noo upgrade --stack` requires, in
+/// the state home. Never the current directory.
+pub(crate) fn controller_at(home: &Path) -> bool {
+    home.join(".noo-standalone").exists() && home.join("docker-compose.cluster.yml").exists()
 }
 
 /// The notice for `latest`, or None: not newer (equal, older: no downgrade
@@ -115,13 +180,24 @@ pub(crate) fn run(c: &Ctx, fetch: &dyn Fn(Duration) -> Option<String>, emit: &mu
     let mut cache = read_cache(c.cache_path, c.now).unwrap_or_default();
     if let Some(line) = notice_line(c.current, &cache.latest) {
         if cache.notified != cache.latest || c.now >= cache.notified_at + DAY {
+            let mut told = cache.clone();
+            told.notified = told.latest.clone();
+            told.notified_at = c.now;
+            // Say it only once it is on record that it was said.
+            if !write_cache(c.cache_path, &told) {
+                return;
+            }
+            cache = told;
             emit(&line);
-            cache.notified = cache.latest.clone();
-            cache.notified_at = c.now;
-            let _ = write_cache(c.cache_path, &cache);
         }
     }
-    if c.now < cache.checked_at + DAY && cache.checked_at != 0 {
+    if !stale(&cache, c.now) {
+        return;
+    }
+    let Some(_lock) = take_lock(c.cache_path) else { return };
+    // Another shell may have refreshed while this one waited for the lock.
+    let mut cache = read_cache(c.cache_path, c.now).unwrap_or(cache);
+    if !stale(&cache, c.now) {
         return;
     }
     // Stamp the attempt first: if this cannot be written, do not ask at all.
@@ -135,11 +211,17 @@ pub(crate) fn run(c: &Ctx, fetch: &dyn Fn(Duration) -> Option<String>, emit: &mu
     }
 }
 
+/// Write the line to `w`; a closed or failing terminal is ignored, so the
+/// notice can never change a command's exit code.
+fn say(w: &mut dyn std::io::Write, line: &str) {
+    let _ = writeln!(w, "{}", crate::ui::muted(line));
+}
+
 /// Called by `main` after a command succeeded and its output is flushed.
 pub(crate) fn after_command(g: &crate::Globals, prefix: &[&str]) {
     use std::io::IsTerminal;
     let path = cache_path();
-    let mut ctx = Ctx {
+    let ctx = Ctx {
         current: env!("CARGO_PKG_VERSION"),
         now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         json: g.json,
@@ -148,15 +230,10 @@ pub(crate) fn after_command(g: &crate::Globals, prefix: &[&str]) {
         stdout_tty: std::io::stdout().is_terminal(),
         excluded_command: prefix.first() == Some(&"upgrade") || crate::is_hidden_native(prefix),
         enabled: enabled_from(&crate::ui::read_prefs()),
-        controller: false,
+        controller: controller_at(&crate::envfile::state_home_dir()),
         cache_path: &path,
     };
-    // The role probe stats files: only when every other gate already passed.
-    if !eligible(&Ctx { controller: true, ..ctx }) {
-        return;
-    }
-    ctx.controller = crate::role::detect().controller.is_some();
-    run(&ctx, &crate::commands::upgrade::latest_final_within, &mut |l| eprintln!("{}", crate::ui::muted(l)));
+    run(&ctx, &crate::commands::upgrade::latest_final_within, &mut |l| say(&mut std::io::stderr(), l));
 }
 
 #[cfg(test)]
@@ -334,17 +411,16 @@ mod tests {
         use std::net::TcpListener;
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/releases/latest", l.local_addr().unwrap());
-        let t = std::thread::spawn(move || {
-            // Accept and never answer.
+        // Accept and never answer; detached, the test does not wait for it.
+        std::thread::spawn(move || {
             let held = l.accept();
-            std::thread::sleep(Duration::from_secs(4));
+            std::thread::sleep(Duration::from_secs(10));
             drop(held);
         });
         let start = std::time::Instant::now();
         let got = crate::commands::upgrade::latest_final_at(&url, BOUND);
         assert!(got.is_none());
-        assert!(start.elapsed() < Duration::from_secs(4), "bounded: {:?}", start.elapsed());
-        let _ = t.join();
+        assert!(start.elapsed() < Duration::from_secs(5), "bounded: {:?}", start.elapsed());
     }
 
     #[test]
@@ -357,9 +433,115 @@ mod tests {
     }
 
     #[test]
-    fn only_a_controller_probe_gates_the_request() {
+    fn a_readable_but_unwritable_cache_neither_prints_nor_asks() {
+        // A symlink at the final path reads fine and is never written: the
+        // shape of a root-owned file or a read-only home, without needing
+        // to be unprivileged.
+        let d = dir("link");
+        let target = d.join("real.json");
+        seed(&target, &Cache { checked_at: 1, latest: "0.6.32".into(), ..Cache::default() });
+        let p = d.join("c.json");
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        for _ in 0..3 {
+            let (out, calls) = go(&ctx(&p, "0.6.31"), Some("0.6.40"));
+            assert!(out.is_empty(), "never nags when it cannot record the notice");
+            assert_eq!(calls, 0);
+        }
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink(), "the link is left alone");
+        assert!(std::fs::read_to_string(&target).unwrap().contains("\"checked_at\":1"), "and so is its target");
+    }
+
+    #[test]
+    fn the_cache_is_private_and_written_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("mode");
+        let p = d.join("c.json");
+        go(&ctx(&p, "0.6.31"), Some("0.6.32"));
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let strays: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(strays, vec!["c.json".to_string()], "no temp or lock file left behind: {strays:?}");
+    }
+
+    #[test]
+    fn shells_starting_together_make_one_request() {
+        let d = dir("lock");
+        let p = d.join("c.json");
+        let held = p.with_extension("checking");
+        std::fs::write(&held, "").unwrap();
+        assert_eq!(go(&ctx(&p, "0.6.31"), Some("0.6.32")).1, 0, "another shell is checking");
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::options().write(true).open(&held).unwrap().set_modified(old).unwrap();
+        assert_eq!(go(&ctx(&p, "0.6.31"), Some("0.6.32")).1, 1, "a dead shell's lock is replaced");
+        assert!(!held.exists(), "and released");
+    }
+
+    #[test]
+    fn a_failing_stderr_cannot_change_the_exit_path() {
+        struct Gone;
+        impl std::io::Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(5))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::from_raw_os_error(5))
+            }
+        }
+        say(&mut Gone, "noo 0.6.32 is available");
+        let mut ok = Vec::new();
+        say(&mut ok, "noo 0.6.32 is available");
+        assert!(String::from_utf8(ok).unwrap().contains("noo 0.6.32 is available"));
+    }
+
+    #[test]
+    fn the_line_goes_to_stderr_never_stdout_and_never_panics() {
         let own = crate::test_src::own_code(include_str!("update_notice.rs"));
         let body = crate::test_src::fn_body(&own, "pub(crate) fn after_command(");
-        assert!(body.contains("crate::role::detect().controller.is_some()"), "{body}");
+        assert!(body.contains("std::io::stderr()"), "{body}");
+        for bad in ["println!", "eprintln!", "stdout()."] {
+            assert!(!body.contains(bad), "{bad}: {body}");
+        }
+        assert!(crate::test_src::fn_body(&own, "fn say(").contains("let _ = writeln!"));
+    }
+
+    /// The role decision, on real directories: only the install's own marker
+    /// pair makes a controller, wherever the process stands.
+    #[test]
+    fn only_a_real_controller_install_counts() {
+        let d = dir("role");
+        let ctl = d.join("controller");
+        std::fs::create_dir_all(&ctl).unwrap();
+        std::fs::write(ctl.join(".noo-standalone"), "standalone\n").unwrap();
+        std::fs::write(ctl.join("docker-compose.cluster.yml"), "services: {}\n").unwrap();
+        assert!(controller_at(&ctl), "a controller install");
+        // A node (agent state only), a seat, a laptop: no marker in the state home.
+        for (name, files) in [("node", vec!["agent.env"]), ("seat", vec!["seat.env"]), ("laptop", vec![])] {
+            let h = d.join(name);
+            std::fs::create_dir_all(&h).unwrap();
+            for f in files {
+                std::fs::write(h.join(f), "x\n").unwrap();
+            }
+            assert!(!controller_at(&h), "{name}");
+        }
+        // A laptop standing in a checkout (.env + noomesh.yaml): not a controller.
+        let co = d.join("checkout");
+        std::fs::create_dir_all(&co).unwrap();
+        std::fs::write(co.join(".env"), "A=1\n").unwrap();
+        std::fs::write(co.join("noomesh.yaml"), "x: 1\n").unwrap();
+        assert!(!controller_at(&co), "a checkout is source, not an install");
+        // A half-written marker is not an install either.
+        let half = d.join("half");
+        std::fs::create_dir_all(&half).unwrap();
+        std::fs::write(half.join(".noo-standalone"), "").unwrap();
+        assert!(!controller_at(&half));
+    }
+
+    #[test]
+    fn the_role_is_never_read_from_the_working_directory() {
+        let own = crate::test_src::own_code(include_str!("update_notice.rs"));
+        for bad in ["role::detect", "repo_root", "current_dir", "NOO_REPO_ROOT"] {
+            assert!(!own.contains(bad), "{bad}");
+        }
+        let body = crate::test_src::fn_body(&own, "pub(crate) fn after_command(");
+        assert!(body.contains("controller_at(&crate::envfile::state_home_dir())"), "{body}");
     }
 }
