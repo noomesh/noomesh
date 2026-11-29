@@ -4828,16 +4828,24 @@ fn latest_via_redirect() -> Option<String> {
 /// read together: the unprompted update notice's one request. Nothing but a
 /// bare HEAD of the public URL is sent.
 pub(crate) fn latest_final_within(within: Duration) -> Option<String> {
-    latest_final_at(&format!("https://github.com/{}/releases/latest", repo()), within)
+    // A generic, versionless User-Agent: the library's default would name
+    // its own version. Nothing else about this install or user is sent.
+    redirect_head(&format!("https://github.com/{}/releases/latest", repo()), within, Some("noo"))
 }
 
 pub(crate) fn latest_final_at(url: &str, within: Duration) -> Option<String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    redirect_head(url, within, None)
+}
+
+fn redirect_head(url: &str, within: Duration, user_agent: Option<&str>) -> Option<String> {
+    let mut cfg = ureq::Agent::config_builder()
         .timeout_global(Some(within))
         .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .into();
+        .max_redirects(0);
+    if let Some(ua) = user_agent {
+        cfg = cfg.user_agent(ua);
+    }
+    let agent: ureq::Agent = cfg.build().into();
     let r = agent.head(url).call().ok()?;
     if !r.status().is_redirection() {
         return None;
