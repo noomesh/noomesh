@@ -1178,6 +1178,17 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "nats_node_users",
+        name: "nats node users",
+        scope: Scope::Controller,
+        verdicts: &[Verdict::Warn, Verdict::Fail],
+        meaning: "Whether every node that holds a message-bus credential has its user in the rendered bus users file.",
+        clears: "`noo cluster nats-users render`; the nodes it names then reconnect on their own.",
+        findings: &[],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "nats_principals",
         name: "nats principals",
         scope: Scope::Controller,

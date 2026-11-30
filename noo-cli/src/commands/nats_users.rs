@@ -216,6 +216,9 @@ fn registry_nodes(g: &Globals) -> Vec<String> {
             Some("check `noo cluster status`; this command has no inventory-file fallback by design"),
         );
     }
+    // A node issued a credential and since removed from the registry stops
+    // being issued one; the render this feeds then drops its user.
+    let _ = note_registry(&crate::envfile::repo_root(), &nodes);
     nodes
 }
 
@@ -803,35 +806,196 @@ pub fn render_to_mode(
             ));
         }
     }
-    let sops = repo.join("secrets/env.sops");
-    let store = crate::commands::secrets::SecretStore::load_sops(&sops)?;
-    let kept = digests_in_conf(&std::fs::read_to_string(repo.join(USERS_CONF)).unwrap_or_default());
-    let addons = declared_addon_principals(repo);
-    let (principals, fresh) = principals_for(&store, nodes, rotate, &kept, mint_missing, &addons)?;
-    // The controller principals need their USER NAMES in the environment as
-    // well as their passwords in the store, or the render is only half a
-    // migration: the server would demand `gateway`/`worker` while the
-    // containers still had nothing but the shared pair to present. The
-    // wizard writes these on a fresh install; an install that predates
-    // An earlier release has neither, and this is the command its refusal message
-    // names — so it has to finish the job. Names, not secrets, so `.env`
-    // and not the sops store (`store_move_config_to_env` would relocate
-    // them anyway).
-    ensure_controller_users_in_env(repo)?;
-    let minted: Vec<String> = fresh.iter().map(|(k, _)| k.clone()).collect();
-    if !fresh.is_empty() {
-        crate::commands::secrets::store_upsert(&fresh)
-            .map_err(|e| format!("could not write the minted password(s) to {}: {e} — nothing was rendered", sops.display()))?;
+    render_locked(repo, nodes, |all_nodes| {
+        let sops = repo.join("secrets/env.sops");
+        let store = crate::commands::secrets::SecretStore::load_sops(&sops)?;
+        let kept = digests_in_conf(&std::fs::read_to_string(repo.join(USERS_CONF)).unwrap_or_default());
+        let addons = declared_addon_principals(repo);
+        let (principals, fresh) = principals_for(&store, all_nodes, rotate, &kept, mint_missing, &addons)?;
+        // The controller principals need their USER NAMES in the environment as
+        // well as their passwords in the store, or the render is only half a
+        // migration: the server would demand `gateway`/`worker` while the
+        // containers still had nothing but the shared pair to present. The
+        // wizard writes these on a fresh install; an install that predates
+        // an earlier release has neither, and this is the command its refusal message
+        // names — so it has to finish the job. Names, not secrets, so `.env`
+        // and not the sops store (`store_move_config_to_env` would relocate
+        // them anyway).
+        ensure_controller_users_in_env(repo)?;
+        let minted: Vec<String> = fresh.iter().map(|(k, _)| k.clone()).collect();
+        if !fresh.is_empty() {
+            crate::commands::secrets::store_upsert(&fresh)
+                .map_err(|e| format!("could not write the minted password(s) to {}: {e} — nothing was rendered", sops.display()))?;
+        }
+        Ok((render_users_conf(&principals), principals.len(), minted))
+    })
+}
+
+/// How long a render waits for another `noo` process that is rendering.
+const USERS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const USERS_LOCK: &str = "monitoring/nats/.users.lock";
+/// The nodes this install has issued a bus credential to: one `<id> issued`
+/// or `<id> seen` line each. The durable source of "who must be in
+/// users.conf" — the registry only lists a node once its agent has
+/// registered, which is AFTER its provision rendered.
+pub const ISSUED_NODES: &str = "monitoring/nats/issued-nodes";
+
+/// An exclusive advisory lock on the install's bus state, held for the life
+/// of the value: one writer of users.conf and the issued-nodes ledger at a
+/// time. Waits up to `timeout`, then names the lock.
+struct UsersLock(std::fs::File);
+
+impl UsersLock {
+    fn take(repo: &std::path::Path, timeout: std::time::Duration) -> Result<UsersLock, String> {
+        use std::os::unix::io::AsRawFd as _;
+        let path = repo.join(USERS_LOCK);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            // SAFETY: flock on a descriptor this value owns.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(UsersLock(f));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "another `noo` process has held the bus users lock ({}) for longer than {}s — \
+                     nothing was rendered; re-run once it finishes",
+                    path.display(), timeout.as_secs()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
+}
+
+impl Drop for UsersLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: unlocking our own descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// The ledger: node id → has the registry listed it since it was issued.
+fn read_issued(repo: &std::path::Path) -> BTreeMap<String, bool> {
+    let text = std::fs::read_to_string(repo.join(ISSUED_NODES)).unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(id), Some(state)) = (it.next(), it.next()) {
+            if valid_node_id(id) {
+                out.insert(id.to_string(), state == "seen");
+            }
+        }
+    }
+    out
+}
+
+/// Node ids holding an issued credential on this install.
+pub fn issued_nodes(repo: &std::path::Path) -> Vec<String> {
+    read_issued(repo).into_keys().collect()
+}
+
+fn write_issued(repo: &std::path::Path, issued: &BTreeMap<String, bool>) -> Result<(), String> {
+    let path = repo.join(ISSUED_NODES);
+    let mut text = String::new();
+    for (id, seen) in issued {
+        text.push_str(&format!("{id} {}\n", if *seen { "seen" } else { "issued" }));
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, text)
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| format!("could not record the issued credential in {}: {e}", path.display()))
+}
+
+/// Record that `node` now holds a bus credential — BEFORE any render, so a
+/// render another process runs from here on includes it.
+pub fn issue_node(repo: &std::path::Path, node: &str) -> Result<(), String> {
+    let _held = UsersLock::take(repo, USERS_LOCK_WAIT)?;
+    let mut issued = read_issued(repo);
+    if issued.keys().any(|k| k.eq_ignore_ascii_case(node)) {
+        return Ok(());
+    }
+    issued.insert(node.to_string(), false);
+    write_issued(repo, &issued)
+}
+
+/// Fold the registry's node list into the ledger: a node it lists is `seen`;
+/// a node that WAS seen and is no longer listed has been removed, so its
+/// credential stops being issued and the next render drops its user. A node
+/// never yet seen (its agent has not registered) is kept. An empty list
+/// proves nothing and changes nothing.
+pub fn note_registry(repo: &std::path::Path, registry: &[String]) -> Result<(), String> {
+    if registry.is_empty() {
+        return Ok(());
+    }
+    let _held = UsersLock::take(repo, USERS_LOCK_WAIT)?;
+    let mut issued = read_issued(repo);
+    let before = issued.clone();
+    for n in registry {
+        if let Some(k) = issued.keys().find(|k| k.eq_ignore_ascii_case(n)).cloned() {
+            issued.insert(k, true);
+        }
+    }
+    issued.retain(|k, seen| !*seen || registry.iter().any(|n| n.eq_ignore_ascii_case(k)));
+    if issued != before {
+        write_issued(repo, &issued)?;
+    }
+    Ok(())
+}
+
+/// The one writer of users.conf: take the lock, widen `nodes` with every node
+/// the ledger says holds a credential, let `build` produce the text from that
+/// full list, then write it. Everything between the read of the source and
+/// the write is under the lock, so two renders cannot drop each other's node.
+///
+/// Written IN PLACE, not by rename: compose bind-mounts this one file into
+/// the bus container, and a rename leaves the container reading the old
+/// inode, so the reload that follows would load stale users.
+fn render_locked(
+    repo: &std::path::Path,
+    nodes: &[String],
+    build: impl FnOnce(&[String]) -> Result<(String, usize, Vec<String>), String>,
+) -> Result<RenderOutcome, String> {
+    render_locked_within(repo, nodes, USERS_LOCK_WAIT, build)
+}
+
+fn render_locked_within(
+    repo: &std::path::Path,
+    nodes: &[String],
+    wait: std::time::Duration,
+    build: impl FnOnce(&[String]) -> Result<(String, usize, Vec<String>), String>,
+) -> Result<RenderOutcome, String> {
+    use std::io::Write as _;
+    let _held = UsersLock::take(repo, wait)?;
+    let mut all: Vec<String> = nodes.to_vec();
+    for id in read_issued(repo).into_keys() {
+        if !all.iter().any(|n| n.eq_ignore_ascii_case(&id)) {
+            all.push(id);
+        }
+    }
+    all.sort();
+    let (text, users, minted) = build(&all)?;
     let target = repo.join(USERS_CONF);
     if let Some(p) = target.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    let text = render_users_conf(&principals);
-    std::fs::write(&target, &text).map_err(|e| format!(
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&target)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    write().map_err(|e| format!(
         "password(s) ARE in the store but {} could not be written: {e} — re-run the render \
          (it is idempotent: it reuses what the store holds)", target.display()))?;
-    Ok(RenderOutcome { target, users: principals.len(), minted })
+    Ok(RenderOutcome { target, users, minted })
 }
 
 /// `NATS_GATEWAY_USER=gateway` / `NATS_WORKER_USER=worker` in `.env`, if
@@ -856,26 +1020,48 @@ pub struct RenderOutcome {
     pub minted: Vec<String>,
 }
 
-/// Registry nodes ∪ `extra`, rendered. Used wherever a render happens
-/// somewhere other than the operator's own verb — `noo cluster provision`,
-/// which must add the node being born WITHOUT dropping the users of every
-/// node already on the bus (the file is written whole, so an incomplete
-/// node list is a fleet-wide auth outage, not a smaller file).
+/// Every node that holds a bus credential, rendered: the registry ∪ the
+/// issued-nodes ledger ∪ `extra`. Used wherever a render happens somewhere
+/// other than the operator's own verb — `noo cluster provision`, which must
+/// add the node being born WITHOUT dropping the users of any other node (the
+/// file is written whole, so an incomplete node list is an auth outage for
+/// the node left out, not a smaller file).
 ///
-/// A gateway that cannot be reached contributes no nodes rather than
-/// failing: on a fresh install there is no gateway yet, and `extra` is the
-/// only node there is.
+/// The registry alone is not enough: a node is listed there only once its
+/// agent has registered, which is after its provision rendered, so a second
+/// provision started in that window would write the first node out. The
+/// ledger ([`issue_node`], written when the credential is issued) closes it.
+///
+/// A gateway that cannot be reached contributes no nodes: the users the file
+/// already carries are kept instead, so a render with the gateway down never
+/// shrinks the bus.
 pub fn render_all(g: &Globals, extra: &[String]) -> Result<RenderOutcome, String> {
-    let mut nodes = crate::http::get_json_opt(g, "/api/cluster/nodes", true, 10)
+    let repo = crate::envfile::repo_root();
+    let registry = crate::http::get_json_opt(g, "/api/cluster/nodes", true, 10)
         .map(|doc| nodes_from_registry(&doc))
-        .unwrap_or_default();
+        .filter(|n| !n.is_empty());
+    render_all_in(&repo, registry.as_deref(), extra)
+}
+
+/// [`render_all`] over an explicit tree and registry answer (`None` = not read).
+fn render_all_in(repo: &std::path::Path, registry: Option<&[String]>, extra: &[String]) -> Result<RenderOutcome, String> {
+    for e in extra {
+        issue_node(repo, e)?;
+    }
+    let mut nodes: Vec<String> = match registry {
+        Some(r) => {
+            note_registry(repo, r)?;
+            r.to_vec()
+        }
+        None => node_users_in_conf(&std::fs::read_to_string(repo.join(USERS_CONF)).unwrap_or_default()),
+    };
     for e in extra {
         if !nodes.iter().any(|n| n.eq_ignore_ascii_case(e)) {
             nodes.push(e.clone());
         }
     }
     nodes.sort();
-    render_to(&crate::envfile::repo_root(), &nodes, &[])
+    render_to(repo, &nodes, &[])
 }
 
 /// The re-render `noo upgrade --stack` runs BEFORE its launcher.
@@ -902,7 +1088,9 @@ pub fn rerender_for_roll(g: &Globals, repo: &std::path::Path) -> Result<Option<R
     }
     let mut nodes = node_users_in_conf(&existing);
     if let Some(doc) = crate::http::get_json_opt(g, "/api/cluster/nodes", true, 10) {
-        for n in nodes_from_registry(&doc) {
+        let registered = nodes_from_registry(&doc);
+        let _ = note_registry(repo, &registered);
+        for n in registered {
             if !nodes.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
                 nodes.push(n);
             }
@@ -945,7 +1133,9 @@ pub fn reconcile_addon_principals(g: &Globals, root: &std::path::Path) -> Result
     }
     let mut nodes = node_users_in_conf(&conf);
     if let Some(doc) = crate::http::get_json_opt(g, "/api/cluster/nodes", true, 10) {
-        for n in nodes_from_registry(&doc) {
+        let registered = nodes_from_registry(&doc);
+        let _ = note_registry(root, &registered);
+        for n in registered {
             if !nodes.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
                 nodes.push(n);
             }
@@ -980,6 +1170,9 @@ pub fn node_credential_payload(repo: &std::path::Path, node: &str) -> Result<Vec
             v
         }
     };
+    // The credential exists from here: record it where every later render
+    // reads it, before this provision (or any other) renders.
+    issue_node(repo, node)?;
     Ok(creds_payload(node, &pw).into_bytes())
 }
 
@@ -2126,5 +2319,124 @@ mod tests {
         let h = nats_bcrypt(&pw).unwrap();
         assert!(h.starts_with("$2"), "{h}");
         assert!(bcrypt::verify(&pw, &h).unwrap());
+    }
+
+    // ── one writer, every issued credential ──────────────────────────────
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("noo-nats-lock-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// What `render_to_mode` hands `render_locked`, minus the secret store.
+    fn conf_for(nodes: &[String]) -> Result<(String, usize, Vec<String>), String> {
+        let mut p = vec![Principal { user: "gateway".into(), hash: "$2b$11$x".into(), role: Role::Gateway }];
+        for n in nodes {
+            p.push(Principal { user: format!("node-{n}"), hash: "$2b$11$x".into(), role: Role::Node });
+        }
+        Ok((render_users_conf(&p), p.len(), Vec::new()))
+    }
+
+    fn render_with(repo: &std::path::Path, registry: &[&str]) -> Vec<String> {
+        let nodes: Vec<String> = registry.iter().map(|s| s.to_string()).collect();
+        render_locked_within(repo, &nodes, std::time::Duration::from_secs(10), conf_for).unwrap();
+        node_users_in_conf(&std::fs::read_to_string(repo.join(USERS_CONF)).unwrap())
+    }
+
+    /// The rehearsal's order: both credentials issued, neither node in the
+    /// registry yet, A renders then B renders. B's render used to write A out.
+    #[test]
+    fn two_provisions_issued_before_either_registers_both_stay_on_the_bus() {
+        let repo = scratch("both");
+        issue_node(&repo, "alpha").unwrap();
+        issue_node(&repo, "beta").unwrap();
+        assert_eq!(render_with(&repo, &["ctrl"]), ["alpha", "beta", "ctrl"]);
+        assert_eq!(render_with(&repo, &["ctrl"]), ["alpha", "beta", "ctrl"], "and the second render keeps both");
+    }
+
+    /// B issues and renders between A's read of the source and A's write.
+    #[test]
+    fn a_render_that_starts_inside_another_renders_read_to_write_window_loses_nothing() {
+        let repo = scratch("window");
+        issue_node(&repo, "alpha").unwrap();
+        let b = std::cell::RefCell::new(None);
+        render_locked_within(&repo, &["ctrl".to_string()], std::time::Duration::from_secs(10), |nodes| {
+            assert!(nodes.iter().any(|n| n == "alpha") && !nodes.iter().any(|n| n == "beta"), "{nodes:?}");
+            let r = repo.clone();
+            *b.borrow_mut() = Some(std::thread::spawn(move || {
+                issue_node(&r, "beta").unwrap();
+                render_locked_within(&r, &["ctrl".to_string()], std::time::Duration::from_secs(10), conf_for).unwrap();
+            }));
+            // Long enough for the other render to be well under way: without
+            // the lock it writes first and this stale list overwrites it.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            conf_for(nodes)
+        }).unwrap();
+        b.into_inner().unwrap().join().unwrap();
+        let conf = std::fs::read_to_string(repo.join(USERS_CONF)).unwrap();
+        assert_eq!(node_users_in_conf(&conf), ["alpha", "beta", "ctrl"], "{conf}");
+    }
+
+    /// A render waits for another process holding the lock, then includes
+    /// what that process recorded; it does not wait forever.
+    #[test]
+    fn a_render_waits_for_the_lock_holder_and_gives_up_after_the_bound() {
+        let repo = scratch("held");
+        let held = UsersLock::take(&repo, std::time::Duration::from_secs(1)).unwrap();
+        let err = render_locked_within(&repo, &[], std::time::Duration::from_millis(150), conf_for).unwrap_err();
+        assert!(err.contains("bus users lock") && err.contains("nothing was rendered"), "{err}");
+        let r = repo.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            write_issued(&r, &BTreeMap::from([("alpha".to_string(), false)])).unwrap();
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let nodes = render_with(&repo, &["ctrl"]);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(250), "the render did not wait for the lock");
+        assert_eq!(nodes, ["alpha", "ctrl"]);
+        t.join().unwrap();
+    }
+
+    /// A node the registry listed and no longer does has been removed: the
+    /// next render drops its user. One the registry never listed is kept.
+    #[test]
+    fn a_removed_nodes_user_is_gone_after_a_render_and_an_unregistered_one_is_not() {
+        let repo = scratch("removed");
+        issue_node(&repo, "alpha").unwrap();
+        issue_node(&repo, "beta").unwrap();
+        note_registry(&repo, &["ctrl".to_string(), "alpha".to_string()]).unwrap();
+        assert_eq!(render_with(&repo, &["ctrl", "alpha"]), ["alpha", "beta", "ctrl"]);
+        // alpha is forgotten: listed before, absent now. beta never registered.
+        note_registry(&repo, &["ctrl".to_string()]).unwrap();
+        assert_eq!(render_with(&repo, &["ctrl"]), ["beta", "ctrl"]);
+        assert_eq!(issued_nodes(&repo), ["beta"]);
+        // An empty answer proves nothing.
+        note_registry(&repo, &[]).unwrap();
+        assert_eq!(issued_nodes(&repo), ["beta"]);
+    }
+
+    /// The bind-mounted file keeps its inode: a rename would leave the bus
+    /// container reading the old one.
+    #[test]
+    fn the_users_file_is_rewritten_in_place() {
+        use std::os::unix::fs::MetadataExt as _;
+        let repo = scratch("inode");
+        render_with(&repo, &["ctrl"]);
+        let before = std::fs::metadata(repo.join(USERS_CONF)).unwrap().ino();
+        render_with(&repo, &["ctrl", "alpha"]);
+        assert_eq!(std::fs::metadata(repo.join(USERS_CONF)).unwrap().ino(), before);
+    }
+
+    #[test]
+    fn every_render_goes_through_the_lock_and_a_credential_is_recorded_before_any_render() {
+        let src = include_str!("nats_users.rs");
+        assert!(crate::test_src::fn_body(src, "pub fn render_to_mode(").contains("render_locked("));
+        let issue = crate::test_src::fn_body(src, "pub fn node_credential_payload(");
+        assert!(issue.contains("issue_node(repo, node)?;"), "the credential must be recorded where every render reads it");
+        let all = crate::test_src::fn_body(src, "fn render_all_in(");
+        assert!(all.find("issue_node(").unwrap() < all.find("render_to(").unwrap());
     }
 }

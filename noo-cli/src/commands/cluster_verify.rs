@@ -8261,6 +8261,41 @@ pub(crate) fn nats_principals_check(users_conf: Option<&str>, bridge_sites: &[(S
     ok("nats principals", detail)
 }
 
+/// The `nats node users` row: every node that holds a bus credential has its
+/// user in the rendered users.conf. `holders` is the issued-nodes ledger plus
+/// the registry, and a node in either that the file does not name cannot
+/// authenticate (the bus logs `authentication error` for it while its HTTP
+/// heartbeats still arrive). Two provisions run close together used to
+/// produce exactly that. FAIL names each node and the render that restores it.
+pub(crate) fn nats_node_users_check(users_conf: Option<&str>, holders: &[String]) -> Check {
+    const NAME: &str = "nats node users";
+    let Some(conf) = users_conf else {
+        return warn(NAME, "could not read monitoring/nats/users.conf from the running checkout", None);
+    };
+    let rendered = crate::commands::nats_users::node_users_in_conf(conf);
+    let mut missing: Vec<&str> = holders
+        .iter()
+        .map(String::as_str)
+        .filter(|h| crate::commands::nats_users::valid_node_id(h))
+        .filter(|h| !rendered.iter().any(|r| r.eq_ignore_ascii_case(h)))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if missing.is_empty() {
+        return ok(NAME, format!("all {} node(s) holding a bus credential are in users.conf", rendered.len()));
+    }
+    fail(
+        NAME,
+        format!(
+            "{} hold(s) a bus credential but users.conf has no user for {} — the bus refuses {}              while its HTTP heartbeats still arrive",
+            missing.join(", "),
+            if missing.len() == 1 { "it" } else { "them" },
+            if missing.len() == 1 { "that node" } else { "those nodes" },
+        ),
+        "noo cluster nats-users render   # renders every issued credential, then HUPs noo-nats",
+    )
+}
+
 /// One registered add-on and its `GET /api/addons/{addon}/access` body, or why it was not read.
 pub(crate) type AccessRead = (String, Result<Value, String>);
 /// Every registered add-on's read, or why `/health` itself was not read.
@@ -10441,6 +10476,10 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             &retired_bridge_sites(dotenv_value(RETIRED_NATS_BRIDGE).as_deref(), &posture),
             &crate::commands::nats_users::declared_addon_principals(&root),
         ));
+        // Every node holding a bus credential has its user in that file.
+        let mut bus_holders = crate::commands::nats_users::issued_nodes(&root);
+        bus_holders.extend(fleet.iter().filter_map(|n| n["id"].as_str().map(str::to_string)));
+        checks.push(nats_node_users_check(users_conf.as_deref(), &bus_holders));
         // f99: a feature the add-on suggests for users or operators that only
         // admins hold (usually an enable that skipped the suggestions).
         checks.push(addon_access_check(addon_access_reads(g)));
@@ -13433,6 +13472,21 @@ mod tests {
         assert!(retired_bridge_sites(None, &serde_json::json!({"posture": []})).is_empty());
         assert!(retired_bridge_sites(Some("  "), &serde_json::json!({"retired": [{"key": "OTHER", "value": "1"}]})).is_empty());
         assert_eq!(nats_principals_check(None, &[], &[]).verdict, Verdict::Warn);
+    }
+
+    #[test]
+    fn nats_node_users_fails_naming_a_node_whose_user_is_missing_and_is_clean_when_complete() {
+        use crate::commands::nats_users::{render_users_conf, Principal, Role};
+        let conf = |nodes: &[&str]| render_users_conf(&nodes.iter().map(|n| Principal {
+            user: format!("node-{n}"), hash: "$2b$11$x".into(), role: Role::Node,
+        }).collect::<Vec<_>>());
+        let holders: Vec<String> = ["alpha", "beta"].iter().map(|s| s.to_string()).collect();
+        let c = nats_node_users_check(Some(&conf(&["alpha"])), &holders);
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("beta") && !c.detail.contains("alpha hold"), "{}", c.detail);
+        assert!(c.remedy.as_deref().is_some_and(|r| r.contains("noo cluster nats-users render")));
+        assert_eq!(nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders).verdict, Verdict::Ok);
+        assert_eq!(nats_node_users_check(None, &holders).verdict, Verdict::Warn);
     }
 
     /// i70 residue: the row counts and names the add-on principals, warns on
