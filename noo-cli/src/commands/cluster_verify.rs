@@ -8267,7 +8267,7 @@ pub(crate) fn nats_principals_check(users_conf: Option<&str>, bridge_sites: &[(S
 /// authenticate (the bus logs `authentication error` for it while its HTTP
 /// heartbeats still arrive). Two provisions run close together used to
 /// produce exactly that. FAIL names each node and the render that restores it.
-pub(crate) fn nats_node_users_check(users_conf: Option<&str>, holders: &[String]) -> Check {
+pub(crate) fn nats_node_users_check(users_conf: Option<&str>, holders: &[String], registry_read: bool) -> Check {
     const NAME: &str = "nats node users";
     let Some(conf) = users_conf else {
         return warn(NAME, "could not read monitoring/nats/users.conf from the running checkout", None);
@@ -8282,15 +8282,17 @@ pub(crate) fn nats_node_users_check(users_conf: Option<&str>, holders: &[String]
     missing.sort_unstable();
     missing.dedup();
     if missing.is_empty() {
-        return ok(NAME, format!("all {} node(s) holding a bus credential are in users.conf", rendered.len()));
+        let basis = if registry_read { "" } else { " (registry unreadable: judged from the issued credentials only)" };
+        return ok(NAME, format!("all {} node(s) holding a bus credential are in users.conf{basis}", rendered.len()));
     }
     fail(
         NAME,
         format!(
-            "{} hold(s) a bus credential but users.conf has no user for {} — the bus refuses {}              while its HTTP heartbeats still arrive",
+            "{} hold(s) a bus credential but users.conf has no user for {} — the bus refuses {}              while its HTTP heartbeats still arrive{}",
             missing.join(", "),
             if missing.len() == 1 { "it" } else { "them" },
             if missing.len() == 1 { "that node" } else { "those nodes" },
+            if registry_read { "" } else { " (registry unreadable: judged from the issued credentials only)" },
         ),
         "noo cluster nats-users render   # renders every issued credential, then HUPs noo-nats",
     )
@@ -10477,9 +10479,9 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             &crate::commands::nats_users::declared_addon_principals(&root),
         ));
         // Every node holding a bus credential has its user in that file.
-        let mut bus_holders = crate::commands::nats_users::issued_nodes(&root);
-        bus_holders.extend(fleet.iter().filter_map(|n| n["id"].as_str().map(str::to_string)));
-        checks.push(nats_node_users_check(users_conf.as_deref(), &bus_holders));
+        let registry_ids: Vec<String> = fleet.iter().filter_map(|n| n["id"].as_str().map(str::to_string)).collect();
+        let (bus_conf, bus_holders) = crate::commands::nats_users::bus_state(&root, &registry_ids);
+        checks.push(nats_node_users_check(bus_conf.as_deref(), &bus_holders, !registry_ids.is_empty()));
         // f99: a feature the add-on suggests for users or operators that only
         // admins hold (usually an enable that skipped the suggestions).
         checks.push(addon_access_check(addon_access_reads(g)));
@@ -13481,12 +13483,14 @@ mod tests {
             user: format!("node-{n}"), hash: "$2b$11$x".into(), role: Role::Node,
         }).collect::<Vec<_>>());
         let holders: Vec<String> = ["alpha", "beta"].iter().map(|s| s.to_string()).collect();
-        let c = nats_node_users_check(Some(&conf(&["alpha"])), &holders);
+        let c = nats_node_users_check(Some(&conf(&["alpha"])), &holders, true);
         assert_eq!(c.verdict, Verdict::Fail);
         assert!(c.detail.contains("beta") && !c.detail.contains("alpha hold"), "{}", c.detail);
         assert!(c.remedy.as_deref().is_some_and(|r| r.contains("noo cluster nats-users render")));
-        assert_eq!(nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders).verdict, Verdict::Ok);
-        assert_eq!(nats_node_users_check(None, &holders).verdict, Verdict::Warn);
+        assert_eq!(nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders, true).verdict, Verdict::Ok);
+        assert_eq!(nats_node_users_check(None, &holders, true).verdict, Verdict::Warn);
+        let blind = nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders, false);
+        assert!(blind.detail.contains("registry unreadable"), "{}", blind.detail);
     }
 
     /// i70 residue: the row counts and names the add-on principals, warns on

@@ -264,12 +264,26 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     } else {
         None
     };
-    let body = delete_json(
-        g,
-        &format!("/api/cluster/nodes/{}/forget", super::urlencode(node)),
-        true,
-        15,
-    );
+    // A node provisioned but never registered has a bus credential and no
+    // registry row: the gateway answers "no such node" for it, and the
+    // issued-credential ledger is the second source that makes it forgettable.
+    let forget_path = format!("/api/cluster/nodes/{}/forget", super::urlencode(node));
+    let holds_credential = super::nats_users::issued_nodes(&crate::envfile::repo_root()).iter().any(|n| n == node);
+    let body = if holds_credential {
+        match crate::http::delete_json_try(g, &forget_path, true, 15) {
+            Ok(b) => b,
+            Err(e) if e.contains("404") => serde_json::json!({
+                "status": "not registered", "node": node,
+                "note": "no registry row; its bus credential is revoked below",
+            }),
+            Err(e) => crate::output::fail(g.json, crate::output::ExitCode::Generic, "forget_failed", &e, None),
+        }
+    } else {
+        delete_json(g, &forget_path, true, 15)
+    };
+    // The bus user and credential go with the node: once forgotten it is not
+    // on the bus, and a later provision of the same name mints a new one.
+    let bus = super::nats_users::revoke_report(g, node);
     // Forgetting a node removed its DB row and left its key material on the
     // controller's disk forever. That material then read as a NODE to
     // anything that enumerated `<pki>/nodes/*` — `noo security pki
@@ -299,6 +313,9 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             if let Some(t) = &ts_outcome {
                 obj.insert("tailnet_device".into(), serde_json::Value::String(t.clone()));
             }
+            if let Some(b) = &bus {
+                obj.insert("bus".into(), serde_json::Value::String(b.clone()));
+            }
         }
         println!("{doc}");
         return Ok(0);
@@ -310,6 +327,9 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         "{node} forgotten — node row + mesh entry removed, {config_rows} config row(s) and \
          {placements} placement(s) dropped, {revoked} enrollment(s) revoked; registration is first-contact again"
     ));
+    if let Some(b) = &bus {
+        println!("  {}", ui::muted(b));
+    }
     if let Some(path) = archived {
         println!("  {}", ui::muted(&format!(
             "its key material was archived to {} — delete it when you are sure, or move it back to restore",
