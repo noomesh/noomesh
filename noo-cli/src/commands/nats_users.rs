@@ -947,6 +947,9 @@ fn read_issued(repo: &std::path::Path) -> BTreeMap<String, Issued> {
 
 fn write_issued(repo: &std::path::Path, issued: &BTreeMap<String, Issued>) -> Result<(), String> {
     let path = repo.join(ISSUED_NODES);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     let mut text = String::new();
     for (id, e) in issued {
         if e.seen {
