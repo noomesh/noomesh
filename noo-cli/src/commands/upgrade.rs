@@ -1139,7 +1139,7 @@ fn rerender_nats_users_for_roll(g: &Globals, root: &std::path::Path) {
     match nu::rerender_for_roll(g, root) {
         Ok(None) => {}
         Ok(Some(out)) => {
-            let reloaded = nu::hup_nats();
+            let reloaded = out.reloaded;
             if !g.json {
                 ui::done(&format!(
                     "users.conf re-rendered without the retired shared NATS user ({} principals, none re-minted){}",
@@ -1171,7 +1171,7 @@ fn reconcile_addon_nats_principals(g: &Globals, root: &std::path::Path) {
     match nu::reconcile_addon_principals(g, root) {
         Ok(None) => {}
         Ok(Some(out)) => {
-            let reloaded = nu::hup_nats();
+            let reloaded = out.reloaded;
             if !g.json {
                 ui::done(&format!(
                     "add-on NATS principals rendered ({} principals{}){}",

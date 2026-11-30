@@ -3578,7 +3578,8 @@ fn teardown_one(g: &Globals, name: &str, host: &str, purge_data: bool, purge_ts:
         Err("teardown not yet collected".to_string())
     };
     let db_note = match &forgot {
-        Ok(_) => "DB row + mesh entry cleared — the name is first-contact fresh".to_string(),
+        Ok(_) => format!("DB row + mesh entry cleared — the name is first-contact fresh{}",
+            crate::commands::nats_users::revoke_report(g, &name).map(|b| format!("; {b}")).unwrap_or_default()),
         Err(e) if !dismantled => format!("DB row kept ({e}) — forget it after the node dismantles"),
         Err(e) => format!("DB row NOT cleared ({e}) — an older gateway lacks the \
                            forget route; it ages out of the mesh view on its own"),

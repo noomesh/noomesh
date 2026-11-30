@@ -181,3 +181,6 @@ noo-cli/src/commands/entitlement_signer.rs
 # bus users render state (lock + issued-credential ledger): per install, never committed
 monitoring/nats/.users.lock
 monitoring/nats/issued-nodes
+monitoring/nats/issued-nodes.tmp.*
+monitoring/nats/users.conf.new
+monitoring/nats/users.conf.bak
