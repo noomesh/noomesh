@@ -1043,6 +1043,9 @@ pub fn bus_state(repo: &std::path::Path, registry: &[String]) -> (Option<String>
     (conf, holders_from(&read_issued(repo), registry, unix_now(), &rendered))
 }
 
+/// A builder of the users file text from the full node list.
+pub type BuildConf<'a> = &'a dyn Fn(&[String]) -> Result<(String, usize, Vec<String>), String>;
+
 /// Seams a test uses to reach a render the way production does, with what
 /// production reaches through the secret store and the clock replaced.
 #[derive(Default, Clone, Copy)]
@@ -1051,7 +1054,7 @@ pub struct BusSeams<'a> {
     /// between a caller's start and its lock.
     pub before_lock: Option<&'a dyn Fn()>,
     /// Builds the file text from the full node list instead of the store.
-    pub build: Option<&'a dyn Fn(&[String]) -> Result<(String, usize, Vec<String>), String>>,
+    pub build: Option<BuildConf<'a>>,
 }
 
 /// Everything a render decides, read under one lock.
