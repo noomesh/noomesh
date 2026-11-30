@@ -137,6 +137,7 @@ func TestOwnImageNotStagedIsARefusalWithTheFix(t *testing.T) {
 			for _, want := range []string{
 				"image " + ownRef + " not staged on the controller",
 				"noo cluster sync-images host8-ma -i " + ownRef,
+				"noo cluster sync-images --stage-only -i " + ownRef,
 				"noo upgrade",
 			} {
 				if !strings.Contains(err.Error(), want) {
