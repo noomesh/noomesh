@@ -569,54 +569,89 @@ pub(crate) enum SelfSync {
     Staged,
     Already,
     Failed,
-    /// Nothing to stage for this image (the agent's own image).
-    Skipped,
+    /// Not staged and not a failure: the agent's own image, an image this
+    /// machine does not have and nothing publishes (a default-set name), or
+    /// an image with no variant for this architecture.
+    NotApplicable,
+}
+
+/// How to get the sandbox base image: it exists in no registry, the
+/// launcher (`scripts/noomesh-rebuild.sh`) builds it from the compose file.
+pub(crate) fn local_build_hint(img: &str) -> &'static str {
+    if img.rsplit('/').next().unwrap_or(img).starts_with("noo-sandbox-base") {
+        "; build it with `docker compose --profile build-only build sandbox-base` (the step `scripts/noomesh-rebuild.sh` runs), then re-run"
+    } else {
+        ""
+    }
+}
+
+/// Restart the backend container only when a NEW tar was staged and the
+/// running container is on a different image than the local one. Nothing
+/// staged, or no running container, or the same image id: a restart would
+/// only interrupt the backend.
+pub(crate) fn restart_needed(newly_staged: bool, container_image_id: Option<&str>, local_image_id: Option<&str>) -> bool {
+    newly_staged && matches!((container_image_id, local_image_id), (Some(c), Some(l)) if c != l)
 }
 
 /// The controller's own node: the image is already loaded in its docker, but
 /// the agent starts backends from the artifact store, so "already loaded" is
 /// a note, not a reason to stage nothing. Stage it for `arch` (a no-op when
-/// the store already holds it), then restart its container when asked. A
-/// staging error is a failure: it is printed, and never counted as ok.
-pub(crate) fn sync_image_self(nid: &str, img: &str, arch: &str, restart: bool, stage: impl FnOnce() -> Result<crate::commands::image_stage::StagedRecord, String>) -> SelfSync {
+/// the store already holds it). `named`: the operator asked for this image
+/// with `-i`, so failing to stage it is loud; a default-set image this
+/// machine does not have is "not applicable". A staging error is never ok.
+pub(crate) fn sync_image_self(nid: &str, img: &str, arch: &str, restart: bool, named: bool, stage: impl FnOnce() -> Result<crate::commands::image_stage::StagedRecord, String>) -> SelfSync {
     if img.contains("node-agent") {
         say(&format!("  {nid}: {img} is this node's own agent image — nothing to stage (controller node)"));
-        return SelfSync::Skipped;
+        return SelfSync::NotApplicable;
     }
-    let out = match crate::commands::image_stage::stage_unless_current(img, arch, stage) {
+    let newly_staged = match crate::commands::image_stage::stage_unless_current(img, arch, stage) {
         Ok((crate::commands::image_stage::StageNow::Staged, rec)) => {
             say(&format!("  {nid}: {img} staged for {arch} ({}); the image is already loaded on this node", rec.tar));
-            SelfSync::Staged
+            true
         }
         Ok((crate::commands::image_stage::StageNow::Already, rec)) => {
             say(&format!("  {nid}: {img} already staged for {arch} ({}) — nothing to do", rec.tar));
-            SelfSync::Already
+            false
+        }
+        Err(e) if crate::commands::image_stage::no_variant_is_skip(img, arch, &e) => {
+            say(&format!("  {nid}: {img} not applicable here: not published for {arch} — skipping"));
+            return SelfSync::NotApplicable;
+        }
+        Err(_) if !named && !crate::commands::image_stage::image_present_locally(img) => {
+            say(&format!("  {nid}: {img} not applicable here: not on this machine and no registry publishes it{}", local_build_hint(img)));
+            return SelfSync::NotApplicable;
         }
         Err(e) => {
-            say(&format!("  {nid}: staging {img} for {arch} failed — {e}"));
+            say(&format!("  {nid}: staging {img} for {arch} failed — {e}{}", local_build_hint(img)));
             return SelfSync::Failed;
         }
     };
     if restart {
         if let Some(c) = container_name_for_image(img) {
-            let rc = Command::new("docker").args(["restart", c]).output().map(|o| o.status.code().unwrap_or(1)).unwrap_or(1);
-            if rc == 0 {
-                say(&format!("  {nid}: restarted {c}"));
-            } else {
-                say(&format!("  {nid}: restart of {c} failed (rc={rc})"));
+            let out = |args: &[&str]| Command::new("docker").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            let running = out(&["inspect", "--format", "{{.Image}}", c]);
+            let local = out(&["image", "inspect", "--format", "{{.Id}}", img]);
+            if restart_needed(newly_staged, running.as_deref(), local.as_deref()) {
+                let rc = Command::new("docker").args(["restart", c]).output().map(|o| o.status.code().unwrap_or(1)).unwrap_or(1);
+                if rc == 0 {
+                    say(&format!("  {nid}: restarted {c} (it was on another image)"));
+                } else {
+                    say(&format!("  {nid}: restart of {c} failed (rc={rc})"));
+                }
             }
         }
     }
-    out
+    if newly_staged { SelfSync::Staged } else { SelfSync::Already }
 }
 
-/// The closing line of `sync-images`: what was staged, what already was,
-/// and what failed. "ok" is never printed for a failure.
-pub(crate) fn sync_summary(staged: usize, already: usize, failed: usize) -> String {
+/// The closing line and exit code of `sync-images`, from the counts. Any
+/// failure is exit 1 and never says "complete"/ok.
+pub(crate) fn sync_outcome(staged: usize, already: usize, skipped: usize, failed: usize) -> (i32, String) {
+    let na = if skipped > 0 { format!(", not applicable {skipped}") } else { String::new() };
     if failed == 0 {
-        format!("sync complete: staged {staged}, already staged {already}, failed 0")
+        (0, format!("sync complete: staged {staged}, already staged {already}{na}, failed 0"))
     } else {
-        format!("sync failed: staged {staged}, already staged {already}, failed {failed}")
+        (1, format!("sync failed: staged {staged}, already staged {already}{na}, failed {failed}"))
     }
 }
 
@@ -695,9 +730,10 @@ pub fn cluster_sync_images(g: &Globals, args: &[String]) -> Result<i32, Unhandle
         }
         return Ok(0);
     }
+    let named_images = !images.is_empty();
     let images_to_ship = if images.is_empty() { default_sync_images() } else { dedupe_images(images) };
 
-    let (mut staged, mut already, mut failed) = (0, 0, 0);
+    let (mut staged, mut already, mut failed, mut skipped) = (0usize, 0usize, 0usize, 0usize);
     let mut records: Vec<Value> = Vec::new();
     for node in &targets {
         let nid = node["id"].as_str().unwrap_or("?").to_string();
@@ -718,7 +754,7 @@ pub fn cluster_sync_images(g: &Globals, args: &[String]) -> Result<i32, Unhandle
             }
             if is_self(node, &ip) {
                 let arch = crate::commands::image_stage::host_arch();
-                let out = sync_image_self(&nid, img, &arch, restart, || {
+                let out = sync_image_self(&nid, img, &arch, restart, named_images, || {
                     crate::commands::image_stage::stage_and_record(g, img, &arch, "sync-images")
                 });
                 match out {
@@ -734,7 +770,10 @@ pub fn cluster_sync_images(g: &Globals, args: &[String]) -> Result<i32, Unhandle
                         failed += 1;
                         records.push(json!({"node": nid, "image": img, "result": "failed"}));
                     }
-                    SelfSync::Skipped => records.push(json!({"node": nid, "image": img, "result": "self"})),
+                    SelfSync::NotApplicable => {
+                        skipped += 1;
+                        records.push(json!({"node": nid, "image": img, "result": "not_applicable"}));
+                    }
                 }
                 continue;
             }
@@ -795,6 +834,7 @@ pub fn cluster_sync_images(g: &Globals, args: &[String]) -> Result<i32, Unhandle
                 Err(e) if crate::commands::image_stage::no_variant_is_skip(img, &arch, &e) => {
                     let hint = "stage a multi-arch equivalent with -i <image>";
                     say(&format!("  {nid}: {img} is not published for {arch} — skipping ({hint})."));
+                    skipped += 1;
                     records.push(json!({"node": nid, "image": img, "result": "skipped_arch"}));
                 }
                 Err(e) => {
@@ -805,14 +845,15 @@ pub fn cluster_sync_images(g: &Globals, args: &[String]) -> Result<i32, Unhandle
             }
         }
     }
+    let (code, line) = sync_outcome(staged, already, skipped, failed);
     if g.json {
-        println!("{}", json!({"succeeded": staged + already, "staged": staged, "already_staged": already, "failed": failed, "results": records}));
+        println!("{}", json!({"succeeded": staged + already, "staged": staged, "already_staged": already, "not_applicable": skipped, "failed": failed, "results": records}));
     } else if failed == 0 {
-        ui::close_done(&sync_summary(staged, already, failed));
+        ui::close_done(&line);
     } else {
-        ui::close_warned(&sync_summary(staged, already, failed));
+        ui::close_warned(&line);
     }
-    Ok(if failed == 0 { 0 } else { 1 })
+    Ok(code)
 }
 
 // ════════════════════════════════════════════════════════════════════
