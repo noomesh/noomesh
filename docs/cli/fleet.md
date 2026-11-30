@@ -937,6 +937,15 @@ drain_started, drained_at}`, plus `workload` for a reservation and
   HTTPS :8081; a node that advertises it and does not answer FAILS, with
   `noo cluster nats-users render` as the first remedy. See
   [Control over the bus](../security/node-agent.md#control-over-the-bus).
+- `noo cluster verify` has a `nats node users` row: every node holding a bus
+  credential (issued by `noo cluster provision`, or registered) must have its
+  user in `monitoring/nats/users.conf`. It FAILS naming the node when one is
+  missing, with `noo cluster nats-users render` as the remedy. Every render
+  takes the install's bus lock (`monitoring/nats/.users.lock`), reads the
+  registry plus the issued-credential ledger (`monitoring/nats/issued-nodes`)
+  under it, and writes the whole file, so two provisions running together both
+  stay on the bus. A node the registry once listed and no longer does (forgotten)
+  is dropped at the next render.
 - `noo cluster verify host3` has a `streaming over tunnel` row: one stream
   round trip over the node's outbound tunnel, with the per-node counts of
   streams carried by the tunnel and by HTTPS. It is a warning reading
