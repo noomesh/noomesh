@@ -83,7 +83,8 @@ pub fn config_get(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             }
             _ => println!("{}", ui::muted("no preferences set")),
         }
-        ui::guide(&[("noo config set cli '{\"color\":\"never\"}'", "auto | always | never — persisted colour mode, below NO_COLOR/--color in precedence")]);
+        ui::guide(&[("noo config set cli '{\"color\":\"never\"}'", "auto | always | never — persisted colour mode, below NO_COLOR/--color in precedence"),
+            ("noo config set cli '{\"update_check\":false}'", "turn off the once-a-day \"newer release\" line (a controller's CLI only)")]);
         return Ok(0);
     }
     let section = match args {
@@ -135,6 +136,11 @@ pub fn config_set(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         if let Some(c) = obj.get("color") {
             if !c.as_str().and_then(ui::Mode::parse).is_some() {
                 fail(g.json, ExitCode::Generic, "invalid_value", "color must be auto, always or never (cli.color)", None);
+            }
+        }
+        if let Some(v) = obj.get(crate::update_notice::PREF_KEY) {
+            if !v.is_boolean() {
+                fail(g.json, ExitCode::Generic, "invalid_value", "update_check must be true or false (cli.update_check)", None);
             }
         }
         let mut prefs = ui::read_prefs();

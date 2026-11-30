@@ -1153,6 +1153,36 @@ pub fn delete_json_try(
     Err(unauthenticated_line(status, &text).unwrap_or_else(|| format!("HTTP {status}: {text}")))
 }
 
+/// DELETE returning the HTTP status itself: `Ok((status, body))` for any
+/// answer the gateway gave (2xx or not; a non-JSON body comes back as
+/// `{"error": <text>}`), `Err` only when no answer arrived. For a caller
+/// whose next step depends on WHICH status came back, never on its wording.
+pub fn delete_status(
+    g: &Globals,
+    path: &str,
+    with_auth: bool,
+    default_timeout: u64,
+) -> Result<(u16, serde_json::Value), String> {
+    let base = crate::envfile::gateway_url(&g.gateway_override);
+    let url = format!("{base}{path}");
+    if g.verbose {
+        eprintln!("DELETE {url} (status)");
+    }
+    let agent = agent(g, &base, default_timeout);
+    let mut resp = send_with_retry(g, with_auth, |b| {
+        let mut req = agent.delete(&url);
+        if let Some(b) = b {
+            req = req.header("Authorization", b);
+        }
+        req.call()
+    })
+    .map_err(|e| describe_send_error(&base, &e, effective_timeout(g, default_timeout)))?;
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().unwrap_or_default();
+    let body = serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "error": text }));
+    Ok((status, body))
+}
+
 /// DELETE `path` (no body); returns the parsed JSON response.
 pub fn delete_json(
     g: &Globals,

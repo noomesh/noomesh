@@ -937,6 +937,33 @@ drain_started, drained_at}`, plus `workload` for a reservation and
   HTTPS :8081; a node that advertises it and does not answer FAILS, with
   `noo cluster nats-users render` as the first remedy. See
   [Control over the bus](../security/node-agent.md#control-over-the-bus).
+- `noo cluster verify` has a `nats node users` row: every node holding a bus
+  credential (issued by `noo cluster provision`, or registered) must have its
+  user in `monitoring/nats/users.conf`. It FAILS naming the node when one is
+  missing, with `noo cluster nats-users render` as the remedy; a credential
+  issued in the last five minutes and not yet rendered is a provision in
+  flight and is not counted. When the registry cannot be read the row says so.
+- The bus users file is written by one process at a time. Every render takes
+  the install's bus lock (`monitoring/nats/.users.lock`), reads the registry
+  and the issued-credential ledger (`monitoring/nats/issued-nodes`) under it,
+  builds the whole file, and writes it only when it differs: the previous
+  bytes are kept in `users.conf.bak`, the new bytes go into the same inode
+  (compose bind-mounts that one file), the result is read back, and on any
+  failure the previous users are restored. The bus reload runs under the same
+  lock, once, after the verified write. When the registry cannot be read, the
+  render keeps every user the file has and prints `registry unreadable: kept
+  N existing node users, none added or removed from the registry`.
+- `noo cluster forget <node>` (and `teardown-node` once the node has
+  dismantled) also revokes the node on the bus: its ledger entry and bus user
+  go, noo-nats is reloaded, and its password leaves the secrets store, so a
+  later provision of the same name issues a new credential. A node that was
+  provisioned but never registered can be forgotten the same way. If the bus
+  revoke does not complete, `forget` exits 1 and says which part is left (the
+  bus user still present, or the user gone with its stored password still
+  held); running `noo cluster forget <node>` again finishes it, even though
+  the gateway row is already gone. The roll re-renders read the users file
+  under the same lock, so a forget never gets undone by a render that
+  started before it.
 - `noo cluster verify host3` has a `streaming over tunnel` row: one stream
   round trip over the node's outbound tunnel, with the per-node counts of
   streams carried by the tunnel and by HTTPS. It is a warning reading

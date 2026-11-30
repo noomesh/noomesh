@@ -398,7 +398,7 @@ impl EnableOps for Live<'_> {
         use crate::commands::nats_users as nu;
         match nu::reconcile_addon_principals(self.g, &crate::envfile::repo_root()) {
             Ok(None) => PrincipalStep::Unchanged,
-            Ok(Some(out)) => PrincipalStep::Rendered { users: out.users, minted: out.minted, reloaded: nu::hup_nats() },
+            Ok(Some(out)) => PrincipalStep::Rendered { users: out.users, minted: out.minted, reloaded: out.reloaded },
             Err(e) => PrincipalStep::Failed(e),
         }
     }

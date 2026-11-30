@@ -653,7 +653,7 @@ pub(crate) fn node_checks(n: &Value, controller_tag: &str, cli_version: &str, no
     out.extend(node_local_check(id, n));
     out.extend(backend_caps_check(id, n));
     out.extend(agent_address_check(id, n));
-    out.extend(ollama_models_check(id, n));
+    out.extend(ollama_models_check_at(id, n, now_unix));
     out.extend(gguf_vouch::gguf_verification_check(id, n));
     out.extend(harness_tasks_check(n));
     out.extend(harness_egress_check(id, n));
@@ -1139,7 +1139,29 @@ pub(crate) fn model_stores_check(id: &str, n: &Value) -> Option<Check> {
 /// never a mismatch. That line leads with the re-pull through noo (our Ollama
 /// image writes the store 755/644, so a re-pull rewrites the files readable)
 /// and gives the agent's `sudo chmod` only as the fallback.
+///
+/// A result carries `checked_at` (RFC 3339, UTC: when the agent last checked
+/// that model), and `checking_since` while a check of it is running. While
+/// `checking_since` is younger than the bound (the agent's per-model deadline
+/// plus two intervals) the model is "being checked since <time>", not stale.
+/// Otherwise a `checked_at` older than the bound is a WARN, "not re-checked
+/// since <time>": the loop that re-checks it has stalled, and what the row
+/// shows may be old. A result with neither field (an older agent, or a
+/// pending model) is judged as before.
+#[cfg(test)]
 pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
+    ollama_models_check_at(id, n, crate::host_exec::now_unix())
+}
+
+/// How old (seconds) a result may be before it is "not re-checked": the
+/// agent's per-model deadline (`ollamaVerifyBudget`, 90 minutes) plus two of
+/// its 10-minute intervals. A model hashed for a long time is not stale while
+/// the agent says (`checking_since`) it is being checked and that began
+/// within this bound.
+const OLLAMA_VERIFY_STALE_SECS: i64 = 90 * 60 + 2 * 10 * 60;
+
+/// The `ollama models` row at unix time `now`.
+fn ollama_models_check_at(id: &str, n: &Value, now: i64) -> Option<Check> {
     // `noo models pull` acts on the gateway's Ollama: the controller's own
     // node only. Elsewhere the model is staged and imported onto that node.
     // harrier is an artifact, never a registry tag: its path wins on every
@@ -1171,6 +1193,8 @@ pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
     let mut fails = Vec::new();
     // Held, not checked yet: never a problem, never a verdict.
     let mut pending: Vec<String> = Vec::new();
+    // Results older than OLLAMA_VERIFY_STALE_SECS (those that carry a time).
+    let mut stale: Vec<String> = Vec::new();
     let mut remedies: Vec<String> = Vec::new();
     // Remedies that are not a re-pull (an unreadable store): their own line.
     let mut read_fixes: Vec<String> = Vec::new();
@@ -1185,6 +1209,18 @@ pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
         let layer = short(raw_layer);
         let reason = r["reason"].as_str().unwrap_or("");
         let pull = || ollama_remedy(id, n, model);
+        let age = |at: &str| parse_rfc3339_unix(at).map_or(0, |t| now - t);
+        let checking_since = r["checking_since"].as_str().filter(|at| parse_rfc3339_unix(at).is_some());
+        let checked_at = r["checked_at"].as_str().filter(|at| parse_rfc3339_unix(at).is_some());
+        let young = checking_since.filter(|at| age(at) <= OLLAMA_VERIFY_STALE_SECS);
+        let stale_at = match (r["state"].as_str() == Some("pending"), young, checked_at) {
+            (true, _, _) | (_, Some(_), _) => None,
+            (false, None, Some(at)) => (age(at) > OLLAMA_VERIFY_STALE_SECS).then_some(at),
+            (false, None, None) => checking_since,
+        };
+        if let Some(at) = stale_at {
+            stale.push(format!("{model}: not re-checked since {at}"));
+        }
         // Compared only for harrier, with a reported layer and a release pin.
         let release_gguf = release_gguf.filter(|_| model.split(':').next() == Some("harrier") && !raw_layer.is_empty());
         if let Some(want) = release_gguf {
@@ -1201,11 +1237,12 @@ pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
             }
         }
         match r["state"].as_str().unwrap_or("") {
-            "verified" | "rebuilt" => good.push(format!("{model} ({}{}{}{})",
+            "verified" | "rebuilt" => good.push(format!("{model} ({}{}{}{}{})",
                 if anchor == "mirror" { "matches the controller's record of its pull".to_string() } else { format!("{anchor} anchor") },
                 if layer.is_empty() { String::new() } else { format!(", weights {layer}") },
                 if release_gguf.is_some() { ", the release's harrier" } else { "" },
-                if r["state"] == "rebuilt" { ", repaired from the controller" } else { "" })),
+                if r["state"] == "rebuilt" { ", repaired from the controller" } else { "" },
+                young.map(|at| format!(", being checked since {at}")).unwrap_or_default())),
             "refused" => { fails.push(format!("{model}: {reason}")); remedies.push(pull()); }
             "pending" => pending.push(format!("{model}: not yet checked")),
             "unverified" => {
@@ -1244,6 +1281,7 @@ pub(crate) fn ollama_models_check(id: &str, n: &Value) -> Option<Check> {
             }
         }
     }
+    warns.extend(stale);
     let mut lines: Vec<String> = Vec::new();
     if !remedies.is_empty() { lines.push(format!("on {id}: {}", remedies.join(" && "))); }
     for fix in &read_fixes {
@@ -3355,6 +3393,7 @@ pub(crate) fn host_checks_with(id: &str, host: &Value, hostd_alive: bool, onboar
     }
 
     out.push(host_telemetry_check(id, host));
+    out.extend(boot_restore_check(id, host));
 
     // Tailscale's control plane, not just its data paths.
     let online = host["tailscale_online"].as_bool();
@@ -3532,6 +3571,47 @@ pub(crate) fn host_telemetry_check(id: &str, host: &Value) -> Check {
         return fail(NAME, detail.join("; "), remedy.unwrap_or_default());
     }
     warn(NAME, detail.join("; "), remedy)
+}
+
+/// The `boot restore` row (noomesh-internal i1416). boot-restore is not
+/// retried after it gives up (exit 4), so noo-hostd leaves a marker and reports
+/// it as `host.boot_restore` until the containers it left down run again. Pure
+/// over `hostd.host`. Absent (null) is a node with nothing left down, or an
+/// older hostd: no row. Present, it WARNs: with the containers named
+/// (`containers_down`), or with "Docker never answered" (`docker_unanswered`),
+/// or, for a fact this CLI cannot read, saying so (never a panic, never a pass).
+pub(crate) fn boot_restore_check(id: &str, host: &Value) -> Option<Check> {
+    const NAME: &str = "boot restore";
+    let f = &host["boot_restore"];
+    if f.is_null() {
+        return None;
+    }
+    let remedy = Some(format!("on {id}: noo stack restart"));
+    let unreadable = || warn(NAME, "boot-restore left a marker this node could not read; the stack may be partly down", Some(format!("on {id}: noo stack restart")));
+    let Some(at) = f["at"].as_str().filter(|a| !a.is_empty()) else {
+        return Some(unreadable());
+    };
+    // A note noo-hostd adds (its own constants): what it could not tell, or when this clears.
+    let note = f["note"].as_str().filter(|n| !n.is_empty()).map(|n| format!(" ({n})")).unwrap_or_default();
+    match f["kind"].as_str() {
+        Some("docker_unanswered") => Some(warn(NAME, format!("boot-restore ended before Docker answered; the stack may be partly down{note}"), remedy)),
+        Some("containers_down") => {
+            let names: Vec<&str> = f["down"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let more = f["more"].as_u64().unwrap_or(0);
+            if names.is_empty() {
+                // Nothing named: only hostd's own note (the containers could not
+                // be named) makes this a report; without one the fact is unreadable.
+                if note.is_empty() {
+                    return Some(unreadable());
+                }
+                return Some(warn(NAME, format!("boot-restore left containers down since {at}{note}"), remedy));
+            }
+            let extra = if more > 0 { format!(" and {more} more") } else { String::new() };
+            let total = names.len() as u64 + more;
+            Some(warn(NAME, format!("boot-restore left {total} container(s) down since {at}: {}{extra}{note}", names.join(", ")), remedy))
+        }
+        _ => Some(unreadable()),
+    }
 }
 
 /// The `boot partition` row (2026-10-01, the controller): the ESP was 100%
@@ -8181,6 +8261,43 @@ pub(crate) fn nats_principals_check(users_conf: Option<&str>, bridge_sites: &[(S
     ok("nats principals", detail)
 }
 
+/// The `nats node users` row: every node that holds a bus credential has its
+/// user in the rendered users.conf. `holders` is the issued-nodes ledger plus
+/// the registry, and a node in either that the file does not name cannot
+/// authenticate (the bus logs `authentication error` for it while its HTTP
+/// heartbeats still arrive). Two provisions run close together used to
+/// produce exactly that. FAIL names each node and the render that restores it.
+pub(crate) fn nats_node_users_check(users_conf: Option<&str>, holders: &[String], registry_read: bool) -> Check {
+    const NAME: &str = "nats node users";
+    let Some(conf) = users_conf else {
+        return warn(NAME, "could not read monitoring/nats/users.conf from the running checkout", None);
+    };
+    let rendered = crate::commands::nats_users::node_users_in_conf(conf);
+    let mut missing: Vec<&str> = holders
+        .iter()
+        .map(String::as_str)
+        .filter(|h| crate::commands::nats_users::valid_node_id(h))
+        .filter(|h| !rendered.iter().any(|r| r.eq_ignore_ascii_case(h)))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if missing.is_empty() {
+        let basis = if registry_read { "" } else { " (registry unreadable: judged from the issued credentials only)" };
+        return ok(NAME, format!("all {} node(s) holding a bus credential are in users.conf{basis}", rendered.len()));
+    }
+    fail(
+        NAME,
+        format!(
+            "{} hold(s) a bus credential but users.conf has no user for {} — the bus refuses {}              while its HTTP heartbeats still arrive{}",
+            missing.join(", "),
+            if missing.len() == 1 { "it" } else { "them" },
+            if missing.len() == 1 { "that node" } else { "those nodes" },
+            if registry_read { "" } else { " (registry unreadable: judged from the issued credentials only)" },
+        ),
+        "noo cluster nats-users render   # renders every issued credential, then HUPs noo-nats",
+    )
+}
+
 /// One registered add-on and its `GET /api/addons/{addon}/access` body, or why it was not read.
 pub(crate) type AccessRead = (String, Result<Value, String>);
 /// Every registered add-on's read, or why `/health` itself was not read.
@@ -10361,6 +10478,10 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             &retired_bridge_sites(dotenv_value(RETIRED_NATS_BRIDGE).as_deref(), &posture),
             &crate::commands::nats_users::declared_addon_principals(&root),
         ));
+        // Every node holding a bus credential has its user in that file.
+        let registry_ids: Vec<String> = fleet.iter().filter_map(|n| n["id"].as_str().map(str::to_string)).collect();
+        let (bus_conf, bus_holders) = crate::commands::nats_users::bus_state(&root, &registry_ids);
+        checks.push(nats_node_users_check(bus_conf.as_deref(), &bus_holders, !registry_ids.is_empty()));
         // f99: a feature the add-on suggests for users or operators that only
         // admins hold (usually an enable that skipped the suggestions).
         checks.push(addon_access_check(addon_access_reads(g)));
@@ -12519,6 +12640,61 @@ mod tests {
         assert!(r.detail.contains("NOO_NODE_TUNNEL"), "{}", r.detail);
     }
 
+    /// i1416: boot-restore's give-up is a WARN with the containers and the
+    /// command; absent is no row at all (a healthy node's rows are unchanged).
+    #[test]
+    fn boot_restore_row_names_the_containers_left_down() {
+        let mut h = host8_host();
+        assert!(!host_checks("host2", &h, true).iter().any(|c| c.name == "boot restore"), "a node with nothing left down must print no row");
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "containers_down", "down": ["noo-nats", "api"], "remedy": "noo stack restart"});
+        let c = host_checks("host2", &h, true);
+        let r = c.iter().find(|c| c.name == "boot restore").expect("no boot restore row");
+        assert_eq!(r.verdict, Verdict::Warn);
+        assert_eq!(r.detail, "boot-restore left 2 container(s) down since 2026-11-28T10:00:00Z: noo-nats, api");
+        assert_eq!(r.remedy.as_deref(), Some("on host2: noo stack restart"));
+    }
+
+    #[test]
+    fn boot_restore_row_says_when_docker_never_answered() {
+        let mut h = host8_host();
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "docker_unanswered"});
+        let r = boot_restore_check("host2", &h).expect("no row");
+        assert_eq!(r.verdict, Verdict::Warn);
+        assert_eq!(r.detail, "boot-restore ended before Docker answered; the stack may be partly down");
+        assert_eq!(r.remedy.as_deref(), Some("on host2: noo stack restart"));
+    }
+
+    #[test]
+    fn boot_restore_row_counts_a_truncated_list_and_a_list_with_no_names() {
+        let mut h = host8_host();
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "containers_down", "down": ["a", "b"], "more": 8, "note": "8 more were not checked; this clears at the next boot"});
+        let r = boot_restore_check("host2", &h).expect("no row");
+        assert_eq!(r.detail, "boot-restore left 10 container(s) down since 2026-11-28T10:00:00Z: a, b and 8 more (8 more were not checked; this clears at the next boot)");
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "containers_down", "note": "the containers could not be named"});
+        let r = boot_restore_check("host2", &h).expect("no row");
+        assert_eq!(r.verdict, Verdict::Warn);
+        assert_eq!(r.detail, "boot-restore left containers down since 2026-11-28T10:00:00Z (the containers could not be named)");
+    }
+
+    #[test]
+    fn boot_restore_row_carries_hostds_note() {
+        let mut h = host8_host();
+        h["boot_restore"] = serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "docker_unanswered", "note": "no service list was recorded; this clears at the next boot"});
+        let r = boot_restore_check("host2", &h).expect("no row");
+        assert!(r.detail.ends_with("(no service list was recorded; this clears at the next boot)"), "{}", r.detail);
+    }
+
+    #[test]
+    fn boot_restore_row_with_an_unreadable_fact_warns_and_does_not_panic() {
+        for bad in [serde_json::json!("oops"), serde_json::json!(7), serde_json::json!({}), serde_json::json!({"at": "t", "kind": "containers_down"}), serde_json::json!({"at": "t", "kind": "new_kind"}), serde_json::json!({"at": "2026-11-28T10:00:00Z", "kind": "unreadable", "remedy": "noo stack restart"})] {
+            let mut h = host8_host();
+            h["boot_restore"] = bad.clone();
+            let r = boot_restore_check("host2", &h).unwrap_or_else(|| panic!("no row for {bad}"));
+            assert_eq!(r.verdict, Verdict::Warn, "{bad}");
+            assert!(r.detail.contains("could not read"), "{}", r.detail);
+        }
+    }
+
     #[test]
     fn a_healthy_node_passes_every_invariant() {
         let now = 1_800_000_000;
@@ -13298,6 +13474,23 @@ mod tests {
         assert!(retired_bridge_sites(None, &serde_json::json!({"posture": []})).is_empty());
         assert!(retired_bridge_sites(Some("  "), &serde_json::json!({"retired": [{"key": "OTHER", "value": "1"}]})).is_empty());
         assert_eq!(nats_principals_check(None, &[], &[]).verdict, Verdict::Warn);
+    }
+
+    #[test]
+    fn nats_node_users_fails_naming_a_node_whose_user_is_missing_and_is_clean_when_complete() {
+        use crate::commands::nats_users::{render_users_conf, Principal, Role};
+        let conf = |nodes: &[&str]| render_users_conf(&nodes.iter().map(|n| Principal {
+            user: format!("node-{n}"), hash: "$2b$11$x".into(), role: Role::Node,
+        }).collect::<Vec<_>>());
+        let holders: Vec<String> = ["alpha", "beta"].iter().map(|s| s.to_string()).collect();
+        let c = nats_node_users_check(Some(&conf(&["alpha"])), &holders, true);
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("beta") && !c.detail.contains("alpha hold"), "{}", c.detail);
+        assert!(c.remedy.as_deref().is_some_and(|r| r.contains("noo cluster nats-users render")));
+        assert_eq!(nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders, true).verdict, Verdict::Ok);
+        assert_eq!(nats_node_users_check(None, &holders, true).verdict, Verdict::Warn);
+        let blind = nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders, false);
+        assert!(blind.detail.contains("registry unreadable"), "{}", blind.detail);
     }
 
     /// i70 residue: the row counts and names the add-on principals, warns on
@@ -19423,6 +19616,83 @@ mod ollama_models_tests {
         let c = ollama_models_check("node-mac", &n).unwrap();
         assert_eq!(c.verdict, Verdict::Warn);
         assert!(c.detail.contains("not repaired here"), "{}", c.detail);
+    }
+
+    /// 2026-11-28T12:00:00Z.
+    const NOW: i64 = 1_795_867_200;
+
+    fn with_times(checked_at: Option<&str>, checking_since: Option<&str>) -> Value {
+        let mut row = json!({"model": "harrier", "state": "verified", "anchor": "gguf"});
+        if let Some(at) = checked_at {
+            row["checked_at"] = at.into();
+        }
+        if let Some(at) = checking_since {
+            row["checking_since"] = at.into();
+        }
+        json!({"ollama_verify": [row]})
+    }
+
+    /// i1408: a result older than the bound (the agent's 90-minute per-model
+    /// deadline plus two 10-minute intervals) with no check running is a WARN
+    /// that says since when; the verified list still follows.
+    #[test]
+    fn a_result_not_re_checked_past_the_bound_warns() {
+        // 3 hours old.
+        let c = ollama_models_check_at("n", &with_times(Some("2026-11-28T09:00:00Z"), None), NOW).unwrap();
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.contains("harrier: not re-checked since 2026-11-28T09:00:00Z"), "{}", c.detail);
+        assert!(c.detail.contains("verified: harrier"), "{}", c.detail);
+        assert!(c.remedy.is_none(), "{:?}", c.remedy);
+    }
+
+    /// A model legitimately being hashed for a long time is not stale while
+    /// its check began within the bound.
+    #[test]
+    fn a_check_in_flight_and_young_is_not_stale() {
+        // Last result 3 hours old, but a check began 1 hour ago.
+        let n = with_times(Some("2026-11-28T09:00:00Z"), Some("2026-11-28T11:00:00Z"));
+        let c = ollama_models_check_at("n", &n, NOW).unwrap();
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        assert!(c.detail.contains("being checked since 2026-11-28T11:00:00Z"), "{}", c.detail);
+        assert!(!c.detail.contains("not re-checked"), "{}", c.detail);
+    }
+
+    /// A check running longer than the bound is the stall: WARN.
+    #[test]
+    fn a_check_in_flight_past_the_bound_warns() {
+        let n = with_times(Some("2026-11-28T06:00:00Z"), Some("2026-11-28T08:00:00Z"));
+        let c = ollama_models_check_at("n", &n, NOW).unwrap();
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.contains("harrier: not re-checked since 2026-11-28T06:00:00Z"), "{}", c.detail);
+        assert!(!c.detail.contains("being checked"), "{}", c.detail);
+    }
+
+    /// Fresh results, and one exactly at the bound, are not stale.
+    #[test]
+    fn a_recent_result_is_ok() {
+        for at in ["2026-11-28T11:45:00Z", "2026-11-28T10:10:00Z", "2026-11-28T12:05:00Z"] {
+            let c = ollama_models_check_at("n", &with_times(Some(at), None), NOW).unwrap();
+            assert_eq!(c.verdict, Verdict::Ok, "{at}: {}", c.detail);
+        }
+    }
+
+    /// An older agent sends neither field (or junk): the row is exactly what
+    /// it was.
+    #[test]
+    fn a_result_without_the_time_fields_is_judged_as_before() {
+        for n in [with_times(None, None), with_times(Some(""), Some("")), with_times(Some("not a time"), Some("x"))] {
+            let c = ollama_models_check_at("n", &n, NOW).unwrap();
+            assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+            assert_eq!(c.detail, "verified against the controller: harrier (gguf anchor)");
+        }
+    }
+
+    /// A pending model has no check to age.
+    #[test]
+    fn a_pending_model_is_never_stale() {
+        let n = json!({"ollama_verify": [{"model": "m:1b", "state": "pending", "checked_at": "2026-11-28T01:00:00Z"}]});
+        let c = ollama_models_check_at("n", &n, NOW).unwrap();
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
     }
 }
 

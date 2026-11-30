@@ -264,12 +264,33 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     } else {
         None
     };
-    let body = delete_json(
-        g,
-        &format!("/api/cluster/nodes/{}/forget", super::urlencode(node)),
-        true,
-        15,
-    );
+    // The gateway's answer decides by its HTTP status. A node provisioned but
+    // never registered has a bus credential and no registry row (404): the
+    // install's own ledger, users file and store are the second source that
+    // keeps it forgettable, and that makes a re-run finish a revoke an
+    // earlier run could not complete.
+    let forget_path = format!("/api/cluster/nodes/{}/forget", super::urlencode(node));
+    let holds = super::nats_users::bus_holds(node);
+    let body = match crate::http::delete_status(g, &forget_path, true, 15) {
+        Ok((status, body)) => match super::nats_users::forget_step(status, holds) {
+            super::nats_users::ForgetStep::Forgotten => body,
+            super::nats_users::ForgetStep::NotRegisteredButHeld => serde_json::json!({
+                "status": "not registered", "node": node,
+                "note": "no registry row; its bus credential is revoked below",
+            }),
+            super::nats_users::ForgetStep::Refused => crate::output::fail(
+                g.json, crate::output::ExitCode::Generic, "forget_failed",
+                &format!("the gateway answered HTTP {status}: {}", body.get("error").and_then(|e| e.as_str()).unwrap_or(&body.to_string())),
+                None),
+        },
+        Err(e) => crate::output::fail(g.json, crate::output::ExitCode::Generic, "forget_failed", &e, None),
+    };
+    // The bus user and credential go with the node: once forgotten it is not
+    // on the bus, and a later provision of the same name mints a new one.
+    let bus = super::nats_users::revoke_for_forget(g, node);
+    // A forget whose bus revoke did not complete is not a success: it exits
+    // non-zero, and running it again finishes the job.
+    let report = super::nats_users::forget_report(&bus);
     // Forgetting a node removed its DB row and left its key material on the
     // controller's disk forever. That material then read as a NODE to
     // anything that enumerated `<pki>/nodes/*` — `noo security pki
@@ -299,9 +320,10 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             if let Some(t) = &ts_outcome {
                 obj.insert("tailnet_device".into(), serde_json::Value::String(t.clone()));
             }
+            report.add_json(obj);
         }
         println!("{doc}");
-        return Ok(0);
+        return Ok(report.exit);
     }
     let revoked = body.get("enrollments_revoked").and_then(|v| v.as_u64()).unwrap_or(0);
     let config_rows = body.get("config_rows").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -310,6 +332,14 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         "{node} forgotten — node row + mesh entry removed, {config_rows} config row(s) and \
          {placements} placement(s) dropped, {revoked} enrollment(s) revoked; registration is first-contact again"
     ));
+    match (&report.line, &report.remedy) {
+        (Some(l), Some(r)) => {
+            ui::warned(l);
+            println!("  {}", ui::muted(&format!("run: {r}")));
+        }
+        (Some(l), None) => println!("  {}", ui::muted(l)),
+        _ => {}
+    }
     if let Some(path) = archived {
         println!("  {}", ui::muted(&format!(
             "its key material was archived to {} — delete it when you are sure, or move it back to restore",
@@ -322,7 +352,7 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             "its tailnet device was kept — `--purge-tailscale` removes it, or delete it in the Tailscale console",
         )),
     }
-    Ok(0)
+    Ok(report.exit)
 }
 
 /// `<node> [--purge-tailscale]`, in either order; anything else is a usage error.

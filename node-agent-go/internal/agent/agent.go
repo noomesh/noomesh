@@ -705,6 +705,7 @@ func (a *Agent) startMessaging(ctx context.Context) {
 	}
 
 	// Subscribe to job dispatches, then keep the binding repaired.
+	a.jobs.SetLifetime(a.lifeCtx())
 	if err := a.jobs.Subscribe(); err != nil {
 		slog.Error("job subscription failed", "error", err)
 	}
