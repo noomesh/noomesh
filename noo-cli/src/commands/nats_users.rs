@@ -3329,7 +3329,7 @@ mod tests {
         assert_eq!(teardown_exit(true, &failed), 1);
         assert_eq!(teardown_exit(false, &done), 1, "not yet dismantled stays 1");
         let src = include_str!("security_local.rs");
-        assert!(crate::test_src::fn_body(src, "pub fn cluster_teardown_node(").contains("teardown_exit("), "teardown exits through the shared decision");
+        assert!(src.contains("nats_users::teardown_exit(dismantled, &bus_report)"), "teardown exits through the shared decision");
     }
 
     /// While the new users are being written, the previous bytes are all still
