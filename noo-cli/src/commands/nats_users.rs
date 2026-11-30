@@ -967,6 +967,7 @@ fn write_issued(repo: &std::path::Path, issued: &BTreeMap<String, Issued>) -> Re
 }
 
 /// Node ids holding an issued credential on this install.
+#[cfg(test)]
 pub fn issued_nodes(repo: &std::path::Path) -> Vec<String> {
     read_issued(repo).into_keys().collect()
 }
