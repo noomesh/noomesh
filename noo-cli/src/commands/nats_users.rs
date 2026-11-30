@@ -1013,6 +1013,7 @@ fn ensure_controller_users_in_env(repo: &std::path::Path) -> Result<(), String> 
     Ok(())
 }
 
+#[derive(Debug)]
 pub struct RenderOutcome {
     pub target: std::path::PathBuf,
     pub users: usize,
