@@ -3587,16 +3587,14 @@ fn teardown_one(g: &Globals, name: &str, host: &str, purge_data: bool, purge_ts:
     } else {
         Err("teardown not yet collected".to_string())
     };
-    let mut bus_failed = false;
+    let mut bus_report = crate::commands::nats_users::forget_report(&None);
     let db_note = match &forgot {
         Ok(_) => {
-            let bus = match crate::commands::nats_users::revoke_for_forget(g, &name) {
-                Some(Ok(line)) => format!("; {line}"),
-                Some(Err(f)) => {
-                    bus_failed = true;
-                    format!("; {} — run: {}", f.message, f.remedy)
-                }
-                None => String::new(),
+            bus_report = crate::commands::nats_users::forget_report(&crate::commands::nats_users::revoke_for_forget(g, &name));
+            let bus = match (&bus_report.line, &bus_report.remedy) {
+                (Some(l), Some(r)) => format!("; {l} — run: {r}"),
+                (Some(l), None) => format!("; {l}"),
+                _ => String::new(),
             };
             format!("DB row + mesh entry cleared — the name is first-contact fresh{bus}")
         }
@@ -3634,7 +3632,7 @@ fn teardown_one(g: &Globals, name: &str, host: &str, purge_data: bool, purge_ts:
     }
     // 0 only when the dismantle was VERIFIED (heartbeats stopped); a staged
     // or collected-but-alive node is 1 so `--all` and scripts can tell.
-    Ok(if dismantled && !bus_failed { 0 } else { 1 })
+    Ok(crate::commands::nats_users::teardown_exit(dismantled, &bus_report))
 }
 
 /// First PEM block of a (possibly concatenated) PEM file.
