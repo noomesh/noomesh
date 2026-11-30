@@ -1413,16 +1413,9 @@ pub fn node_credential_payload(repo: &std::path::Path, node: &str) -> Result<Vec
 /// verdict and records a CONFIRMED reload for the next `noo stack start`
 /// (nats_reload.rs): without it the next plain start recreated nats for the
 /// users.conf it had already re-read, dropping every node's link once.
-pub fn hup_nats() -> bool {
-    // A reload never runs while another process is writing the file.
-    let root = crate::envfile::repo_root();
-    match UsersLock::take(&root, USERS_LOCK_WAIT) {
-        Ok(_held) => signal_nats(),
-        Err(_) => false,
-    }
-}
-
-/// The signal itself, for a caller that already holds the bus lock.
+/// The signal itself. Only ever sent from inside a render, under the bus
+/// lock, once the written file is verified: no other process can reload
+/// while one is writing.
 fn signal_nats() -> bool {
     let prefix = std::env::var("NOO_CONTAINER_PREFIX").unwrap_or_else(|_| "noo".into());
     let root = crate::envfile::repo_root();
@@ -2880,8 +2873,7 @@ mod tests {
         assert!(at("UsersLock::take(") < at("plan.registry.and_then(") && at("plan.registry.and_then(") < at("build(&all)")
             && at("build(&all)") < at("write_verified(") && at("write_verified(") < at("reload.map("),
             "lock, then the registry, then build, then the verified write, then the reload");
-        let hup = crate::test_src::fn_body(src, "pub fn hup_nats(");
-        assert!(hup.contains("UsersLock::take("), "a reload never runs while another process writes");
+        assert!(crate::test_src::fn_body(src, "fn render_plan(").contains("&signal_nats"), "the reload is the render's, under its lock");
         let revoke = crate::test_src::fn_body(src, "pub fn revoke_node(");
         assert!(revoke.find("render_registry(").unwrap() < revoke.find("drop_password(").unwrap());
         assert!(crate::test_src::fn_body(src, "fn drop_password(").contains("remove_keys("));
