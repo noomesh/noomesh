@@ -825,7 +825,11 @@ fn render_plan(
             ));
         }
     }
+    let override_build = plan.seams.build;
     let build = |all_nodes: &[String]| -> Result<(String, usize, Vec<String>), String> {
+        if let Some(b) = override_build {
+            return b(all_nodes);
+        }
         let sops = repo.join("secrets/env.sops");
         let store = crate::commands::secrets::SecretStore::load_sops(&sops)?;
         let kept = digests_in_conf(&std::fs::read_to_string(repo.join(USERS_CONF)).unwrap_or_default());
@@ -1039,9 +1043,21 @@ pub fn bus_state(repo: &std::path::Path, registry: &[String]) -> (Option<String>
     (conf, holders_from(&read_issued(repo), registry, unix_now(), &rendered))
 }
 
+/// Seams a test uses to reach a render the way production does, with what
+/// production reaches through the secret store and the clock replaced.
+#[derive(Default, Clone, Copy)]
+pub struct BusSeams<'a> {
+    /// Runs right before the render asks for the lock: whatever can happen
+    /// between a caller's start and its lock.
+    pub before_lock: Option<&'a dyn Fn()>,
+    /// Builds the file text from the full node list instead of the store.
+    pub build: Option<&'a dyn Fn(&[String]) -> Result<(String, usize, Vec<String>), String>>,
+}
+
 /// Everything a render decides, read under one lock.
 #[derive(Default)]
 struct BusPlan<'a> {
+    seams: BusSeams<'a>,
     /// Nodes the caller already names.
     nodes: &'a [String],
     /// Nodes whose credential is issued by this render.
@@ -1076,6 +1092,9 @@ fn render_locked_with_writer(
     reload: Option<&dyn Fn() -> bool>,
     writer: &dyn Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> Result<RenderOutcome, String> {
+    if let Some(gap) = plan.seams.before_lock {
+        gap();
+    }
     let _held = UsersLock::take(repo, wait)?;
     let target = repo.join(USERS_CONF);
     let on_disk = std::fs::read_to_string(&target).unwrap_or_default();
@@ -1413,11 +1432,56 @@ pub fn revoke_for_forget(g: &Globals, node: &str) -> Option<Result<String, Revok
             "bus user and credential revoked ({} users remain{})",
             out.users,
             if out.reloaded { ", noo-nats reloaded" } else { "; reload noo-nats: docker kill -s HUP noo-nats" })),
-        Err(e) => {
-            let (message, remedy) = e.explain(node);
-            Err(RevokeFailure { message, remedy })
-        }
+        Err(e) => Err(failure_of(node, &e)),
     })
+}
+
+/// A revoke error as the failure a forget reports.
+pub fn failure_of(node: &str, e: &RevokeError) -> RevokeFailure {
+    let (message, remedy) = e.explain(node);
+    RevokeFailure { message, remedy }
+}
+
+/// What a forget (or teardown) says and exits with, decided in one place
+/// from the outcome of the bus revoke.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ForgetReport {
+    /// 0 when the bus revoke completed or does not apply here, 1 when it did not.
+    pub exit: i32,
+    /// The one line to show for the bus, success or failure.
+    pub line: Option<String>,
+    /// What to run, present exactly when the revoke did not complete.
+    pub remedy: Option<String>,
+}
+
+pub fn forget_report(bus: &Option<Result<String, RevokeFailure>>) -> ForgetReport {
+    let failed = matches!(bus, Some(Err(_)));
+    let exit = if failed { 1 } else { 0 };
+    match bus {
+        Some(Ok(l)) => ForgetReport { exit, line: Some(l.clone()), remedy: None },
+        Some(Err(f)) => ForgetReport { exit, line: Some(f.message.clone()), remedy: Some(f.remedy.clone()) },
+        None => ForgetReport { exit, line: None, remedy: None },
+    }
+}
+
+impl ForgetReport {
+    /// The `--json` fields: `bus`, and when the revoke did not complete
+    /// `bus_revoked: false` and `bus_remedy`.
+    pub fn add_json(&self, obj: &mut serde_json::Map<String, serde_json::Value>) {
+        if let Some(l) = &self.line {
+            obj.insert("bus".into(), serde_json::Value::String(l.clone()));
+        }
+        if let Some(r) = &self.remedy {
+            obj.insert("bus_revoked".into(), serde_json::Value::Bool(false));
+            obj.insert("bus_remedy".into(), serde_json::Value::String(r.clone()));
+        }
+    }
+}
+
+/// `teardown-node`'s exit: 0 only when the node was verified dismantled AND
+/// its bus revoke (the report's exit) completed.
+pub fn teardown_exit(dismantled: bool, bus: &ForgetReport) -> i32 {
+    if dismantled && bus.exit == 0 { 0 } else { 1 }
 }
 
 /// The re-render `noo upgrade --stack` runs BEFORE its launcher.
@@ -1438,14 +1502,24 @@ pub fn revoke_for_forget(g: &Globals, node: &str) -> Option<Result<String, Revok
 /// Returns `None` when the file on disk names no environment variable —
 /// nothing to do, and the file is left byte-for-byte alone.
 pub fn rerender_for_roll(g: &Globals, repo: &std::path::Path) -> Result<Option<RenderOutcome>, String> {
+    let read = registry_reader(g);
+    rerender_for_roll_with(repo, &read, BusSeams::default(), Reload::Hup)
+}
+
+/// [`rerender_for_roll`] over an explicit registry read, seams and reload.
+pub(crate) fn rerender_for_roll_with(
+    repo: &std::path::Path,
+    registry: &dyn Fn() -> Option<Vec<String>>,
+    seams: BusSeams<'_>,
+    reload: Reload,
+) -> Result<Option<RenderOutcome>, String> {
     let existing = std::fs::read_to_string(repo.join(USERS_CONF)).unwrap_or_default();
     if env_refs_in_conf(&existing).is_empty() {
         return Ok(None);
     }
     // The users the file already names are read INSIDE the render's lock
     // (`keep_file_users`), after any forget that was running has finished.
-    let read = registry_reader(g);
-    render_plan(repo, BusPlan { keep_file_users: true, registry: Some(&read), ..BusPlan::default() }, &[], false, Reload::Hup).map(Some)
+    render_plan(repo, BusPlan { keep_file_users: true, registry: Some(registry), seams, ..BusPlan::default() }, &[], false, reload).map(Some)
 }
 
 /// Give every DECLARED add-on its own principal on an install that predates
@@ -1461,12 +1535,13 @@ pub fn rerender_for_roll(g: &Globals, repo: &std::path::Path) -> Result<Option<R
 /// `Ok(None)`: nothing to do (every declared add-on is already rendered, or
 /// there is no users.conf yet — onboarding renders it whole).
 pub fn reconcile_addon_principals(g: &Globals, root: &std::path::Path) -> Result<Option<RenderOutcome>, String> {
-    let Ok(conf) = std::fs::read_to_string(root.join(USERS_CONF)) else { return Ok(None) };
-    let declared = declared_addon_principals(root);
-    let rendered = addon_users_in_conf(&conf);
-    if declared.iter().all(|d| rendered.contains(d)) {
-        return Ok(None);
-    }
+    let read = registry_reader(g);
+    reconcile_with(root, &read, BusSeams::default(), Reload::Hup, &mint_addon_passwords)
+}
+
+/// Mint (into the store) the declared add-ons' missing passwords; the
+/// store keys it minted.
+fn mint_addon_passwords(root: &std::path::Path, declared: &[&'static str]) -> Result<Vec<(String, String)>, String> {
     let store = crate::commands::secrets::SecretStore::load_sops(&root.join("secrets/env.sops"))?;
     let fresh: Vec<(String, String)> = ADDON_PRINCIPALS
         .iter()
@@ -1479,8 +1554,28 @@ pub fn reconcile_addon_principals(g: &Globals, root: &std::path::Path) -> Result
             .map_err(|e| format!("could not write {} to the store: {e} — nothing was rendered",
                 fresh.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")))?;
     }
-    let read = registry_reader(g);
-    let mut out = render_plan(root, BusPlan { keep_file_users: true, registry: Some(&read), ..BusPlan::default() }, &[], false, Reload::Hup)?;
+    Ok(fresh)
+}
+
+type AddonMint<'a> = &'a dyn Fn(&std::path::Path, &[&'static str]) -> Result<Vec<(String, String)>, String>;
+
+/// [`reconcile_addon_principals`] over an explicit registry read, seams,
+/// reload and password minter.
+pub(crate) fn reconcile_with(
+    root: &std::path::Path,
+    registry: &dyn Fn() -> Option<Vec<String>>,
+    seams: BusSeams<'_>,
+    reload: Reload,
+    mint: AddonMint<'_>,
+) -> Result<Option<RenderOutcome>, String> {
+    let Ok(conf) = std::fs::read_to_string(root.join(USERS_CONF)) else { return Ok(None) };
+    let declared = declared_addon_principals(root);
+    let rendered = addon_users_in_conf(&conf);
+    if declared.iter().all(|d| rendered.contains(d)) {
+        return Ok(None);
+    }
+    let fresh = mint(root, &declared)?;
+    let mut out = render_plan(root, BusPlan { keep_file_users: true, registry: Some(registry), seams, ..BusPlan::default() }, &[], false, reload)?;
     out.minted = fresh.into_iter().map(|(k, _)| k).collect();
     Ok(Some(out))
 }
@@ -2992,10 +3087,15 @@ mod tests {
         assert!(revoke.find("render()").unwrap() < revoke.find("store.remove(").unwrap(), "the user goes before the password");
         assert!(crate::test_src::fn_body(src, "impl BusPasswords for SopsPasswords<'_> {").contains("remove_keys("));
         // The roll paths read the file inside the render's lock, never before it.
+        for f in ["pub(crate) fn rerender_for_roll_with(", "pub(crate) fn reconcile_with("] {
+            let b = crate::test_src::fn_body(src, f);
+            assert!(!b.contains("node_users_in_conf") && !b.contains("nodes"), "{f} must not read or pass node users before the lock");
+            assert!(b.contains("keep_file_users: true"), "{f}");
+        }
+        // The public entry points only forward.
         for f in ["pub fn rerender_for_roll(", "pub fn reconcile_addon_principals("] {
             let b = crate::test_src::fn_body(src, f);
-            assert!(!b.contains("node_users_in_conf("), "{f} must not read the node users before the lock");
-            assert!(b.contains("keep_file_users: true"), "{f}");
+            assert!(!b.contains("node_users_in_conf") && !b.contains("read_to_string"), "{f}");
         }
         // Forget and teardown decide on the HTTP status, not on message text.
         for (name, code) in [("forget", include_str!("cluster.rs")), ("teardown", include_str!("security_local.rs"))] {
@@ -3182,5 +3282,118 @@ mod tests {
         assert_eq!(read_issued(&repo)["alpha"].at, 5);
         let holders = holders_from(&read_issued(&repo), &[], 5 + FRESH_ISSUE_SECS + 1, &[]);
         assert_eq!(holders, ["alpha"]);
+    }
+
+    // ── exit decisions, mid-write observation, roll paths end to end ─────
+
+    fn failure(e: RevokeError) -> Option<Result<String, RevokeFailure>> {
+        Some(Err(failure_of("alpha", &e)))
+    }
+
+    /// What a forget reports and exits with, from the revoke's outcome.
+    #[test]
+    fn a_forget_exits_zero_only_when_the_bus_revoke_completed() {
+        let ok = forget_report(&Some(Ok("bus user and credential revoked (3 users remain, noo-nats reloaded)".into())));
+        assert_eq!(ok.exit, 0);
+        assert!(ok.remedy.is_none() && ok.line.as_deref().unwrap().contains("revoked"));
+        assert_eq!(forget_report(&None).exit, 0, "not the controller: nothing to revoke here");
+
+        let render = forget_report(&failure(RevokeError::Render("could not write users.conf".into())));
+        assert_eq!(render.exit, 1);
+        assert!(render.line.as_deref().unwrap().contains("STILL PRESENT"), "{render:?}");
+        assert!(render.remedy.as_deref().unwrap().contains("noo cluster forget alpha"));
+
+        let pw = forget_report(&failure(RevokeError::Password("the store is locked".into())));
+        assert_eq!(pw.exit, 1);
+        assert!(pw.line.as_deref().unwrap().contains("IS gone, but its stored password was NOT removed"), "{pw:?}");
+
+        let mut obj = serde_json::Map::new();
+        pw.add_json(&mut obj);
+        assert_eq!(obj["bus_revoked"], serde_json::Value::Bool(false));
+        assert!(obj["bus_remedy"].as_str().unwrap().contains("run it again") && obj.contains_key("bus"));
+        let mut done = serde_json::Map::new();
+        ok.add_json(&mut done);
+        assert!(done.contains_key("bus") && !done.contains_key("bus_revoked"));
+    }
+
+    /// teardown-node uses the same decision: a failed bus revoke makes it exit 1
+    /// even when the node was verified dismantled.
+    #[test]
+    fn teardown_exits_nonzero_when_the_bus_revoke_failed_even_if_dismantled() {
+        let done = forget_report(&Some(Ok("revoked".into())));
+        let failed = forget_report(&failure(RevokeError::Render("x".into())));
+        assert_eq!(teardown_exit(true, &done), 0);
+        assert_eq!(teardown_exit(true, &failed), 1);
+        assert_eq!(teardown_exit(false, &done), 1, "not yet dismantled stays 1");
+        let src = include_str!("security_local.rs");
+        assert!(crate::test_src::fn_body(src, "pub fn cluster_teardown_node(").contains("teardown_exit("), "teardown exits through the shared decision");
+    }
+
+    /// While the new users are being written, the previous bytes are all still
+    /// in the live file: it is never opened truncated.
+    #[test]
+    fn the_live_file_is_whole_at_the_moment_the_writer_is_handed_it() {
+        let repo = scratch("midwrite");
+        render(&repo, with_nodes(&strs(&["ctrl"])));
+        let target = repo.join(USERS_CONF);
+        let previous = std::fs::read(&target).unwrap();
+        let seen: std::cell::RefCell<Option<(u64, Vec<u8>)>> = std::cell::RefCell::new(None);
+        let writer = |f: &mut std::fs::File, b: &[u8]| -> std::io::Result<()> {
+            *seen.borrow_mut() = Some((f.metadata()?.len(), std::fs::read(&target)?));
+            write_in_place(f, b)
+        };
+        let more = strs(&["ctrl", "alpha", "beta"]);
+        render_locked_with_writer(&repo, with_nodes(&more), WAIT, conf_for, None, &writer).unwrap();
+        let (len, bytes) = seen.into_inner().expect("the writer ran");
+        assert_eq!(len, previous.len() as u64, "the live file was shorter than its previous content mid-write");
+        assert_eq!(bytes, previous, "the live file was not whole mid-write");
+    }
+
+    fn roll_conf(repo: &std::path::Path, nodes: &[&str]) {
+        // A file an older CLI rendered: node users plus a variable reference.
+        let mut text = conf_for(&strs(nodes)).unwrap().0;
+        text.push_str("  password: $NATS_PASSWORD\n");
+        std::fs::create_dir_all(repo.join("monitoring/nats")).unwrap();
+        std::fs::write(repo.join(USERS_CONF), text).unwrap();
+    }
+
+    /// A forget completes between the roll path's start and its lock: through
+    /// `rerender_for_roll_with` itself, the revoked user stays gone.
+    #[test]
+    fn rerender_for_roll_does_not_bring_back_a_node_forgotten_before_its_lock() {
+        let repo = scratch("roll-through");
+        issue_node(&repo, "alpha").unwrap();
+        roll_conf(&repo, &["ctrl", "alpha"]);
+        let forget = || {
+            let gone = strs(&["alpha"]);
+            render_locked_within(&repo, BusPlan { exclude: &gone, keep_file_users: true, ..BusPlan::default() }, WAIT, conf_for, None).unwrap();
+        };
+        let none = || -> Option<Vec<String>> { None };
+        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for) };
+        let _ = rerender_for_roll_with(&repo, &none, seams, Reload::Skip).unwrap().expect("the file named a variable");
+        assert_eq!(users(&repo), ["ctrl"], "the roll resurrected a forgotten node");
+        assert!(issued_nodes(&repo).is_empty());
+    }
+
+    /// The same for the add-on principal reconcile.
+    #[test]
+    fn reconcile_addon_principals_does_not_bring_back_a_node_forgotten_before_its_lock() {
+        let repo = scratch("reconcile-through");
+        std::fs::write(repo.join("docker-compose.trellion.yml"), "x-noo-addon:\n  addon: trellion\n  nats_principal: trellion\n").unwrap();
+        issue_node(&repo, "alpha").unwrap();
+        roll_conf(&repo, &["ctrl", "alpha"]);
+        let forget = || {
+            let gone = strs(&["alpha"]);
+            render_locked_within(&repo, BusPlan { exclude: &gone, keep_file_users: true, ..BusPlan::default() }, WAIT, conf_for, None).unwrap();
+        };
+        let none = || -> Option<Vec<String>> { None };
+        let mint = |_: &std::path::Path, declared: &[&'static str]| -> Result<Vec<(String, String)>, String> {
+            assert_eq!(declared, ["trellion"]);
+            Ok(vec![("NATS_TRELLION_PASSWORD".to_string(), "x".to_string())])
+        };
+        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for) };
+        let out = reconcile_with(&repo, &none, seams, Reload::Skip, &mint).unwrap().expect("a declared add-on is not rendered");
+        assert_eq!(out.minted, ["NATS_TRELLION_PASSWORD"]);
+        assert_eq!(users(&repo), ["ctrl"], "the reconcile resurrected a forgotten node");
     }
 }

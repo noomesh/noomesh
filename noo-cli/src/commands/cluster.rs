@@ -288,14 +288,9 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // The bus user and credential go with the node: once forgotten it is not
     // on the bus, and a later provision of the same name mints a new one.
     let bus = super::nats_users::revoke_for_forget(g, node);
-    let bus_line = match &bus {
-        Some(Ok(l)) => Some(l.clone()),
-        Some(Err(f)) => Some(f.message.clone()),
-        None => None,
-    };
     // A forget whose bus revoke did not complete is not a success: it exits
     // non-zero, and running it again finishes the job.
-    let exit = if matches!(bus, Some(Err(_))) { 1 } else { 0 };
+    let report = super::nats_users::forget_report(&bus);
     // Forgetting a node removed its DB row and left its key material on the
     // controller's disk forever. That material then read as a NODE to
     // anything that enumerated `<pki>/nodes/*` — `noo security pki
@@ -325,16 +320,10 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             if let Some(t) = &ts_outcome {
                 obj.insert("tailnet_device".into(), serde_json::Value::String(t.clone()));
             }
-            if let Some(b) = &bus_line {
-                obj.insert("bus".into(), serde_json::Value::String(b.clone()));
-            }
-            if let Some(Err(f)) = &bus {
-                obj.insert("bus_revoked".into(), serde_json::Value::Bool(false));
-                obj.insert("bus_remedy".into(), serde_json::Value::String(f.remedy.clone()));
-            }
+            report.add_json(obj);
         }
         println!("{doc}");
-        return Ok(exit);
+        return Ok(report.exit);
     }
     let revoked = body.get("enrollments_revoked").and_then(|v| v.as_u64()).unwrap_or(0);
     let config_rows = body.get("config_rows").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -343,13 +332,13 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         "{node} forgotten — node row + mesh entry removed, {config_rows} config row(s) and \
          {placements} placement(s) dropped, {revoked} enrollment(s) revoked; registration is first-contact again"
     ));
-    match &bus {
-        Some(Ok(l)) => println!("  {}", ui::muted(l)),
-        Some(Err(f)) => {
-            ui::warned(&f.message);
-            println!("  {}", ui::muted(&format!("run: {}", f.remedy)));
+    match (&report.line, &report.remedy) {
+        (Some(l), Some(r)) => {
+            ui::warned(l);
+            println!("  {}", ui::muted(&format!("run: {r}")));
         }
-        None => {}
+        (Some(l), None) => println!("  {}", ui::muted(l)),
+        _ => {}
     }
     if let Some(path) = archived {
         println!("  {}", ui::muted(&format!(
@@ -363,7 +352,7 @@ pub fn cluster_forget(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             "its tailnet device was kept — `--purge-tailscale` removes it, or delete it in the Tailscale console",
         )),
     }
-    Ok(exit)
+    Ok(report.exit)
 }
 
 /// `<node> [--purge-tailscale]`, in either order; anything else is a usage error.
