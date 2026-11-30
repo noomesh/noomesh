@@ -330,8 +330,9 @@ func (e *ImageNotStagedError) Error() string {
 		return fmt.Sprintf(
 			"image %s not staged on the controller for %s (no tar %s in its artifact store), so this node cannot start it, "+
 				"and it will NOT fall back to an upstream image. On the controller run: `noo cluster sync-images %s -i %s` "+
-				"(stages it for this node's %s), or `noo upgrade --stack` to restage the whole release",
-			e.Ref, e.Arch, tried, nodeIDOrPlaceholder(), e.Ref, e.Arch)
+				"(stages it for this node's %s, the controller's own node included), `noo cluster sync-images --stage-only -i %s` "+
+				"(no node needed), or `noo upgrade --stack` to restage the whole release",
+			e.Ref, e.Arch, tried, nodeIDOrPlaceholder(), e.Ref, e.Arch, e.Ref)
 	}
 	return fmt.Sprintf(
 		"image %s not staged on the controller (no %s tar %s in its artifact store) — run `noo cluster sync-images %s -i %s` or `noo upgrade` on the controller",

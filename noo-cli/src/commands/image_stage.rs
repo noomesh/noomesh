@@ -1046,6 +1046,31 @@ pub(crate) fn stage_and_record(g: &Globals, image: &str, arch: &str, source: &st
     Ok(rec)
 }
 
+/// What [`stage_unless_current`] did.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum StageNow {
+    /// The tar was exported and recorded now.
+    Staged,
+    /// The store already held it: a record for (image, arch), its tar on
+    /// disk, and (host arch) the local image still has the recorded id.
+    Already,
+}
+
+/// Stage `image` for `arch` unless the store already holds it. "Already
+/// staged" is the store's own test, nothing new: the index record, the tar
+/// file, and for the controller's own arch the local image ID the record
+/// was exported from. `stage` does the work when it is not.
+pub(crate) fn stage_unless_current(image: &str, arch: &str, stage: impl FnOnce() -> Result<StagedRecord, String>) -> Result<(StageNow, StagedRecord), String> {
+    let dir = images_store_dir();
+    if let Some(rec) = read_index(&dir).images.into_iter().find(|r| r.image == image && r.arch == arch) {
+        let id_ok = arch != host_arch() || inspect_id_arch(image).is_some_and(|(id, _)| id == rec.image_id);
+        if id_ok && dir.join(&rec.tar).is_file() {
+            return Ok((StageNow::Already, rec));
+        }
+    }
+    stage().map(|r| (StageNow::Staged, r))
+}
+
 /// [`stage_and_record`] without the pre-warm, against `lock` (its text,
 /// prefix, tag; None = no lock on this controller). An image the lock pins
 /// ([`lock_pin_for`]) is staged by its digest and recorded exactly as
@@ -2663,4 +2688,68 @@ mod warm_tests {
         };
         assert_eq!(release_tars(&idx, "v2"), vec!["a.tar.gz".to_string(), "door.tar.gz".to_string()]);
     }
+    // ── the controller's own node: `sync-images <self> -i IMG` stages ──
+
+    const SELF_IMG: &str = "reg.example/acme/llamacpp:v1";
+
+    fn self_stage(nid_arch: &str) -> impl FnOnce() -> Result<StagedRecord, String> + '_ {
+        move || stage_record_with(&g(), SELF_IMG, nid_arch, "sync-images", None)
+    }
+
+    #[test]
+    fn the_self_node_gets_its_image_staged() {
+        use crate::commands::cluster_provision_subprocess::{sync_image_self, SelfSync};
+        let _l = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = store("self-stages");
+        let _d = host_daemon();
+        assert_eq!(sync_image_self("ctl", SELF_IMG, "amd64", false, self_stage("amd64")), SelfSync::Staged);
+        let rec = read_index(&dir).images.into_iter().find(|r| r.image == SELF_IMG && r.arch == "amd64").expect("a record");
+        assert!(dir.join(&rec.tar).is_file(), "the tar must exist in the store");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_self_staging_error_is_a_failure_never_ok() {
+        use crate::commands::cluster_provision_subprocess::{sync_image_self, sync_summary, SelfSync};
+        let _l = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = store("self-fails");
+        let _d = host_daemon();
+        let out = sync_image_self("ctl", SELF_IMG, "amd64", false, || Err("registry unreachable".to_string()));
+        assert_eq!(out, SelfSync::Failed);
+        assert!(read_index(&dir).images.is_empty(), "nothing staged");
+        let line = sync_summary(0, 0, 1);
+        assert!(line.contains("failed 1") && !line.contains("complete") && !line.contains(" ok"), "{line}");
+        assert_eq!(sync_summary(1, 2, 0), "sync complete: staged 1, already staged 2, failed 0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_already_staged_image_does_no_work_and_says_so() {
+        use crate::commands::cluster_provision_subprocess::{sync_image_self, SelfSync};
+        let _l = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = store("self-already");
+        let d = host_daemon();
+        assert_eq!(sync_image_self("ctl", SELF_IMG, "amd64", false, self_stage("amd64")), SelfSync::Staged);
+        let before = d.calls.borrow().len();
+        let again = sync_image_self("ctl", SELF_IMG, "amd64", false, || panic!("must not stage again"));
+        assert_eq!(again, SelfSync::Already);
+        assert!(d.calls.borrow()[before..].iter().all(|c| !c.starts_with("save") && !c.starts_with("pull")), "{:?}", d.calls.borrow());
+        // A tar that left the store is not "staged": it is exported again.
+        let rec = read_index(&dir).images.remove(0);
+        std::fs::remove_file(dir.join(&rec.tar)).unwrap();
+        assert_eq!(sync_image_self("ctl", SELF_IMG, "amd64", false, self_stage("amd64")), SelfSync::Staged);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The node-by-node pull path still stages first and counts its result.
+    #[test]
+    fn the_non_self_path_is_unchanged() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/commands/cluster_provision_subprocess.rs")).unwrap();
+        let body = crate::test_src::fn_body(&src, "pub fn cluster_sync_images(");
+        assert!(body.contains("sync_image_via_pull(g, img, &nid, &arch, restart)"), "{body}");
+        assert!(body.contains("sync_image_self("), "the self branch stages through sync_image_self");
+        let pull = crate::test_src::fn_body(&src, "fn sync_image_via_pull(");
+        assert!(pull.contains("image_stage::stage_and_record(g, image, arch, \"sync-images\")"), "{pull}");
+    }
+
 }
