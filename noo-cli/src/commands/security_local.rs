@@ -3571,15 +3571,35 @@ fn teardown_one(g: &Globals, name: &str, host: &str, purge_data: bool, purge_ts:
     // Gated on `dismantled` (#77, tightened by #83): a node that is still
     // heartbeating re-registers on its next beat anyway — forgetting it
     // would just fake the cleanup the dismantle failed to do.
-    let forgot = if dismantled {
-        crate::http::delete_json_try(
-            g, &format!("/api/cluster/nodes/{name}/forget"), true, 15)
+    // The gateway's answer decides by its HTTP status (a node that never
+    // registered answers 404 and is still revoked if this install holds its
+    // bus credential).
+    let forgot: Result<serde_json::Value, String> = if dismantled {
+        let holds = crate::commands::nats_users::bus_holds(&name);
+        match crate::http::delete_status(g, &format!("/api/cluster/nodes/{name}/forget"), true, 15) {
+            Ok((status, body)) => match crate::commands::nats_users::forget_step(status, holds) {
+                crate::commands::nats_users::ForgetStep::Forgotten => Ok(body),
+                crate::commands::nats_users::ForgetStep::NotRegisteredButHeld => Ok(serde_json::json!({"status": "not registered"})),
+                crate::commands::nats_users::ForgetStep::Refused => Err(format!("HTTP {status}: {body}")),
+            },
+            Err(e) => Err(e),
+        }
     } else {
         Err("teardown not yet collected".to_string())
     };
+    let mut bus_failed = false;
     let db_note = match &forgot {
-        Ok(_) => format!("DB row + mesh entry cleared — the name is first-contact fresh{}",
-            crate::commands::nats_users::revoke_report(g, &name).map(|b| format!("; {b}")).unwrap_or_default()),
+        Ok(_) => {
+            let bus = match crate::commands::nats_users::revoke_for_forget(g, &name) {
+                Some(Ok(line)) => format!("; {line}"),
+                Some(Err(f)) => {
+                    bus_failed = true;
+                    format!("; {} — run: {}", f.message, f.remedy)
+                }
+                None => String::new(),
+            };
+            format!("DB row + mesh entry cleared — the name is first-contact fresh{bus}")
+        }
         Err(e) if !dismantled => format!("DB row kept ({e}) — forget it after the node dismantles"),
         Err(e) => format!("DB row NOT cleared ({e}) — an older gateway lacks the \
                            forget route; it ages out of the mesh view on its own"),
@@ -3614,7 +3634,7 @@ fn teardown_one(g: &Globals, name: &str, host: &str, purge_data: bool, purge_ts:
     }
     // 0 only when the dismantle was VERIFIED (heartbeats stopped); a staged
     // or collected-but-alive node is 1 so `--all` and scripts can tell.
-    Ok(if dismantled { 0 } else { 1 })
+    Ok(if dismantled && !bus_failed { 0 } else { 1 })
 }
 
 /// First PEM block of a (possibly concatenated) PEM file.

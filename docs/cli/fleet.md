@@ -957,7 +957,13 @@ drain_started, drained_at}`, plus `workload` for a reservation and
   dismantled) also revokes the node on the bus: its ledger entry and bus user
   go, noo-nats is reloaded, and its password leaves the secrets store, so a
   later provision of the same name issues a new credential. A node that was
-  provisioned but never registered can be forgotten the same way.
+  provisioned but never registered can be forgotten the same way. If the bus
+  revoke does not complete, `forget` exits 1 and says which part is left (the
+  bus user still present, or the user gone with its stored password still
+  held); running `noo cluster forget <node>` again finishes it, even though
+  the gateway row is already gone. The roll re-renders read the users file
+  under the same lock, so a forget never gets undone by a render that
+  started before it.
 - `noo cluster verify host3` has a `streaming over tunnel` row: one stream
   round trip over the node's outbound tunnel, with the per-node counts of
   streams carried by the tunnel and by HTTPS. It is a warning reading
