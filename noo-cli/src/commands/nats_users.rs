@@ -807,12 +807,12 @@ pub fn render_with(
     mint_missing: bool,
     reload: Reload,
 ) -> Result<RenderOutcome, String> {
-    render_plan(repo, RenderPlan { nodes, ..RenderPlan::default() }, rotate, mint_missing, reload)
+    render_plan(repo, BusPlan { nodes, ..BusPlan::default() }, rotate, mint_missing, reload)
 }
 
 fn render_plan(
     repo: &std::path::Path,
-    plan: RenderPlan<'_>,
+    plan: BusPlan<'_>,
     rotate: &[String],
     mint_missing: bool,
     reload: Reload,
@@ -844,8 +844,8 @@ fn render_plan(
         }
         Ok((render_users_conf(&principals), principals.len(), minted))
     };
-    let signal = || signal_nats();
-    render_locked_within(repo, plan, USERS_LOCK_WAIT, build, if reload == Reload::Hup { Some(&signal) } else { None })
+    let signal: &dyn Fn() -> bool = &signal_nats;
+    render_locked_within(repo, plan, USERS_LOCK_WAIT, build, if reload == Reload::Hup { Some(signal) } else { None })
 }
 
 /// How long a render waits for another `noo` process that is rendering.
@@ -1037,7 +1037,7 @@ pub fn bus_state(repo: &std::path::Path, registry: &[String]) -> (Option<String>
 
 /// Everything a render decides, read under one lock.
 #[derive(Default)]
-struct RenderPlan<'a> {
+struct BusPlan<'a> {
     /// Nodes the caller already names.
     nodes: &'a [String],
     /// Nodes whose credential is issued by this render.
@@ -1053,7 +1053,7 @@ struct RenderPlan<'a> {
 /// and reload (when `reload` is given and the file changed) before letting go.
 fn render_locked_within(
     repo: &std::path::Path,
-    plan: RenderPlan<'_>,
+    plan: BusPlan<'_>,
     wait: std::time::Duration,
     build: impl FnOnce(&[String]) -> Result<(String, usize, Vec<String>), String>,
     reload: Option<&dyn Fn() -> bool>,
@@ -1063,7 +1063,7 @@ fn render_locked_within(
 
 fn render_locked_with_writer(
     repo: &std::path::Path,
-    plan: RenderPlan<'_>,
+    plan: BusPlan<'_>,
     wait: std::time::Duration,
     build: impl FnOnce(&[String]) -> Result<(String, usize, Vec<String>), String>,
     reload: Option<&dyn Fn() -> bool>,
@@ -1253,7 +1253,7 @@ pub fn render_all(g: &Globals, extra: &[String]) -> Result<RenderOutcome, String
 
 fn render_registry(repo: &std::path::Path, g: &Globals, issue: &[String], exclude: &[String], rotate: &[String], reload: Reload) -> Result<RenderOutcome, String> {
     let read = || crate::http::get_json_opt(g, "/api/cluster/nodes", true, 10).and_then(|d| registry_from_doc(&d));
-    render_plan(repo, RenderPlan { issue, exclude, registry: Some(&read), ..RenderPlan::default() }, rotate, true, reload)
+    render_plan(repo, BusPlan { issue, exclude, registry: Some(&read), ..BusPlan::default() }, rotate, true, reload)
 }
 
 /// Revoke a removed node's bus access: its ledger line and user go, the
@@ -2587,7 +2587,7 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    fn render(repo: &std::path::Path, plan: RenderPlan<'_>) -> RenderOutcome {
+    fn render(repo: &std::path::Path, plan: BusPlan<'_>) -> RenderOutcome {
         render_locked_within(repo, plan, WAIT, conf_for, None).unwrap()
     }
 
@@ -2595,8 +2595,8 @@ mod tests {
         node_users_in_conf(&std::fs::read_to_string(repo.join(USERS_CONF)).unwrap())
     }
 
-    fn with_nodes<'a>(nodes: &'a [String]) -> RenderPlan<'a> {
-        RenderPlan { nodes, ..RenderPlan::default() }
+    fn with_nodes(nodes: &[String]) -> BusPlan<'_> {
+        BusPlan { nodes, ..BusPlan::default() }
     }
 
     /// The rehearsal's order: both credentials issued, neither node in the
@@ -2643,7 +2643,7 @@ mod tests {
     fn a_render_waits_for_the_lock_holder_and_gives_up_after_the_bound() {
         let repo = scratch("held");
         let held = UsersLock::take(&repo, std::time::Duration::from_secs(1)).unwrap();
-        let err = render_locked_within(&repo, RenderPlan::default(), std::time::Duration::from_millis(150), conf_for, None).unwrap_err();
+        let err = render_locked_within(&repo, BusPlan::default(), std::time::Duration::from_millis(150), conf_for, None).unwrap_err();
         assert!(err.contains("bus users lock") && err.contains("nothing was rendered"), "{err}");
         let r = repo.clone();
         let t = std::thread::spawn(move || {
@@ -2672,10 +2672,10 @@ mod tests {
         issue_node(&repo, "alpha").unwrap();
         issue_node(&repo, "beta").unwrap();
         let both = registry_of(&["ctrl", "alpha"]); // alpha is listed (offline nodes stay listed)
-        render(&repo, RenderPlan { registry: Some(&both), ..RenderPlan::default() });
+        render(&repo, BusPlan { registry: Some(&both), ..BusPlan::default() });
         assert_eq!(users(&repo), ["alpha", "beta", "ctrl"]);
         let without = registry_of(&["ctrl"]);
-        render(&repo, RenderPlan { registry: Some(&without), ..RenderPlan::default() });
+        render(&repo, BusPlan { registry: Some(&without), ..BusPlan::default() });
         assert_eq!(users(&repo), ["beta", "ctrl"], "alpha was seen and is gone; beta never registered");
         assert_eq!(issued_nodes(&repo), ["beta"]);
     }
@@ -2698,7 +2698,7 @@ mod tests {
                 seen_lock.store(UsersLock::take(&r, std::time::Duration::from_millis(40)).is_err(), Ordering::SeqCst);
                 Some(if flag.load(Ordering::SeqCst) { strs(&["ctrl", "alpha"]) } else { strs(&["ctrl"]) })
             };
-            render_locked_within(&r, RenderPlan { registry: Some(&read), ..RenderPlan::default() }, WAIT, conf_for, None).unwrap();
+            render_locked_within(&r, BusPlan { registry: Some(&read), ..BusPlan::default() }, WAIT, conf_for, None).unwrap();
         });
         // P1 is waiting; the node registers; only then does P1 get the lock.
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -2715,9 +2715,9 @@ mod tests {
         let repo = scratch("blind");
         issue_node(&repo, "alpha").unwrap();
         let ok = registry_of(&["ctrl", "alpha"]);
-        render(&repo, RenderPlan { registry: Some(&ok), ..RenderPlan::default() });
-        let blind = || None;
-        let out = render(&repo, RenderPlan { registry: Some(&blind), issue: &strs(&["beta"]), ..RenderPlan::default() });
+        render(&repo, BusPlan { registry: Some(&ok), ..BusPlan::default() });
+        let blind = || -> Option<Vec<String>> { None };
+        let out = render(&repo, BusPlan { registry: Some(&blind), issue: &strs(&["beta"]), ..BusPlan::default() });
         assert_eq!(users(&repo), ["alpha", "beta", "ctrl"], "none removed, the new one added from the ledger");
         assert_eq!(out.registry_unreadable, Some(2));
         assert_eq!(out.registry_note().unwrap(), "registry unreadable: kept 2 existing node users, none added or removed from the registry");
@@ -2736,10 +2736,10 @@ mod tests {
         issue_node(&repo, "alpha").unwrap();
         issue_node(&repo, "beta").unwrap();
         let listed = registry_of(&["ctrl", "alpha"]);
-        render(&repo, RenderPlan { registry: Some(&listed), ..RenderPlan::default() });
+        render(&repo, BusPlan { registry: Some(&listed), ..BusPlan::default() });
         assert_eq!(users(&repo), ["alpha", "beta", "ctrl"]);
         let gone = strs(&["alpha", "beta"]);
-        render(&repo, RenderPlan { registry: Some(&listed), exclude: &gone, ..RenderPlan::default() });
+        render(&repo, BusPlan { registry: Some(&listed), exclude: &gone, ..BusPlan::default() });
         assert_eq!(users(&repo), ["ctrl"]);
         assert!(issued_nodes(&repo).is_empty(), "{:?}", issued_nodes(&repo));
         // A later provision issues afresh.
@@ -2843,12 +2843,12 @@ mod tests {
         }
         std::fs::create_dir_all(repo.join("monitoring/nats")).unwrap();
         std::fs::write(repo.join(ISSUED_NODES), &text).unwrap();
-        render(&repo, RenderPlan::default());
+        render(&repo, BusPlan::default());
         assert_eq!(users(&repo), ["good", "ok_2"]);
         assert!(!std::fs::read_to_string(repo.join(USERS_CONF)).unwrap().contains("evil"));
         std::fs::write(repo.join(ISSUED_NODES), "Alpha seen\nalpha seen\n").unwrap();
         assert_eq!(read_issued(&repo).len(), 2);
-        render(&repo, RenderPlan::default());
+        render(&repo, BusPlan::default());
         assert_eq!(users(&repo).len(), 1, "one store key, one user: {:?}", users(&repo));
         let mut ledger = BTreeMap::from([("Alpha".to_string(), Issued { seen: false, at: 1 })]);
         fold_registry(&mut ledger, &strs(&["alpha"]));
