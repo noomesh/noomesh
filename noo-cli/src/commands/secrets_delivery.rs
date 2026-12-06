@@ -215,6 +215,7 @@ fn residue_remedy(env_failed: bool, leftovers: &[&String], rm_lock: Option<&str>
 
 /// The judgement, pure. `residue` is every repo-relative file under
 /// `secrets/` (the allowed ones are filtered here).
+#[cfg(test)]
 pub(crate) fn judge(holders: &[Holder], residue: &[String]) -> Check {
     judge_with_lock(holders, residue, None)
 }
@@ -599,6 +600,7 @@ pub fn secrets_not_in_env_row() -> Check {
 }
 
 /// [`judge`], except that no holder BECAUSE docker refused is said as that.
+#[cfg(test)]
 pub(crate) fn secrets_not_in_env_from(holders: &[Holder], residue: &[String], refusal: Option<&DockerRefusal>) -> Check {
     secrets_not_in_env_with(holders, residue, refusal, None)
 }
