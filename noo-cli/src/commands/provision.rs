@@ -1631,6 +1631,7 @@ fn attach_nats_credential(g: &Globals, a: &ProvisionArgs, site: &ProvSite, work:
                         out.users,
                         if !out.changed { " (already current)" } else if reloaded { " and noo-nats reloaded" } else { " (reload noo-nats: docker kill -s HUP noo-nats)" }));
                     if let Some(note) = out.registry_note() { nnote(&note); }
+                    if let Some(note) = out.missing_note() { nnote(&note); }
                 }
                 Err(e) => nnote(&format!(
                     "node credential minted but users.conf did not re-render ({e}) — the agent \
@@ -3588,6 +3589,7 @@ fn provision_local_in(g: &Globals, node: &str, tier: Option<&str>, root: &Path, 
                     nnote(&format!("bundle carries this node's own NATS credential; {} users rendered{}",
                         out.users, if !out.changed { " (already current)" } else if reloaded { " and noo-nats reloaded" } else { " (reload noo-nats: docker kill -s HUP noo-nats)" }));
                     if let Some(note) = out.registry_note() { nnote(&note); }
+                    if let Some(note) = out.missing_note() { nnote(&note); }
                 }
                 Err(e) => nnote(&format!(
                     "node credential minted but users.conf did not re-render ({e}) — the agent \
