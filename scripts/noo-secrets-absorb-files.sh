@@ -69,6 +69,17 @@ trap 'shred -u "$TMP"/* 2>/dev/null || true; rm -rf "$TMP"' EXIT INT TERM
 # nothing.
 command -v flock >/dev/null 2>&1 || { say "ERROR: flock not installed — cannot take the store lock, nothing written"; exit 1; }
 LOCK="$(dirname "$ENC")/.$(basename "$ENC").lock"
+# Created owner-only (the verify row `secrets not in env` rejects a lock wider
+# than the store) and, when this runs as root, owned like the store: append
+# mode creates without ever truncating or replacing a lock another process
+# holds.
+if [ ! -e "$LOCK" ] && [ ! -L "$LOCK" ]; then
+    ( umask 077; : >> "$LOCK" )
+    if [ "$(id -u)" = 0 ]; then
+        if [ -e "$ENC" ]; then chown --reference="$ENC" "$LOCK" 2>/dev/null || true
+        else chown --reference="$(dirname "$ENC")" "$LOCK" 2>/dev/null || true; fi
+    fi
+fi
 exec 9>>"$LOCK"
 if ! flock -w "${NOO_STORE_LOCK_WAIT:-120}" 9; then
     say "ERROR: another process has held the secrets store lock ($LOCK) for over ${NOO_STORE_LOCK_WAIT:-120}s — nothing written; re-run once it finishes"
