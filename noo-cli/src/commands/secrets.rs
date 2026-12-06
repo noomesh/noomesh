@@ -3439,6 +3439,7 @@ pub(crate) const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::fro
 /// another writer's rename. LOCK ORDER: when a caller also holds the bus
 /// users lock (`nats_users::UsersLock`), that one is OUTER and this one
 /// INNER; nothing here ever takes the bus lock.
+#[derive(Debug)]
 pub(crate) struct StoreLock(std::fs::File);
 
 thread_local! {
