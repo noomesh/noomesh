@@ -9495,11 +9495,11 @@ mod store_lock_tests {
     /// The shell writer of the store takes the same lock.
     #[test]
     fn the_absorb_script_holds_the_store_lock() {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/test-secrets-absorb-lock.sh");
+        let script = crate::test_support::repo_file("scripts/test-secrets-absorb-lock.sh");
         let out = std::process::Command::new("bash").arg(&script).output().expect("bash runs");
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && (text.contains("PASS") || text.contains("SKIP")), "{text}");
-        let sh = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/noo-secrets-absorb-files.sh")).unwrap();
+        let sh = std::fs::read_to_string(crate::test_support::repo_file("scripts/noo-secrets-absorb-files.sh")).unwrap();
         assert!(sh.contains("flock -w"), "the script takes the store lock");
     }
 
