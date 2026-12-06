@@ -826,6 +826,7 @@ fn render_plan(
         }
     }
     let override_build = plan.seams.build;
+    let override_store = plan.seams.store;
     let issue_nodes: Vec<String> = plan.issue.to_vec();
     let missing: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let build = |all_nodes: &[String]| -> Result<(String, usize, Vec<String>), String> {
@@ -833,7 +834,10 @@ fn render_plan(
             return b(all_nodes);
         }
         let sops = repo.join("secrets/env.sops");
-        let store = crate::commands::secrets::SecretStore::load_sops(&sops)?;
+        let store = match override_store {
+            Some(load) => load()?,
+            None => crate::commands::secrets::SecretStore::load_sops(&sops)?,
+        };
         let kept = digests_in_conf(&std::fs::read_to_string(repo.join(USERS_CONF)).unwrap_or_default());
         let addons = declared_addon_principals(repo);
         // A node with no stored password and no digest in the file is never
@@ -1130,6 +1134,9 @@ pub fn bus_state(repo: &std::path::Path, registry: &[String]) -> (Option<String>
     (conf, holders_from(&read_issued(repo), registry, unix_now(), &rendered, &read_rotating(repo)))
 }
 
+/// Where a render reads the secret store from.
+pub type LoadStore<'a> = &'a dyn Fn() -> Result<crate::commands::secrets::SecretStore, String>;
+
 /// A builder of the users file text from the full node list.
 pub type BuildConf<'a> = &'a dyn Fn(&[String]) -> Result<(String, usize, Vec<String>), String>;
 
@@ -1142,6 +1149,8 @@ pub struct BusSeams<'a> {
     pub before_lock: Option<&'a dyn Fn()>,
     /// Builds the file text from the full node list instead of the store.
     pub build: Option<BuildConf<'a>>,
+    /// Reads the secret store instead of `secrets/env.sops`.
+    pub store: Option<LoadStore<'a>>,
 }
 
 /// Everything a render decides, read under one lock.
@@ -3500,7 +3509,7 @@ mod tests {
             render_locked_within(&repo, BusPlan { exclude: &gone, keep_file_users: true, ..BusPlan::default() }, WAIT, conf_for, None).unwrap();
         };
         let none = || -> Option<Vec<String>> { None };
-        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for) };
+        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for), ..BusSeams::default() };
         let _ = rerender_for_roll_with(&repo, &none, seams, Reload::Skip).unwrap().expect("the file named a variable");
         assert_eq!(users(&repo), ["ctrl"], "the roll resurrected a forgotten node");
         assert!(issued_nodes(&repo).is_empty());
@@ -3522,7 +3531,7 @@ mod tests {
             assert_eq!(declared, ["trellion"]);
             Ok(vec![("NATS_TRELLION_PASSWORD".to_string(), "x".to_string())])
         };
-        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for) };
+        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for), ..BusSeams::default() };
         let out = reconcile_with(&repo, &none, seams, Reload::Skip, &mint).unwrap().expect("a declared add-on is not rendered");
         assert_eq!(out.minted, ["NATS_TRELLION_PASSWORD"]);
         assert_eq!(users(&repo), ["ctrl"], "the reconcile resurrected a forgotten node");
@@ -3681,5 +3690,38 @@ mod tests {
         for f in ["pub(crate) fn rerender_for_roll_with(", "pub(crate) fn reconcile_with("] {
             assert!(crate::test_src::fn_body(src, f).contains("missing_note()"), "{f}");
         }
+    }
+
+    /// Through the real render entry (`render_plan`, what provision and the
+    /// roll call): a node with a delivered digest in the file and no stored
+    /// password keeps that digest byte for byte even with `mint_missing`; a
+    /// node with neither is left out and named, and nothing is minted for it.
+    #[test]
+    fn the_real_render_keeps_a_delivered_digest_and_leaves_out_a_node_with_neither() {
+        let repo = scratch("render-real");
+        std::fs::create_dir_all(repo.join("monitoring/nats")).unwrap();
+        let delivered = "$2b$11$a-digest-the-node-already-holds-aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let before = render_users_conf(&[
+            Principal { user: "gateway".into(), hash: "$2b$11$g".into(), role: Role::Gateway },
+            Principal { user: "node-alpha".into(), hash: delivered.into(), role: Role::Node },
+        ]);
+        std::fs::write(repo.join(USERS_CONF), before).unwrap();
+        let envp = repo.join("store.env");
+        std::fs::write(&envp, "NATS_GATEWAY_PASSWORD=g\nNATS_WORKER_PASSWORD=w\nNATS_NODE_PASSWORD_BETA=bpw\n").unwrap();
+        let load = || -> Result<crate::commands::secrets::SecretStore, String> { Ok(crate::commands::secrets::SecretStore::load_env(&envp)) };
+        let nodes = strs(&["alpha", "beta", "gamma"]);
+        let out = render_plan(
+            &repo,
+            BusPlan { nodes: &nodes, seams: BusSeams { store: Some(&load), ..BusSeams::default() }, ..BusPlan::default() },
+            &[],
+            true,
+            Reload::Skip,
+        ).unwrap();
+        let conf = std::fs::read_to_string(repo.join(USERS_CONF)).unwrap();
+        assert_eq!(digests_in_conf(&conf)["node-alpha"], delivered, "the delivered digest was replaced");
+        assert!(digests_in_conf(&conf).contains_key("node-beta"), "a node with a stored password gets its user");
+        assert!(!conf.contains("node-gamma"), "a node nobody issued got a user");
+        assert_eq!(out.missing_passwords, ["gamma"]);
+        assert!(out.minted.iter().all(|k| k != "NATS_NODE_PASSWORD_GAMMA" && k != "NATS_NODE_PASSWORD_ALPHA"), "{:?}", out.minted);
     }
 }
