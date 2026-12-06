@@ -184,3 +184,4 @@ monitoring/nats/issued-nodes
 monitoring/nats/issued-nodes.tmp.*
 monitoring/nats/users.conf.new
 monitoring/nats/users.conf.bak
+monitoring/nats/rotating-nodes
