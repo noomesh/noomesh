@@ -21,13 +21,17 @@
 //!   both terminals, never with `--json` or `--quiet`, never inside
 //!   `noo upgrade`, never for a hidden/internal command, once per 24 h per
 //!   release. A failed write of the line never changes the exit code.
-//! * Only a CONTROLLER's CLI asks the release source, and "controller" means
-//!   the install's own marker (`~/.noo` or `$NOO_HOME` carrying
-//!   `.noo-standalone` and `docker-compose.cluster.yml`, the same fact
-//!   `noo upgrade --stack` requires), never the current directory: a node, a
-//!   seat, a laptop, or a laptop standing in a checkout gets no check, and a
-//!   checkout-only developer tree gets none either. No normal command's
-//!   response carries the controller's version, so a node says nothing.
+//! * Only a CONTROLLER's CLI and a STANDALONE CLI (a laptop: a login or a
+//!   configured controller URL, and no controller, node or seat marker; its
+//!   own `noo upgrade` fetches from the release host) ask the release source;
+//!   it says `noo upgrade`, a controller `noo upgrade --all`. A node or a seat
+//!   never does, even with a login, and a binary with no configuration at all
+//!   stays silent. "Controller" means the install's own marker (`~/.noo` or
+//!   `$NOO_HOME` carrying `.noo-standalone` and `docker-compose.cluster.yml`,
+//!   the same fact `noo upgrade --stack` requires), never the current
+//!   directory. Node and seat markers: [`node_or_seat_at`]. No normal
+//!   command's response carries the controller's version, so a node says
+//!   nothing.
 //! * The request is an unauthenticated HEAD of github.com's `releases/latest`
 //!   page, the redirect `noo upgrade --check` reads, with the generic
 //!   User-Agent `noo` (no version) and, as with any request, the caller's IP
@@ -74,8 +78,9 @@ pub(crate) struct Ctx<'a> {
     pub excluded_command: bool,
     /// The `update_check` preference (true unless set to false).
     pub enabled: bool,
-    /// This box is a controller (the only role that asks the release source).
-    pub controller: bool,
+    /// Which kind of machine this is; only a controller and a standalone CLI
+    /// ask the release source.
+    pub role: Role,
     pub cache_path: &'a Path,
 }
 
@@ -88,7 +93,7 @@ pub(crate) fn enabled_from(prefs: &serde_json::Value) -> bool {
 }
 
 fn eligible(c: &Ctx) -> bool {
-    c.enabled && c.controller && !c.json && !c.quiet && c.stderr_tty && c.stdout_tty && !c.excluded_command
+    c.enabled && c.role != Role::Other && !c.json && !c.quiet && c.stderr_tty && c.stdout_tty && !c.excluded_command
 }
 
 /// Corrupt, or stamped in the future (clock moved, file copied): no cache.
@@ -160,15 +165,70 @@ pub(crate) fn controller_at(home: &Path) -> bool {
     home.join(".noo-standalone").exists() && home.join("docker-compose.cluster.yml").exists()
 }
 
+/// What kind of machine this is, for this feature only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// A controller install: asks the release source, `noo upgrade --all`.
+    Controller,
+    /// A standalone CLI (a laptop): positively a CLI that talks to a
+    /// controller, with no controller, node or seat marker. Asks the release
+    /// source, which is where its own `noo upgrade` fetches from; `noo upgrade`.
+    Standalone,
+    /// A node, a seat (their CLI comes from the controller's bundle), or a
+    /// binary with no configuration at all (a container, a CI job): never asks.
+    Other,
+}
+
+/// Where each fact is read, so a test points them at fixtures.
+pub(crate) struct Probe<'a> {
+    /// `$NOO_HOME` / `~/.noo`.
+    pub state_home: &'a Path,
+    /// `/etc`.
+    pub etc: &'a Path,
+    /// `$HOME` (a Mac node keeps its enrolment in `~/noomesh`).
+    pub home: &'a Path,
+    /// A stored login (`~/.config/mesh/credentials.json` parses).
+    pub has_login: bool,
+    /// `CONTROLLER_URL` / `NOO_GATEWAY_URL` is set in the process.
+    pub url_configured: bool,
+}
+
+/// A node or a seat, by the markers their installs write: the node's name,
+/// prepared-host and enrolled-controller records and its agent env under
+/// `/etc`, the seat's `/etc/noo-seat`, a Mac node's enrolment under
+/// `~/noomesh`.
+fn node_or_seat_at(etc: &Path, home: &Path) -> bool {
+    ["noo/node-name", "noo/host-prepped", "noo/controller-url", "noo-node-agent.env", "noo-seat"].iter().any(|f| etc.join(f).exists())
+        || ["noomesh/birth.key", "noomesh/node-name"].iter().any(|f| home.join(f).exists())
+}
+
+/// Controller first (a controller's own node is still a controller), then
+/// node/seat (never), then a standalone CLI only on a POSITIVE fact: a login
+/// or a configured controller URL. Nothing configured stays silent.
+pub(crate) fn role_at(p: &Probe) -> Role {
+    if controller_at(p.state_home) {
+        Role::Controller
+    } else if node_or_seat_at(p.etc, p.home) {
+        Role::Other
+    } else if p.has_login || p.url_configured {
+        Role::Standalone
+    } else {
+        Role::Other
+    }
+}
+
 /// The notice for `latest`, or None: not newer (equal, older: no downgrade
 /// notice, unparsable) or a pre-release offered to a final.
-fn notice_line(current: &str, latest: &str) -> Option<String> {
+fn notice_line(current: &str, latest: &str, role: Role) -> Option<String> {
     use std::cmp::Ordering;
     if latest.is_empty() || (latest.contains('-') && !current.contains('-')) {
         return None;
     }
     (crate::commands::upgrade::cmp_cli_semver(current, latest) == Some(Ordering::Less))
-        .then(|| format!("noo {latest} is available (this is {current}): noo upgrade --all"))
+        .then(|| match role {
+            Role::Standalone => format!("noo {latest} is available (this is {current}): noo upgrade"),
+            _ => format!("noo {latest} is available (this is {current}): noo upgrade --all"),
+        })
 }
 
 /// Print the cached notice (once per 24 h per release), then refresh a stale
@@ -178,7 +238,7 @@ pub(crate) fn run(c: &Ctx, fetch: &dyn Fn(Duration) -> Option<String>, emit: &mu
         return;
     }
     let mut cache = read_cache(c.cache_path, c.now).unwrap_or_default();
-    if let Some(line) = notice_line(c.current, &cache.latest) {
+    if let Some(line) = notice_line(c.current, &cache.latest, c.role) {
         if cache.notified != cache.latest || c.now >= cache.notified_at + DAY {
             let mut told = cache.clone();
             told.notified = told.latest.clone();
@@ -230,7 +290,13 @@ pub(crate) fn after_command(g: &crate::Globals, prefix: &[&str]) {
         stdout_tty: std::io::stdout().is_terminal(),
         excluded_command: prefix.first() == Some(&"upgrade") || crate::is_hidden_native(prefix),
         enabled: enabled_from(&crate::ui::read_prefs()),
-        controller: controller_at(&crate::envfile::state_home_dir()),
+        role: role_at(&Probe {
+            state_home: &crate::envfile::state_home_dir(),
+            etc: Path::new("/etc"),
+            home: Path::new(&std::env::var("HOME").unwrap_or_default()),
+            has_login: crate::credentials::load().is_some(),
+            url_configured: crate::envfile::gateway_url_from_env().is_some(),
+        }),
         cache_path: &path,
     };
     run(&ctx, &crate::commands::upgrade::latest_final_within, &mut |l| say(&mut std::io::stderr(), l));
@@ -260,7 +326,7 @@ mod tests {
             stdout_tty: true,
             excluded_command: false,
             enabled: true,
-            controller: true,
+            role: Role::Controller,
             cache_path: path,
         }
     }
@@ -330,7 +396,7 @@ mod tests {
         let d = dir("node");
         let p = d.join("c.json");
         let mut c = ctx(&p, "0.6.31");
-        c.controller = false;
+        c.role = Role::Other;
         let (out, calls) = go(&c, Some("0.6.32"));
         assert!(out.is_empty());
         assert_eq!(calls, 0);
@@ -396,14 +462,14 @@ mod tests {
 
     #[test]
     fn rc_final_and_downgrade_rules() {
-        assert!(notice_line("0.6.31", "0.6.32-rc.1").is_none(), "a final never advertises an rc");
-        assert!(notice_line("0.6.32-rc.1", "0.6.32").is_some(), "an rc is told about its final");
-        assert!(notice_line("0.6.31-rc.2", "0.6.32").is_some());
-        assert!(notice_line("0.6.31", "0.6.31").is_none());
-        assert!(notice_line("0.6.32", "0.6.31").is_none(), "no downgrade notice");
-        assert!(notice_line("0.6.32-rc.1", "0.6.31").is_none());
-        assert!(notice_line("0.6.31", "garbage").is_none());
-        assert!(notice_line("0.6.31", "").is_none());
+        assert!(notice_line("0.6.31", "0.6.32-rc.1", Role::Controller).is_none(), "a final never advertises an rc");
+        assert!(notice_line("0.6.32-rc.1", "0.6.32", Role::Controller).is_some(), "an rc is told about its final");
+        assert!(notice_line("0.6.31-rc.2", "0.6.32", Role::Controller).is_some());
+        assert!(notice_line("0.6.31", "0.6.31", Role::Controller).is_none());
+        assert!(notice_line("0.6.32", "0.6.31", Role::Controller).is_none(), "no downgrade notice");
+        assert!(notice_line("0.6.32-rc.1", "0.6.31", Role::Controller).is_none());
+        assert!(notice_line("0.6.31", "garbage", Role::Controller).is_none());
+        assert!(notice_line("0.6.31", "", Role::Controller).is_none());
     }
 
     #[test]
@@ -542,6 +608,112 @@ mod tests {
             assert!(!own.contains(bad), "{bad}");
         }
         let body = crate::test_src::fn_body(&own, "pub(crate) fn after_command(");
-        assert!(body.contains("controller_at(&crate::envfile::state_home_dir())"), "{body}");
+        assert!(body.contains("role_at(&Probe"), "{body}");
+        assert!(body.contains("state_home: &crate::envfile::state_home_dir()"), "{body}");
+    }
+
+    /// One machine on disk: a state home, an `/etc`, a `$HOME`.
+    struct Box_ {
+        state: PathBuf,
+        etc: PathBuf,
+        home: PathBuf,
+    }
+
+    fn machine(d: &Path, name: &str, files: &[(&str, &str)]) -> Box_ {
+        let root = d.join(name);
+        let m = Box_ { state: root.join("state"), etc: root.join("etc"), home: root.join("home") };
+        for dir in [&m.state, &m.etc, &m.home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for (rel, body) in files {
+            let (base, rel) = if let Some(r) = rel.strip_prefix("state/") {
+                (&m.state, r)
+            } else if let Some(r) = rel.strip_prefix("home/") {
+                (&m.home, r)
+            } else {
+                (&m.etc, rel.strip_prefix("etc/").unwrap_or(rel))
+            };
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        m
+    }
+
+    fn role(m: &Box_, has_login: bool, url_configured: bool) -> Role {
+        role_at(&Probe { state_home: &m.state, etc: &m.etc, home: &m.home, has_login, url_configured })
+    }
+
+    const CONTROLLER: [(&str, &str); 2] = [("state/.noo-standalone", "standalone\n"), ("state/docker-compose.cluster.yml", "services: {}\n")];
+
+    #[test]
+    fn the_role_per_machine_on_real_directories() {
+        let d = dir("roles");
+        assert_eq!(role(&machine(&d, "controller", &CONTROLLER), false, false), Role::Controller);
+        // A controller that is also a node (its own agent) is still the controller.
+        let mut both = CONTROLLER.to_vec();
+        both.push(("etc/noo/node-name", "n1\n"));
+        assert_eq!(role(&machine(&d, "both", &both), true, true), Role::Controller);
+        for (name, files) in [
+            ("node", vec![("etc/noo/node-name", "n1\n")]),
+            ("prepped-node", vec![("etc/noo/host-prepped", "")]),
+            ("enrolled-node", vec![("etc/noo/controller-url", "https://c:8080\n")]),
+            ("node-agent", vec![("etc/noo-node-agent.env", "A=1\n")]),
+            ("seat", vec![("etc/noo-seat/seat.env", "A=1\n")]),
+            ("mac-node", vec![("home/noomesh/birth.key", "k")]),
+        ] {
+            let m = machine(&d, name, &files);
+            assert_eq!(role(&m, false, false), Role::Other, "{name}");
+            assert_eq!(role(&m, true, true), Role::Other, "{name} that also has a login stays silent");
+        }
+        let laptop = machine(&d, "laptop", &[]);
+        assert_eq!(role(&laptop, true, false), Role::Standalone, "a login");
+        assert_eq!(role(&laptop, false, true), Role::Standalone, "a configured controller URL");
+        assert_eq!(role(&laptop, false, false), Role::Other, "nothing configured: a container or CI job");
+        // A stray checkout fingerprint is not a controller and not a reason to ask.
+        let co = machine(&d, "checkout", &[("state/.env", "A=1\n"), ("state/noomesh.yaml", "x: 1\n")]);
+        assert_eq!(role(&co, false, false), Role::Other);
+        assert_eq!(role(&co, true, false), Role::Standalone);
+    }
+
+    #[test]
+    fn the_markers_match_what_the_installs_write() {
+        assert_eq!(crate::commands::kiosk_seat::SEAT_DIR, "/etc/noo-seat");
+        assert_eq!(crate::envfile::ENROLLED_CONTROLLER_URL, "/etc/noo/controller-url");
+    }
+
+    #[test]
+    fn a_standalone_cli_asks_and_says_the_cli_only_command() {
+        let d = dir("standalone");
+        let p = d.join("c.json");
+        seed(&p, &Cache { checked_at: NOW - 60, latest: "0.6.33".into(), ..Cache::default() });
+        let mut c = ctx(&p, "0.6.32");
+        c.role = Role::Standalone;
+        let (out, calls) = go(&c, None);
+        assert_eq!(out, vec!["noo 0.6.33 is available (this is 0.6.32): noo upgrade"]);
+        assert_eq!(calls, 0);
+        // And the refresh is the same once-a-day request.
+        let p2 = d.join("c2.json");
+        let mut c2 = ctx(&p2, "0.6.32");
+        c2.role = Role::Standalone;
+        assert_eq!(go(&c2, Some("0.6.33")).1, 1);
+        assert_eq!(go(&c2, Some("0.6.33")).1, 0);
+        // The controller keeps its own wording.
+        assert_eq!(notice_line("0.6.32", "0.6.33", Role::Controller).unwrap(), "noo 0.6.33 is available (this is 0.6.32): noo upgrade --all");
+        assert_eq!(notice_line("0.6.32", "0.6.33", Role::Standalone).unwrap(), "noo 0.6.33 is available (this is 0.6.32): noo upgrade");
+    }
+
+    #[test]
+    fn a_node_or_an_unconfigured_binary_makes_no_request() {
+        let d = dir("other");
+        for name in ["node", "unconfigured"] {
+            let p = d.join(format!("{name}.json"));
+            let mut c = ctx(&p, "0.6.32");
+            c.role = Role::Other;
+            let (out, calls) = go(&c, Some("0.6.33"));
+            assert!(out.is_empty(), "{name}");
+            assert_eq!(calls, 0, "{name}");
+            assert!(!p.exists(), "{name}");
+        }
     }
 }
