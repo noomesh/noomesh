@@ -3596,9 +3596,17 @@ fn merge_and_commit(
 /// Round-trip-verified and committed atomically like every other write.
 pub fn store_upsert(pairs: &[(String, String)]) -> Result<(), String> {
     let target = crate::envfile::repo_root().join("secrets/env.sops");
-    // The plaintext never leaves this module — it goes straight back onto
-    // the sops stdin pipe.
-    rmw_store(&target, STORE_LOCK_WAIT, &SopsBackend::new(&target), |map| {
+    store_upsert_in(&target, &SopsBackend::new(&target), pairs)
+}
+
+/// [`store_upsert`] over any backend. The plaintext never leaves this module:
+/// in production it goes straight back onto the sops stdin pipe.
+pub(crate) fn store_upsert_in(
+    lock_target: &Path,
+    backend: &dyn StoreBackend,
+    pairs: &[(String, String)],
+) -> Result<(), String> {
+    rmw_store(lock_target, STORE_LOCK_WAIT, backend, |map| {
         for (k, v) in pairs {
             map.insert(k.clone(), v.clone());
         }
@@ -4557,7 +4565,17 @@ pub(crate) fn store_provisioned(key: &str, value: &str) -> Result<(), String> {
     if !target.exists() {
         return Err(format!("{} does not exist", target.display()));
     }
-    rmw_store(&target, STORE_LOCK_WAIT, &SopsBackend::new(&target), |map| {
+    store_provisioned_in(&target, &SopsBackend::new(&target), key, value)
+}
+
+/// [`store_provisioned`] over any backend.
+pub(crate) fn store_provisioned_in(
+    lock_target: &Path,
+    backend: &dyn StoreBackend,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    rmw_store(lock_target, STORE_LOCK_WAIT, backend, |map| {
         map.insert(key.to_string(), value.to_string());
         Ok(())
     })
@@ -9271,6 +9289,18 @@ mod store_lock_tests {
     struct SlowFile {
         path: PathBuf,
         commit_ms: u64,
+        /// When set, a commit waits until this many writers have STARTED
+        /// (each counts itself in just before it calls into the store), then
+        /// a moment more: whichever commits first provably overlaps the
+        /// other, and a writer that does not hold the lock reads a stale map.
+        gate: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    impl SlowFile {
+        fn seed(&self, map: &BTreeMap<String, String>) {
+            let text: String = map.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            std::fs::write(&self.path, text).unwrap();
+        }
     }
 
     impl StoreBackend for SlowFile {
@@ -9279,7 +9309,16 @@ mod store_lock_tests {
             Ok(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
         }
         fn commit(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
-            std::thread::sleep(Duration::from_millis(self.commit_ms));
+            match &self.gate {
+                Some(g) => {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while g.load(std::sync::atomic::Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                None => std::thread::sleep(Duration::from_millis(self.commit_ms)),
+            }
             let text: String = map.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
             std::fs::write(&self.path, text).map_err(|e| e.to_string())
         }
@@ -9304,7 +9343,7 @@ mod store_lock_tests {
     #[test]
     fn two_writers_racing_through_a_slow_commit_both_keep_their_keys() {
         let target = scratch("race");
-        let backend = std::sync::Arc::new(SlowFile { path: target.with_extension("txt"), commit_ms: 300 });
+        let backend = std::sync::Arc::new(SlowFile { path: target.with_extension("txt"), commit_ms: 300, gate: None });
         let mut handles = Vec::new();
         for key in ["NATS_NODE_PASSWORD_ALPHA", "NATS_NODE_PASSWORD_BETA"] {
             let (t, b) = (target.clone(), backend.clone());
@@ -9323,7 +9362,7 @@ mod store_lock_tests {
     #[test]
     fn an_upsert_and_a_remove_racing_neither_undoes_the_other() {
         let target = scratch("upsert-remove");
-        let backend = std::sync::Arc::new(SlowFile { path: target.with_extension("txt"), commit_ms: 300 });
+        let backend = std::sync::Arc::new(SlowFile { path: target.with_extension("txt"), commit_ms: 300, gate: None });
         backend.commit(&BTreeMap::from([("OLD".to_string(), "x".to_string()), ("KEEP".to_string(), "y".to_string())])).unwrap();
         let (t1, b1) = (target.clone(), backend.clone());
         let upsert = std::thread::spawn(move || {
@@ -9351,7 +9390,7 @@ mod store_lock_tests {
             let _ = release_rx.recv();
         });
         locked_rx.recv().unwrap();
-        let backend = SlowFile { path: target.with_extension("txt"), commit_ms: 0 };
+        let backend = SlowFile { path: target.with_extension("txt"), commit_ms: 0, gate: None };
         let started = std::time::Instant::now();
         let err = rmw_store(&target, Duration::from_millis(200), &backend, |_| Ok(())).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5), "the wait is bounded");
@@ -9451,25 +9490,63 @@ mod store_lock_tests {
                 vec!["KEEP".into(), "NEW".into(), "ROT".into()],
             ),
         ];
-        for (name, initial, op, expected) in cases {
-            let target = scratch(&format!("w-{name}"));
-            let start = initial;
-            let backend = std::sync::Arc::new(SlowFile { path: target.with_extension("txt"), commit_ms: 250 });
-            backend.commit(&start.iter().map(|k| (k.to_string(), "x".to_string())).collect()).unwrap();
-            let op = std::sync::Arc::new(op);
-            let (t1, b1, o1) = (target.clone(), backend.clone(), op.clone());
-            let writer = std::thread::spawn(move || (o1.as_ref())(&t1, b1.as_ref()));
-            let (t2, b2) = (target.clone(), backend.clone());
+        // `NEW` would itself be config-class (a name `move-config` rightly moves
+        // out), so the racing upsert writes a secret-class key.
+        const RACER: &str = "NATS_NEW_PASSWORD";
+        let op_cases: Vec<(&str, Vec<&str>, std::sync::Arc<Op>, Vec<String>)> =
+            cases.into_iter().map(|(n, i, o, e)| (n, i, std::sync::Arc::new(o), e)).collect();
+        for (name, initial, op, expected) in op_cases {
+            for round in 0..20 {
+                let target = scratch(&format!("w-{name}-{round}"));
+                let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let backend = std::sync::Arc::new(SlowFile {
+                    path: target.with_extension("txt"), commit_ms: 0, gate: Some(started.clone()),
+                });
+                backend.seed(&initial.iter().map(|k| (k.to_string(), "x".to_string())).collect());
+                let (t1, b1, o1, s1) = (target.clone(), backend.clone(), op.clone(), started.clone());
+                let writer = std::thread::spawn(move || {
+                    s1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (o1.as_ref())(&t1, b1.as_ref())
+                });
+                let (t2, b2, s2) = (target.clone(), backend.clone(), started.clone());
+                let upsert = std::thread::spawn(move || {
+                    s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    rmw_store(&t2, WAIT, b2.as_ref(), |m| { m.insert(RACER.into(), "z".into()); Ok(()) }).unwrap();
+                });
+                writer.join().unwrap();
+                upsert.join().unwrap();
+                let mut got = keys(&backend);
+                got.sort();
+                let mut want: Vec<String> = expected.iter().map(|k| if k == "NEW" { RACER.to_string() } else { k.clone() }).collect();
+                want.sort();
+                assert_eq!(got, want, "{name} (round {round}): one writer undid the other");
+            }
+        }
+    }
+
+    /// The real entry points (`store_upsert_in`, `store_provisioned_in`: what
+    /// `store_upsert` and `store_provisioned` call with the sops backend), two
+    /// threads each, gated so they provably overlap: no key is lost.
+    #[test]
+    fn the_real_upsert_and_provisioned_entry_points_lose_no_key_under_overlap() {
+        for round in 0..20 {
+            let target = scratch(&format!("entry-{round}"));
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let backend = std::sync::Arc::new(SlowFile { path: target.with_extension("txt"), commit_ms: 0, gate: Some(started.clone()) });
+            backend.seed(&BTreeMap::from([("KEEP".to_string(), "x".to_string())]));
+            let (t1, b1, s1) = (target.clone(), backend.clone(), started.clone());
             let upsert = std::thread::spawn(move || {
-                rmw_store(&t2, WAIT, b2.as_ref(), |m| { m.insert("NEW".into(), "z".into()); Ok(()) }).unwrap();
+                s1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                store_upsert_in(&t1, b1.as_ref(), &[("UPSERTED".to_string(), "u".to_string())]).unwrap();
             });
-            writer.join().unwrap();
+            let (t2, b2, s2) = (target.clone(), backend.clone(), started.clone());
+            let provisioned = std::thread::spawn(move || {
+                s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                store_provisioned_in(&t2, b2.as_ref(), "PROVISIONED", "p").unwrap();
+            });
             upsert.join().unwrap();
-            let mut got = keys(&backend);
-            got.sort();
-            let mut want = expected;
-            want.sort();
-            assert_eq!(got, want, "{name}: one writer undid the other");
+            provisioned.join().unwrap();
+            assert_eq!(keys(&backend), ["KEEP", "PROVISIONED", "UPSERTED"], "round {round}: an entry point lost a key");
         }
     }
 
@@ -9478,7 +9555,7 @@ mod store_lock_tests {
     #[test]
     fn a_rotation_does_not_resurrect_a_key_removed_since_it_started() {
         let target = scratch("rot-resurrect");
-        let backend = SlowFile { path: target.with_extension("txt"), commit_ms: 0 };
+        let backend = SlowFile { path: target.with_extension("txt"), commit_ms: 0, gate: None };
         backend.commit(&BTreeMap::from([("A".to_string(), "old".to_string()), ("B".to_string(), "old".to_string())])).unwrap();
         let at_start: BTreeSet<String> = ["A", "B"].iter().map(|s| s.to_string()).collect();
         // Another writer removes A after the rotation started.
@@ -9501,8 +9578,11 @@ mod store_lock_tests {
         let raw = include_str!("secrets.rs");
         let src = crate::test_src::own_code(raw);
         let src = src.as_str();
-        for f in ["pub fn store_upsert(", "pub(crate) fn store_provisioned("] {
+        for f in ["pub(crate) fn store_upsert_in(", "pub(crate) fn store_provisioned_in("] {
             assert!(crate::test_src::fn_body(src, f).contains("rmw_store("), "{f}");
+        }
+        for (f, via) in [("pub fn store_upsert(", "store_upsert_in("), ("pub(crate) fn store_provisioned(", "store_provisioned_in(")] {
+            assert!(crate::test_src::fn_body(src, f).contains(via), "{f} runs through {via}");
         }
         for f in ["pub(crate) fn remove_keys_via(", "pub(crate) fn mint_where_via(", "pub(crate) fn move_config_via(", "pub(crate) fn drop_retired_via(", "pub(crate) fn merge_via("] {
             assert!(crate::test_src::fn_body(src, f).contains("rmw_store("), "{f}");
