@@ -203,7 +203,7 @@ fn residue_remedy(env_failed: bool, leftovers: &[&String]) -> String {
     if !leftovers.is_empty() {
         parts.push(format!(
             "shred -u {} — only files that hold a plaintext secret (a passphrase, a `.plain.` file); \
-             the store, its `.bak_*` copies, `rotations.json` and `reveal-audit.log` belong there",
+             the store, its `.bak_*` copies, `rotations.json`, `reveal-audit.log` and the EMPTY owner-only `.env.sops.lock` belong there",
             leftovers.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
         ));
     }
@@ -396,9 +396,39 @@ pub(crate) fn secrets_dir_files(root: &Path) -> Vec<String> {
     }
     let mut out = crate::commands::security_local::runtime_residue_files(root);
     walk(&root.join("secrets"), root, &mut out);
+    // The store's lock is not residue, but only as exactly what it is: an
+    // empty regular file, owner-only, owned like the store. Any other state
+    // stays in the list and the row names it.
+    let lock_rel = format!("secrets/{}", super::secrets::STORE_LOCK_NAME);
+    if store_lock_is_plain(root) {
+        out.retain(|r| r != &lock_rel);
+    }
     out.sort();
     out.dedup();
     out
+}
+
+/// Is `secrets/.env.sops.lock` (if present) exactly the empty lock the CLI
+/// creates: a regular file (not a symlink), zero bytes, owned by whoever owns
+/// the store (the directory when there is no store yet), and no wider in mode
+/// than the store (0600 when there is none)? An absent lock is trivially fine.
+pub(crate) fn store_lock_is_plain(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = root.join("secrets");
+    let Ok(lock) = std::fs::symlink_metadata(dir.join(super::secrets::STORE_LOCK_NAME)) else {
+        return true;
+    };
+    if !lock.file_type().is_file() || lock.len() != 0 {
+        return false;
+    }
+    let (owner, mode) = match std::fs::symlink_metadata(dir.join("env.sops")) {
+        Ok(m) if m.file_type().is_file() => (m.uid(), m.mode() & 0o777),
+        _ => match std::fs::symlink_metadata(&dir) {
+            Ok(d) => (d.uid(), 0o600),
+            Err(_) => return false,
+        },
+    };
+    lock.uid() == owner && lock.mode() & 0o777 & !mode == 0
 }
 
 /// What to do when this account cannot use the docker API: the usual cause
@@ -2116,5 +2146,117 @@ mod docker_refused_tests {
         let own = crate::test_src::own_code(include_str!("secrets_delivery.rs"));
         assert!(crate::test_src::fn_body(&own, "pub fn secrets_not_in_env_row(").contains("docker_refusal()"));
         assert!(crate::test_src::fn_body(&own, "pub fn shared_secrets_row(").contains("docker_refusal()"));
+    }
+
+    // ── the store's lock file is not residue (see #1652) ────────────────
+
+    /// A file-backed store, standing in for sops: what matters here is the
+    /// directory the real writer leaves behind, lock included.
+    struct FileStore(std::path::PathBuf);
+    impl super::super::secrets::StoreBackend for FileStore {
+        fn load(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+            let t = std::fs::read_to_string(&self.0).unwrap_or_default();
+            Ok(t.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect())
+        }
+        fn commit(&self, m: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+            let t: String = m.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            std::fs::write(&self.0, t).map_err(|e| e.to_string())
+        }
+    }
+
+    fn install(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("noo-lock-residue-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        root
+    }
+
+    /// Every scanner of the secrets directory, run as `verify` runs it.
+    fn scan(root: &Path) -> Check {
+        judge(&[h("noo-gateway", "gateway", &["NOO_LOG"])], &secrets_dir_files(root))
+    }
+
+    fn write_through_the_product_path(root: &Path) {
+        let store = root.join("secrets/env.sops");
+        super::super::secrets::store_upsert_in(&store, &FileStore(store.clone()), &[("A_PASSWORD".into(), "x".into())]).unwrap();
+    }
+
+    #[test]
+    fn after_a_store_write_every_secrets_dir_scanner_is_clean() {
+        let root = install("clean");
+        write_through_the_product_path(&root);
+        let lock = root.join("secrets/.env.sops.lock");
+        assert!(lock.is_file(), "the write left its lock beside the store");
+        assert_eq!(std::fs::metadata(&lock).unwrap().len(), 0, "nothing is ever written to the lock");
+        let files = secrets_dir_files(&root);
+        assert!(!files.iter().any(|f| f.ends_with(".lock")), "{files:?}");
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        // A second write reuses it and the verdict holds.
+        write_through_the_product_path(&root);
+        assert_eq!(scan(&root).verdict, Verdict::Ok);
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&lock).unwrap().permissions());
+        assert_eq!(mode & 0o177, 0, "the lock is owner-only: {mode:o}");
+    }
+
+    #[test]
+    fn a_nonempty_lock_is_residue_and_is_named() {
+        let root = install("nonempty");
+        write_through_the_product_path(&root);
+        std::fs::write(root.join("secrets/.env.sops.lock"), "4242\n").unwrap();
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("secrets/.env.sops.lock"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_symlinked_lock_is_residue_and_is_named() {
+        let root = install("symlink");
+        write_through_the_product_path(&root);
+        let lock = root.join("secrets/.env.sops.lock");
+        std::fs::remove_file(&lock).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &lock).unwrap();
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("secrets/.env.sops.lock"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_world_readable_lock_is_residue_until_the_next_take_tightens_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = install("mode");
+        write_through_the_product_path(&root);
+        let lock = root.join("secrets/.env.sops.lock");
+        std::fs::set_permissions(root.join("secrets/env.sops"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Fail, "{}", c.detail);
+        write_through_the_product_path(&root);
+        assert_eq!(scan(&root).verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn any_other_stray_file_still_fails_beside_a_good_lock() {
+        let root = install("stray");
+        write_through_the_product_path(&root);
+        for name in [".env.sops.lock.old", "env.sops.plain", ".lock", "env.sops.lock", "notes.txt"] {
+            let f = root.join("secrets").join(name);
+            std::fs::write(&f, "").unwrap();
+            let c = scan(&root);
+            assert_eq!(c.verdict, Verdict::Fail, "{name}: {}", c.detail);
+            assert!(c.detail.contains(&format!("secrets/{name}")), "{name}: {}", c.detail);
+            std::fs::remove_file(&f).unwrap();
+        }
+        assert_eq!(scan(&root).verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn the_lock_name_is_the_one_the_writer_creates() {
+        assert_eq!(super::super::secrets::STORE_LOCK_NAME, ".env.sops.lock");
+        let root = install("name");
+        write_through_the_product_path(&root);
+        assert!(root.join("secrets").join(super::super::secrets::STORE_LOCK_NAME).is_file());
     }
 }

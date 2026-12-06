@@ -3448,6 +3448,12 @@ thread_local! {
     static STORE_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// File name of the lock beside the real store (`secrets/env.sops`). Always
+/// EMPTY: the verify row `secrets not in env` accepts exactly this name, as an
+/// empty owner-only regular file, and nothing else under `secrets/` that is
+/// not the store.
+pub(crate) const STORE_LOCK_NAME: &str = ".env.sops.lock";
+
 /// Take the lock for the store at `target`, waiting up to `wait`.
 pub(crate) fn take_store_lock(target: &Path, wait: std::time::Duration) -> Result<StoreLock, String> {
     use std::os::unix::io::AsRawFd as _;
@@ -3460,12 +3466,21 @@ pub(crate) fn take_store_lock(target: &Path, wait: std::time::Duration) -> Resul
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let f = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .mode(0o600)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    // The lock is EMPTY and stays empty (nothing here ever writes to it: it
+    // is only flock'ed), and the verify row `secrets not in env` accepts it
+    // only as an empty 0600-or-tighter file. A lock an rc left at 0644 is
+    // brought back to 0600 on the next take.
+    if f.metadata().map(|m| m.permissions().mode() & 0o177 != 0).unwrap_or(false) {
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
     let deadline = std::time::Instant::now() + wait;
     loop {
         // SAFETY: flock on a descriptor this value owns.
