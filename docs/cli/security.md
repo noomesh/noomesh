@@ -10,6 +10,7 @@ Does not cover: exec-approval decisions (`noo approval`, under Agents & channels
 - **Scopes** (`--scope read|write|admin|peer|ingest|graph`, set at `user create`/`set-scopes`) decide what a login may *do*. `read`, `write` and `admin` map to the roles User / Operator / Admin; `ingest` and `graph` are additive capabilities for a User that open exactly one thing each (document upload; the six graph query routes, see [below](#graph-scope)) and change nothing else; **KB roles** (`grant-role --role team:ops`) decide which *documents* a user can see. Different axes, different verbs.
 - A **service key** (`service-key issue <consumer>`) is minted by an operator for an external system with explicit scopes and a rate cap; **your own MCP key** (`service-key self`) is bound to your account and carries your scopes — nothing more. Neither is a JWT.
 - `pki rotate-all` re-issues expiring **leaf** certs and delivers them; `pki rotate-ca` replaces the **CA** with a cross-signed transition; `pki push-nodes` re-issues every registered node's cert and stages it on the pull rail in one pass, for a fleet that missed a delivery. `pki rotate` only writes local files; `issue-node` issues a cert and delivers it, waiting for the node to confirm it applied (`--mint-only` skips delivery).
+- Certificates of services the stack no longer runs (the TEI engine, removed in 0.6.30: `services/tei*/` and `nodes/<node>/services/tei*/`) are never rotated and are left out of verify's `cert expiry` row. `pki status` lists them under "retired (safe to remove)"; `noo security pki prune-retired` lists the exact files, and `--yes` removes them. Nothing removes them unasked.
 - `secrets audit` reports; `secrets resync` makes a Postgres role match the value already in the store; `secrets rotate` mints a **new** value and applies it. Fleet-wide secrets are pushed with `noo cluster push-secrets` (Fleet), never rotated here.
 - **Posture** gates (`posture set`) are a short allow-list of security switches stored in the database and applied at gateway boot; everything else is `noo config` (Stack & data).
 
@@ -572,6 +573,7 @@ hardware (decision 2026-10-26).
 | `noo security pki issue-sso-key` | `[--force]` | Issue the Grafana SSO key pair (pki/sso/); --force re-mints and logs Grafana out |
 | `noo security pki rotate` | `<node_id> <ip> [--days <n>]` | Hidden: alias of `pki issue` (local files only; not delivered) |
 | `noo security pki fix-modes` | `[--dry-run]` | Repair PKI key modes now (upgrade and issue do too); print sudo lines for the rest |
+| `noo security pki prune-retired` | `[-y\|--yes]` | List (or with --yes remove) certificate files of retired services |
 | `noo security pki issue-client` | `<operator> [--days <n>] [--force]` | Issue and register your operator client certificate for posture writes (key 0600, own dir) |
 | `noo security pki rotate-client` | `<operator> [--days <n>]` | Replace your operator certificate: register the new one, then revoke the old |
 | `noo security pki revoke-client` | `<operator> [--thumbprint <tp> \| --others] [-y\|--yes]` | Revoke an operator's certificates (bare: ALL of them); asks for confirmation (-y) |

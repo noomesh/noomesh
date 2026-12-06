@@ -197,7 +197,7 @@ pub use models::{
     models_cached, models_huggingface, models_info, models_list, models_ollama, models_pull,
     models_recommended, models_search,
 };
-pub use pki::{pki_fix_modes, pki_init, pki_issue, pki_issue_client, pki_issue_gateway, pki_issue_service, pki_issue_sso_key, pki_revoke_client, pki_rotate, pki_rotate_client, pki_status};
+pub use pki::{pki_fix_modes, pki_init, pki_issue, pki_issue_client, pki_issue_gateway, pki_issue_service, pki_issue_sso_key, pki_prune_retired, pki_revoke_client, pki_rotate, pki_rotate_client, pki_status};
 pub use proactive::{proactive_history, proactive_rules, proactive_status};
 pub use prompt_skills::{
     prompt_skills_create, prompt_skills_decide, prompt_skills_evolve, prompt_skills_info, prompt_skills_list,
