@@ -8329,22 +8329,31 @@ pub(crate) fn nats_node_users_check(
                 mismatched.push(id);
             }
         }
-        if !no_password.is_empty() || !mismatched.is_empty() {
-            let mut parts: Vec<String> = Vec::new();
-            if !mismatched.is_empty() {
-                parts.push(format!(
-                    "{}: the stored bus password does not match the digest in users.conf — the bus refuses what the node presents",
-                    mismatched.join(", ")));
-            }
+        let basis_note = if registry_read { "" } else { " (registry unreadable: judged from the issued credentials only)" };
+        if !mismatched.is_empty() {
+            let mut detail = format!(
+                "{}: the stored bus password does not match the digest in users.conf — the bus refuses what the node presents",
+                mismatched.join(", "));
             if !no_password.is_empty() {
-                parts.push(format!(
-                    "{}: users.conf has a user but the store holds no bus password for it — nothing here can reproduce it",
-                    no_password.join(", ")));
+                detail.push_str(&format!("; {}: no stored password to check", no_password.join(", ")));
             }
             return fail(
                 NAME,
-                format!("{}{}", parts.join("; "), if registry_read { "" } else { " (registry unreadable: judged from the issued credentials only)" }),
-                "noo cluster nats-users render   # rewrites each digest from the stored password; if the node still cannot connect, or its password is not in the store: noo cluster nats-creds rotate <node>   # mints a new one, delivers it over the rail and renders it",
+                format!("{detail}{basis_note}"),
+                "noo cluster nats-users render   # rewrites each digest from the stored password; if the node still cannot connect: noo cluster nats-creds rotate <node>   # mints a new one, delivers it over the rail and renders it",
+            );
+        }
+        if !no_password.is_empty() {
+            // Only a warning: a digest the install rendered earlier can outlive
+            // its stored password (a store restored from an older copy), and
+            // that node keeps working until its password is next rotated.
+            return warn(
+                NAME,
+                format!(
+                    "{}: users.conf has a user but the store holds no bus password for it — it cannot be verified or re-rendered here; \
+                     if the node connects, nothing is wrong yet{basis_note}",
+                    no_password.join(", ")),
+                Some("noo cluster nats-creds rotate <node>   # mints a new password, delivers it over the rail and renders it".to_string()),
             );
         }
         let more = if skipped > 0 { format!(" ({skipped} more not checked: at most {NODE_PASSWORD_CHECKS_MAX} per run)") } else { String::new() };
@@ -13554,6 +13563,21 @@ mod tests {
         assert_eq!(nats_principals_check(None, &[], &[]).verdict, Verdict::Warn);
     }
 
+    /// More nodes than the per-run cap: the row says how many were not checked.
+    #[test]
+    fn nats_node_users_says_how_many_nodes_it_did_not_check() {
+        use crate::commands::nats_users::{nats_bcrypt, render_users_conf, Principal, Role};
+        let digest = nats_bcrypt("shared-test-pw").unwrap();
+        let ids: Vec<String> = (0..NODE_PASSWORD_CHECKS_MAX + 1).map(|i| format!("n{i:02}")).collect();
+        let conf = render_users_conf(&ids.iter().map(|n| Principal {
+            user: format!("node-{n}"), hash: digest.clone(), role: Role::Node,
+        }).collect::<Vec<_>>());
+        let stored: std::collections::BTreeMap<String, String> = ids.iter().map(|n| (n.clone(), "shared-test-pw".to_string())).collect();
+        let c = nats_node_users_check(Some(&conf), &ids, true, Some(&stored));
+        assert!(c.detail.contains("1 more not checked") && c.detail.contains("16 per run"), "{}", c.detail);
+        assert!(c.detail.contains(&format!("{NODE_PASSWORD_CHECKS_MAX} stored password(s) match")), "{}", c.detail);
+    }
+
     #[test]
     fn nats_node_users_checks_each_stored_password_against_its_digest() {
         use crate::commands::nats_users::{nats_bcrypt, render_users_conf, Principal, Role};
@@ -13575,11 +13599,15 @@ mod tests {
         assert!(c.detail.contains("alpha") && c.detail.contains("does not match") && !c.detail.contains("beta:"), "{}", c.detail);
         assert!(!c.detail.contains("someone-elses") && !c.detail.contains("pw-alpha"), "a password reached the row");
         assert!(c.remedy.as_deref().unwrap().contains("nats-creds rotate"));
-        // A missing stored password.
+        // A user with no stored password: a warning, not a failure.
         let lost = stored(&[("alpha", "pw-alpha")]);
         let c = nats_node_users_check(Some(&conf), &holders, true, Some(&lost));
-        assert_eq!(c.verdict, Verdict::Fail);
+        assert_eq!(c.verdict, Verdict::Warn);
         assert!(c.detail.contains("beta") && c.detail.contains("holds no bus password"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap().contains("nats-creds rotate"));
+        // A mismatch and a missing password together: the mismatch decides.
+        let both = stored(&[("alpha", "someone-elses")]);
+        assert_eq!(nats_node_users_check(Some(&conf), &holders, true, Some(&both)).verdict, Verdict::Fail);
         // The store could not be read: said, not guessed.
         let c = nats_node_users_check(Some(&conf), &holders, true, None);
         assert_eq!(c.verdict, Verdict::Ok);

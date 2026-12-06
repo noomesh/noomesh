@@ -1056,17 +1056,68 @@ fn fold_registry(issued: &mut BTreeMap<String, Issued>, registry: &[String]) {
 /// node in the ledger, except a credential issued under
 /// [`FRESH_ISSUE_SECS`] ago and not yet rendered (a provision in flight, not
 /// a missing user).
-fn holders_from(issued: &BTreeMap<String, Issued>, registry: &[String], now: u64, rendered: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = registry.to_vec();
+fn holders_from(
+    issued: &BTreeMap<String, Issued>,
+    registry: &[String],
+    now: u64,
+    rendered: &[String],
+    rotating: &BTreeMap<String, u64>,
+) -> Vec<String> {
+    let mid_rotation = |id: &String| rotating.get(id).is_some_and(|at| now.saturating_sub(*at) < ROTATE_GRACE_SECS);
+    let mut out: Vec<String> = registry.iter().filter(|id| !mid_rotation(id)).cloned().collect();
     for (id, e) in issued {
         let in_flight = !e.seen && now.saturating_sub(e.at) < FRESH_ISSUE_SECS && !rendered.contains(id);
-        if !in_flight {
+        if !in_flight && !mid_rotation(id) {
             out.push(id.clone());
         }
     }
     out.sort();
     out.dedup();
     out
+}
+
+/// A node whose bus password is being rotated: the new password is stored
+/// before it is delivered and rendered, so until the render the stored
+/// password and the digest in the file differ BY DESIGN.
+pub const ROTATING_NODES: &str = "monitoring/nats/rotating-nodes";
+/// How long a rotation in flight is excused from the verify row. After it, a
+/// mismatch is a failure.
+pub const ROTATE_GRACE_SECS: u64 = 900;
+
+fn read_rotating(repo: &std::path::Path) -> BTreeMap<String, u64> {
+    let text = std::fs::read_to_string(repo.join(ROTATING_NODES)).unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if let [id, at] = parts.as_slice() {
+            if let (true, Ok(at)) = (valid_node_id(id), at.parse::<u64>()) {
+                out.insert((*id).to_string(), at);
+            }
+        }
+    }
+    out
+}
+
+/// Record, under the bus lock, that these nodes' stored passwords are about
+/// to change ahead of their delivery. The next successful render clears it
+/// (the file is then derived from the store again).
+pub fn mark_rotating(repo: &std::path::Path, nodes: &[String]) -> Result<(), String> {
+    let _held = UsersLock::take(repo, USERS_LOCK_WAIT)?;
+    let mut rotating = read_rotating(repo);
+    for n in nodes.iter().filter(|n| valid_node_id(n)) {
+        rotating.insert(n.clone(), unix_now());
+    }
+    let path = repo.join(ROTATING_NODES);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let text: String = rotating.iter().map(|(id, at)| format!("{id} {at}\n")).collect();
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let r = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r.map_err(|e| format!("could not record the rotation in {}: {e}", path.display()))
 }
 
 /// users.conf and the node ids that must be in it, read together under the
@@ -1076,7 +1127,7 @@ pub fn bus_state(repo: &std::path::Path, registry: &[String]) -> (Option<String>
     let _held = UsersLock::take(repo, std::time::Duration::from_secs(5)).ok();
     let conf = std::fs::read_to_string(repo.join(USERS_CONF)).ok();
     let rendered = node_users_in_conf(conf.as_deref().unwrap_or_default());
-    (conf, holders_from(&read_issued(repo), registry, unix_now(), &rendered))
+    (conf, holders_from(&read_issued(repo), registry, unix_now(), &rendered, &read_rotating(repo)))
 }
 
 /// A builder of the users file text from the full node list.
@@ -1186,6 +1237,8 @@ fn render_locked_with_writer(
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
     let changed = write_verified(&target, text.as_bytes(), writer)?;
+    // The file is derived from the store again: no rotation is pending.
+    let _ = std::fs::remove_file(repo.join(ROTATING_NODES));
     let reloaded = if changed { reload.map(|r| r()).unwrap_or(false) } else { true };
     Ok(RenderOutcome { target, users, minted, changed, reloaded, registry_unreadable, missing_passwords: Vec::new() })
 }
@@ -1571,7 +1624,11 @@ pub(crate) fn rerender_for_roll_with(
     }
     // The users the file already names are read INSIDE the render's lock
     // (`keep_file_users`), after any forget that was running has finished.
-    render_plan(repo, BusPlan { keep_file_users: true, registry: Some(registry), seams, ..BusPlan::default() }, &[], false, reload).map(Some)
+    let out = render_plan(repo, BusPlan { keep_file_users: true, registry: Some(registry), seams, ..BusPlan::default() }, &[], false, reload)?;
+    if let Some(note) = out.missing_note() {
+        ui::warned(&note);
+    }
+    Ok(Some(out))
 }
 
 /// Give every DECLARED add-on its own principal on an install that predates
@@ -1629,6 +1686,9 @@ pub(crate) fn reconcile_with(
     let fresh = mint(root, &declared)?;
     let mut out = render_plan(root, BusPlan { keep_file_users: true, registry: Some(registry), seams, ..BusPlan::default() }, &[], false, reload)?;
     out.minted = fresh.into_iter().map(|(k, _)| k).collect();
+    if let Some(note) = out.missing_note() {
+        ui::warned(&note);
+    }
     Ok(Some(out))
 }
 
@@ -1997,6 +2057,9 @@ pub fn cluster_nats_creds_rotate(g: &Globals, args: &[String]) -> Result<i32, Un
         pairs.push((node_secret_key(n), pw.clone()));
         minted.insert(n.clone(), pw);
     }
+    // The new passwords are stored ahead of their delivery and render: tell
+    // verify, so it does not call the interval a mismatch.
+    let _ = mark_rotating(&crate::envfile::repo_root(), &nodes);
     if let Err(e) = crate::commands::secrets::store_upsert(&pairs) {
         fail(g.json, ExitCode::Generic, "store_write_failed",
             &format!("could not write the minted password(s) to secrets/env.sops: {e}"),
@@ -3132,9 +3195,9 @@ mod tests {
             ("old".to_string(), Issued { seen: false, at: 100 }),
             ("done".to_string(), Issued { seen: true, at: 0 }),
         ]);
-        let h = holders_from(&ledger, &strs(&["ctrl"]), 1_100, &[]);
+        let h = holders_from(&ledger, &strs(&["ctrl"]), 1_100, &[], &BTreeMap::new());
         assert_eq!(h, ["ctrl", "done", "old"]);
-        assert!(holders_from(&ledger, &[], 1_100, &strs(&["young"])).contains(&"young".to_string()));
+        assert!(holders_from(&ledger, &[], 1_100, &strs(&["young"]), &BTreeMap::new()).contains(&"young".to_string()));
     }
 
     #[test]
@@ -3348,7 +3411,7 @@ mod tests {
         write_issued(&repo, &BTreeMap::from([("alpha".to_string(), Issued { seen: false, at: 5 })])).unwrap();
         issue_node(&repo, "alpha").unwrap();
         assert_eq!(read_issued(&repo)["alpha"].at, 5);
-        let holders = holders_from(&read_issued(&repo), &[], 5 + FRESH_ISSUE_SECS + 1, &[]);
+        let holders = holders_from(&read_issued(&repo), &[], 5 + FRESH_ISSUE_SECS + 1, &[], &BTreeMap::new());
         assert_eq!(holders, ["alpha"]);
     }
 
@@ -3591,5 +3654,32 @@ mod tests {
             registry_unreadable: None, missing_passwords: lost,
         };
         assert!(out.missing_note().unwrap().contains("bus password for gamma is missing from the store: re-provision it"));
+    }
+
+    /// A rotation in flight (the new password stored, not yet delivered and
+    /// rendered) is not a mismatch for the verify row; the next render ends
+    /// the excuse, and so does the grace running out.
+    #[test]
+    fn a_node_mid_rotation_is_excused_until_the_render_or_the_grace_ends() {
+        let repo = scratch("rotating");
+        render(&repo, with_nodes(&strs(&["ctrl", "alpha"])));
+        let registry = strs(&["ctrl", "alpha"]);
+        assert_eq!(bus_state(&repo, &registry).1, ["alpha", "ctrl"]);
+        mark_rotating(&repo, &strs(&["alpha"])).unwrap();
+        assert_eq!(bus_state(&repo, &registry).1, ["ctrl"], "alpha is mid-rotation");
+        render(&repo, with_nodes(&strs(&["ctrl", "alpha"])));
+        assert_eq!(bus_state(&repo, &registry).1, ["alpha", "ctrl"], "a render ends the excuse");
+        let old = BTreeMap::from([("alpha".to_string(), 10u64)]);
+        let h = holders_from(&BTreeMap::new(), &registry, 10 + ROTATE_GRACE_SECS + 1, &[], &old);
+        assert_eq!(h, ["alpha", "ctrl"], "the grace ran out");
+    }
+
+    /// The roll paths say which nodes they could not write a user for.
+    #[test]
+    fn the_roll_paths_print_the_missing_password_note() {
+        let src = include_str!("nats_users.rs");
+        for f in ["pub(crate) fn rerender_for_roll_with(", "pub(crate) fn reconcile_with("] {
+            assert!(crate::test_src::fn_body(src, f).contains("missing_note()"), "{f}");
+        }
     }
 }
