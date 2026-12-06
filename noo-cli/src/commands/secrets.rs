@@ -9493,7 +9493,8 @@ mod store_lock_tests {
         // `NEW` would itself be config-class (a name `move-config` rightly moves
         // out), so the racing upsert writes a secret-class key.
         const RACER: &str = "NATS_NEW_PASSWORD";
-        let op_cases: Vec<(&str, Vec<&str>, std::sync::Arc<Op>, Vec<String>)> =
+        type OpCase = (&'static str, Vec<&'static str>, std::sync::Arc<Op>, Vec<String>);
+        let op_cases: Vec<OpCase> =
             cases.into_iter().map(|(n, i, o, e)| (n, i, std::sync::Arc::new(o), e)).collect();
         for (name, initial, op, expected) in op_cases {
             for round in 0..20 {
