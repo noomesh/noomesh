@@ -3453,9 +3453,6 @@ fn prepare_store(
     Ok(PreparedStore { tmp })
 }
 
-/// A verified replacement file, not yet installed. Dropping without
-/// [`PreparedStore::commit`] removes it — so every early-return path in
-/// `secrets_rotate` cleans up without needing its own handler.
 // ── one writer at a time ─────────────────────────────────────────────────
 
 /// How long a store writer waits for another `noo` process that is writing
