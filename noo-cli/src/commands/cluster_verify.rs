@@ -8261,13 +8261,30 @@ pub(crate) fn nats_principals_check(users_conf: Option<&str>, bridge_sites: &[(S
     ok("nats principals", detail)
 }
 
+/// How many nodes' stored passwords the `nats node users` row verifies per run.
+pub(crate) const NODE_PASSWORD_CHECKS_MAX: usize = 16;
+
 /// The `nats node users` row: every node that holds a bus credential has its
 /// user in the rendered users.conf. `holders` is the issued-nodes ledger plus
 /// the registry, and a node in either that the file does not name cannot
 /// authenticate (the bus logs `authentication error` for it while its HTTP
 /// heartbeats still arrive). Two provisions run close together used to
 /// produce exactly that. FAIL names each node and the render that restores it.
-pub(crate) fn nats_node_users_check(users_conf: Option<&str>, holders: &[String], registry_read: bool) -> Check {
+///
+/// The user being present is not enough: the digest in the file must be the
+/// one the node's password hashes to. `stored` is each holder's stored bus
+/// password (a holder absent from it has none stored). A password that does
+/// not verify against its digest, or a user the controller holds no password
+/// for, is a FAIL naming the node. bcrypt verifies at most
+/// [`NODE_PASSWORD_CHECKS_MAX`] nodes per run (about 0.1 s each); the rest
+/// are counted as not checked. No password is printed. `None` = the store
+/// could not be read: the row says the passwords were not checked.
+pub(crate) fn nats_node_users_check(
+    users_conf: Option<&str>,
+    holders: &[String],
+    registry_read: bool,
+    stored: Option<&std::collections::BTreeMap<String, String>>,
+) -> Check {
     const NAME: &str = "nats node users";
     let Some(conf) = users_conf else {
         return warn(NAME, "could not read monitoring/nats/users.conf from the running checkout", None);
@@ -8283,7 +8300,57 @@ pub(crate) fn nats_node_users_check(users_conf: Option<&str>, holders: &[String]
     missing.dedup();
     if missing.is_empty() {
         let basis = if registry_read { "" } else { " (registry unreadable: judged from the issued credentials only)" };
-        return ok(NAME, format!("all {} node(s) holding a bus credential are in users.conf{basis}", rendered.len()));
+        let Some(stored) = stored else {
+            return ok(NAME, format!(
+                "all {} node(s) holding a bus credential are in users.conf{basis}; stored passwords not checked (the secret store could not be read)",
+                rendered.len()));
+        };
+        let digests = crate::commands::nats_users::digests_in_conf(conf);
+        let mut ids: Vec<&str> = holders
+            .iter()
+            .map(String::as_str)
+            .filter(|h| crate::commands::nats_users::valid_node_id(h))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let (mut no_password, mut mismatched, mut verified, mut skipped) = (Vec::new(), Vec::new(), 0usize, 0usize);
+        for id in ids {
+            let Some(pw) = stored.get(id) else {
+                no_password.push(id);
+                continue;
+            };
+            let Some(digest) = digests.get(&format!("node-{id}")) else { continue };
+            if verified >= NODE_PASSWORD_CHECKS_MAX {
+                skipped += 1;
+                continue;
+            }
+            verified += 1;
+            if !bcrypt::verify(pw, digest).unwrap_or(false) {
+                mismatched.push(id);
+            }
+        }
+        if !no_password.is_empty() || !mismatched.is_empty() {
+            let mut parts: Vec<String> = Vec::new();
+            if !mismatched.is_empty() {
+                parts.push(format!(
+                    "{}: the stored bus password does not match the digest in users.conf — the bus refuses what the node presents",
+                    mismatched.join(", ")));
+            }
+            if !no_password.is_empty() {
+                parts.push(format!(
+                    "{}: users.conf has a user but the store holds no bus password for it — nothing here can reproduce it",
+                    no_password.join(", ")));
+            }
+            return fail(
+                NAME,
+                format!("{}{}", parts.join("; "), if registry_read { "" } else { " (registry unreadable: judged from the issued credentials only)" }),
+                "noo cluster nats-users render   # rewrites each digest from the stored password; if the node still cannot connect, or its password is not in the store: noo cluster nats-creds rotate <node>   # mints a new one, delivers it over the rail and renders it",
+            );
+        }
+        let more = if skipped > 0 { format!(" ({skipped} more not checked: at most {NODE_PASSWORD_CHECKS_MAX} per run)") } else { String::new() };
+        return ok(NAME, format!(
+            "all {} node(s) holding a bus credential are in users.conf{basis}; {verified} stored password(s) match their digest{more}",
+            rendered.len()));
     }
     fail(
         NAME,
@@ -10481,7 +10548,18 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // Every node holding a bus credential has its user in that file.
         let registry_ids: Vec<String> = fleet.iter().filter_map(|n| n["id"].as_str().map(str::to_string)).collect();
         let (bus_conf, bus_holders) = crate::commands::nats_users::bus_state(&root, &registry_ids);
-        checks.push(nats_node_users_check(bus_conf.as_deref(), &bus_holders, !registry_ids.is_empty()));
+        let stored_pw: Option<std::collections::BTreeMap<String, String>> =
+            crate::commands::secrets::SecretStore::load_sops(&root.join("secrets/env.sops")).ok().map(|st| {
+                bus_holders
+                    .iter()
+                    .filter_map(|id| {
+                        st.get(&crate::commands::nats_users::node_secret_key(id))
+                            .filter(|v| !v.is_empty())
+                            .map(|v| (id.clone(), v.to_string()))
+                    })
+                    .collect()
+            });
+        checks.push(nats_node_users_check(bus_conf.as_deref(), &bus_holders, !registry_ids.is_empty(), stored_pw.as_ref()));
         // f99: a feature the add-on suggests for users or operators that only
         // admins hold (usually an enable that skipped the suggestions).
         checks.push(addon_access_check(addon_access_reads(g)));
@@ -13477,19 +13555,51 @@ mod tests {
     }
 
     #[test]
+    fn nats_node_users_checks_each_stored_password_against_its_digest() {
+        use crate::commands::nats_users::{nats_bcrypt, render_users_conf, Principal, Role};
+        let conf = render_users_conf(&[("alpha", "pw-alpha"), ("beta", "pw-beta")].iter().map(|(n, pw)| Principal {
+            user: format!("node-{n}"), hash: nats_bcrypt(pw).unwrap(), role: Role::Node,
+        }).collect::<Vec<_>>());
+        let holders: Vec<String> = ["alpha", "beta"].iter().map(|s| s.to_string()).collect();
+        let stored = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let good = stored(&[("alpha", "pw-alpha"), ("beta", "pw-beta")]);
+        let c = nats_node_users_check(Some(&conf), &holders, true, Some(&good));
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        assert!(c.detail.contains("2 stored password(s) match"), "{}", c.detail);
+        // A planted mismatch: the stored password is not the one the digest is of.
+        let wrong = stored(&[("alpha", "someone-elses"), ("beta", "pw-beta")]);
+        let c = nats_node_users_check(Some(&conf), &holders, true, Some(&wrong));
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("alpha") && c.detail.contains("does not match") && !c.detail.contains("beta:"), "{}", c.detail);
+        assert!(!c.detail.contains("someone-elses") && !c.detail.contains("pw-alpha"), "a password reached the row");
+        assert!(c.remedy.as_deref().unwrap().contains("nats-creds rotate"));
+        // A missing stored password.
+        let lost = stored(&[("alpha", "pw-alpha")]);
+        let c = nats_node_users_check(Some(&conf), &holders, true, Some(&lost));
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("beta") && c.detail.contains("holds no bus password"), "{}", c.detail);
+        // The store could not be read: said, not guessed.
+        let c = nats_node_users_check(Some(&conf), &holders, true, None);
+        assert_eq!(c.verdict, Verdict::Ok);
+        assert!(c.detail.contains("stored passwords not checked"), "{}", c.detail);
+    }
+
+    #[test]
     fn nats_node_users_fails_naming_a_node_whose_user_is_missing_and_is_clean_when_complete() {
         use crate::commands::nats_users::{render_users_conf, Principal, Role};
         let conf = |nodes: &[&str]| render_users_conf(&nodes.iter().map(|n| Principal {
             user: format!("node-{n}"), hash: "$2b$11$x".into(), role: Role::Node,
         }).collect::<Vec<_>>());
         let holders: Vec<String> = ["alpha", "beta"].iter().map(|s| s.to_string()).collect();
-        let c = nats_node_users_check(Some(&conf(&["alpha"])), &holders, true);
+        let c = nats_node_users_check(Some(&conf(&["alpha"])), &holders, true, None);
         assert_eq!(c.verdict, Verdict::Fail);
         assert!(c.detail.contains("beta") && !c.detail.contains("alpha hold"), "{}", c.detail);
         assert!(c.remedy.as_deref().is_some_and(|r| r.contains("noo cluster nats-users render")));
-        assert_eq!(nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders, true).verdict, Verdict::Ok);
-        assert_eq!(nats_node_users_check(None, &holders, true).verdict, Verdict::Warn);
-        let blind = nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders, false);
+        assert_eq!(nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders, true, None).verdict, Verdict::Ok);
+        assert_eq!(nats_node_users_check(None, &holders, true, None).verdict, Verdict::Warn);
+        let blind = nats_node_users_check(Some(&conf(&["alpha", "beta"])), &holders, false, None);
         assert!(blind.detail.contains("registry unreadable"), "{}", blind.detail);
     }
 
