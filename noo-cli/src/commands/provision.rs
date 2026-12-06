@@ -7903,7 +7903,7 @@ mod onboard_door_leaf_line_tests {
         ca.generate_ca("t", 3650).unwrap();
         ca.issue_node_cert("host9", "10.0.0.2", 90, &[], &[], &NodeRole::Worker).unwrap();
         // A leaf issued 61 days ago would have 29 left; issue one that does.
-        ca.issue_node_service_cert("host9", "vllm", &[], 29).unwrap();
+        ca.issue_node_service_cert("host9", "vllm", &crate::commands::node_leaves::door_sans("vllm"), 29).unwrap();
         let issued = crate::commands::node_leaves::ensure_node_leaves(&ca, "host9", DEFAULT_DAYS).unwrap();
         let vllm: Vec<(&str, String)> = issued.into_iter().filter(|(s, _)| *s == "vllm").collect();
         assert_eq!(vllm.len(), 1, "the 29-day leaf is re-issued");

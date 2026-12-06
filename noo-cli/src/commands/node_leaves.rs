@@ -681,7 +681,7 @@ mod tests {
         ca.issue_node_service_cert("n", "llamacpp", &door_sans("llamacpp"), 10).unwrap();
         let got = ensure_node_leaves(&ca, "n", 90).unwrap();
         assert_eq!(got.len(), 1);
-        assert!(got[0].1.contains("expires"), "{got:?}");
+        assert!(got[0].1.contains("10 days left"), "the leaf it replaces: {got:?}");
         // Issued by another CA.
         let other = scratch("reissue-other");
         other.issue_node_service_cert("n", "vllm", &door_sans("vllm"), 90).unwrap();
