@@ -3481,6 +3481,21 @@ pub(crate) fn take_store_lock(target: &Path, wait: std::time::Duration) -> Resul
     if f.metadata().map(|m| m.permissions().mode() & 0o177 != 0).unwrap_or(false) {
         let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
+    // Run as root (a root-run upgrade, sudo), a lock created here or left by
+    // an earlier root run is handed to the store's owner and group (the
+    // directory's when there is no store), the way `bind_sources` hands back
+    // what it creates. No new privilege: only when already root; ignored when
+    // not.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        use std::os::unix::fs::MetadataExt as _;
+        let owner = std::fs::metadata(target).or_else(|_| std::fs::metadata(path.parent().unwrap_or(Path::new("."))));
+        if let (Ok(o), Ok(m)) = (owner, f.metadata()) {
+            if (m.uid(), m.gid()) != (o.uid(), o.gid()) {
+                let _ = std::os::unix::fs::fchown(&f, Some(o.uid()), Some(o.gid()));
+            }
+        }
+    }
     let deadline = std::time::Instant::now() + wait;
     loop {
         // SAFETY: flock on a descriptor this value owns.
