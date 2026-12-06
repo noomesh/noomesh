@@ -168,9 +168,20 @@ noo upgrade --all            # binary + stack + nodes, waiting for gateway healt
 noo upgrade --stack --recreate   # the roll, recreating every stack container (the escape)
 ```
 
-**The "newer release" line.** On a **controller**, a command run at a terminal
-that succeeds can end with one line on stderr, `noo 0.6.32 is available (this
-is 0.6.31): noo upgrade --all`, at most once per 24 h per release. It is read
+**The "newer release" line.** On a **controller** and on a **standalone CLI**
+(a laptop), a command run at a terminal that succeeds can end with one line on
+stderr, at most once per 24 h per release:
+
+| Machine | Asks the release host | Line |
+|---|---|---|
+| Controller install | yes, once a day | `noo 0.6.33 is available (this is 0.6.32): noo upgrade --all` |
+| Standalone CLI (a laptop) | yes, once a day | `noo 0.6.33 is available (this is 0.6.32): noo upgrade` |
+| Node, seat | never | nothing: its CLI comes from the controller's bundle and updates with the node's next bundle |
+| A binary with no login and no controller URL (a container, a CI job) | never | nothing |
+
+A standalone CLI is one with a stored login or a configured controller URL
+(`CONTROLLER_URL` / `NOO_GATEWAY_URL`) and none of the controller, node or seat
+markers; a node or seat that also has a login stays silent. The line is read
 from a cache (`update_check.json`, mode 0600, next to `cli.json` in
 `~/.config/mesh`) and is printed only when the cache could record that it was
 said. At most once a day, after the command's output is complete, the CLI
@@ -183,10 +194,9 @@ a day. It never appears with `--json` or `--quiet`, when stdout or stderr is
 not a terminal, or inside `noo upgrade`. A final never names a release
 candidate; a release candidate is told about its final. "Controller" means the
 install's own marker (`~/.noo`, or `$NOO_HOME`, with `.noo-standalone` and
-`docker-compose.cluster.yml`), never the directory you stand in: nodes, seats,
-a laptop's CLI and a checkout-only developer tree never contact the release
-host for this and print nothing. A node's CLI comes from the controller's
-bundle, so it updates with the node's next bundle. It is on by default,
+`docker-compose.cluster.yml`), never the directory you stand in; a
+checkout-only developer tree is not a controller. On a laptop the bare `noo
+upgrade` swaps the binary and nothing else. The check is on by default,
 because it is the question `noo upgrade --check` already asks the same host,
 asked for you; turn it off with `noo config set cli '{"update_check":false}'`.
 
