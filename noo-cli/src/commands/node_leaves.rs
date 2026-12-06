@@ -211,7 +211,9 @@ pub fn reissue_reason(state: &LeafState, service: &str, current_ca_ski: Option<&
                 return Some(format!("its SANs do not name {}", missing.join(", ")));
             }
             if *not_after - now < RENEW_WITHIN_SECS {
-                return Some(format!("it expires in {} days", (*not_after - now).max(0) / 86_400));
+                // The leaf being REPLACED: a reader takes the number for the new
+                // leaf's life (i1431c). `door_leaf_lines` adds the new one.
+                return Some(format!("the leaf it replaces had {} days left", (*not_after - now).max(0) / 86_400));
             }
             match (current_ca_ski, aki) {
                 (Some(ca), Some(a)) if ca != a.as_slice() => Some("it was issued by a previous cluster CA".into()),
