@@ -30,6 +30,16 @@ before="$(cksum < "$W/secrets/env.sops")"
 
 run() { ( cd "$W" && PATH="$W/bin:$PATH" NOO_STORE_LOCK_WAIT="$1" bash "${ABSORB_SCRIPT:-$HERE/noo-secrets-absorb-files.sh}" --keep-source ); }
 
+# The script creates the lock from nothing owner-only, whatever the caller's
+# umask: the verify row rejects a lock wider than the store.
+[ ! -e "$W/secrets/.env.sops.lock" ] || { echo "FAIL: the lock exists before the first run"; exit 1; }
+chmod 600 "$W/secrets/env.sops"
+out="$( umask 022; run 5 2>&1 )" || { echo "FAIL: the first run failed"; echo "$out"; exit 1; }
+mode="$(stat -c %a "$W/secrets/.env.sops.lock")"
+[ "$mode" = 600 ] || { echo "FAIL: the lock was created with mode $mode under umask 022, not 600"; exit 1; }
+[ ! -s "$W/secrets/.env.sops.lock" ] || { echo "FAIL: the lock is not empty"; exit 1; }
+before="$(cksum < "$W/secrets/env.sops")"
+
 # Another writer holds the lock: the script refuses after the wait, untouched.
 ( exec 8>>"$W/secrets/.env.sops.lock"; flock -x 8; sleep 6 ) &
 holder=$!

@@ -955,7 +955,10 @@ drain_started, drained_at}`, plus `workload` for a reservation and
   minutes or until the next render.
 - Every writer of the secrets store (`secrets/env.sops`) takes one lock
   beside it (`secrets/.env.sops.lock`, 120 s bounded wait) across its whole
-  load, change and commit, so two writers never lose each other's keys. A
+  load, change and commit, so two writers never lose each other's keys. The lock file is always empty
+  (nothing is written to it), owner-only and owned like the store; the verify
+  row `secrets not in env` accepts it as exactly that and names it as plaintext
+  if it is non-empty, a symlink, or wider than the store. A
   node's bus password is minted, stored and recorded as issued under the bus
   lock; the bus lock is the outer lock and the store lock the inner one. A
   render never mints a new password for a node it did not issue: it keeps the
