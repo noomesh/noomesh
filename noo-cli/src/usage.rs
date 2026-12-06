@@ -91,6 +91,7 @@ pub const USAGE: &[(&[&str], &str, &str)] = &[
     (&["security", "pki", "issue-sso-key"], "[--force]", "Issue the Grafana SSO key pair (pki/sso/); --force re-mints and logs Grafana out"),
     (&["security", "pki", "rotate"], "<node_id> <ip> [--days <n>]", "Hidden: alias of `pki issue` (local files only; not delivered)"),
     (&["security", "pki", "fix-modes"], "[--dry-run]", "Repair PKI key modes now (upgrade and issue do too); print sudo lines for the rest"),
+    (&["security", "pki", "prune-retired"], "[-y|--yes]", "List (or with --yes remove) certificate files of retired services"),
     (&["security", "pki", "issue-client"], "<operator> [--days <n>] [--force]", "Issue and register your operator client certificate for posture writes (key 0600, own dir)"),
     (&["security", "pki", "rotate-client"], "<operator> [--days <n>]", "Replace your operator certificate: register the new one, then revoke the old"),
     (&["security", "pki", "revoke-client"], "<operator> [--thumbprint <tp> | --others] [-y|--yes]", "Revoke an operator's certificates (bare: ALL of them); asks for confirmation (-y)"),

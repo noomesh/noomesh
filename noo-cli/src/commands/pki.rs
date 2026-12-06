@@ -84,6 +84,7 @@ pub fn pki_status(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     }
     let ca = ca();
     let certs = ca.list_certs();
+    let retired = ca.list_retired_certs();
     if g.json {
         let items: Vec<serde_json::Value> = certs
             .iter()
@@ -100,16 +101,23 @@ pub fn pki_status(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             .collect();
         println!(
             "{}",
-            serde_json::json!({ "pki_dir": ca.dir.to_string_lossy(), "certs": items })
+            serde_json::json!({
+                "pki_dir": ca.dir.to_string_lossy(),
+                "certs": items,
+                "retired": retired_items(&retired),
+            })
         );
         return Ok(0);
     }
-    if certs.is_empty() {
+    if certs.is_empty() && retired.is_empty() {
         println!("{}", ui::muted("no certificates"));
         ui::guide(&[("noo security pki init", "creates the cluster CA and the controller's gateway certificate")]);
         return Ok(0);
     }
     println!("{}", ui::header("pki", Some(&ca.dir.display().to_string())));
+    if certs.is_empty() {
+        println!("{}", ui::muted("no live certificates"));
+    }
     println!("{}", ui::section("certificates"));
     let rows: Vec<Vec<String>> = certs
         .iter()
@@ -129,8 +137,108 @@ pub fn pki_status(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             &rows,
         )
     );
+    print_retired_section(&retired);
     print_signing_adoption(&ca);
     Ok(0)
+}
+
+/// The retired certificates as JSON items: the same fields as a live one
+/// plus the service and the release that retired it.
+fn retired_items(retired: &[crate::pki::CertInfo]) -> Vec<serde_json::Value> {
+    retired
+        .iter()
+        .map(|c| {
+            let (svc, since) = crate::pki::retired_service_of(&c.name).unwrap_or(("", ""));
+            serde_json::json!({
+                "name": c.name,
+                "path": c.path.to_string_lossy(),
+                "expires": c.expires,
+                "days_left": c.days_left,
+                "service": svc,
+                "retired_in": since,
+            })
+        })
+        .collect()
+}
+
+/// `pki status`'s "retired (safe to remove)" section: certificates of
+/// services the stack no longer runs. Listed apart so they never read as an
+/// expiring identity; nothing here is re-issued by `rotate-all`.
+fn print_retired_section(retired: &[crate::pki::CertInfo]) {
+    if retired.is_empty() {
+        return;
+    }
+    println!("{}", ui::section("retired (safe to remove)"));
+    let rows: Vec<Vec<String>> = retired
+        .iter()
+        .map(|c| {
+            let (svc, since) = crate::pki::retired_service_of(&c.name).unwrap_or(("", ""));
+            vec![ui::glyph_cell(Glyph::Bullet), c.name.clone(), svc.to_string(), format!("removed in {since}"), c.expires.clone()]
+        })
+        .collect();
+    print!(
+        "{}",
+        ui::table(&[Col::left(""), Col::left("name"), Col::left("service"), Col::left("retired"), Col::left("expires")], &rows)
+    );
+    ui::guide(&[("noo security pki prune-retired", "lists the files it would remove; add --yes to remove them")]);
+}
+
+/// `noo security pki prune-retired [--yes]` — remove the files of retired
+/// services (`pki::RETIRED_SERVICES`) from the PKI directory. Lists them
+/// without `--yes` and removes nothing; with `--yes` removes exactly those
+/// files (`ClusterCa::prune_retired` refuses any other path).
+pub fn pki_prune_retired(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
+    let mut yes = false;
+    for a in args {
+        match a.as_str() {
+            "--yes" | "-y" => yes = true,
+            _ => return Err(Unhandled),
+        }
+    }
+    let ca = ca();
+    if !ca.dir.is_dir() {
+        fail_pki(g, &format!("No cluster CA: {} does not exist", ca.dir.display()));
+    }
+    let files = ca.retired_files();
+    let rels: Vec<String> = files
+        .iter()
+        .map(|p| p.strip_prefix(&ca.dir).unwrap_or(p).to_string_lossy().into_owned())
+        .collect();
+    if files.is_empty() {
+        if g.json {
+            println!("{}", serde_json::json!({ "dry_run": !yes, "files": [], "removed": [] }));
+        } else {
+            println!("{}", ui::status_line(Glyph::Ok, "No change: no retired service files under the PKI directory"));
+        }
+        return Ok(0);
+    }
+    if !yes {
+        if g.json {
+            println!("{}", serde_json::json!({ "dry_run": true, "files": rels, "removed": [] }));
+        } else {
+            println!("{}", ui::header("pki retired files", Some(&format!("dry-run · {} file(s)", rels.len()))));
+            for r in &rels {
+                println!("  {}  Would remove  {r}", ui::glyph(Glyph::Warn));
+            }
+            ui::guide(&[("noo security pki prune-retired --yes", "remove exactly these files")]);
+        }
+        return Ok(0);
+    }
+    match ca.prune_retired() {
+        Ok(removed) => {
+            if g.json {
+                let names: Vec<String> = removed.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                println!("{}", serde_json::json!({ "dry_run": false, "files": rels, "removed": names }));
+            } else {
+                for p in &removed {
+                    println!("  {}  Removed  {}", ui::glyph(Glyph::Ok), p.strip_prefix(&ca.dir).unwrap_or(p).display());
+                }
+                ui::done(&format!("{} retired file(s) removed", removed.len()));
+            }
+            Ok(0)
+        }
+        Err(e) => fail_pki(g, &e),
+    }
 }
 
 /// The fleet signing key and WHICH nodes have adopted it.
