@@ -826,15 +826,25 @@ fn render_plan(
         }
     }
     let override_build = plan.seams.build;
+    let override_store = plan.seams.store;
+    let issue_nodes: Vec<String> = plan.issue.to_vec();
+    let missing: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let build = |all_nodes: &[String]| -> Result<(String, usize, Vec<String>), String> {
         if let Some(b) = override_build {
             return b(all_nodes);
         }
         let sops = repo.join("secrets/env.sops");
-        let store = crate::commands::secrets::SecretStore::load_sops(&sops)?;
+        let store = match override_store {
+            Some(load) => load()?,
+            None => crate::commands::secrets::SecretStore::load_sops(&sops)?,
+        };
         let kept = digests_in_conf(&std::fs::read_to_string(repo.join(USERS_CONF)).unwrap_or_default());
         let addons = declared_addon_principals(repo);
-        let (principals, fresh) = principals_for(&store, all_nodes, rotate, &kept, mint_missing, &addons)?;
+        // A node with no stored password and no digest in the file is never
+        // given a fresh password by a render that is not its own provision.
+        let (renderable, lost) = split_unrecoverable(&store, all_nodes, &kept, &issue_nodes);
+        missing.borrow_mut().extend(lost);
+        let (principals, fresh) = principals_for(&store, &renderable, rotate, &kept, mint_missing, &addons)?;
         // The controller principals need their USER NAMES in the environment as
         // well as their passwords in the store, or the render is only half a
         // migration: the server would demand `gateway`/`worker` while the
@@ -849,7 +859,35 @@ fn render_plan(
         Ok((render_users_conf(&principals), principals.len(), minted))
     };
     let signal: &dyn Fn() -> bool = &signal_nats;
-    render_locked_within(repo, plan, USERS_LOCK_WAIT, build, if reload == Reload::Hup { Some(signal) } else { None })
+    let mut out = render_locked_within(repo, plan, USERS_LOCK_WAIT, build, if reload == Reload::Hup { Some(signal) } else { None })?;
+    out.missing_passwords = missing.into_inner();
+    Ok(out)
+}
+
+/// Split `nodes` into those a render can write a user for and those it
+/// cannot: a node with a stored password, a digest already in the file, or
+/// whose own provision (`issue`) is rendering gets a user; any other node has
+/// a delivered credential nothing here can reproduce, and minting a new
+/// password for it would write a digest the node does not hold. Those are
+/// left out and named, for the operator to re-provision.
+pub fn split_unrecoverable(
+    store: &crate::commands::secrets::SecretStore,
+    nodes: &[String],
+    kept: &BTreeMap<String, String>,
+    issue: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut renderable = Vec::new();
+    let mut lost = Vec::new();
+    for n in nodes {
+        let has_password = store.get(&node_secret_key(n)).is_some_and(|v| !v.is_empty());
+        let has_digest = kept.contains_key(&format!("node-{n}"));
+        if has_password || has_digest || issue.contains(n) {
+            renderable.push(n.clone());
+        } else {
+            lost.push(n.clone());
+        }
+    }
+    (renderable, lost)
 }
 
 /// How long a render waits for another `noo` process that is rendering.
@@ -977,7 +1015,9 @@ pub fn issued_nodes(repo: &std::path::Path) -> Vec<String> {
 }
 
 /// Record that `node` now holds a bus credential — BEFORE any render, so a
-/// render another process runs from here on includes it.
+/// render another process runs from here on includes it. (Production records
+/// it inside [`node_credential_with`], under the same lock as the mint.)
+#[cfg(test)]
 pub fn issue_node(repo: &std::path::Path, node: &str) -> Result<(), String> {
     if !valid_node_id(node) {
         return Err(format!("node id '{node}' cannot be expressed as a NATS subject token"));
@@ -1020,17 +1060,68 @@ fn fold_registry(issued: &mut BTreeMap<String, Issued>, registry: &[String]) {
 /// node in the ledger, except a credential issued under
 /// [`FRESH_ISSUE_SECS`] ago and not yet rendered (a provision in flight, not
 /// a missing user).
-fn holders_from(issued: &BTreeMap<String, Issued>, registry: &[String], now: u64, rendered: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = registry.to_vec();
+fn holders_from(
+    issued: &BTreeMap<String, Issued>,
+    registry: &[String],
+    now: u64,
+    rendered: &[String],
+    rotating: &BTreeMap<String, u64>,
+) -> Vec<String> {
+    let mid_rotation = |id: &String| rotating.get(id).is_some_and(|at| now.saturating_sub(*at) < ROTATE_GRACE_SECS);
+    let mut out: Vec<String> = registry.iter().filter(|id| !mid_rotation(id)).cloned().collect();
     for (id, e) in issued {
         let in_flight = !e.seen && now.saturating_sub(e.at) < FRESH_ISSUE_SECS && !rendered.contains(id);
-        if !in_flight {
+        if !in_flight && !mid_rotation(id) {
             out.push(id.clone());
         }
     }
     out.sort();
     out.dedup();
     out
+}
+
+/// A node whose bus password is being rotated: the new password is stored
+/// before it is delivered and rendered, so until the render the stored
+/// password and the digest in the file differ BY DESIGN.
+pub const ROTATING_NODES: &str = "monitoring/nats/rotating-nodes";
+/// How long a rotation in flight is excused from the verify row. After it, a
+/// mismatch is a failure.
+pub const ROTATE_GRACE_SECS: u64 = 900;
+
+fn read_rotating(repo: &std::path::Path) -> BTreeMap<String, u64> {
+    let text = std::fs::read_to_string(repo.join(ROTATING_NODES)).unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if let [id, at] = parts.as_slice() {
+            if let (true, Ok(at)) = (valid_node_id(id), at.parse::<u64>()) {
+                out.insert((*id).to_string(), at);
+            }
+        }
+    }
+    out
+}
+
+/// Record, under the bus lock, that these nodes' stored passwords are about
+/// to change ahead of their delivery. The next successful render clears it
+/// (the file is then derived from the store again).
+pub fn mark_rotating(repo: &std::path::Path, nodes: &[String]) -> Result<(), String> {
+    let _held = UsersLock::take(repo, USERS_LOCK_WAIT)?;
+    let mut rotating = read_rotating(repo);
+    for n in nodes.iter().filter(|n| valid_node_id(n)) {
+        rotating.insert(n.clone(), unix_now());
+    }
+    let path = repo.join(ROTATING_NODES);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let text: String = rotating.iter().map(|(id, at)| format!("{id} {at}\n")).collect();
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let r = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r.map_err(|e| format!("could not record the rotation in {}: {e}", path.display()))
 }
 
 /// users.conf and the node ids that must be in it, read together under the
@@ -1040,8 +1131,11 @@ pub fn bus_state(repo: &std::path::Path, registry: &[String]) -> (Option<String>
     let _held = UsersLock::take(repo, std::time::Duration::from_secs(5)).ok();
     let conf = std::fs::read_to_string(repo.join(USERS_CONF)).ok();
     let rendered = node_users_in_conf(conf.as_deref().unwrap_or_default());
-    (conf, holders_from(&read_issued(repo), registry, unix_now(), &rendered))
+    (conf, holders_from(&read_issued(repo), registry, unix_now(), &rendered, &read_rotating(repo)))
 }
+
+/// Where a render reads the secret store from.
+pub type LoadStore<'a> = &'a dyn Fn() -> Result<crate::commands::secrets::SecretStore, String>;
 
 /// A builder of the users file text from the full node list.
 pub type BuildConf<'a> = &'a dyn Fn(&[String]) -> Result<(String, usize, Vec<String>), String>;
@@ -1055,6 +1149,8 @@ pub struct BusSeams<'a> {
     pub before_lock: Option<&'a dyn Fn()>,
     /// Builds the file text from the full node list instead of the store.
     pub build: Option<BuildConf<'a>>,
+    /// Reads the secret store instead of `secrets/env.sops`.
+    pub store: Option<LoadStore<'a>>,
 }
 
 /// Everything a render decides, read under one lock.
@@ -1150,8 +1246,10 @@ fn render_locked_with_writer(
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
     let changed = write_verified(&target, text.as_bytes(), writer)?;
+    // The file is derived from the store again: no rotation is pending.
+    let _ = std::fs::remove_file(repo.join(ROTATING_NODES));
     let reloaded = if changed { reload.map(|r| r()).unwrap_or(false) } else { true };
-    Ok(RenderOutcome { target, users, minted, changed, reloaded, registry_unreadable })
+    Ok(RenderOutcome { target, users, minted, changed, reloaded, registry_unreadable, missing_passwords: Vec::new() })
 }
 
 fn write_in_place(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
@@ -1262,11 +1360,24 @@ pub struct RenderOutcome {
     /// The registry could not be read: how many node users were kept as they
     /// were, none added or removed from the registry.
     pub registry_unreadable: Option<usize>,
+    /// Nodes left out because their bus password is missing from the store
+    /// and no digest for them is in the file.
+    pub missing_passwords: Vec<String>,
 }
 
 impl RenderOutcome {
     /// The one line a provision or render prints when the registry could not
     /// be read.
+    /// The line a render prints for nodes it could not write a user for.
+    pub fn missing_note(&self) -> Option<String> {
+        if self.missing_passwords.is_empty() {
+            return None;
+        }
+        Some(self.missing_passwords.iter().map(|n| format!(
+            "bus password for {n} is missing from the store: re-provision it (`noo cluster provision {n}`)"))
+            .collect::<Vec<_>>().join("; "))
+    }
+
     pub fn registry_note(&self) -> Option<String> {
         self.registry_unreadable.map(|n| format!(
             "registry unreadable: kept {n} existing node users, none added or removed from the registry"))
@@ -1522,7 +1633,11 @@ pub(crate) fn rerender_for_roll_with(
     }
     // The users the file already names are read INSIDE the render's lock
     // (`keep_file_users`), after any forget that was running has finished.
-    render_plan(repo, BusPlan { keep_file_users: true, registry: Some(registry), seams, ..BusPlan::default() }, &[], false, reload).map(Some)
+    let out = render_plan(repo, BusPlan { keep_file_users: true, registry: Some(registry), seams, ..BusPlan::default() }, &[], false, reload)?;
+    if let Some(note) = out.missing_note() {
+        ui::warned(&note);
+    }
+    Ok(Some(out))
 }
 
 /// Give every DECLARED add-on its own principal on an install that predates
@@ -1580,6 +1695,9 @@ pub(crate) fn reconcile_with(
     let fresh = mint(root, &declared)?;
     let mut out = render_plan(root, BusPlan { keep_file_users: true, registry: Some(registry), seams, ..BusPlan::default() }, &[], false, reload)?;
     out.minted = fresh.into_iter().map(|(k, _)| k).collect();
+    if let Some(note) = out.missing_note() {
+        ui::warned(&note);
+    }
     Ok(Some(out))
 }
 
@@ -1597,10 +1715,17 @@ pub fn node_credential_payload(repo: &std::path::Path, node: &str) -> Result<Vec
 }
 
 /// [`node_credential_payload`] over any password store.
+///
+/// Get-or-mint, store, and record the credential as issued ALL happen under
+/// the bus lock, so no render (whose password reads are under the same lock)
+/// can observe a node that is issued but has no stored password, or one whose
+/// password another process is still creating. LOCK ORDER: the bus lock is
+/// the OUTER lock; the store's own lock is taken inside `store.put`.
 pub fn node_credential_with(repo: &std::path::Path, node: &str, store: &dyn BusPasswords) -> Result<Vec<u8>, String> {
     if !valid_node_id(node) {
         return Err(format!("node id '{node}' cannot be expressed as a NATS subject token"));
     }
+    let _held = UsersLock::take(repo, USERS_LOCK_WAIT)?;
     let pw = match store.get(node)? {
         Some(v) => v,
         None => {
@@ -1610,8 +1735,12 @@ pub fn node_credential_with(repo: &std::path::Path, node: &str, store: &dyn BusP
         }
     };
     // The credential exists from here: record it where every later render
-    // reads it, before this provision (or any other) renders.
-    issue_node(repo, node)?;
+    // reads it.
+    let mut issued = read_issued(repo);
+    if !issued.contains_key(node) {
+        issued.insert(node.to_string(), Issued { seen: false, at: unix_now() });
+        write_issued(repo, &issued)?;
+    }
     Ok(creds_payload(node, &pw).into_bytes())
 }
 
@@ -1729,6 +1858,9 @@ pub fn cluster_nats_users_render(g: &Globals, args: &[String]) -> Result<i32, Un
         }
         if let Some(note) = out.registry_note() {
             println!("{}", ui::note(&note));
+        }
+        if let Some(note) = out.missing_note() {
+            println!("{}", ui::status_line(Glyph::Warn, &note));
         }
         if !out.changed {
             println!("{}", ui::note("users.conf was already current — nothing written, nothing to reload"));
@@ -1934,6 +2066,9 @@ pub fn cluster_nats_creds_rotate(g: &Globals, args: &[String]) -> Result<i32, Un
         pairs.push((node_secret_key(n), pw.clone()));
         minted.insert(n.clone(), pw);
     }
+    // The new passwords are stored ahead of their delivery and render: tell
+    // verify, so it does not call the interval a mismatch.
+    let _ = mark_rotating(&crate::envfile::repo_root(), &nodes);
     if let Err(e) = crate::commands::secrets::store_upsert(&pairs) {
         fail(g.json, ExitCode::Generic, "store_write_failed",
             &format!("could not write the minted password(s) to secrets/env.sops: {e}"),
@@ -3069,9 +3204,9 @@ mod tests {
             ("old".to_string(), Issued { seen: false, at: 100 }),
             ("done".to_string(), Issued { seen: true, at: 0 }),
         ]);
-        let h = holders_from(&ledger, &strs(&["ctrl"]), 1_100, &[]);
+        let h = holders_from(&ledger, &strs(&["ctrl"]), 1_100, &[], &BTreeMap::new());
         assert_eq!(h, ["ctrl", "done", "old"]);
-        assert!(holders_from(&ledger, &[], 1_100, &strs(&["young"])).contains(&"young".to_string()));
+        assert!(holders_from(&ledger, &[], 1_100, &strs(&["young"]), &BTreeMap::new()).contains(&"young".to_string()));
     }
 
     #[test]
@@ -3079,7 +3214,9 @@ mod tests {
         let src = include_str!("nats_users.rs");
         assert!(crate::test_src::fn_body(src, "fn render_plan(").contains("render_locked_within("));
         let issue = crate::test_src::fn_body(src, "pub fn node_credential_with(");
-        assert!(issue.contains("issue_node(repo, node)?;"), "the credential must be recorded where every render reads it");
+        assert!(issue.contains("write_issued(repo, &issued)?;"), "the credential must be recorded where every render reads it");
+        assert!(issue.find("UsersLock::take(").unwrap() < issue.find("store.get(").unwrap(), "minted under the bus lock");
+        assert!(issue.find("store.put(").unwrap() < issue.find("write_issued(").unwrap());
         let w = crate::test_src::fn_body(src, "fn render_locked_with_writer(");
         let at = |m: &str| w.find(m).unwrap_or_else(|| panic!("{m}"));
         assert!(at("UsersLock::take(") < at("plan.registry.and_then(") && at("plan.registry.and_then(") < at("build(&all)")
@@ -3283,7 +3420,7 @@ mod tests {
         write_issued(&repo, &BTreeMap::from([("alpha".to_string(), Issued { seen: false, at: 5 })])).unwrap();
         issue_node(&repo, "alpha").unwrap();
         assert_eq!(read_issued(&repo)["alpha"].at, 5);
-        let holders = holders_from(&read_issued(&repo), &[], 5 + FRESH_ISSUE_SECS + 1, &[]);
+        let holders = holders_from(&read_issued(&repo), &[], 5 + FRESH_ISSUE_SECS + 1, &[], &BTreeMap::new());
         assert_eq!(holders, ["alpha"]);
     }
 
@@ -3372,7 +3509,7 @@ mod tests {
             render_locked_within(&repo, BusPlan { exclude: &gone, keep_file_users: true, ..BusPlan::default() }, WAIT, conf_for, None).unwrap();
         };
         let none = || -> Option<Vec<String>> { None };
-        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for) };
+        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for), ..BusSeams::default() };
         let _ = rerender_for_roll_with(&repo, &none, seams, Reload::Skip).unwrap().expect("the file named a variable");
         assert_eq!(users(&repo), ["ctrl"], "the roll resurrected a forgotten node");
         assert!(issued_nodes(&repo).is_empty());
@@ -3394,9 +3531,197 @@ mod tests {
             assert_eq!(declared, ["trellion"]);
             Ok(vec![("NATS_TRELLION_PASSWORD".to_string(), "x".to_string())])
         };
-        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for) };
+        let seams = BusSeams { before_lock: Some(&forget), build: Some(&conf_for), ..BusSeams::default() };
         let out = reconcile_with(&repo, &none, seams, Reload::Skip, &mint).unwrap().expect("a declared add-on is not rendered");
         assert_eq!(out.minted, ["NATS_TRELLION_PASSWORD"]);
         assert_eq!(users(&repo), ["ctrl"], "the reconcile resurrected a forgotten node");
+    }
+
+    // ── the credential under the bus lock; a render never mints for a delivered node ──
+
+    /// A plain-file bus password store with a slow commit and the real store
+    /// lock around every write.
+    struct FileStore {
+        repo: std::path::PathBuf,
+        commit_ms: u64,
+    }
+
+    impl crate::commands::secrets::StoreBackend for FileStore {
+        fn load(&self) -> Result<BTreeMap<String, String>, String> {
+            let text = std::fs::read_to_string(self.repo.join("secrets/pw.txt")).unwrap_or_default();
+            Ok(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+        }
+        fn commit(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_millis(self.commit_ms));
+            let text: String = map.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            std::fs::write(self.repo.join("secrets/pw.txt"), text).map_err(|e| e.to_string())
+        }
+    }
+
+    impl BusPasswords for FileStore {
+        fn get(&self, node: &str) -> Result<Option<String>, String> {
+            Ok(crate::commands::secrets::StoreBackend::load(self)?.get(&node_secret_key(node)).cloned())
+        }
+        fn put(&self, node: &str, password: &str) -> Result<(), String> {
+            crate::commands::secrets::rmw_store(&self.repo.join("secrets/env.sops"), WAIT, self, |m| {
+                m.insert(node_secret_key(node), password.to_string());
+                Ok(())
+            })
+        }
+        fn remove(&self, node: &str) -> Result<(), String> {
+            crate::commands::secrets::rmw_store(&self.repo.join("secrets/env.sops"), WAIT, self, |m| {
+                m.remove(&node_secret_key(node));
+                Ok(())
+            })
+        }
+    }
+
+    /// Two provisions started together against a store with a slow commit:
+    /// both passwords survive, and each bundle's password verifies against
+    /// the digest the render writes.
+    #[test]
+    fn two_credentials_minted_together_both_survive_and_match_the_rendered_digests() {
+        let repo = scratch("cred-race");
+        std::fs::create_dir_all(repo.join("secrets")).unwrap();
+        let store = std::sync::Arc::new(FileStore { repo: repo.clone(), commit_ms: 300 });
+        let mut handles = Vec::new();
+        for node in ["alpha", "beta"] {
+            let (r, s) = (repo.clone(), store.clone());
+            handles.push(std::thread::spawn(move || (node, node_credential_with(&r, node, s.as_ref()).unwrap())));
+        }
+        let bundles: Vec<(&str, Vec<u8>)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let stored = crate::commands::secrets::StoreBackend::load(store.as_ref()).unwrap();
+        assert_eq!(stored.keys().cloned().collect::<Vec<_>>(), ["NATS_NODE_PASSWORD_ALPHA", "NATS_NODE_PASSWORD_BETA"]);
+        let from_store = |nodes: &[String]| -> Result<(String, usize, Vec<String>), String> {
+            let p: Vec<Principal> = nodes.iter().map(|n| Principal {
+                user: format!("node-{n}"), hash: nats_bcrypt(&stored[&node_secret_key(n)]).unwrap(), role: Role::Node,
+            }).collect();
+            Ok((render_users_conf(&p), p.len(), Vec::new()))
+        };
+        render_locked_within(&repo, BusPlan::default(), WAIT, from_store, None).unwrap();
+        let digests = digests_in_conf(&std::fs::read_to_string(repo.join(USERS_CONF)).unwrap());
+        for (node, payload) in bundles {
+            let pw = &stored[&node_secret_key(node)];
+            assert_eq!(payload, creds_payload(node, pw).into_bytes(), "{node}: the bundle carries the stored password");
+            assert!(bcrypt::verify(pw, &digests[&format!("node-{node}")]).unwrap(), "{node}: the bundle's password does not verify against the digest");
+        }
+    }
+
+    /// The mint, the store write and the ledger record all happen with the
+    /// bus lock held.
+    #[test]
+    fn a_credential_is_minted_stored_and_recorded_under_the_bus_lock() {
+        struct Probe {
+            repo: std::path::PathBuf,
+            held: std::cell::RefCell<Vec<(&'static str, bool)>>,
+        }
+        impl BusPasswords for Probe {
+            fn get(&self, _: &str) -> Result<Option<String>, String> {
+                let held = UsersLock::take(&self.repo, std::time::Duration::from_millis(40)).is_err();
+                self.held.borrow_mut().push(("get", held));
+                Ok(None)
+            }
+            fn put(&self, _: &str, _: &str) -> Result<(), String> {
+                let held = UsersLock::take(&self.repo, std::time::Duration::from_millis(40)).is_err();
+                self.held.borrow_mut().push(("put", held));
+                Ok(())
+            }
+            fn remove(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let repo = scratch("cred-lock");
+        let probe = Probe { repo: repo.clone(), held: Default::default() };
+        node_credential_with(&repo, "alpha", &probe).unwrap();
+        assert_eq!(probe.held.into_inner(), [("get", true), ("put", true)], "the store was touched outside the bus lock");
+        assert!(issued_nodes(&repo).contains(&"alpha".to_string()));
+    }
+
+    /// A render finding a node with no stored password never writes a new
+    /// digest for it: a digest already in the file is kept, a node whose own
+    /// provision is rendering is minted, any other is left out and named.
+    #[test]
+    fn a_render_does_not_replace_the_password_of_a_node_it_did_not_issue() {
+        let dir = scratch("unrecoverable");
+        let envp = dir.join("store.env");
+        std::fs::write(&envp, "NATS_GATEWAY_PASSWORD=g\nNATS_WORKER_PASSWORD=w\nNATS_NODE_PASSWORD_BETA=bpw\n").unwrap();
+        let store = crate::commands::secrets::SecretStore::load_env(&envp);
+        let kept = BTreeMap::from([("node-alpha".to_string(), "$2b$11$delivered-digest".to_string())]);
+        let nodes = strs(&["alpha", "beta", "gamma", "delta"]);
+        let (renderable, lost) = split_unrecoverable(&store, &nodes, &kept, &strs(&["delta"]));
+        assert_eq!(renderable, ["alpha", "beta", "delta"]);
+        assert_eq!(lost, ["gamma"]);
+        let (principals, fresh) = principals_for(&store, &renderable, &[], &kept, true, &[]).unwrap();
+        let hash_of = |u: &str| principals.iter().find(|p| p.user == u).map(|p| p.hash.clone());
+        assert_eq!(hash_of("node-alpha").as_deref(), Some("$2b$11$delivered-digest"), "the delivered digest was replaced");
+        assert!(hash_of("node-gamma").is_none(), "a node nobody issued got a user");
+        let minted: Vec<&str> = fresh.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(!minted.contains(&"NATS_NODE_PASSWORD_ALPHA") && !minted.contains(&"NATS_NODE_PASSWORD_GAMMA"), "{minted:?}");
+        assert!(minted.contains(&"NATS_NODE_PASSWORD_DELTA"), "its own provision may mint");
+        let out = RenderOutcome {
+            target: std::path::PathBuf::new(), users: 0, minted: vec![], changed: false, reloaded: true,
+            registry_unreadable: None, missing_passwords: lost,
+        };
+        assert!(out.missing_note().unwrap().contains("bus password for gamma is missing from the store: re-provision it"));
+    }
+
+    /// A rotation in flight (the new password stored, not yet delivered and
+    /// rendered) is not a mismatch for the verify row; the next render ends
+    /// the excuse, and so does the grace running out.
+    #[test]
+    fn a_node_mid_rotation_is_excused_until_the_render_or_the_grace_ends() {
+        let repo = scratch("rotating");
+        render(&repo, with_nodes(&strs(&["ctrl", "alpha"])));
+        let registry = strs(&["ctrl", "alpha"]);
+        assert_eq!(bus_state(&repo, &registry).1, ["alpha", "ctrl"]);
+        mark_rotating(&repo, &strs(&["alpha"])).unwrap();
+        assert_eq!(bus_state(&repo, &registry).1, ["ctrl"], "alpha is mid-rotation");
+        render(&repo, with_nodes(&strs(&["ctrl", "alpha"])));
+        assert_eq!(bus_state(&repo, &registry).1, ["alpha", "ctrl"], "a render ends the excuse");
+        let old = BTreeMap::from([("alpha".to_string(), 10u64)]);
+        let h = holders_from(&BTreeMap::new(), &registry, 10 + ROTATE_GRACE_SECS + 1, &[], &old);
+        assert_eq!(h, ["alpha", "ctrl"], "the grace ran out");
+    }
+
+    /// The roll paths say which nodes they could not write a user for.
+    #[test]
+    fn the_roll_paths_print_the_missing_password_note() {
+        let src = include_str!("nats_users.rs");
+        for f in ["pub(crate) fn rerender_for_roll_with(", "pub(crate) fn reconcile_with("] {
+            assert!(crate::test_src::fn_body(src, f).contains("missing_note()"), "{f}");
+        }
+    }
+
+    /// Through the real render entry (`render_plan`, what provision and the
+    /// roll call): a node with a delivered digest in the file and no stored
+    /// password keeps that digest byte for byte even with `mint_missing`; a
+    /// node with neither is left out and named, and nothing is minted for it.
+    #[test]
+    fn the_real_render_keeps_a_delivered_digest_and_leaves_out_a_node_with_neither() {
+        let repo = scratch("render-real");
+        std::fs::create_dir_all(repo.join("monitoring/nats")).unwrap();
+        let delivered = "$2b$11$a-digest-the-node-already-holds-aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let before = render_users_conf(&[
+            Principal { user: "gateway".into(), hash: "$2b$11$g".into(), role: Role::Gateway },
+            Principal { user: "node-alpha".into(), hash: delivered.into(), role: Role::Node },
+        ]);
+        std::fs::write(repo.join(USERS_CONF), before).unwrap();
+        let envp = repo.join("store.env");
+        std::fs::write(&envp, "NATS_GATEWAY_PASSWORD=g\nNATS_WORKER_PASSWORD=w\nNATS_NODE_PASSWORD_BETA=bpw\n").unwrap();
+        let load = || -> Result<crate::commands::secrets::SecretStore, String> { Ok(crate::commands::secrets::SecretStore::load_env(&envp)) };
+        let nodes = strs(&["alpha", "beta", "gamma"]);
+        let out = render_plan(
+            &repo,
+            BusPlan { nodes: &nodes, seams: BusSeams { store: Some(&load), ..BusSeams::default() }, ..BusPlan::default() },
+            &[],
+            true,
+            Reload::Skip,
+        ).unwrap();
+        let conf = std::fs::read_to_string(repo.join(USERS_CONF)).unwrap();
+        assert_eq!(digests_in_conf(&conf)["node-alpha"], delivered, "the delivered digest was replaced");
+        assert!(digests_in_conf(&conf).contains_key("node-beta"), "a node with a stored password gets its user");
+        assert!(!conf.contains("node-gamma"), "a node nobody issued got a user");
+        assert_eq!(out.missing_passwords, ["gamma"]);
+        assert!(out.minted.iter().all(|k| k != "NATS_NODE_PASSWORD_GAMMA" && k != "NATS_NODE_PASSWORD_ALPHA"), "{:?}", out.minted);
     }
 }

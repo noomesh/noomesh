@@ -943,6 +943,26 @@ drain_started, drained_at}`, plus `workload` for a reservation and
   missing, with `noo cluster nats-users render` as the remedy; a credential
   issued in the last five minutes and not yet rendered is a provision in
   flight and is not counted. When the registry cannot be read the row says so.
+  The row also checks, for each such node, that the password the controller
+  stores for it hashes to the digest in `users.conf` (bcrypt, at most 16
+  nodes per run, the rest counted as not checked, no password printed). A
+  mismatch FAILS naming the node, with `noo cluster nats-users render` and,
+  if the node still cannot connect, `noo cluster nats-creds rotate <node>`
+  (mints a new password, delivers it and renders it) as the remedies. A user
+  with no stored password is a warning, not a failure: it cannot be verified
+  here, and the node keeps working until its password is next rotated. A node
+  whose password is being rotated (stored ahead of delivery) is excused for 15
+  minutes or until the next render.
+- Every writer of the secrets store (`secrets/env.sops`) takes one lock
+  beside it (`secrets/.env.sops.lock`, 120 s bounded wait) across its whole
+  load, change and commit, so two writers never lose each other's keys. A
+  node's bus password is minted, stored and recorded as issued under the bus
+  lock; the bus lock is the outer lock and the store lock the inner one. A
+  render never mints a new password for a node it did not issue: it keeps the
+  digest already in the file, or leaves the node out and prints `bus password
+  for <node> is missing from the store: re-provision it`; the roll and add-on
+  re-renders print it too. The absorb script (`noo-secrets-absorb-files.sh`)
+  takes the same lock.
 - The bus users file is written by one process at a time. Every render takes
   the install's bus lock (`monitoring/nats/.users.lock`), reads the registry
   and the issued-credential ledger (`monitoring/nats/issued-nodes`) under it,

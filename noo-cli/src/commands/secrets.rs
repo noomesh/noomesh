@@ -3251,37 +3251,29 @@ fn mint_where(
     target: &Path,
     absent: impl Fn(&SecretStore, &str) -> bool,
 ) -> Result<(Vec<String>, Option<PathBuf>), String> {
-    let store = SecretStore::load_sops(target)?;
-    let missing: Vec<String> = keys
-        .iter()
-        .filter(|k| absent(&store, k))
-        .map(|k| (*k).to_string())
-        .collect();
-    if missing.is_empty() {
-        return Ok((missing, None));
-    }
+    let backend = SopsBackend::new(target);
+    let missing = mint_where_via(target, STORE_LOCK_WAIT, &backend, keys, &absent)?;
+    let backup = backend.backup.take();
+    Ok((missing, backup))
+}
 
-    let mut map = store.map.clone();
-    for k in &missing {
-        map.insert(k.clone(), crate::commands::security_local::token_urlsafe(32));
-    }
-    let prepared = prepare_store(&map, target)?;
-    let backup = prepared.commit(target)?;
-
-    // Prove it round-tripped. `prepare_store` already verifies the ciphertext
-    // decrypts to the same map, but re-reading the INSTALLED file is what
-    // catches a bad rename or a permissions problem after the fact.
-    let after = SecretStore::load_sops(target)?;
-    for k in &missing {
-        if !matches!(after.state(k), State::Set) {
-            return Err(format!(
-                "{k} is absent after the write — the store did not round-trip. \
-                 The previous store is at {}.",
-                backup.display()
-            ));
+/// [`mint_where`] over any backend: mint a value for each key `absent` names,
+/// under the lock, writing nothing when none is.
+pub(crate) fn mint_where_via(
+    lock_target: &Path,
+    wait: std::time::Duration,
+    backend: &dyn StoreBackend,
+    keys: &[&str],
+    absent: &dyn Fn(&SecretStore, &str) -> bool,
+) -> Result<Vec<String>, String> {
+    rmw_store(lock_target, wait, backend, |map| {
+        let store = SecretStore::from_map(map.clone(), lock_target.to_path_buf(), true);
+        let missing: Vec<String> = keys.iter().filter(|k| absent(&store, k)).map(|k| (*k).to_string()).collect();
+        for k in &missing {
+            map.insert(k.clone(), crate::commands::security_local::token_urlsafe(32));
         }
-    }
-    Ok((missing, Some(backup)))
+        Ok(missing)
+    })
 }
 
 /// Remove `keys` from the sops store at `target` and write it back.
@@ -3298,33 +3290,28 @@ fn mint_where(
 /// failed decrypt is an error rather than an empty store (see `mint_missing`).
 /// Returns the backup path.
 pub fn remove_keys(keys: &[String], target: &Path) -> Result<PathBuf, String> {
-    let store = SecretStore::load_sops(target)?;
-    let mut map = store.map.clone();
-    for k in keys {
-        if map.remove(k).is_none() {
-            return Err(format!("{k} is not in {} — nothing removed", target.display()));
+    let backend = SopsBackend::new(target);
+    remove_keys_via(target, STORE_LOCK_WAIT, &backend, keys, &target.display().to_string())?;
+    backend.backup.take().ok_or_else(|| "no key was named — nothing removed".to_string())
+}
+
+/// [`remove_keys`] over any backend: a key that is not in the store is an
+/// error and nothing is removed.
+pub(crate) fn remove_keys_via(
+    lock_target: &Path,
+    wait: std::time::Duration,
+    backend: &dyn StoreBackend,
+    keys: &[String],
+    shown: &str,
+) -> Result<(), String> {
+    rmw_store(lock_target, wait, backend, |map| {
+        for k in keys {
+            if map.remove(k).is_none() {
+                return Err(format!("{k} is not in {shown} — nothing removed"));
+            }
         }
-    }
-    let prepared = prepare_store(&map, target)?;
-    let backup = prepared.commit(target)?;
-    let after = SecretStore::load_sops(target)?;
-    for k in keys {
-        if after.contains(k) {
-            return Err(format!(
-                "{k} is still present after the write. The previous store is at {}.",
-                backup.display()
-            ));
-        }
-    }
-    if after.map.len() != map.len() {
-        return Err(format!(
-            "the store holds {} keys after the write, expected {}. The previous store is at {}.",
-            after.map.len(),
-            map.len(),
-            backup.display()
-        ));
-    }
-    Ok(backup)
+        Ok(())
+    })
 }
 
 // ── sops write path ──────────────────────────────────────────────────────
@@ -3441,25 +3428,190 @@ fn prepare_store(
     Ok(PreparedStore { tmp })
 }
 
-/// A verified replacement file, not yet installed. Dropping without
-/// [`PreparedStore::commit`] removes it — so every early-return path in
-/// `secrets_rotate` cleans up without needing its own handler.
+// ── one writer at a time ─────────────────────────────────────────────────
+
+/// How long a store writer waits for another `noo` process that is writing
+/// the store (a sops encrypt, a verify decrypt and a rename take seconds).
+pub(crate) const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// An exclusive advisory lock beside the store, held across a writer's whole
+/// load, modify and commit, so a key one writer adds is never lost to
+/// another writer's rename. LOCK ORDER: when a caller also holds the bus
+/// users lock (`nats_users::UsersLock`), that one is OUTER and this one
+/// INNER; nothing here ever takes the bus lock.
+#[derive(Debug)]
+pub(crate) struct StoreLock(std::fs::File);
+
+thread_local! {
+    /// Set while this thread holds the store lock: a second take on the same
+    /// thread would only wait out its bound, so it fails at once instead.
+    static STORE_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Take the lock for the store at `target`, waiting up to `wait`.
+pub(crate) fn take_store_lock(target: &Path, wait: std::time::Duration) -> Result<StoreLock, String> {
+    use std::os::unix::io::AsRawFd as _;
+    if STORE_LOCK_HELD.with(|h| h.get()) {
+        return Err("BUG: the secrets store lock is already held by this thread (a nested take would wait \
+                    for itself); a store writer was called from inside another".to_string());
+    }
+    let name = target.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "env.sops".into());
+    let path = target.with_file_name(format!(".{name}.lock"));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        // SAFETY: flock on a descriptor this value owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            STORE_LOCK_HELD.with(|h| h.set(true));
+            return Ok(StoreLock(f));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "another `noo` process has held the secrets store lock ({}) for longer than {}s — \
+                 nothing was written; re-run once it finishes",
+                path.display(), wait.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd as _;
+        STORE_LOCK_HELD.with(|h| h.set(false));
+        // SAFETY: unlocking our own descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Where a store's keys are read from and written back to. Production: the
+/// sops file. Tests: a plain file with a deliberately slow commit.
+pub(crate) trait StoreBackend {
+    fn load(&self) -> Result<BTreeMap<String, String>, String>;
+    fn commit(&self, map: &BTreeMap<String, String>) -> Result<(), String>;
+}
+
+/// The sops file at `target`. A commit is read back: the store must hold
+/// exactly the keys that were written. The backup of the previous store is
+/// kept for the caller that reports it.
+pub(crate) struct SopsBackend<'a> {
+    target: &'a Path,
+    backup: std::cell::RefCell<Option<PathBuf>>,
+}
+
+impl<'a> SopsBackend<'a> {
+    pub(crate) fn new(target: &'a Path) -> Self {
+        SopsBackend { target, backup: std::cell::RefCell::new(None) }
+    }
+}
+
+impl StoreBackend for SopsBackend<'_> {
+    fn load(&self) -> Result<BTreeMap<String, String>, String> {
+        Ok(SecretStore::load_sops(self.target)?.map.clone())
+    }
+    fn commit(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
+        let backup = prepare_store(map, self.target)?.commit(self.target)?;
+        // Re-reading the INSTALLED file is what catches a bad rename or a
+        // permissions problem after the fact.
+        let after = SecretStore::load_sops(self.target)?;
+        if after.map.keys().ne(map.keys()) {
+            return Err(format!(
+                "the store holds {} keys after the write, expected {}. The previous store is at {}.",
+                after.map.len(), map.len(), backup.display()));
+        }
+        *self.backup.borrow_mut() = Some(backup);
+        Ok(())
+    }
+}
+
+/// The read-modify-write every store writer shares: the lock is held from
+/// before the load until after the commit, and a change that leaves the map
+/// as it was writes nothing.
+pub(crate) fn rmw_store<T>(
+    lock_target: &Path,
+    wait: std::time::Duration,
+    backend: &dyn StoreBackend,
+    modify: impl FnOnce(&mut BTreeMap<String, String>) -> Result<T, String>,
+) -> Result<T, String> {
+    let _held = take_store_lock(lock_target, wait)?;
+    let mut map = backend.load()?;
+    let before = map.clone();
+    let out = modify(&mut map)?;
+    if map != before {
+        backend.commit(&map)?;
+    }
+    Ok(out)
+}
+
+/// Merge a rotation's `values` into the store as it is now. A key that was in
+/// the store when the rotation started (`present_at_start`) and has since been
+/// removed by another writer stays removed: it is returned as skipped, never
+/// resurrected.
+pub(crate) fn merge_via(
+    lock_target: &Path,
+    wait: std::time::Duration,
+    backend: &dyn StoreBackend,
+    values: &BTreeMap<String, String>,
+    present_at_start: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    rmw_store(lock_target, wait, backend, |map| {
+        let mut skipped = Vec::new();
+        for (k, v) in values {
+            if present_at_start.contains(k) && !map.contains_key(k) {
+                skipped.push(k.clone());
+                continue;
+            }
+            map.insert(k.clone(), v.clone());
+        }
+        Ok(skipped)
+    })
+}
+
+/// [`merge_via`] on the sops store: the backup path of the store it replaced,
+/// and the keys left absent. The commit step of a rotation.
+fn merge_and_commit(
+    target: &Path,
+    values: &BTreeMap<String, String>,
+    present_at_start: &BTreeSet<String>,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let backend = SopsBackend::new(target);
+    let skipped = merge_via(target, STORE_LOCK_WAIT, &backend, values, present_at_start)?;
+    let backup = backend.backup.take().ok_or_else(|| {
+        "every key this rotation changed was removed from the store while it ran — nothing was committed".to_string()
+    })?;
+    Ok((backup, skipped))
+}
+
 /// Merge `pairs` into the sops store (create it if absent), never dropping
 /// an existing key — the documented catastrophic failure mode of this file
 /// is a full replace. Used by the onboarding wizard's optional branches
 /// Round-trip-verified and committed atomically like every other write.
 pub fn store_upsert(pairs: &[(String, String)]) -> Result<(), String> {
     let target = crate::envfile::repo_root().join("secrets/env.sops");
-    let store = SecretStore::load_sops(&target)?;
-    // Same-module field access, deliberately NOT the value escape hatches:
-    // the plaintext never leaves this module — it goes straight back onto
-    // the sops stdin pipe.
-    let mut map: BTreeMap<String, String> = store.map.clone();
-    for (k, v) in pairs {
-        map.insert(k.clone(), v.clone());
-    }
-    let prepared = prepare_store(&map, &target)?;
-    prepared.commit(&target).map(|_| ())
+    store_upsert_in(&target, &SopsBackend::new(&target), pairs)
+}
+
+/// [`store_upsert`] over any backend. The plaintext never leaves this module:
+/// in production it goes straight back onto the sops stdin pipe.
+pub(crate) fn store_upsert_in(
+    lock_target: &Path,
+    backend: &dyn StoreBackend,
+    pairs: &[(String, String)],
+) -> Result<(), String> {
+    rmw_store(lock_target, STORE_LOCK_WAIT, backend, |map| {
+        for (k, v) in pairs {
+            map.insert(k.clone(), v.clone());
+        }
+        Ok(())
+    })
 }
 
 /// Move every NON-credential key out of the store and into `.env` (when
@@ -3471,21 +3623,26 @@ pub fn store_upsert(pairs: &[(String, String)]) -> Result<(), String> {
 /// Returns the keys moved.
 pub fn store_move_config_to_env(env_path: &Path) -> Result<Vec<String>, String> {
     let target = crate::envfile::repo_root().join("secrets/env.sops");
-    let store = SecretStore::load_sops(&target)?;
-    let mut map: BTreeMap<String, String> = store.map.clone();
-    let config = config_keys_in_store(&map);
-    if config.is_empty() {
-        return Ok(Vec::new());
-    }
-    for k in &config {
-        let v = map.remove(k).unwrap_or_default();
-        if crate::onboard::env::read_env_key(env_path, k).is_empty() && !v.is_empty() {
-            crate::onboard::env::update_env_key(env_path, k, &v).map_err(|e| format!("{k}: {e}"))?;
+    move_config_via(&target, STORE_LOCK_WAIT, &SopsBackend::new(&target), env_path)
+}
+
+/// [`store_move_config_to_env`] over any backend.
+pub(crate) fn move_config_via(
+    lock_target: &Path,
+    wait: std::time::Duration,
+    backend: &dyn StoreBackend,
+    env_path: &Path,
+) -> Result<Vec<String>, String> {
+    rmw_store(lock_target, wait, backend, |map| {
+        let config = config_keys_in_store(map);
+        for k in &config {
+            let v = map.remove(k).unwrap_or_default();
+            if crate::onboard::env::read_env_key(env_path, k).is_empty() && !v.is_empty() {
+                crate::onboard::env::update_env_key(env_path, k, &v).map_err(|e| format!("{k}: {e}"))?;
+            }
         }
-    }
-    let prepared = prepare_store(&map, &target)?;
-    prepared.commit(&target)?;
-    Ok(config)
+        Ok(config)
+    })
 }
 
 /// Which of `keys` the sops store holds. A config key in the store SHADOWS
@@ -3525,21 +3682,28 @@ fn config_keys_in_store(map: &BTreeMap<String, String>) -> Vec<String> {
 /// `.env` if it has a value there. Returns the keys that were present. A
 /// missing store is not an error (nothing to drop); the `.env` side still
 /// runs, since an install without sops keeps its credentials there.
-pub fn store_drop_retired(env_path: &Path) -> Result<Vec<String>, String> {
-    let mut dropped: Vec<String> = Vec::new();
-    let target = crate::envfile::repo_root().join("secrets/env.sops");
-    if target.exists() {
-        let store = SecretStore::load_sops(&target)?;
-        let mut map: BTreeMap<String, String> = store.map.clone();
+/// The retired keys removed from the store at `target`, under the lock.
+pub(crate) fn drop_retired_via(
+    lock_target: &Path,
+    wait: std::time::Duration,
+    backend: &dyn StoreBackend,
+) -> Result<Vec<String>, String> {
+    rmw_store(lock_target, wait, backend, |map| {
+        let mut dropped = Vec::new();
         for (k, _) in RETIRED_STORE_KEYS {
             if map.remove(*k).is_some() {
                 dropped.push((*k).to_string());
             }
         }
-        if !dropped.is_empty() {
-            let prepared = prepare_store(&map, &target)?;
-            prepared.commit(&target)?;
-        }
+        Ok(dropped)
+    })
+}
+
+pub fn store_drop_retired(env_path: &Path) -> Result<Vec<String>, String> {
+    let mut dropped: Vec<String> = Vec::new();
+    let target = crate::envfile::repo_root().join("secrets/env.sops");
+    if target.exists() {
+        dropped = drop_retired_via(&target, STORE_LOCK_WAIT, &SopsBackend::new(&target))?;
     }
     for (k, _) in RETIRED_STORE_KEYS {
         if !crate::onboard::env::read_env_key(env_path, k).is_empty() {
@@ -4401,11 +4565,20 @@ pub(crate) fn store_provisioned(key: &str, value: &str) -> Result<(), String> {
     if !target.exists() {
         return Err(format!("{} does not exist", target.display()));
     }
-    let store = SecretStore::load_sops(&target)?;
-    let mut map = store.map.clone();
-    map.insert(key.to_string(), value.to_string());
-    let prepared = prepare_store(&map, &target)?;
-    prepared.commit(&target).map(|_| ())
+    store_provisioned_in(&target, &SopsBackend::new(&target), key, value)
+}
+
+/// [`store_provisioned`] over any backend.
+pub(crate) fn store_provisioned_in(
+    lock_target: &Path,
+    backend: &dyn StoreBackend,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    rmw_store(lock_target, STORE_LOCK_WAIT, backend, |map| {
+        map.insert(key.to_string(), value.to_string());
+        Ok(())
+    })
 }
 
 /// Which three names one consumer answers to.
@@ -5464,7 +5637,13 @@ pub fn secrets_rotate(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     if !g.json {
         println!("{}", ui::phase("commit"));
     }
-    let backup = match prepared.commit(&sops_path) {
+    // The replacement prepared in phase 2 was built from the store as it was
+    // when this run started; other writers may have added keys since. Drop
+    // it and merge this run's values into the store as it is NOW, under the
+    // store lock, so no concurrent writer's key is lost to this rename.
+    drop(prepared);
+    let present_at_start: BTreeSet<String> = sops.map.keys().cloned().collect();
+    let (backup, left_absent) = match merge_and_commit(&sops_path, &new_values, &present_at_start) {
         Ok(b) => b,
         Err(e) => {
             revert_roles(&altered, &pg_container, &pg_superuser, &pg_db);
@@ -5478,6 +5657,16 @@ pub fn secrets_rotate(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         }
     };
 
+    if !left_absent.is_empty() {
+        report(
+            g,
+            "committed",
+            &format!(
+                "{} was removed from the store while this rotation ran: left absent, not re-added",
+                left_absent.join(", ")
+            ),
+        );
+    }
     // The store is installed, so these keys have new values as of now. Record
     // it — the ninety-day interval of the access-review policy has never been
     // measurable because nothing ever wrote this down. Best-effort on
@@ -5486,7 +5675,7 @@ pub fn secrets_rotate(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // failed. Say so rather than swallowing it.
     // `new_values` rather than `plan`, because it is exactly the set whose
     // ciphertext this commit replaced.
-    let rotated_keys: Vec<String> = new_values.keys().cloned().collect();
+    let rotated_keys: Vec<String> = new_values.keys().filter(|k| !left_absent.contains(k)).cloned().collect();
     if let Err(e) = record_rotations(&sops_path, &rotated_keys, now_unix()) {
         report(
             g,
@@ -6439,7 +6628,7 @@ mod tests {
         // Phase 1 (minting) is anchored on its code, not the comment that
         // names it (comments are blanked, followup 215): the map the new
         // values go into, and the generator itself.
-        for mutation in ["psql_stdin(", ".commit(&sops_path)", "confirm_destructive(",
+        for mutation in ["psql_stdin(", "merge_and_commit(&sops_path", "confirm_destructive(",
                          "let mut new_values: BTreeMap<String, String> = BTreeMap::new();",
                          "super::security_local::token_urlsafe(n)"] {
             let at = body.find(mutation).unwrap_or_else(|| panic!("{mutation} not found in secrets_rotate — update this test"));
@@ -9086,5 +9275,332 @@ mod container_state_tests {
         assert_eq!(own.matches("\"postgres_state_unknown\"").count(), 2);
         let push = crate::test_src::own_code(include_str!("cluster_push_secrets.rs"));
         assert!(push.contains("container_state(&gateway_container)") && push.contains("\"gateway_state_unknown\""));
+    }
+}
+
+#[cfg(test)]
+mod store_lock_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    /// A plain-file store whose commit is deliberately slow, so two writers
+    /// that do not exclude each other are certain to overlap.
+    struct SlowFile {
+        path: PathBuf,
+        commit_ms: u64,
+        /// When set, a commit waits until this many writers have STARTED
+        /// (each counts itself in just before it calls into the store), then
+        /// a moment more: whichever commits first provably overlaps the
+        /// other, and a writer that does not hold the lock reads a stale map.
+        gate: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    impl SlowFile {
+        fn seed(&self, map: &BTreeMap<String, String>) {
+            let text: String = map.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            std::fs::write(&self.path, text).unwrap();
+        }
+    }
+
+    impl StoreBackend for SlowFile {
+        fn load(&self) -> Result<BTreeMap<String, String>, String> {
+            let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+            Ok(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+        }
+        fn commit(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
+            match &self.gate {
+                Some(g) => {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while g.load(std::sync::atomic::Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                None => std::thread::sleep(Duration::from_millis(self.commit_ms)),
+            }
+            let text: String = map.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            std::fs::write(&self.path, text).map_err(|e| e.to_string())
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("noo-store-lock-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("env.sops")
+    }
+
+    fn keys(backend: &SlowFile) -> Vec<String> {
+        backend.load().unwrap().into_keys().collect()
+    }
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// Two writers that each add their own key, with a slow commit: both
+    /// keys survive. Without one lock across load and commit the later
+    /// rename would drop the other's key.
+    #[test]
+    fn two_writers_racing_through_a_slow_commit_both_keep_their_keys() {
+        let target = scratch("race");
+        let backend = std::sync::Arc::new(SlowFile { path: target.with_extension("txt"), commit_ms: 300, gate: None });
+        let mut handles = Vec::new();
+        for key in ["NATS_NODE_PASSWORD_ALPHA", "NATS_NODE_PASSWORD_BETA"] {
+            let (t, b) = (target.clone(), backend.clone());
+            handles.push(std::thread::spawn(move || {
+                rmw_store(&t, WAIT, b.as_ref(), |m| { m.insert(key.to_string(), "pw".into()); Ok(()) }).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(keys(&backend), ["NATS_NODE_PASSWORD_ALPHA", "NATS_NODE_PASSWORD_BETA"]);
+    }
+
+    /// An upsert and a remove racing: the removed key is gone AND the added
+    /// key is there.
+    #[test]
+    fn an_upsert_and_a_remove_racing_neither_undoes_the_other() {
+        let target = scratch("upsert-remove");
+        let backend = std::sync::Arc::new(SlowFile { path: target.with_extension("txt"), commit_ms: 300, gate: None });
+        backend.commit(&BTreeMap::from([("OLD".to_string(), "x".to_string()), ("KEEP".to_string(), "y".to_string())])).unwrap();
+        let (t1, b1) = (target.clone(), backend.clone());
+        let upsert = std::thread::spawn(move || {
+            rmw_store(&t1, WAIT, b1.as_ref(), |m| { m.insert("NEW".into(), "z".into()); Ok(()) }).unwrap();
+        });
+        let (t2, b2) = (target.clone(), backend.clone());
+        let remove = std::thread::spawn(move || {
+            rmw_store(&t2, WAIT, b2.as_ref(), |m| m.remove("OLD").map(|_| ()).ok_or_else(|| "absent".to_string())).unwrap();
+        });
+        upsert.join().unwrap();
+        remove.join().unwrap();
+        assert_eq!(keys(&backend), ["KEEP", "NEW"]);
+    }
+
+    /// A writer waits for the lock for a bounded time and then says so.
+    #[test]
+    fn a_writer_gives_up_after_the_lock_bound_and_names_the_lock() {
+        let target = scratch("bound");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let t = target.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = take_store_lock(&t, Duration::from_secs(1)).unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let backend = SlowFile { path: target.with_extension("txt"), commit_ms: 0, gate: None };
+        let started = std::time::Instant::now();
+        let err = rmw_store(&target, Duration::from_millis(200), &backend, |_| Ok(())).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "the wait is bounded");
+        assert!(err.contains("secrets store lock") && err.contains("nothing was written"), "{err}");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        rmw_store(&target, WAIT, &backend, |m| { m.insert("K".into(), "v".into()); Ok(()) }).unwrap();
+    }
+
+    /// The lock is its own file, not the store: replacing the store by rename
+    /// while the lock is held does not release it.
+    #[test]
+    fn the_lock_is_a_dedicated_file_and_survives_the_store_being_renamed_over() {
+        let target = scratch("renamed");
+        std::fs::write(&target, "store-v1").unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let t = target.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = take_store_lock(&t, Duration::from_secs(1)).unwrap();
+            // The holder replaces the store the way a commit does.
+            let staged = t.with_extension("staged");
+            std::fs::write(&staged, "store-v2").unwrap();
+            std::fs::rename(&staged, &t).unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        assert!(target.with_file_name(".env.sops.lock").is_file(), "the lock is a file of its own");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "store-v2");
+        let err = take_store_lock(&target, Duration::from_millis(150)).unwrap_err();
+        assert!(err.contains("secrets store lock"), "a second writer got in after the rename: {err}");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        drop(take_store_lock(&target, Duration::from_secs(1)).unwrap());
+    }
+
+    /// A writer called from inside another writer would only wait for itself:
+    /// it fails at once and says so.
+    #[test]
+    fn a_nested_take_fails_at_once() {
+        let target = scratch("nested");
+        let outer = take_store_lock(&target, Duration::from_secs(1)).unwrap();
+        let started = std::time::Instant::now();
+        let err = take_store_lock(&target, Duration::from_secs(60)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2) && err.contains("already held by this thread"), "{err}");
+        drop(outer);
+        drop(take_store_lock(&target, Duration::from_secs(1)).unwrap());
+    }
+
+    /// Each writer, run through the same backend seam as `rmw_store`, races an
+    /// upsert of another key behind a slow commit: both changes survive.
+    #[test]
+    fn every_writer_races_an_upsert_cleanly_through_the_backend_seam() {
+        type Op = Box<dyn Fn(&Path, &SlowFile) + Send + Sync>;
+        type Case = (&'static str, Vec<&'static str>, Op, Vec<String>);
+        let env = scratch("writers-env").with_extension("env");
+        let env2 = env.clone();
+        let cases: Vec<Case> = vec![
+            (
+                "remove",
+                vec!["OLD", "KEEP"],
+                Box::new(|t: &Path, b: &SlowFile| remove_keys_via(t, WAIT, b, &["OLD".to_string()], "the store").unwrap()),
+                vec!["KEEP".into(), "NEW".into()],
+            ),
+            (
+                "mint",
+                vec!["KEEP"],
+                Box::new(|t: &Path, b: &SlowFile| {
+                    mint_where_via(t, WAIT, b, &["MINTED"], &|s, k| !s.contains(k)).unwrap();
+                }),
+                vec!["KEEP".into(), "MINTED".into(), "NEW".into()],
+            ),
+            (
+                "move-config",
+                vec!["NATS_X_PASSWORD", "NOO_IMAGE_PREFIX"],
+                Box::new(move |t: &Path, b: &SlowFile| {
+                    move_config_via(t, WAIT, b, &env2).unwrap();
+                }),
+                vec!["NATS_X_PASSWORD".into(), "NEW".into()],
+            ),
+            (
+                "drop-retired",
+                vec!["KEEP", RETIRED_STORE_KEYS[0].0],
+                Box::new(|t: &Path, b: &SlowFile| {
+                    drop_retired_via(t, WAIT, b).unwrap();
+                }),
+                vec!["KEEP".into(), "NEW".into()],
+            ),
+            (
+                "rotation-merge",
+                vec!["KEEP"],
+                Box::new(|t: &Path, b: &SlowFile| {
+                    let v = BTreeMap::from([("ROT".to_string(), "v".to_string())]);
+                    merge_via(t, WAIT, b, &v, &BTreeSet::new()).unwrap();
+                }),
+                vec!["KEEP".into(), "NEW".into(), "ROT".into()],
+            ),
+        ];
+        // `NEW` would itself be config-class (a name `move-config` rightly moves
+        // out), so the racing upsert writes a secret-class key.
+        const RACER: &str = "NATS_NEW_PASSWORD";
+        type OpCase = (&'static str, Vec<&'static str>, std::sync::Arc<Op>, Vec<String>);
+        let op_cases: Vec<OpCase> =
+            cases.into_iter().map(|(n, i, o, e)| (n, i, std::sync::Arc::new(o), e)).collect();
+        for (name, initial, op, expected) in op_cases {
+            for round in 0..20 {
+                let target = scratch(&format!("w-{name}-{round}"));
+                let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let backend = std::sync::Arc::new(SlowFile {
+                    path: target.with_extension("txt"), commit_ms: 0, gate: Some(started.clone()),
+                });
+                backend.seed(&initial.iter().map(|k| (k.to_string(), "x".to_string())).collect());
+                let (t1, b1, o1, s1) = (target.clone(), backend.clone(), op.clone(), started.clone());
+                let writer = std::thread::spawn(move || {
+                    s1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (o1.as_ref())(&t1, b1.as_ref())
+                });
+                let (t2, b2, s2) = (target.clone(), backend.clone(), started.clone());
+                let upsert = std::thread::spawn(move || {
+                    s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    rmw_store(&t2, WAIT, b2.as_ref(), |m| { m.insert(RACER.into(), "z".into()); Ok(()) }).unwrap();
+                });
+                writer.join().unwrap();
+                upsert.join().unwrap();
+                let mut got = keys(&backend);
+                got.sort();
+                let mut want: Vec<String> = expected.iter().map(|k| if k == "NEW" { RACER.to_string() } else { k.clone() }).collect();
+                want.sort();
+                assert_eq!(got, want, "{name} (round {round}): one writer undid the other");
+            }
+        }
+    }
+
+    /// The real entry points (`store_upsert_in`, `store_provisioned_in`: what
+    /// `store_upsert` and `store_provisioned` call with the sops backend), two
+    /// threads each, gated so they provably overlap: no key is lost.
+    #[test]
+    fn the_real_upsert_and_provisioned_entry_points_lose_no_key_under_overlap() {
+        for round in 0..20 {
+            let target = scratch(&format!("entry-{round}"));
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let backend = std::sync::Arc::new(SlowFile { path: target.with_extension("txt"), commit_ms: 0, gate: Some(started.clone()) });
+            backend.seed(&BTreeMap::from([("KEEP".to_string(), "x".to_string())]));
+            let (t1, b1, s1) = (target.clone(), backend.clone(), started.clone());
+            let upsert = std::thread::spawn(move || {
+                s1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                store_upsert_in(&t1, b1.as_ref(), &[("UPSERTED".to_string(), "u".to_string())]).unwrap();
+            });
+            let (t2, b2, s2) = (target.clone(), backend.clone(), started.clone());
+            let provisioned = std::thread::spawn(move || {
+                s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                store_provisioned_in(&t2, b2.as_ref(), "PROVISIONED", "p").unwrap();
+            });
+            upsert.join().unwrap();
+            provisioned.join().unwrap();
+            assert_eq!(keys(&backend), ["KEEP", "PROVISIONED", "UPSERTED"], "round {round}: an entry point lost a key");
+        }
+    }
+
+    /// A rotated key that another writer removed after the rotation started
+    /// stays removed, and is reported; the rest of the rotation is committed.
+    #[test]
+    fn a_rotation_does_not_resurrect_a_key_removed_since_it_started() {
+        let target = scratch("rot-resurrect");
+        let backend = SlowFile { path: target.with_extension("txt"), commit_ms: 0, gate: None };
+        backend.commit(&BTreeMap::from([("A".to_string(), "old".to_string()), ("B".to_string(), "old".to_string())])).unwrap();
+        let at_start: BTreeSet<String> = ["A", "B"].iter().map(|s| s.to_string()).collect();
+        // Another writer removes A after the rotation started.
+        remove_keys_via(&target, WAIT, &backend, &["A".to_string()], "the store").unwrap();
+        let values = BTreeMap::from([("A".to_string(), "new".to_string()), ("B".to_string(), "new".to_string()), ("C".to_string(), "new".to_string())]);
+        let skipped = merge_via(&target, WAIT, &backend, &values, &at_start).unwrap();
+        assert_eq!(skipped, ["A"]);
+        let now = backend.load().unwrap();
+        assert!(!now.contains_key("A"), "a removed key was resurrected");
+        assert_eq!(now["B"], "new");
+        assert_eq!(now["C"], "new", "a key that was not in the store at the start is new, not resurrected");
+    }
+
+    /// Every writer of the store takes the lock, and the lock order with the
+    /// bus lock is fixed: the bus lock is outer, so nothing in the store
+    /// code may ever take it, and the bus code only reaches the store lock
+    /// through the store's own writers.
+    #[test]
+    fn every_store_writer_takes_the_lock_and_the_lock_order_is_pinned() {
+        let raw = include_str!("secrets.rs");
+        let src = crate::test_src::own_code(raw);
+        let src = src.as_str();
+        for f in ["pub(crate) fn store_upsert_in(", "pub(crate) fn store_provisioned_in("] {
+            assert!(crate::test_src::fn_body(src, f).contains("rmw_store("), "{f}");
+        }
+        for (f, via) in [("pub fn store_upsert(", "store_upsert_in("), ("pub(crate) fn store_provisioned(", "store_provisioned_in(")] {
+            assert!(crate::test_src::fn_body(src, f).contains(via), "{f} runs through {via}");
+        }
+        for f in ["pub(crate) fn remove_keys_via(", "pub(crate) fn mint_where_via(", "pub(crate) fn move_config_via(", "pub(crate) fn drop_retired_via(", "pub(crate) fn merge_via("] {
+            assert!(crate::test_src::fn_body(src, f).contains("rmw_store("), "{f}");
+        }
+        for (f, via) in [("pub fn remove_keys(", "remove_keys_via("), ("fn mint_where(", "mint_where_via("), ("pub fn store_move_config_to_env(", "move_config_via("),
+                         ("pub fn store_drop_retired(", "drop_retired_via("), ("fn merge_and_commit(", "merge_via(")] {
+            assert!(crate::test_src::fn_body(src, f).contains(via), "{f} runs through {via}");
+        }
+        assert!(crate::test_src::fn_body(src, "pub fn secrets_rotate(").contains("merge_and_commit(&sops_path"), "rotate merges and commits under the lock");
+        let bus_lock = ["Users", "Lock::"].concat();
+        assert!(!raw.contains(&bus_lock), "the store code must never take the bus lock (bus is OUTER, store INNER)");
+        let nats = include_str!("nats_users.rs");
+        for needle in [["with_store", "_lock("].concat(), ["take_store", "_lock("].concat()] {
+            assert!(!nats.contains(&needle), "the bus code reaches the store lock only through the store's writers: {needle}");
+        }
+        let rmw = crate::test_src::fn_body(src, "pub(crate) fn rmw_store<T>(");
+        assert!(rmw.find("take_store_lock(").unwrap() < rmw.find("backend.load()").unwrap(), "the lock is taken before the load");
+        assert!(rmw.find("backend.load()").unwrap() < rmw.find("backend.commit(").unwrap());
     }
 }
