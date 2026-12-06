@@ -2173,7 +2173,13 @@ mod docker_refused_tests {
 
     /// Every scanner of the secrets directory, run as `verify` runs it.
     fn scan(root: &Path) -> Check {
-        judge(&[h("noo-gateway", "gateway", &["NOO_LOG"])], &secrets_dir_files(root))
+        let holder = Holder {
+            container: "noo-gateway".into(),
+            service: "gateway".into(),
+            env_names: vec!["NOO_LOG".into()],
+            path_valued: Vec::new(),
+        };
+        judge(&[holder], &secrets_dir_files(root))
     }
 
     fn write_through_the_product_path(root: &Path) {
