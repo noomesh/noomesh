@@ -1623,6 +1623,33 @@ unlicensed install that view is legitimately empty; and
 `heartbeat.task.ok` reports schedule state rather than the last run's
 verdict, so a silently failing task still reads healthy. Both are known.
 
+### E7. A host that only uses the gateway API: `tag:consumer`
+
+`tag:consumer` is for a host that calls the gateway API and provides
+nothing: it runs no node agent, holds no node identity, and nothing
+reconciles it. The declared policy grants it one rule,
+`tag:consumer → tag:controller:443,8080`, the same controller ports a
+signed-in member reaches (`:8080` for clients that pin the cluster CA,
+`:443` for clients that use the system roots). Nothing is granted *to* it,
+so it accepts no inbound connection.
+
+The tag grants reach, not authority. What such a host may do once it
+connects is decided by the scopes of its service key, exactly as for any
+other caller.
+
+Roll it out in this order:
+
+1. Compare first: `noo security tailnet policy` reads the live policy and
+   shows how it differs from the declared one. Read the diff.
+2. Apply the declared policy with the form the CLI reference documents
+   (`noo security tailnet policy --merge` adds only what is missing and
+   removes nothing). The `--push` form **replaces** the live policy after a
+   backup, so use it only once the comparison shows nothing live would be
+   lost.
+3. Only then add `tag:consumer` to the host in the admin console, keeping
+   any tag it already has. Tagging before the rule is live would leave the
+   host with no reach to the controller.
+
 ## When the gateway is already down
 
 Both of these are **host-level** fixes: they need root or the operator
