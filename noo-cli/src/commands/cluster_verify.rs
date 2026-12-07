@@ -10273,12 +10273,9 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         checks.push(storage_dirs_row(&crate::envfile::repo_root()));
         // The cluster's certificates by name and days left: the gateway's
         // 30-day alert says how many; this row says which.
-        let certs: Vec<(String, i64)> = crate::pki::ClusterCa::new(crate::pki::pki_dir())
-            .list_certs()
-            .into_iter()
-            .map(|c| (c.name, c.days_left))
-            .collect();
-        checks.push(cert_expiry_row(&certs));
+        let ca = crate::pki::ClusterCa::new(crate::pki::pki_dir());
+        let certs: Vec<(String, i64)> = ca.list_certs().into_iter().map(|c| (c.name, c.days_left)).collect();
+        checks.push(cert_expiry_row_noting_retired(&certs, ca.list_retired_certs().len()));
         checks.extend(stack_rows_here(&crate::envfile::repo_root()));
         checks.push(image_retention_row_here(&crate::envfile::repo_root()));
         if let Some(row) = staged_release_images_row_here() {
@@ -10970,6 +10967,19 @@ pub(crate) fn cert_expiry_row(certs: &[(String, i64)]) -> Check {
         return warn(NAME, format!("{} within {CERT_WARN_DAYS} days: {}", soon.len(), named_days(&soon)), Some(ROTATE.into()));
     }
     ok(NAME, format!("{} certificate(s); the soonest, {}, in {} days", certs.len(), sorted[0].0, sorted[0].1))
+}
+
+/// [`cert_expiry_row`] plus a note when certificates of retired services
+/// (`pki::RETIRED_SERVICES`) were left out of the judgement: reported, never
+/// silently dropped. Zero retired leaves the row exactly as it was.
+pub(crate) fn cert_expiry_row_noting_retired(certs: &[(String, i64)], retired: usize) -> Check {
+    let mut row = cert_expiry_row(certs);
+    if retired > 0 {
+        row.detail.push_str(&format!(
+            "; {retired} certificate(s) of retired services not counted (noo security pki prune-retired lists them)"
+        ));
+    }
+    row
 }
 
 /// The refusals of one report, each with Docker's reason (at most five
@@ -18657,7 +18667,19 @@ mod cert_expiry_row_tests {
     fn the_row_is_in_the_controller_run() {
         let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
         let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
-        assert!(run.contains("checks.push(cert_expiry_row(&certs));"));
+        assert!(run.contains("checks.push(cert_expiry_row_noting_retired(&certs, ca.list_retired_certs().len()));"));
+    }
+
+    #[test]
+    fn retired_certificates_are_noted_not_dropped_and_zero_adds_nothing() {
+        let plain = cert_expiry_row(&[c("gateway", 200)]);
+        assert_eq!(cert_expiry_row_noting_retired(&[c("gateway", 200)], 0).detail, plain.detail);
+        let r = cert_expiry_row_noting_retired(&[c("gateway", 200)], 2);
+        assert_eq!(r.verdict, Verdict::Ok);
+        assert!(r.detail.starts_with(&plain.detail) && r.detail.contains("2 certificate(s) of retired services not counted"), "{}", r.detail);
+        let w = cert_expiry_row_noting_retired(&[c("gateway", 5)], 1);
+        assert_eq!(w.verdict, Verdict::Warn);
+        assert!(w.detail.contains("1 certificate(s) of retired services"), "{}", w.detail);
     }
 }
 
