@@ -383,7 +383,7 @@ On a rail node the image never comes from a registry.
 |---|---|---|
 | `noo upgrade` (stack stage, after the roll; a stage with failures warns loudly, and blocks the `--nodes` roll unless `--force` while any online Linux node exists, since every one takes its images from the rail after the roll, an older agent included) | every node-bound image in the release-signed `stack.lock` (not `gateway`, `worker`, `trellion*`, `postgres-pgvector`, `deps-*`) | pulled **by lock digest**, for every architecture in the fleet |
 | `noo cluster sync-images --stage-only [--lock] [-i IMG]… [--arch a,b] [--all-images]` | the lock (default) and/or named images | same; `--all-images` stages the controller-only lock images too; stops after staging, no node pulls |
-| `noo cluster sync-images <node> -i IMG` (or `--lock <node>` for the lock's node-bound images) | a named image, for that node's architecture | then asks the node's agent to pull it now |
+| `noo cluster sync-images <node> -i IMG` (or `--lock <node>` for the lock's node-bound images) | a named image, for that node's architecture | then asks the node's agent to pull it now; on the controller's own node it stages the tar and stops there (the image is already loaded), and a staging failure exits non-zero. The last line reads `staged N, already staged M, failed K` |
 | `noo cluster place …` refused with "not staged" | the placement's image | stages it, then places again |
 
 A release-pinned image is staged by its lock digest (`noo cluster sync-images --stage-only --lock`), also when named with `-i`; `-i` is for images the release does not carry. The index never trades a digest-staged record for a by-name one (that
@@ -485,8 +485,9 @@ its image through one function (`EnsureImage`):
    out).
 5. **Absent and not staged** → for our images (`$NOO_IMAGE_PREFIX/*`, the
    release namespaces, `noomesh/*`, `pai-assistant/*`, `noo-*`) a refusal:
-   `image X not staged on the controller — run noo cluster sync-images
-   <node> -i X or noo upgrade`. A **public third-party** image (upstream
+   `image X not staged on the controller … run noo cluster sync-images
+   <node> -i X (the controller's own node included), noo cluster sync-images
+   --stage-only -i X, or noo upgrade --stack`. A **public third-party** image (upstream
    vLLM, the alpine sidecar fallback; never our llamacpp or ollama, which are refused with no upstream stand-in) may come from its
    registry only while `NOO_IMAGE_REGISTRY_FALLBACK=public` (the default),
    logged at WARN as `image.registry_fallback`; `off` makes the node

@@ -195,7 +195,7 @@ pub(crate) struct Holder {
 /// env, and a `shred -u` naming ONLY the files judged residue — never a
 /// blanket "any file under secrets/", which would take the store's own
 /// records with it (rotation ledger, reveal audit log).
-fn residue_remedy(env_failed: bool, leftovers: &[&String]) -> String {
+fn residue_remedy(env_failed: bool, leftovers: &[&String], rm_lock: Option<&str>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if env_failed {
         parts.push("restore the shipped compose file and recreate (noo stack restart --force)".into());
@@ -203,16 +203,26 @@ fn residue_remedy(env_failed: bool, leftovers: &[&String]) -> String {
     if !leftovers.is_empty() {
         parts.push(format!(
             "shred -u {} — only files that hold a plaintext secret (a passphrase, a `.plain.` file); \
-             the store, its `.bak_*` copies, `rotations.json` and `reveal-audit.log` belong there",
+             the store, its `.bak_*` copies, `rotations.json`, `reveal-audit.log` and the EMPTY owner-only `.env.sops.lock` belong there",
             leftovers.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
         ));
+    }
+    if let Some(path) = rm_lock {
+        parts.push(format!("remove it: rm {path} (it is empty; the next write recreates it)"));
     }
     parts.join("; ")
 }
 
 /// The judgement, pure. `residue` is every repo-relative file under
 /// `secrets/` (the allowed ones are filtered here).
+#[cfg(test)]
 pub(crate) fn judge(holders: &[Holder], residue: &[String]) -> Check {
+    judge_with_lock(holders, residue, None)
+}
+
+/// [`judge`] given why the store's lock file was rejected, when it was: the
+/// detail names the reason, and an empty lock gets `rm` (not `shred`).
+pub(crate) fn judge_with_lock(holders: &[Holder], residue: &[String], lock: Option<&LockRejection>) -> Check {
     const NAME: &str = "secrets not in env";
     let mut fails: Vec<String> = Vec::new();
     let mut deferred: Vec<String> = Vec::new();
@@ -247,12 +257,20 @@ pub(crate) fn judge(holders: &[Holder], residue: &[String]) -> Check {
         ));
     }
     let env_failed = !fails.is_empty();
-    let leftovers: Vec<&String> = residue.iter().filter(|r| !allowed_in_secrets_dir(r)).collect();
-    if !leftovers.is_empty() {
-        fails.push(format!(
-            "plaintext left under secrets/: {}",
-            leftovers.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
-        ));
+    let lock_rel = format!("secrets/{}", super::secrets::STORE_LOCK_NAME);
+    let all_leftovers: Vec<&String> = residue.iter().filter(|r| !allowed_in_secrets_dir(r)).collect();
+    let empty_lock = lock.filter(|l| l.empty_regular && all_leftovers.iter().any(|r| **r == lock_rel));
+    // An empty lock holds nothing to shred: it gets its own `rm` remedy.
+    let leftovers: Vec<&String> = all_leftovers.iter().copied().filter(|r| empty_lock.is_none() || **r != lock_rel).collect();
+    if !all_leftovers.is_empty() {
+        let named: Vec<String> = all_leftovers
+            .iter()
+            .map(|r| match lock {
+                Some(l) if **r == lock_rel => format!("{r} ({})", l.reason),
+                _ => r.to_string(),
+            })
+            .collect();
+        fails.push(format!("plaintext left under secrets/: {}", named.join(", ")));
     }
     if holders.is_empty() && fails.is_empty() {
         return Check {
@@ -267,7 +285,7 @@ pub(crate) fn judge(holders: &[Holder], residue: &[String]) -> Check {
             name: NAME,
             verdict: Verdict::Fail,
             detail: format!("a file-backed secret is a plain environment variable or a file is lying about — {}", fails.join("; ")),
-            remedy: Some(residue_remedy(env_failed, &leftovers)),
+            remedy: Some(residue_remedy(env_failed, &leftovers, empty_lock.map(|_| format!("secrets/{}", super::secrets::STORE_LOCK_NAME)).as_deref())),
         }.checked();
     }
     if !deferred.is_empty() {
@@ -396,9 +414,74 @@ pub(crate) fn secrets_dir_files(root: &Path) -> Vec<String> {
     }
     let mut out = crate::commands::security_local::runtime_residue_files(root);
     walk(&root.join("secrets"), root, &mut out);
+    // The store's lock is not residue, but only as exactly what it is: an
+    // empty regular file, owner-only, owned like the store. Any other state
+    // stays in the list and the row names it.
+    let lock_rel = format!("secrets/{}", super::secrets::STORE_LOCK_NAME);
+    if lock_rejection(root).is_none() {
+        out.retain(|r| r != &lock_rel);
+    }
     out.sort();
     out.dedup();
     out
+}
+
+/// What the row sees of the lock file: its type, size, owner and mode.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LockFacts {
+    pub regular: bool,
+    pub len: u64,
+    pub uid: u32,
+    pub mode: u32,
+}
+
+/// Why the lock file was rejected, and whether it is still an EMPTY regular
+/// file (then it holds nothing and `rm` is the remedy, not `shred`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockRejection {
+    pub reason: String,
+    pub empty_regular: bool,
+}
+
+/// The lock's verdict, pure. `owner_uid`/`owner_mode` are the store's (the
+/// directory's uid and 0600 when there is no store yet). The mode may be
+/// anything the store's mode allows PLUS the owner-write bit: the lock must be
+/// openable for flock, so a store at 0400 does not make a 0600 lock "wider".
+pub(crate) fn lock_verdict(lock: LockFacts, owner_uid: u32, owner_mode: u32) -> Option<LockRejection> {
+    if !lock.regular {
+        return Some(LockRejection { reason: "is a link or not a regular file".into(), empty_regular: false });
+    }
+    if lock.len != 0 {
+        return Some(LockRejection { reason: format!("is not empty ({} bytes)", lock.len), empty_regular: false });
+    }
+    if lock.uid != owner_uid {
+        return Some(LockRejection {
+            reason: format!("is owned by uid {} not uid {} (the store's)", lock.uid, owner_uid),
+            empty_regular: true,
+        });
+    }
+    let allowed = (owner_mode & 0o777) | 0o200;
+    if lock.mode & 0o777 & !allowed != 0 {
+        return Some(LockRejection {
+            reason: format!("has mode {:o}, wider than the store's {:o}", lock.mode & 0o777, owner_mode & 0o777),
+            empty_regular: true,
+        });
+    }
+    None
+}
+
+/// Is `secrets/.env.sops.lock` (if present) exactly the empty lock the CLI
+/// creates? None when absent or fine; otherwise why not.
+pub(crate) fn lock_rejection(root: &Path) -> Option<LockRejection> {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = root.join("secrets");
+    let m = std::fs::symlink_metadata(dir.join(super::secrets::STORE_LOCK_NAME)).ok()?;
+    let facts = LockFacts { regular: m.file_type().is_file(), len: m.len(), uid: m.uid(), mode: m.mode() };
+    let (uid, mode) = match std::fs::symlink_metadata(dir.join("env.sops")) {
+        Ok(s) if s.file_type().is_file() => (s.uid(), s.mode() & 0o777),
+        _ => std::fs::symlink_metadata(&dir).map(|d| (d.uid(), 0o600)).unwrap_or((facts.uid, 0o600)),
+    };
+    lock_verdict(facts, uid, mode)
 }
 
 /// What to do when this account cannot use the docker API: the usual cause
@@ -512,14 +595,25 @@ pub(crate) fn not_judged_refused(name: &'static str, verdict: Verdict, refusal: 
 pub fn secrets_not_in_env_row() -> Check {
     let project = std::env::var("NOO_VERIFY_COMPOSE_PROJECT").ok().filter(|p| !p.is_empty()).or_else(stack_project);
     let holders = project.as_deref().map(holders_in).unwrap_or_default();
-    secrets_not_in_env_from(&holders, &secrets_dir_files(&crate::envfile::repo_root()), docker_refusal().as_ref())
+    let root = crate::envfile::repo_root();
+    secrets_not_in_env_with(&holders, &secrets_dir_files(&root), docker_refusal().as_ref(), lock_rejection(&root).as_ref())
 }
 
 /// [`judge`], except that no holder BECAUSE docker refused is said as that.
+#[cfg(test)]
 pub(crate) fn secrets_not_in_env_from(holders: &[Holder], residue: &[String], refusal: Option<&DockerRefusal>) -> Check {
+    secrets_not_in_env_with(holders, residue, refusal, None)
+}
+
+pub(crate) fn secrets_not_in_env_with(
+    holders: &[Holder],
+    residue: &[String],
+    refusal: Option<&DockerRefusal>,
+    lock: Option<&LockRejection>,
+) -> Check {
     match refusal {
         Some(e) if holders.is_empty() => not_judged_refused("secrets not in env", Verdict::Warn, e, ""),
-        _ => judge(holders, residue),
+        _ => judge_with_lock(holders, residue, lock),
     }
 }
 
@@ -2116,5 +2210,171 @@ mod docker_refused_tests {
         let own = crate::test_src::own_code(include_str!("secrets_delivery.rs"));
         assert!(crate::test_src::fn_body(&own, "pub fn secrets_not_in_env_row(").contains("docker_refusal()"));
         assert!(crate::test_src::fn_body(&own, "pub fn shared_secrets_row(").contains("docker_refusal()"));
+    }
+
+    // ── the store's lock file is not residue (see #1652) ────────────────
+
+    /// A file-backed store, standing in for sops: what matters here is the
+    /// directory the real writer leaves behind, lock included.
+    struct FileStore(std::path::PathBuf);
+    impl super::super::secrets::StoreBackend for FileStore {
+        fn load(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+            let t = std::fs::read_to_string(&self.0).unwrap_or_default();
+            Ok(t.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect())
+        }
+        fn commit(&self, m: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+            let t: String = m.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+            std::fs::write(&self.0, t).map_err(|e| e.to_string())
+        }
+    }
+
+    fn install(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("noo-lock-residue-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        root
+    }
+
+    /// Every scanner of the secrets directory, run as `verify` runs it.
+    fn scan(root: &Path) -> Check {
+        let holder = Holder {
+            container: "noo-gateway".into(),
+            service: "gateway".into(),
+            env_names: vec!["NOO_LOG".into()],
+            path_valued: Vec::new(),
+        };
+        judge_with_lock(&[holder], &secrets_dir_files(root), lock_rejection(root).as_ref())
+    }
+
+    fn write_through_the_product_path(root: &Path) {
+        let store = root.join("secrets/env.sops");
+        super::super::secrets::store_upsert_in(&store, &FileStore(store.clone()), &[("A_PASSWORD".into(), "x".into())]).unwrap();
+    }
+
+    #[test]
+    fn after_a_store_write_every_secrets_dir_scanner_is_clean() {
+        let root = install("clean");
+        write_through_the_product_path(&root);
+        let lock = root.join("secrets/.env.sops.lock");
+        assert!(lock.is_file(), "the write left its lock beside the store");
+        assert_eq!(std::fs::metadata(&lock).unwrap().len(), 0, "nothing is ever written to the lock");
+        let files = secrets_dir_files(&root);
+        assert!(!files.iter().any(|f| f.ends_with(".lock")), "{files:?}");
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        // A second write reuses it and the verdict holds.
+        write_through_the_product_path(&root);
+        assert_eq!(scan(&root).verdict, Verdict::Ok);
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&lock).unwrap().permissions());
+        assert_eq!(mode & 0o177, 0, "the lock is owner-only: {mode:o}");
+    }
+
+    #[test]
+    fn a_nonempty_lock_is_residue_and_is_named() {
+        let root = install("nonempty");
+        write_through_the_product_path(&root);
+        std::fs::write(root.join("secrets/.env.sops.lock"), "4242\n").unwrap();
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("secrets/.env.sops.lock"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_symlinked_lock_is_residue_and_is_named() {
+        let root = install("symlink");
+        write_through_the_product_path(&root);
+        let lock = root.join("secrets/.env.sops.lock");
+        std::fs::remove_file(&lock).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &lock).unwrap();
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("secrets/.env.sops.lock"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_world_readable_lock_is_residue_until_the_next_take_tightens_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = install("mode");
+        write_through_the_product_path(&root);
+        let lock = root.join("secrets/.env.sops.lock");
+        std::fs::set_permissions(root.join("secrets/env.sops"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Fail, "{}", c.detail);
+        write_through_the_product_path(&root);
+        assert_eq!(scan(&root).verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn any_other_stray_file_still_fails_beside_a_good_lock() {
+        let root = install("stray");
+        write_through_the_product_path(&root);
+        for name in [".env.sops.lock.old", "env.sops.plain", ".lock", "env.sops.lock", "notes.txt"] {
+            let f = root.join("secrets").join(name);
+            std::fs::write(&f, "").unwrap();
+            let c = scan(&root);
+            assert_eq!(c.verdict, Verdict::Fail, "{name}: {}", c.detail);
+            assert!(c.detail.contains(&format!("secrets/{name}")), "{name}: {}", c.detail);
+            std::fs::remove_file(&f).unwrap();
+        }
+        assert_eq!(scan(&root).verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn the_lock_name_is_the_one_the_writer_creates() {
+        assert_eq!(super::super::secrets::STORE_LOCK_NAME, ".env.sops.lock");
+        let root = install("name");
+        write_through_the_product_path(&root);
+        assert!(root.join("secrets").join(super::super::secrets::STORE_LOCK_NAME).is_file());
+    }
+
+    fn facts(regular: bool, len: u64, uid: u32, mode: u32) -> LockFacts {
+        LockFacts { regular, len, uid, mode }
+    }
+
+    #[test]
+    fn the_verdict_names_each_reason_in_its_own_words() {
+        let r = lock_verdict(facts(false, 0, 1000, 0o600), 1000, 0o600).unwrap();
+        assert!(r.reason.contains("link or not a regular file") && !r.empty_regular, "{r:?}");
+        let r = lock_verdict(facts(true, 7, 1000, 0o600), 1000, 0o600).unwrap();
+        assert!(r.reason.contains("not empty (7 bytes)") && !r.empty_regular, "{r:?}");
+        let r = lock_verdict(facts(true, 0, 0, 0o600), 1000, 0o600).unwrap();
+        assert!(r.reason.contains("owned by uid 0 not uid 1000") && r.empty_regular, "{r:?}");
+        let r = lock_verdict(facts(true, 0, 1000, 0o644), 1000, 0o600).unwrap();
+        assert!(r.reason.contains("mode 644, wider than the store's 600") && r.empty_regular, "{r:?}");
+        assert!(lock_verdict(facts(true, 0, 1000, 0o600), 1000, 0o600).is_none());
+    }
+
+    #[test]
+    fn a_read_only_store_does_not_make_an_owner_writable_lock_wider() {
+        // The lock must be openable for flock: owner-write is always allowed.
+        assert!(lock_verdict(facts(true, 0, 1000, 0o600), 1000, 0o400).is_none());
+        assert!(lock_verdict(facts(true, 0, 1000, 0o400), 1000, 0o400).is_none());
+        // Group or other bits the store lacks are still wider.
+        assert!(lock_verdict(facts(true, 0, 1000, 0o640), 1000, 0o400).is_some());
+        assert!(lock_verdict(facts(true, 0, 1000, 0o700), 1000, 0o600).is_some());
+    }
+
+    #[test]
+    fn the_row_says_why_and_removes_an_empty_lock_but_shreds_a_full_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = install("why");
+        write_through_the_product_path(&root);
+        let lock = root.join("secrets/.env.sops.lock");
+        std::fs::set_permissions(root.join("secrets/env.sops"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("mode 644, wider than the store's 600"), "{}", c.detail);
+        let remedy = c.remedy.unwrap();
+        assert!(remedy.contains("rm secrets/.env.sops.lock (it is empty; the next write recreates it)"), "{remedy}");
+        assert!(!remedy.contains("shred"), "{remedy}");
+        std::fs::write(&lock, "pid 1\n").unwrap();
+        let c = scan(&root);
+        assert!(c.detail.contains("not empty (6 bytes)"), "{}", c.detail);
+        let remedy = c.remedy.unwrap();
+        assert!(remedy.contains("shred -u secrets/.env.sops.lock") && !remedy.contains("rm secrets"), "{remedy}");
     }
 }

@@ -21,6 +21,10 @@
 		// (`noo kiosk invite`), and a client may only mint for a tag one
 		// of its own tags owns.
 		"tag:kiosk":      ["autogroup:admin", "tag:controller"],
+		// tag:consumer is a host that USES the gateway API and provides
+		// nothing: no node agent, nothing reconciles it. What it may DO is
+		// governed by the scopes of its service key, not by this tag.
+		"tag:consumer":   ["autogroup:admin"],
 	},
 
 	"acls": [
@@ -129,6 +133,19 @@
 			"action": "accept",
 			"src":    ["tag:controller"],
 			"dst":    ["tag:kiosk:8099"],
+		},
+
+		// API consumer hosts → controller: the gateway API, nothing else.
+		//
+		// Mirrors what a signed-in member can reach on the controller (the
+		// autogroup:member rule above): :8080 for clients that pin the
+		// cluster CA, :443 for clients that use the system roots. There is
+		// no rule FROM the controller (or anything else) to tag:consumer,
+		// so such a host accepts nothing inbound.
+		{
+			"action": "accept",
+			"src":    ["tag:consumer"],
+			"dst":    ["tag:controller:443", "tag:controller:8080"],
 		},
 
 		// OPTIONAL — warm-standby Postgres replication between controllers

@@ -1139,7 +1139,7 @@ fn rerender_nats_users_for_roll(g: &Globals, root: &std::path::Path) {
     match nu::rerender_for_roll(g, root) {
         Ok(None) => {}
         Ok(Some(out)) => {
-            let reloaded = nu::hup_nats();
+            let reloaded = out.reloaded;
             if !g.json {
                 ui::done(&format!(
                     "users.conf re-rendered without the retired shared NATS user ({} principals, none re-minted){}",
@@ -1171,7 +1171,7 @@ fn reconcile_addon_nats_principals(g: &Globals, root: &std::path::Path) {
     match nu::reconcile_addon_principals(g, root) {
         Ok(None) => {}
         Ok(Some(out)) => {
-            let reloaded = nu::hup_nats();
+            let reloaded = out.reloaded;
             if !g.json {
                 ui::done(&format!(
                     "add-on NATS principals rendered ({} principals{}){}",
@@ -4821,13 +4821,32 @@ pub(crate) fn resolve_latest(g: &Globals) -> Result<String, String> {
 /// rule). None (and the API lanes run) when the redirect is missing, does not
 /// name a final noo-cli tag, or the repo is private (github.com answers 404).
 fn latest_via_redirect() -> Option<String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
+    latest_final_at(&format!("https://github.com/{}/releases/latest", repo()), Duration::from_secs(20))
+}
+
+/// The same redirect lane `--check` uses, bounded to `within` for connect and
+/// read together: the unprompted update notice's one request. Nothing but a
+/// bare HEAD of the public URL is sent.
+pub(crate) fn latest_final_within(within: Duration) -> Option<String> {
+    // A generic, versionless User-Agent: the library's default would name
+    // its own version. Nothing else about this install or user is sent.
+    redirect_head(&format!("https://github.com/{}/releases/latest", repo()), within, Some("noo"))
+}
+
+pub(crate) fn latest_final_at(url: &str, within: Duration) -> Option<String> {
+    redirect_head(url, within, None)
+}
+
+fn redirect_head(url: &str, within: Duration, user_agent: Option<&str>) -> Option<String> {
+    let mut cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(within))
         .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .into();
-    let r = agent.head(&format!("https://github.com/{}/releases/latest", repo())).call().ok()?;
+        .max_redirects(0);
+    if let Some(ua) = user_agent {
+        cfg = cfg.user_agent(ua);
+    }
+    let agent: ureq::Agent = cfg.build().into();
+    let r = agent.head(url).call().ok()?;
     if !r.status().is_redirection() {
         return None;
     }

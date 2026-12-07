@@ -87,6 +87,7 @@ mod http;
 pub(crate) mod onboard;
 mod operator_cert;
 mod output;
+mod progress;
 // The declared one-shot compose services (i64a): `stack status` and the roll summary.
 mod oneshots;
 mod pki;
@@ -103,6 +104,7 @@ mod test_support;
 mod test_tls;
 mod tailnet_serve;
 mod ui;
+mod update_notice;
 mod usage;
 mod vendor;
 mod vllm_floor;
@@ -1719,6 +1721,11 @@ fn main() {
             match handler_for(prefix)(&globals, &rest[prefix.len()..]) {
                 Ok(code) => {
                     ui::pager_finish();
+                    // A cached "newer release" line for a person at a
+                    // terminal, after the command's own output (update_notice.rs).
+                    if code == 0 {
+                        update_notice::after_command(&globals, prefix);
+                    }
                     std::process::exit(code)
                 }
                 Err(Unhandled) => {

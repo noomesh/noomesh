@@ -171,6 +171,10 @@ while :; do
   [ "$rc" = 0 ] && break
   if [ "$SECONDS" -ge "$_noo_t_listwindow" ] || [ "$SECONDS" -ge "$_noo_budget" ]; then
     echo "boot-restore: Docker did not answer the container list (exit $rc, $_noo_try tries over ${SECONDS}s); the secret files are written but NO container was started" >&2
+    # What this run meant to start and could not name: the core services
+    # (known from the compose files without Docker); the marker clears when
+    # each one runs again (bootmarker.go).
+    echo "boot-restore: core services (project ${proj:-?}):$core" >&2
     exit 4
   fi
   echo "boot-restore: Docker did not answer the container list (exit $rc, try $_noo_try, ${SECONDS}s of ${_noo_t_listwindow}s); retrying" >&2
@@ -296,6 +300,7 @@ func (e *Engine) BootRestore(ctx context.Context) {
 	// `exec 1>&2` first: the Runner keeps only stderr, and the script's stdout
 	// (`started N container(s)`, `populated; nothing to do`) is what says what
 	// it did, so it must reach the log too (i301 a).
+	e.clearBootMarker() // a new run: whatever an earlier boot left is not this boot's
 	script := "exec 1>&2\n" + fmt.Sprintf(bootRestoreScript, shellQuote(filepath.Join(e.Root, "scripts", "lib-secrets.sh")),
 		secs(bootListBound), secs(bootInspectBound), secs(bootStartBound), secs(bootNetnsBound),
 		secs(bootListWindow), secs(bootListWait), scriptBudget(bootOverall))
@@ -329,6 +334,7 @@ func (e *Engine) BootRestore(ctx context.Context) {
 			// the stopped containers without contacting a registry, so it
 			// works while the network is still coming up; start second.
 			e.logf("BOOT-RESTORE WARN: %s (run `noo stack restart` to bring the controller up; `noo stack start` if that does not)", strings.TrimSpace(stderr))
+			e.writeBootMarker(stderr) // the host facts report it until the containers run
 			return
 		}
 		e.logf("BOOT-RESTORE attempt %d failed (exit %d): %s", attempt, rc, strings.TrimSpace(stderr))

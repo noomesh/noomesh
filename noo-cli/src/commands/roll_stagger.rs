@@ -343,6 +343,9 @@ impl Stagger {
         let mut said = false;
         let mut said_serving = false;
         let mut last_line = 0u64;
+        // On a terminal the wait is ONE live line, its reason rewritten in
+        // place; anywhere else the lines below print exactly as before.
+        let mut live = crate::progress::Poll::live_only("");
         loop {
             let (classes, spaces, nodes) = p.views();
             let now = groups_now(&classes, &spaces);
@@ -351,6 +354,7 @@ impl Stagger {
             let b = blocked(node, &self.start, &now, &pending);
             let secs = p.elapsed();
             if b.is_empty() {
+                live.clear();
                 if said {
                     ui::say(&ui::sub(&ui::status_line(Glyph::Ok,
                         &format!("{node}: its groups keep enough candidates after {secs}s; staging"))));
@@ -359,7 +363,7 @@ impl Stagger {
                 self.probed_at_stage.insert(node.to_string(), inbound_checked_at(&nodes, node));
                 return Release::Stage;
             }
-            if !said {
+            if !said && !live.live() {
                 ui::say(&ui::sub(&ui::status_line(Glyph::Step, &format!(
                     "{node}: waiting before staging: {} (up to {APPLY_BUDGET_SECS}s for it to apply, then {SERVING_BUDGET_SECS}s to serve)",
                     describe(&b)))));
@@ -373,7 +377,14 @@ impl Stagger {
             let back: Vec<String> =
                 b.iter().flat_map(|x| x.pending.clone()).collect::<BTreeSet<_>>().into_iter().collect();
             let back = if back.is_empty() { "no restarting node".to_string() } else { back.join(", ") };
-            if first_applied.is_some() && !said_serving {
+            if live.live() {
+                said = true; // the outcome line and the json row follow it
+                let limit = first_applied.map_or(APPLY_BUDGET_SECS, |t| t + SERVING_BUDGET_SECS);
+                live.set_msg(&format!("{node}: waiting for {groups} to be served again by {back}"));
+                live.set_limit(limit);
+                live.set_reason(&describe(&b));
+                live.tick(secs);
+            } else if first_applied.is_some() && !said_serving {
                 ui::say(&ui::sub(&ui::status_line(Glyph::Step, &format!(
                     "{node}: waiting for {groups} to be served again by {back} (applied after {secs}s; up to {SERVING_BUDGET_SECS}s more to serve) …"))));
                 said_serving = true;
@@ -399,6 +410,7 @@ impl Stagger {
                 let blocked_json: Vec<Value> = b.iter()
                     .map(|x| serde_json::json!({"group": x.group, "have": x.have, "need": x.need, "pending": x.pending}))
                     .collect();
+                live.clear();
                 if self.allow_unserved {
                     let line = format!(
                         "{node}: staged after {secs}s although {why} (--allow-unserved): {}. `noo cluster class list` and `noo cluster embedding-space list` show who serves now",

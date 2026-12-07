@@ -595,7 +595,7 @@ pub fn table(cols: &[Col], rows: &[Vec<String>]) -> String {
 /// a version, or anything with digits or punctuation in its first word.
 /// Those are identifiers and must print as typed (`Node-1:` and `Noo
 /// cluster` both appeared in operator transcripts, 2026-09-03).
-fn sentence_case(msg: &str) -> String {
+pub(crate) fn sentence_case(msg: &str) -> String {
     let first = msg.split(' ').next().unwrap_or("");
     let is_identifier = first == "noo"
         || first.chars().any(|c| c.is_ascii_digit() || matches!(c, ':' | '@' | '/' | '.' | '_' | '=' | '-' | '\''));
@@ -698,110 +698,7 @@ pub fn capture(label: &str, text: &str) {
     }
 }
 
-/// A poll with one live line. On a TTY the `→` line rewrites in place
-/// with a spinner and the elapsed time; off a TTY it prints the `→` line
-/// once and then one `still waiting (Nm)` line per minute. `tick()` is
-/// called from the caller's own loop with the elapsed seconds.
-pub struct Poll {
-    msg: String,
-    live: bool,
-    last_minute: u64,
-    frame: usize,
-    /// Two-space indent when the poll sits under an `item` label.
-    indent: &'static str,
-}
-
-impl Poll {
-    pub fn start(msg: &str) -> Poll {
-        Poll::begin(msg, "")
-    }
-
-    /// A poll under an `item` label: the `→` line and its outcome are
-    /// indented like the item's other sub-steps.
-    pub fn start_under(msg: &str) -> Poll {
-        Poll::begin(msg, "  ")
-    }
-
-    fn begin(msg: &str, indent: &'static str) -> Poll {
-        let live = !quiet() && styled() && stderr_is_tty();
-        if !live && !quiet() {
-            println!("{indent}{}", status_line(Glyph::Step, msg));
-        }
-        Poll { msg: msg.to_string(), live, last_minute: 0, frame: 0, indent }
-    }
-
-    /// Change what the live line says; the next `tick` draws it.
-    pub fn set_msg(&mut self, msg: &str) {
-        msg.clone_into(&mut self.msg);
-    }
-
-    /// Clear the live line so a normal print starts clean; the next `tick`
-    /// draws it again below that print.
-    pub fn lift(&self) {
-        if self.live {
-            clear_line();
-        }
-    }
-
-    pub fn tick(&mut self, elapsed_secs: u64) {
-        if quiet() {
-            return;
-        }
-        if self.live {
-            const FRAMES: [&str; 4] = ["⠋", "⠙", "⠸", "⠴"];
-            let f = FRAMES[self.frame % FRAMES.len()];
-            self.frame += 1;
-            let clock = format!("{}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
-            rewrite_line(&format!(
-                "{}{} {} {}  {}",
-                self.indent,
-                brand(f),
-                glyph(Glyph::Step),
-                sentence_case(&self.msg),
-                muted(&clock)
-            ));
-        } else {
-            let minute = elapsed_secs / 60;
-            if minute > self.last_minute {
-                self.last_minute = minute;
-                println!("{}  {}", self.indent, muted(&format!("still waiting ({minute}m)")));
-            }
-        }
-    }
-
-    fn end(&mut self) {
-        if self.live {
-            clear_line();
-            self.live = false;
-        }
-    }
-
-    pub fn done(mut self, msg: &str) {
-        self.end();
-        if !quiet() {
-            println!("{}{}", self.indent, status_line(Glyph::Ok, msg));
-        }
-    }
-    pub fn warned(mut self, msg: &str) {
-        self.end();
-        if !quiet() {
-            println!("{}{}", self.indent, status_line(Glyph::Warn, msg));
-        }
-    }
-    /// Documented outcome (guide §8); callers so far end a poll with
-    /// `close_failed` after dropping it, hence the allow.
-    #[allow(dead_code)]
-    pub fn failed(mut self, msg: &str, hint_cmd: Option<&str>) {
-        self.end();
-        failed(msg, hint_cmd);
-    }
-}
-
-impl Drop for Poll {
-    fn drop(&mut self) {
-        self.end();
-    }
-}
+pub use crate::progress::Poll;
 
 // ── interactive-only line rewriting (stderr, TTY only) ──────────────────
 
@@ -1849,7 +1746,8 @@ mod tests {
         assert_eq!(note("why"), "    why");
     }
 
-    /// §9 enforcement: only this file may emit an escape sequence or a
+    /// §9 enforcement: only this file (and progress.rs, the progress module's
+    /// bar and escape bytes) may emit an escape sequence or a
     /// box-drawing/marker character inside a string literal, and the
     /// retired ad-hoc markers may not reappear. No allow-list.
     #[test]
@@ -1865,7 +1763,7 @@ mod tests {
         let mut hits = Vec::new();
         for f in &files {
             let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-            if rel == "ui.rs" || rel.starts_with("onboard/tui") {
+            if rel == "ui.rs" || rel == "progress.rs" || rel.starts_with("onboard/tui") {
                 continue;
             }
             let src = std::fs::read_to_string(f).unwrap();

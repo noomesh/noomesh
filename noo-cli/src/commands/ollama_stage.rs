@@ -724,22 +724,24 @@ pub fn models_fetch_ollama(g: &Globals, args: &[String]) -> Result<i32, Unhandle
         ]));
     }
     let json = g.json;
+    // One bar for the whole tag (the total is the manifest's, known before
+    // the first byte). Off a terminal it is inert and the 5% lines stay.
+    let bar = std::cell::RefCell::new(crate::progress::Bar::stderr(&format!("ollama:{}", r.short()), !json && crate::progress::live_on_stderr()));
     let mut last_pct: i64 = -1;
     let mut progress = |done: u64, total: Option<u64>| {
         if json {
             return;
         }
-        if let Some(t) = total.filter(|t| *t > 0) {
-            let pct = (done * 100 / t) as i64;
-            if pct / 5 != last_pct / 5 {
-                last_pct = pct;
-                eprintln!("  {pct:>3}%  {} / {}", human(done), human(t));
-            }
+        if bar.borrow().live() {
+            bar.borrow_mut().update(done, total);
+        } else if let Some(line) = crate::progress::percent_line(done, total, &mut last_pct) {
+            eprintln!("{line}");
         }
     };
     let mut on_retry = |rt: Retry| {
         if !json {
-            // On a fresh line: the % lines above are whole lines already.
+            // On a fresh line: the bar is lifted, the % lines are whole lines.
+            bar.borrow_mut().lift();
             eprintln!(
                 "  connection dropped at {} — resuming in {}s (attempt {} of {})",
                 human(rt.at),
@@ -749,7 +751,11 @@ pub fn models_fetch_ollama(g: &Globals, args: &[String]) -> Result<i32, Unhandle
             );
         }
     };
-    let out = match stage(&base, &r, &dir, force, &mut progress, &mut on_retry) {
+    let staged = stage(&base, &r, &dir, force, &mut progress, &mut on_retry);
+    // The row is clean before the final line or the error: `fail` exits
+    // without running destructors.
+    bar.borrow_mut().clear();
+    let out = match staged {
         Ok(o) => o,
         Err(e) => {
             let hint = match &e {

@@ -258,7 +258,7 @@ pub fn addons_upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     if !check && rows.iter().any(|r| r["changed"] == true) {
         match crate::commands::nats_users::reconcile_addon_principals(g, &root) {
             Ok(Some(out)) => {
-                let reloaded = crate::commands::nats_users::hup_nats();
+                let reloaded = out.reloaded;
                 if !g.json {
                     ui::done(&format!("add-on NATS principals rendered ({} principals){}",
                         out.users, if reloaded { "; noo-nats reloaded" } else { "" }));

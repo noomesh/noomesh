@@ -62,6 +62,29 @@ B64="$(base64 -w0 "$KEY_FILE" 2>/dev/null || base64 "$KEY_FILE" | tr -d '\n')"
 TMP="$(mktemp -d "$(dirname "$ENC")/.absorb.XXXXXX")"
 chmod 700 "$TMP"
 trap 'shred -u "$TMP"/* 2>/dev/null || true; rm -rf "$TMP"' EXIT INT TERM
+# One writer of the store at a time: the SAME lock file `noo` takes around
+# every one of its own store writes (secrets/.env.sops.lock), held from before
+# the decrypt until this script exits, so the key another writer adds between
+# our decrypt and our rename is not lost to it. A wait that runs out writes
+# nothing.
+command -v flock >/dev/null 2>&1 || { say "ERROR: flock not installed — cannot take the store lock, nothing written"; exit 1; }
+LOCK="$(dirname "$ENC")/.$(basename "$ENC").lock"
+# Created owner-only (the verify row `secrets not in env` rejects a lock wider
+# than the store) and, when this runs as root, owned like the store: append
+# mode creates without ever truncating or replacing a lock another process
+# holds.
+if [ ! -e "$LOCK" ] && [ ! -L "$LOCK" ]; then
+    ( umask 077; : >> "$LOCK" )
+    if [ "$(id -u)" = 0 ]; then
+        if [ -e "$ENC" ]; then chown --reference="$ENC" "$LOCK" 2>/dev/null || true
+        else chown --reference="$(dirname "$ENC")" "$LOCK" 2>/dev/null || true; fi
+    fi
+fi
+exec 9>>"$LOCK"
+if ! flock -w "${NOO_STORE_LOCK_WAIT:-120}" 9; then
+    say "ERROR: another process has held the secrets store lock ($LOCK) for over ${NOO_STORE_LOCK_WAIT:-120}s — nothing written; re-run once it finishes"
+    exit 1
+fi
 ( umask 077; sops -d --input-type dotenv --output-type dotenv "$ENC" > "$TMP/plain.env" )
 grep -v '^NOO_FILECRED_GOOGLE_CHAT_B64=' "$TMP/plain.env" > "$TMP/next.env" || true
 printf 'NOO_FILECRED_GOOGLE_CHAT_B64=%s\n' "$B64" >> "$TMP/next.env"
