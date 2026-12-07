@@ -716,4 +716,33 @@ mod tests {
             assert!(!p.exists(), "{name}");
         }
     }
+
+    #[test]
+    fn the_refresh_request_sends_nothing_that_identifies_the_install() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/releases/latest", l.local_addr().unwrap());
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let loc = "Location: https://example.invalid/releases/tag/noo-cli-v0.6.33\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s.write_all(format!("HTTP/1.1 302 Found\r\n{loc}").as_bytes()).unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let got = crate::commands::upgrade::latest_final_at_as(&url, BOUND, Some(crate::commands::upgrade::NOTICE_USER_AGENT));
+        assert_eq!(got.as_deref(), Some("0.6.33"));
+        let req = srv.join().unwrap().to_ascii_lowercase();
+        let mut lines = req.split("\r\n");
+        assert!(lines.next().unwrap().starts_with("head /releases/latest "), "a HEAD of the public page: {req}");
+        for h in lines.filter(|l| !l.is_empty()) {
+            let name = h.split(':').next().unwrap();
+            assert!(["host", "user-agent", "accept"].contains(&name), "header {name} must not be sent: {req}");
+        }
+        assert!(req.contains("user-agent: noo\r\n"), "{req}");
+        assert_eq!(crate::commands::upgrade::NOTICE_USER_AGENT, "noo", "no version, no install id");
+        let own = include_str!("commands/upgrade.rs");
+        let body = crate::test_src::fn_body(own, "pub(crate) fn latest_final_within(");
+        assert!(body.contains("Some(NOTICE_USER_AGENT)"), "{body}");
+    }
 }
