@@ -3948,8 +3948,28 @@ mod public_view_tests {
         assert!(status.contains("list_retired_certs()") && status.contains("print_retired_section(&retired)"));
         let prune = crate::test_src::fn_body(cmd, "pub fn pki_prune_retired(");
         assert!(prune.contains("--yes") && prune.contains("ca.prune_retired()"));
+    }
+
+    /// Nothing is removed without `--yes`: the dry-run listing returns before
+    /// the one call that deletes.
+    #[test]
+    fn prune_retired_removes_nothing_without_yes() {
+        let cmd = include_str!("commands/pki.rs");
+        let prune = crate::test_src::fn_body(cmd, "pub fn pki_prune_retired(");
+        let gate = prune.find("if !yes {").expect("the --yes gate is gone");
+        let del = prune.find("ca.prune_retired()").expect("the delete call is gone");
+        assert!(gate < del, "the confirmation must come before the deletion");
+        let between = &prune[gate..del];
+        assert!(between.contains("return Ok(0);"), "the dry-run path must return before deleting");
+        assert_eq!(prune.matches("ca.prune_retired()").count(), 1, "one deleting call, behind the gate");
+    }
+
+    #[test]
+    fn the_command_surface_checks_the_verify_row() {
         let verify = include_str!("commands/cluster_verify.rs");
-        assert!(!verify.contains("list_retired_certs"), "the expiry row judges live certificates only");
+        // The retired listing only feeds the note's COUNT; the judged set is `list_certs`.
+        assert!(verify.contains("ca.list_certs().into_iter().map(|c| (c.name, c.days_left))"), "the expiry row judges live certificates only");
+        assert!(verify.contains("ca.list_retired_certs().len()"), "retired certificates are noted, not dropped");
     }
 
     /// PLANT TARGET: rotation (`rotate-all`, `rotate`, the heartbeat's
