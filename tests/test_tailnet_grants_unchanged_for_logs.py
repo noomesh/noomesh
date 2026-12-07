@@ -101,3 +101,20 @@ def test_the_worker_grant_is_what_the_merge_fixture_declares() -> None:
         assert host == "tag:controller", dst
         live_ports |= set(ports.split(","))
     assert live_ports == fixture_ports, f"live worker grant {sorted(live_ports)} != fixture {sorted(fixture_ports)}"
+
+
+def test_the_consumer_tag_reaches_the_gateway_api_ports_and_nothing_else() -> None:
+    """`tag:consumer` is a host that only uses the gateway API: it is granted
+    exactly the controller ports a signed-in member is (443 and 8080), and
+    nothing is granted TO it, so it accepts no inbound connection."""
+    doc = _hujson_to_json(ACL.read_text())
+    assert doc["tagOwners"]["tag:consumer"] == ["autogroup:admin"]
+    acls = _grants()
+    consumer = [a for a in acls if a.get("src") == ["tag:consumer"]]
+    assert len(consumer) == 1, f"expected one tag:consumer grant, found {len(consumer)}"
+    assert sorted(consumer[0]["dst"]) == ["tag:controller:443", "tag:controller:8080"]
+    member = [a for a in acls if a.get("src") == ["autogroup:member"]]
+    assert len(member) == 1 and sorted(member[0]["dst"]) == sorted(consumer[0]["dst"])
+    for a in acls:
+        for dst in a.get("dst", []):
+            assert not dst.startswith("tag:consumer"), f"{dst} reaches a consumer host"
