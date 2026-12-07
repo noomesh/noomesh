@@ -211,7 +211,9 @@ pub fn reissue_reason(state: &LeafState, service: &str, current_ca_ski: Option<&
                 return Some(format!("its SANs do not name {}", missing.join(", ")));
             }
             if *not_after - now < RENEW_WITHIN_SECS {
-                return Some(format!("it expires in {} days", (*not_after - now).max(0) / 86_400));
+                // The leaf being REPLACED: a reader takes the number for the new
+                // leaf's life (i1431c). `door_leaf_lines` adds the new one.
+                return Some(format!("the leaf it replaces had {} days left", (*not_after - now).max(0) / 86_400));
             }
             match (current_ca_ski, aki) {
                 (Some(ca), Some(a)) if ca != a.as_slice() => Some("it was issued by a previous cluster CA".into()),
@@ -679,7 +681,7 @@ mod tests {
         ca.issue_node_service_cert("n", "llamacpp", &door_sans("llamacpp"), 10).unwrap();
         let got = ensure_node_leaves(&ca, "n", 90).unwrap();
         assert_eq!(got.len(), 1);
-        assert!(got[0].1.contains("expires"), "{got:?}");
+        assert!(got[0].1.contains("10 days left"), "the leaf it replaces: {got:?}");
         // Issued by another CA.
         let other = scratch("reissue-other");
         other.issue_node_service_cert("n", "vllm", &door_sans("vllm"), 90).unwrap();

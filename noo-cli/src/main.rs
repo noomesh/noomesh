@@ -430,6 +430,7 @@ const NATIVE: &[(&[&str], Handler)] = &[
     (&["security", "pki", "issue-sso-key"], commands::pki_issue_sso_key),
     (&["security", "pki", "rotate"], commands::pki_rotate),
     (&["security", "pki", "fix-modes"], commands::pki_fix_modes),
+    (&["security", "pki", "prune-retired"], commands::pki_prune_retired),
     // The operator's own client certificate — the credential
     // posture writes carry instead of the shared secret.
     (&["security", "pki", "issue-client"], commands::pki_issue_client),

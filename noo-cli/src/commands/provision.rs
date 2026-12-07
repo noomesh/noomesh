@@ -2121,21 +2121,48 @@ fn ensure_door_leaves(g: &Globals, ca: &crate::pki::ClusterCa, node: &str) {
 /// The lines for backend door leaves just issued. Under `noo onboard` a
 /// node's FIRST leaves ("no leaf yet") are the expected start of an install,
 /// not news: not said one per backend. A re-issue for any other reason
-/// (expiry, a new SAN, a new CA) is always said. Pure.
-pub(crate) fn door_leaf_lines(issued: &[(&str, String)], onboard: bool) -> Vec<String> {
+/// (expiry, a new SAN, a new CA) is always said. `days` is the life of the
+/// leaves just issued, as READ from the certificate on disk (`days_of`, by
+/// service): the line says it, because `why` is about the leaf that was
+/// replaced (i1431c). A leaf that cannot be read back says only "issued". Pure.
+pub(crate) fn door_leaf_lines(issued: &[(&str, String)], onboard: bool, days_of: &dyn Fn(&str) -> Option<i64>) -> Vec<String> {
     issued
         .iter()
         .filter(|(_, why)| !(onboard && why == "no leaf yet"))
-        .map(|(svc, why)| format!("backend door leaf {svc}: issued ({why})"))
+        .map(|(svc, why)| door_leaf_line("backend", svc, why, days_of(svc)))
+        .collect()
+}
+
+/// `<kind> door leaf <svc>: issued, valid <days> days (<why it was issued>)`.
+fn door_leaf_line(kind: &str, svc: &str, why: &str, days: Option<i64>) -> String {
+    match days {
+        Some(d) => format!("{kind} door leaf {svc}: issued, valid {d} days ({why})"),
+        None => format!("{kind} door leaf {svc}: issued ({why})"),
+    }
+}
+
+/// Days left on each service leaf of `node` as the certificate file on disk
+/// says it (not the lifetime that was asked for), by service name.
+fn written_leaf_days(ca: &crate::pki::ClusterCa, node: &str) -> std::collections::HashMap<String, i64> {
+    let prefix = format!("nodes/{node}/services/");
+    ca.list_certs()
+        .into_iter()
+        .filter_map(|c| {
+            let rest = c.name.strip_prefix(&prefix)?;
+            let (svc, file) = rest.split_once('/')?;
+            (file == "service.crt").then(|| (svc.to_string(), c.days_left))
+        })
         .collect()
 }
 
 /// [`ensure_door_leaves`], returning the error instead of exiting.
 fn ensure_door_leaves_try(ca: &crate::pki::ClusterCa, node: &str) -> Result<(), String> {
-    match super::node_leaves::ensure_node_leaves(ca, node, crate::pki::DEFAULT_DAYS) {
+    let days = crate::pki::DEFAULT_DAYS;
+    match super::node_leaves::ensure_node_leaves(ca, node, days) {
         Ok(issued) if issued.is_empty() => nstep("backend door leaves: current (none re-issued)"),
         Ok(issued) => {
-            for line in door_leaf_lines(&issued, crate::onboard::onboard_is_caller()) {
+            let written = written_leaf_days(ca, node);
+            for line in door_leaf_lines(&issued, crate::onboard::onboard_is_caller(), &|svc| written.get(svc).copied()) {
                 nstep(&line);
             }
         }
@@ -2149,10 +2176,11 @@ fn ensure_door_leaves_try(ca: &crate::pki::ClusterCa, node: &str) -> Result<(), 
         nnote(&super::node_leaves::addon_doors_refused_note(addon, why));
     }
     let doors = found.doors;
-    match super::node_leaves::ensure_addon_leaves(ca, node, crate::pki::DEFAULT_DAYS, &doors) {
+    match super::node_leaves::ensure_addon_leaves(ca, node, days, &doors) {
         Ok(issued) => {
+            let written = written_leaf_days(ca, node);
             for (svc, why) in issued {
-                nstep(&format!("add-on door leaf {svc}: issued ({why})"));
+                nstep(&door_leaf_line("add-on", &svc, &why, written.get(&svc).copied()));
             }
         }
         Err(e) => return Err(format!("could not issue {node}'s add-on door leaves: {e}")),
@@ -7875,11 +7903,48 @@ mod onboard_door_leaf_line_tests {
     #[test]
     fn first_issue_lines_are_quiet_under_onboard_only() {
         let first = reissue_reason(&LeafState::Missing, "ollama", None, 0).expect("a missing leaf is issued");
-        let issued = vec![("vllm", first.clone()), ("ollama", first), ("reranker", "it expires in 3 days".to_string())];
-        assert_eq!(door_leaf_lines(&issued, true), vec!["backend door leaf reranker: issued (it expires in 3 days)".to_string()]);
-        let all = door_leaf_lines(&issued, false);
+        let issued = vec![("vllm", first.clone()), ("ollama", first), ("reranker", "the leaf it replaces had 3 days left".to_string())];
+        assert_eq!(door_leaf_lines(&issued, true, &|_| Some(90)), vec!["backend door leaf reranker: issued, valid 90 days (the leaf it replaces had 3 days left)".to_string()]);
+        let all = door_leaf_lines(&issued, false, &|_| Some(90));
         assert_eq!(all.len(), 3, "a person running provision reads every leaf");
-        assert_eq!(all[0], "backend door leaf vllm: issued (no leaf yet)");
+        assert_eq!(all[0], "backend door leaf vllm: issued, valid 90 days (no leaf yet)");
+    }
+
+    /// i1431c: an old leaf with 29 days left is replaced; the line quotes the
+    /// NEW leaf's life (90 days, `DEFAULT_DAYS`), and names the old leaf's 29
+    /// only as what was replaced. The new file on disk agrees with the line.
+    #[test]
+    fn a_replaced_leaf_reports_its_own_life_not_the_old_ones() {
+        use crate::pki::{ClusterCa, NodeRole, DEFAULT_DAYS};
+        let dir = std::env::temp_dir().join(format!("noo-doorleaf-{}-{:x}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = ClusterCa::new(dir);
+        ca.generate_ca("t", 3650).unwrap();
+        ca.issue_node_cert("host9", "10.0.0.2", 90, &[], &[], &NodeRole::Worker).unwrap();
+        // A leaf issued 61 days ago would have 29 left; issue one that does.
+        ca.issue_node_service_cert("host9", "vllm", &crate::commands::node_leaves::door_sans("vllm"), 29).unwrap();
+        let issued = crate::commands::node_leaves::ensure_node_leaves(&ca, "host9", DEFAULT_DAYS).unwrap();
+        let vllm: Vec<(&str, String)> = issued.into_iter().filter(|(s, _)| *s == "vllm").collect();
+        assert_eq!(vllm.len(), 1, "the 29-day leaf is re-issued");
+        // The days come from the certificate file just written, not from the
+        // lifetime asked for: a lookup that disagrees with 90 shows through.
+        let written = super::written_leaf_days(&ca, "host9");
+        let on_disk = written["vllm"];
+        assert!((89..=90).contains(&on_disk), "{on_disk}");
+        let line = door_leaf_lines(&vllm, false, &|svc| written.get(svc).copied()).remove(0);
+        assert!(line.contains(&format!("valid {on_disk} days")), "{line}");
+        // A short-lived leaf reads back short: the lookup is the file, not a constant.
+        ca.issue_node_service_cert("host9", "reranker", &crate::commands::node_leaves::door_sans("reranker"), 10).unwrap();
+        assert!((9..=10).contains(&super::written_leaf_days(&ca, "host9")["reranker"]));
+        assert!(!door_leaf_lines(&vllm, false, &|_| None).remove(0).contains("valid"), "unreadable: no number");
+        // The caller hands the lines the written days, never the lifetime it asked for.
+        let own = crate::test_src::own_code(include_str!("provision.rs"));
+        let body = crate::test_src::fn_body(&own, "fn ensure_door_leaves_try(");
+        assert!(body.matches("written_leaf_days(ca, node)").count() == 2 && !body.contains("Some(days)"), "{body}");
+        assert!(line.contains("the leaf it replaces had 2") && !line.contains("it expires in"), "{line}");
+        let fresh = ca.list_certs().into_iter().find(|c| c.name == "nodes/host9/services/vllm/service.crt").unwrap();
+        assert!((89..=90).contains(&fresh.days_left), "the new leaf on disk: {}", fresh.days_left);
     }
 }
 

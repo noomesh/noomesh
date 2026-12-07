@@ -4827,14 +4827,22 @@ fn latest_via_redirect() -> Option<String> {
 /// The same redirect lane `--check` uses, bounded to `within` for connect and
 /// read together: the unprompted update notice's one request. Nothing but a
 /// bare HEAD of the public URL is sent.
+/// The one User-Agent the "newer release" check sends: generic and versionless
+/// (the library's default would name its own version).
+pub(crate) const NOTICE_USER_AGENT: &str = "noo";
+
 pub(crate) fn latest_final_within(within: Duration) -> Option<String> {
-    // A generic, versionless User-Agent: the library's default would name
-    // its own version. Nothing else about this install or user is sent.
-    redirect_head(&format!("https://github.com/{}/releases/latest", repo()), within, Some("noo"))
+    // Nothing else about this install or user is sent.
+    redirect_head(&format!("https://github.com/{}/releases/latest", repo()), within, Some(NOTICE_USER_AGENT))
 }
 
 pub(crate) fn latest_final_at(url: &str, within: Duration) -> Option<String> {
     redirect_head(url, within, None)
+}
+
+#[cfg(test)]
+pub(crate) fn latest_final_at_as(url: &str, within: Duration, user_agent: Option<&str>) -> Option<String> {
+    redirect_head(url, within, user_agent)
 }
 
 fn redirect_head(url: &str, within: Duration, user_agent: Option<&str>) -> Option<String> {
