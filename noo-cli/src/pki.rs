@@ -2212,6 +2212,12 @@ impl ClusterCa {
         if !self.dir.is_dir() {
             return Err(format!("no PKI directory at {}", self.dir.display()));
         }
+        // The guard of a deleting function: only a directory that really is
+        // a cluster PKI (it holds the CA certificate) is ever pruned, so a
+        // mis-set NOO_PKI_DIR (a home or system directory) removes nothing.
+        if !self.ca_cert_path().is_file() {
+            return Err(format!("refusing to prune {}: no ca.crt, so it is not a cluster PKI directory", self.dir.display()));
+        }
         let mut removed = Vec::new();
         let mut dirs: Vec<PathBuf> = Vec::new();
         for p in self.retired_files() {
@@ -2246,6 +2252,15 @@ impl ClusterCa {
         }
         if !is_retired_leaf(&rel.to_string_lossy()) {
             return Err(format!("refusing {}: not a retired service's file", path.display()));
+        }
+        // Resolved, not just spelled: a symlinked parent directory must not
+        // lead the removal out of the PKI tree.
+        let (real_dir, real_parent) = (
+            std::fs::canonicalize(&self.dir).map_err(|e| format!("refusing {}: {e}", self.dir.display()))?,
+            path.parent().map(std::fs::canonicalize).transpose().map_err(|e| format!("refusing {}: {e}", path.display()))?,
+        );
+        if !real_parent.is_some_and(|p| p.starts_with(&real_dir)) {
+            return Err(format!("refusing {}: resolves outside the PKI directory", path.display()));
         }
         match std::fs::symlink_metadata(path) {
             Ok(m) if m.is_file() => Ok(()),
@@ -3892,6 +3907,35 @@ mod public_view_tests {
         ca.prune_retired().unwrap();
         assert!(stray.exists() && live.exists() && kit.exists());
         assert!(std::fs::symlink_metadata(&link).is_ok(), "the link was left alone");
+    }
+
+    #[test]
+    fn prune_refuses_a_directory_that_is_not_a_cluster_pki() {
+        let dir = scratch();
+        let f = dir.join("services/tei/service.crt");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, b"x").unwrap();
+        let ca = ClusterCa::new(dir);
+        let err = ca.prune_retired().unwrap_err();
+        assert!(err.contains("not a cluster PKI directory"), "{err}");
+        assert!(f.exists(), "nothing is removed from a directory without a CA");
+    }
+
+    #[test]
+    fn prune_refuses_a_path_that_resolves_outside_through_a_symlinked_directory() {
+        let ca = live_and_retired_tree();
+        let outside = scratch();
+        let victim = outside.join("service.crt");
+        std::fs::write(&victim, b"x").unwrap();
+        // services/tei-gpu is now a link out of the tree.
+        std::fs::remove_dir_all(ca.dir.join("services/tei-gpu")).unwrap();
+        std::os::unix::fs::symlink(&outside, ca.dir.join("services/tei-gpu")).unwrap();
+        let through = ca.dir.join("services/tei-gpu/service.crt");
+        let err = ca.check_prunable(&through).unwrap_err();
+        assert!(err.contains("resolves outside"), "{err}");
+        assert!(!ca.retired_files().contains(&through));
+        ca.prune_retired().unwrap();
+        assert!(victim.exists(), "a file behind a symlinked directory is never removed");
     }
 
     /// `pki status` lists the retired section and `prune-retired` is the
