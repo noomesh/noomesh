@@ -107,6 +107,7 @@ pub mod request_trace;
 pub mod seats;
 pub mod settings;
 pub mod service_key_overflow;
+pub mod service_keys;
 pub mod task_events;
 pub mod tasks;
 pub mod prompt_skill_proposals;
@@ -253,7 +254,7 @@ mod ratchet {
     ("routes/seats.rs", 21),
     ("routes/ui.rs", 3),
     ("routes/usage.rs", 5),
-    ("routes/users.rs", 98),
+    ("routes/users.rs", 96),
     ("routes/walks.rs", 13),
     ("scheduler_engine.rs", 2),
     ("service_keys.rs", 6),

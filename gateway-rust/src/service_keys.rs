@@ -825,8 +825,9 @@ mod invalidation_guard {
     /// A-mcppub.door; the TTL comment always said so, nothing did it).
     const WRITERS: &[(&str, &str, &str)] = &[
         ("routes/users.rs", "async fn insert_key(", "INSERT INTO noo_service_keys"),
-        ("routes/users.rs", "async fn service_key_self_issue(", "UPDATE noo_service_keys SET active = false"),
-        ("routes/users.rs", "async fn service_key_self_revoke(", "UPDATE noo_service_keys SET active = false"),
+        ("repo/service_keys.rs", "pub async fn issue_self(", "INSERT INTO noo_service_keys"),
+        ("repo/service_keys.rs", "pub async fn revoke_one(", "DEACTIVATE_ONE_SQL"),
+        ("repo/service_keys.rs", "pub async fn revoke_all(", "DEACTIVATE_ALL_SQL"),
         ("routes/users.rs", "async fn service_key_retire(", "(RETIRE_SUPERSEDED_SQL)"),
         ("routes/users.rs", "async fn service_key_revoke(", "UPDATE noo_service_keys SET active = false"),
         ("routes/users.rs", "async fn service_key_revoke_and_disable(", "tx.commit().await?"),
