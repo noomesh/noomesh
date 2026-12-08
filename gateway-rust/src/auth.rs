@@ -2406,6 +2406,11 @@ pub const PUBLIC_PATHS_EXACT: &[&str] = &[
     // middleware only resolves service keys on the inference surface. (The
     // shared NOO_MCP_TOKEN bearer was retired on 2026-09-30.)
     "/mcp/operator",
+    // Dynamic client registration probe. An MCP client with no key tries it
+    // after OAuth discovery finds nothing; there is no registration, and the
+    // answer (`door_signin::fallback`, a constant 404) says the doors take a
+    // service key in a header instead. No route behind it, no state read.
+    "/register",
 ];
 
 /// Chat + query surface: paths where read-scope users may also use mutating

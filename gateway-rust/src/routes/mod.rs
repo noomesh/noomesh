@@ -449,6 +449,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let router = crate::addon_proxy::mount(core_router());
     let router = crate::addon_console::mount(router);
     router
+        // The one fallback: OAuth discovery and client registration probes
+        // get a 404 that says the MCP doors have no sign-in (`door_signin`);
+        // every other unmatched path keeps the router's plain 404.
+        .fallback(crate::door_signin::fallback)
         // ── No catch-all. ──
         // `/api/{*path}` used to delegate any unmatched route to Python by
         // deriving a subject from the path. It is gone: an unmatched /api

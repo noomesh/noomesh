@@ -118,6 +118,7 @@ mod google_auth;
 mod connections;
 mod integrations;
 mod host_daemon;
+mod door_signin;
 mod mcp_external;
 mod mcp_local;
 mod mcp_user_tasks;
