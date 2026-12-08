@@ -83,6 +83,20 @@ fn operator_door_token(r: &RequesterCtx) -> bool {
     !consumer.is_empty() && act_consumer == Some(consumer) && act.task.is_none()
 }
 
+/// A token the USER door minted for its own self-call: harness
+/// `mcp-external:<c>` (no `operator:` prefix) and actor `key:<c>`, the same
+/// `<c>`. Both claims are signed by the gateway; no client sets them, and no
+/// request body or header is consulted.
+pub(crate) fn user_door_token(r: &RequesterCtx) -> bool {
+    let (Some(harness), Some(act)) = (r.harness.as_deref(), r.act.as_ref()) else {
+        return false;
+    };
+    let Some(consumer) = harness.strip_prefix(DOOR_HARNESS_PREFIX).filter(|c| !c.starts_with(OPERATOR_DOOR_CONSUMER_PREFIX)) else {
+        return false;
+    };
+    !consumer.is_empty() && act.sub.strip_prefix("key:") == Some(consumer) && act.task.is_none()
+}
+
 /// A worker-delegated token (`worker_delegation::claims`): actor
 /// `svc:worker` with the run id as its task, harness `worker:<task>`.
 fn worker_delegated_token(r: &RequesterCtx) -> bool {
@@ -246,6 +260,20 @@ mod tests {
         );
         let r = axum::response::IntoResponse::into_response(e);
         assert_eq!(r.status(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn the_user_door_is_known_from_the_signed_claims_alone() {
+        for role in [Role::User, Role::Operator, Role::Admin] {
+            assert!(user_door_token(&user_door(role)), "{role:?}");
+            assert!(!user_door_token(&operator_door(role)), "the operator door is not the user door at {role:?}");
+        }
+        assert!(!user_door_token(&ctx("alice", Role::Admin, None, None, None)), "a person");
+        assert!(!user_door_token(&ctx("alice", Role::Admin, Some("mcp-external:laptop"), None, None)), "a harness claim without the door's actor");
+        assert!(!user_door_token(&ctx("alice", Role::Admin, Some("mcp-external:laptop"), Some("key:other"), None)), "an actor for a different consumer");
+        assert!(!user_door_token(&ctx("alice", Role::Admin, Some("mcp-external:"), Some("key:"), None)), "an empty consumer");
+        assert!(!user_door_token(&ctx("alice", Role::Admin, Some("node:host3"), Some("key:host3"), None)), "a node harness");
+        assert!(!user_door_token(&ctx("alice", Role::Admin, Some("mcp-external:laptop"), Some("key:laptop"), Some("run-1"))), "a worker run");
     }
 
     /// The one allowance: operator door and worker-delegated tokens at
