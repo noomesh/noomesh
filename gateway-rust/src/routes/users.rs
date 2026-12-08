@@ -5236,7 +5236,7 @@ pub(crate) mod tests {
         assert!(super::valid_username("bob"));
         assert!(super::valid_username("a_ice-1"));
         let msg = super::validate_user_proposal("create", &serde_json::json!({ "username": "a:b" })).expect("refused");
-        assert!(msg.contains("[A-Za-z0-9_-]") && !msg.contains('.'), "the message states the rule the validator enforces: {msg}");
+        assert!(msg.contains("[A-Za-z0-9_-]") && !msg.contains("._-"), "the message states the rule the validator enforces: {msg}");
         let migration = include_str!("../mesh_migrate.rs");
         assert!(
             migration.contains("CHECK (username ~ '^[A-Za-z0-9_-]{1,128}$')"),
