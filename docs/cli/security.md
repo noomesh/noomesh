@@ -208,9 +208,12 @@ quota and leaves the superseded key working until `retire` deactivates it,
 so the consumer can switch over without an outage; `revoke` kills every
 key of the consumer at once (`--disable-account` also kills tokens already
 issued). For your **own** MCP key, log in and run
-`noo security service-key self` (scopes fixed to `mcp`, one active key
-per account, re-running rotates); `self-status` and `self-revoke` manage
-it. See [mcp-your-client.md](../channels/mcp-your-client.md).
+`noo security service-key self` (scopes fixed to `mcp`; one unnamed key
+per account, re-running rotates it). Give each client its own key with
+`self --name laptop` (an account may hold up to 20 active keys, the unnamed
+one included); `self-status` lists them and `self-revoke --name laptop`
+(or `--all`) revokes one client's key without touching the others. See
+[mcp-your-client.md](../channels/mcp-your-client.md).
 
 ### Check and rotate certificates
 
@@ -630,9 +633,9 @@ hardware (decision 2026-10-26).
 | `noo security service-key provision` | `<name> [--scopes <s>]... [--wait <secs>] [-y\|--yes]` | Show the declared grant and confirm, then mint, store, recreate and PROVE the key |
 | `noo security service-key set-quota` | `<consumer> <rpm>` | Set the per-minute request cap for a consumer's keys (0 = uncapped) |
 | `noo security service-key set-context-overflow` | `<consumer> flag\|refuse` | Refuse (413) or send and flag a consumer's prompts that overflow the model's context |
-| `noo security service-key self` | `[--note <label>]` | Mint or rotate the caller's own MCP key (raw key shown once) |
-| `noo security service-key self-status` | — | Show whether the caller has an active MCP key and when it was used |
-| `noo security service-key self-revoke` | — | Revoke the caller's own MCP key |
+| `noo security service-key self` | `[--name <client>] [--note <label>]` | Mint or rotate the caller's own MCP key, one per client with --name (shown once) |
+| `noo security service-key self-status` | — | List the caller's active MCP keys and when each was used |
+| `noo security service-key self-revoke` | `[--name <client>] [--all]` | Revoke the caller's MCP key: --name one client's, --all every one, else the unnamed key |
 | `noo security generate-secret` | `[<type>] [--length <bytes>]` | Print a random secret: general (jwt, cluster alike) or fernet; --length not for fernet |
 | `noo security entitlement keygen` | `[--out <file>]` | Hidden: create the entitlement signing key, mode 600 (vendor builds only) |
 | `noo security entitlement issue` | `--sub <customer> (--terms <version>\|--no-terms) [--tier intelligent] [--features a,b] [--days <n>] [--id <id>] [--addon <name>=<registry>:<key>[,<key>]]... [--pull-host <host>] [--bind-key <hex>] [--key <file>]` | Hidden: sign an entitlement token for a customer (vendor builds only) |
