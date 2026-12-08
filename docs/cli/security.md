@@ -201,7 +201,8 @@ Scopes are `chat`, `embeddings`, `rerank`, `classify`, `mcp` (all of them
 when `--scopes` is omitted). The raw key is printed once under
 `raw key (shown once, store it now)` — it is the only line `--quiet`
 emits — together with the client config (`base_url=https://<controller>:8080/api/external`,
-`Authorization: Bearer <key>`). `list` shows state, rpm, created and
+`Authorization: Bearer <key>`); a key with the `mcp` or `mcp:operator` scope
+gets its door's address there as well. `list` shows state, rpm, created and
 last-used; never the key (`--all` adds revoked keys). `rotate` keeps the
 quota and leaves the superseded key working until `retire` deactivates it,
 so the consumer can switch over without an outage; `revoke` kills every
