@@ -239,9 +239,10 @@ where
         return Err(rpc_http_error(
             StatusCode::FORBIDDEN,
             "this key is not bound to a user, so there is no identity to run \
-             tool calls as. `noo security service-key issue <consumer>` mints unbound \
-             machine keys for /api/external and cannot bind one. The account \
-             owner mints a bound key for themselves: `noo auth login` then \
+             tool calls as. `noo security service-key issue <consumer>` mints an \
+             unbound machine key unless an operator adds `--user <account>`, \
+             which binds it to that account. The account owner mints a bound \
+             key for themselves: `noo auth login` then \
              `noo security service-key self` (or the dashboard's MCP key \
              button, which is the same endpoint)",
         ));
