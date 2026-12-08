@@ -2045,6 +2045,47 @@ pub fn security_posture_apply_profile(g: &Globals, args: &[String]) -> Result<i3
 
 // ── security service-key ────────────────────────────────────────────────────
 
+/// The two addresses that reach an MCP door, as the docs word them: an
+/// enrolled node uses the controller's gateway address on 8080 (cluster CA);
+/// any other tailnet machine uses the controller's tailnet HTTPS name.
+fn mcp_door_urls(door: &str) -> (String, String) {
+    (
+        format!("https://<controller>:8080/mcp/{door}"),
+        format!("https://<controller>.<your-tailnet>.ts.net/mcp/{door}"),
+    )
+}
+
+/// One muted line saying which address form applies to a door.
+fn mcp_address_note(door: &str) -> String {
+    let (node, tailnet) = mcp_door_urls(door);
+    format!("an enrolled node uses {node}; any other tailnet machine uses {tailnet}")
+}
+
+/// What `service-key issue` / `rotate` tell the holder about using the key:
+/// the inference API line for a non-MCP scope, the MCP door line for `mcp`
+/// (user door) and `mcp:operator` (operator door). No scopes known: the API line.
+fn issued_client_hints(scopes: &[String]) -> Vec<String> {
+    let has = |s: &str| scopes.iter().any(|x| x == s);
+    let mut out = Vec::new();
+    if scopes.is_empty() || scopes.iter().any(|x| !x.starts_with("mcp")) {
+        out.push("client config: base_url=https://<gateway>:8080/api/external, Authorization: Bearer <key>".to_string());
+    }
+    for (scope, door) in [("mcp", "user"), ("mcp:operator", "operator")] {
+        if has(scope) {
+            out.push(format!("mcp client ({door} door), Authorization: Bearer <key>: {}", mcp_address_note(door)));
+        }
+    }
+    out
+}
+
+/// The `~/.claude.json` entry for the user door (the docs' `noomesh` entry).
+fn mcp_self_snippet() -> String {
+    let (_, tailnet) = mcp_door_urls("user");
+    format!(
+        "  \"noomesh\": {{\n    \"type\": \"http\",\n    \"url\": \"{tailnet}\",\n    \"headers\": {{ \"Authorization\": \"Bearer <key>\" }}\n  }}"
+    )
+}
+
 /// Python `_print_issued` parity — the raw key is shown ONCE by design (the
 /// gateway stores only its hash), so printing it here is the contract.
 fn print_issued(body: &Value) {
@@ -2058,7 +2099,13 @@ fn print_issued(body: &Value) {
     // The key itself: the captured value (plain; the only line under --quiet).
     ui::value(&cell(&body["key"]));
     println!();
-    println!("{}", ui::muted("client config: base_url=https://<gateway>:8080/api/external, Authorization: Bearer <key>"));
+    let scopes: Vec<String> = body["scopes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    for line in issued_client_hints(&scopes) {
+        println!("{}", ui::muted(&line));
+    }
     ui::guide(&[
         ("noo security service-key list", "shows every consumer and its last use"),
         (&format!("noo security service-key rotate {}", cell(&body["consumer"])), "mints a new key; the old one stays live until `retire`"),
@@ -2392,13 +2439,8 @@ pub fn security_service_key_self(g: &Globals, args: &[String]) -> Result<i32, Un
     // The key itself: plain, on its own line, so a script can capture it.
     ui::value(&cell(&body["key"]));
     println!("{}", ui::section("add to ~/.claude.json under \"mcpServers\""));
-    println!(
-        "  \"mesh\": {{\n\
-         \x20   \"type\": \"http\",\n\
-         \x20   \"url\": \"https://<gateway>/mcp\",\n\
-         \x20   \"headers\": {{ \"Authorization\": \"Bearer <key>\" }}\n\
-         \x20 }}"
-    );
+    println!("{}", mcp_self_snippet());
+    println!("{}", ui::muted(&mcp_address_note("user")));
     println!();
     println!("{}", ui::muted("the key carries your account: tool calls run with your scopes and knowledge-base access, not more"));
     ui::guide(&[
@@ -3711,5 +3753,46 @@ mod parse_pin_tests {
             (&["agent-1", "--force"], None),
             (&["-"], None),
         ]);
+    }
+
+    fn sc(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn self_snippet_names_the_user_door_not_the_removed_mcp_path() {
+        let snip = mcp_self_snippet();
+        assert!(snip.contains("\"noomesh\": {"), "{snip}");
+        assert!(snip.contains("https://<controller>.<your-tailnet>.ts.net/mcp/user\""), "{snip}");
+        assert!(!snip.contains("\"mesh\""), "{snip}");
+        assert!(snip.lines().all(|l| !l.contains("/mcp\"")), "{snip}");
+        let note = mcp_address_note("user");
+        assert!(note.contains("https://<controller>:8080/mcp/user"), "{note}");
+        assert!(note.contains("enrolled node") && note.contains("any other tailnet machine"), "{note}");
+    }
+
+    #[test]
+    fn issued_hints_follow_the_scopes() {
+        // inference scopes: the /api/external line, no MCP hint
+        let api = issued_client_hints(&sc(&["chat", "embeddings"]));
+        assert_eq!(api.len(), 1);
+        assert!(api[0].contains("/api/external"), "{api:?}");
+        // mcp only: the user door, no /api/external
+        let m = issued_client_hints(&sc(&["mcp"]));
+        assert_eq!(m.len(), 1);
+        assert!(m[0].contains("/mcp/user") && !m[0].contains("/api/external"), "{m:?}");
+        // both: both lines
+        let both = issued_client_hints(&sc(&["chat", "mcp"]));
+        assert_eq!(both.len(), 2);
+        assert!(both[0].contains("/api/external") && both[1].contains("/mcp/user"), "{both:?}");
+        // operator scope: the operator door
+        let op = issued_client_hints(&sc(&["mcp:operator"]));
+        assert_eq!(op.len(), 1);
+        assert!(op[0].contains("/mcp/operator") && !op[0].contains("/mcp/user"), "{op:?}");
+        // unknown scopes: the API line, as before
+        assert!(issued_client_hints(&[])[0].contains("/api/external"));
+        for l in both.iter().chain(m.iter()).chain(op.iter()) {
+            assert!(!l.contains("/mcp\""), "{l}");
+        }
     }
 }
