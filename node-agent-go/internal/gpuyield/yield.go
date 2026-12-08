@@ -974,7 +974,7 @@ func (c *Controller) needForLocked(backend string, totalMB int) int {
 			if v, err := strconv.ParseFloat(strings.TrimSpace(p.Env["GPU_MEMORY_UTILIZATION"]), 64); err == nil && v > 0 && v <= 1 {
 				util = v
 			}
-			return int(util * float64(totalMB))
+			return int(util * float64(totalMB) * c.vllmCardShareLocked(p.Env))
 		}
 		if p.MemoryLimitBytes > 0 {
 			return int(p.MemoryLimitBytes / (1 << 20))
@@ -984,6 +984,20 @@ func (c *Controller) needForLocked(backend string, totalMB int) int {
 		return int(0.9 * float64(totalMB))
 	}
 	return 0
+}
+
+// vllmCardShareLocked is the fraction of the node's summed GPU memory a vLLM
+// placement holds: its GPU_COUNT cards of the cards the last reading counted.
+// A placement that asks for no count, a reading that did not count the cards,
+// or a count at or above them is the whole (1): util x total already spans
+// every card, so a vLLM spread over all of them is not left with a card the
+// agent would read as foreign use.
+func (c *Controller) vllmCardShareLocked(env map[string]string) float64 {
+	n, err := strconv.Atoi(strings.TrimSpace(env["GPU_COUNT"]))
+	if err != nil || n < 1 || c.last.Cards < 1 || n >= c.last.Cards {
+		return 1
+	}
+	return float64(n) / float64(c.last.Cards)
 }
 
 func (c *Controller) setStateLocked(s, reason string) {

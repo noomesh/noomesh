@@ -491,6 +491,13 @@ fn node_gpu_count(node: &Value) -> Option<u64> {
     node["gpu_count"].as_f64().or_else(|| caps["gpu_count"].as_f64()).filter(|c| *c >= 1.0).map(|c| c as u64)
 }
 
+/// How many NVIDIA cards the node's last heartbeat shows: the length of its
+/// per-card list (`gpu_vram_gb`), else its `gpu_count`. `None` when it reports
+/// neither (an older agent, no heartbeat yet): unknown, never "none".
+pub fn node_card_count(node: &Value) -> Option<u64> {
+    node_gpu_cards(node).map(|c| c.len() as u64).or_else(|| node_gpu_count(node))
+}
+
 /// The GPU headroom [`pool_for`] reserves, for `gb` of GPU memory.
 fn gpu_headroom(node: &Value, gb: f64) -> f64 {
     let (frac, min) = if usage_of(node) == "shared" { (SHARED_GPU_HEADROOM_FRAC, SHARED_GPU_HEADROOM_MIN_GB) } else { (HEADROOM_FRAC, HEADROOM_MIN_GB) };
@@ -1534,6 +1541,16 @@ mod tests {
     fn first_row(node: &Value, s: Spec) -> Row {
         let mut r = evaluate(node, &[s], 1024);
         r.rows.remove(0)
+    }
+
+    /// The cards a node shows: its per-card list, else gpu_count; unknown when it reports neither.
+    #[test]
+    fn a_nodes_card_count_is_its_card_list_else_its_gpu_count_else_unknown() {
+        assert_eq!(node_card_count(&json!({"gpu_vram_gb": [24.0, 24.0], "gpu_count": 1})), Some(2));
+        assert_eq!(node_card_count(&json!({"capabilities": {"gpu_vram_gb": [12.0]}})), Some(1));
+        assert_eq!(node_card_count(&json!({"gpu_count": 4})), Some(4));
+        assert_eq!(node_card_count(&json!({"gpu_count": 0})), None);
+        assert_eq!(node_card_count(&json!({"vram_gb": 24.0})), None);
     }
 
     /// Rule 3: vLLM is one card unless tensor-parallel is configured; then

@@ -217,6 +217,22 @@ naming the NVIDIA driver (too old for CUDA 12.9) or a missing CUDA device. A lla
 line is not a CPU run: the row says NOT CHECKED, or OK when the weights sit in a
 CUDA buffer.
 
+A vLLM placement can spread one model over more than one GPU on its node:
+`noo cluster place <node> vllm <model> --gpus 2` (vLLM only, a whole number of
+1 or more, default 1). The agent gives the container that many cards and runs
+vLLM tensor-parallel across them (`TENSOR_PARALLEL_SIZE` is set to the same
+number; one you set yourself that differs is refused). `--gpus` is stored as
+the placement env `GPU_COUNT` and shown in `noo cluster desired` as `2 GPUs`.
+You choose how many cards, not which: with as many as the node has it does
+not matter, and with fewer the NVIDIA runtime picks them (a count of 1 on a
+two-card node was given card 0). `place` refuses a count above the cards the
+node's last heartbeat shows (`--force` places it anyway), and the agent will
+not start a backend asked for more cards than the node has: the start failure
+says `gpu_count_refused` and the backend is not started on fewer. A placement
+that does not pass `--gpus` is unchanged. An agent older than this feature
+ignores the count and starts vLLM on one card as before, so update the node
+before relying on it.
+
 `noo cluster fit` budgets each placement against its own pool: a gpu
 placement against GPU memory (`vram`, or the `unified` GPU share on Apple
 Silicon), a cpu placement against RAM (on a unified-memory node, the RAM
@@ -224,7 +240,8 @@ the GPU share leaves). On a node with several GPUs, an `ollama` or
 `llamacpp` placement (both split a model across GPUs) is budgeted against
 every card, with the headroom reserved on each card (`across 2 GPUs (24.0 +
 24.0 GB, 2.4 GB reserved each, 43.2 GB usable)`); a vLLM placement gets one
-card unless it sets `TENSOR_PARALLEL_SIZE` (or `GPU_COUNT`). An agent that
+card unless it asks for more (`--gpus N`, below; `fit --with vllm <model>
+--gpus N` budgets it the same way). An agent that
 does not report its cards (`gpu_vram_gb`) is budgeted one card, as before.
 A model is sized from, in order: what the node
 reports, the GGUF in the controller model store (`MODELS_DIR`, else
@@ -1033,9 +1050,9 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo cluster proposals` | `[--status <s>] [--limit <n>]` | List the enrollment proposals agents filed, with each host in full |
 | `noo cluster show` | `<node>` | Show one node in full: hardware, agent version, tier drift, bus principal, roles |
 | `noo cluster forget` | `<node> [--purge-tailscale] [-y\|--yes]` | Remove a dead node's row, KV entry and enrollments; --purge-tailscale drops its device |
-| `noo cluster place` | `<node> <backend\|harness> <model\|auto> [--on cpu\|gpu] [--keep-warm\|--no-keep-warm] [--env KEY=VALUE]... [--kind noo\|claude-code\|copilot\|codex] [--role chat\|embed\|rerank] [--port <port>] [--tls] [--image <image>] [--stopped] [--force] [--retune]` | Declare a backend and model on a node (cpu or gpu), auto-tuned; model auto: harness only |
+| `noo cluster place` | `<node> <backend\|harness> <model\|auto> [--on cpu\|gpu] [--keep-warm\|--no-keep-warm] [--env KEY=VALUE]... [--kind noo\|claude-code\|copilot\|codex] [--role chat\|embed\|rerank] [--gpus <n>] [--port <port>] [--tls] [--image <image>] [--stopped] [--force] [--retune]` | Declare a backend and model on a node (cpu or gpu), auto-tuned; model auto: harness only |
 | `noo cluster unplace` | `<node> <backend> [--role chat\|embed\|rerank] [--model <model>]` | Remove a placement or one embed model; the agent then stops and removes what it ran |
-| `noo cluster fit` | `<node> [--with <backend> <model> [--on cpu\|gpu] [--role <role>] [--env KEY=VALUE]...]` | Show whether placements fit a node's GPU memory and RAM, with or without one more |
+| `noo cluster fit` | `<node> [--with <backend> <model> [--on cpu\|gpu] [--role <role>] [--gpus <n>] [--env KEY=VALUE]...]` | Show whether placements fit a node's GPU memory and RAM, with or without one more |
 | `noo cluster class list` | — | Show the model classes consumers may send as `model`, with candidate placement and health |
 | `noo cluster class set` | `<class> <node>/<backend>[=<model>]... [--degraded <node>/<backend>[=<model>]]... [--alias <name>]... [--pool]` | Declare a model class: failover order, or --pool to share the load; --degraded ones last |
 | `noo cluster class unset` | `<class>` | Forget a declared model class and its aliases; the derived class of its model takes over |

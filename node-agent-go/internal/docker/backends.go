@@ -796,6 +796,16 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 		envOverrides["TENSOR_PARALLEL_SIZE"] = fmt.Sprintf("%d", gpuCount)
 		envOverrides["GPU_COUNT"] = fmt.Sprintf("%d", gpuCount)
 	}
+	// A vLLM placement that asks for GPUs (GPU_COUNT in its env) gets that
+	// many cards in the device request and the same tensor-parallel size;
+	// fewer cards on the node refuses the start (vllm_gpus.go).
+	if backend == "vllm" {
+		r, err := applyVLLMGPUAsk(overrides.ExtraEnv, envOverrides, gpuReserve)
+		if err != nil {
+			return fmt.Errorf("backend %s: %w", backend, err)
+		}
+		gpuReserve = r
+	}
 
 	// The image: local if the controller vouches for it, else over the
 	// artifact rail; never a registry pull for our own images (image_source.go).
