@@ -2063,17 +2063,22 @@ fn mcp_address_note(door: &str) -> String {
 
 /// What `service-key issue` / `rotate` tell the holder about using the key:
 /// the inference API line for a non-MCP scope, the MCP door line for `mcp`
-/// (user door) and `mcp:operator` (operator door). No scopes known: the API line.
+/// (user door) and `mcp:operator` (operator door, gateway port). No scopes known: the API line.
 fn issued_client_hints(scopes: &[String]) -> Vec<String> {
     let has = |s: &str| scopes.iter().any(|x| x == s);
     let mut out = Vec::new();
     if scopes.is_empty() || scopes.iter().any(|x| !x.starts_with("mcp")) {
         out.push("client config: base_url=https://<gateway>:8080/api/external, Authorization: Bearer <key>".to_string());
     }
-    for (scope, door) in [("mcp", "user"), ("mcp:operator", "operator")] {
-        if has(scope) {
-            out.push(format!("mcp client ({door} door), Authorization: Bearer <key>: {}", mcp_address_note(door)));
-        }
+    if has("mcp") {
+        out.push(format!("mcp client (user door), Authorization: Bearer <key>: {}", mcp_address_note("user")));
+    }
+    if has("mcp:operator") {
+        // The operator door is documented on the gateway port only.
+        out.push(
+            "mcp client (operator door), Authorization: Bearer <key>: https://<controller>.<your-tailnet>.ts.net:8080/mcp/operator"
+                .to_string(),
+        );
     }
     out
 }
@@ -3788,7 +3793,7 @@ mod parse_pin_tests {
         // operator scope: the operator door
         let op = issued_client_hints(&sc(&["mcp:operator"]));
         assert_eq!(op.len(), 1);
-        assert!(op[0].contains("/mcp/operator") && !op[0].contains("/mcp/user"), "{op:?}");
+        assert!(op[0].contains(".ts.net:8080/mcp/operator") && !op[0].contains("/mcp/user"), "{op:?}");
         // unknown scopes: the API line, as before
         assert!(issued_client_hints(&[])[0].contains("/api/external"));
         for l in both.iter().chain(m.iter()).chain(op.iter()) {
