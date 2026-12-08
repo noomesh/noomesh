@@ -640,6 +640,15 @@ nothing else:
   OLLAMA_CONTEXT_LENGTH=32768`)
 - prefixes: `VLLM_` `LLAMA_ARG_` `TEI_` `RERANK_`
 
+`GPU_COUNT` is how a vLLM placement asks for more than one GPU
+(`noo cluster place <node> vllm <model> --gpus 2`). The agent puts that many
+cards in the container's device request and sets `TENSOR_PARALLEL_SIZE` to the
+same number; an explicit `TENSOR_PARALLEL_SIZE` that differs is refused, and so
+is a count above the NVIDIA cards the node has (`gpu_count_refused:` in the
+start failure; the count is never lowered). It is a number of cards, not a
+choice of cards: device visibility stays the node's decision. A placement with
+no `GPU_COUNT` starts exactly as before.
+
 Refused, by construction: `LD_*` and `PATH` (the dynamic loader reads them
 before the program starts), `PYTHONPATH`/`PYTHONSTARTUP` (both execute chosen
 code at interpreter start), `NVIDIA_*` (device visibility is the node's
