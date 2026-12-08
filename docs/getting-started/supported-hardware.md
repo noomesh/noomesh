@@ -88,6 +88,10 @@ The tier is derived from the facts a node reports; see
   containers running now. Afterwards it names any that is not running again,
   with the command to start it (`docker start <name>`). It starts none for
   you, and a container that stays down is a warning, not a failed prep.
+  `noo onboard` does the same when it installs the toolkit or moves the Docker
+  data root: it names the running containers before the restart and any that
+  is not running afterwards, and if Docker cannot be listed beforehand it
+  restarts anyway and says the comparison could not be made.
 - A data root on a disk that is mounted at boot. Drives under
   `/media/<user>/` are mounted by the desktop at login, so a node that
   restarts unattended will not see them: add an `/etc/fstab` entry and point
