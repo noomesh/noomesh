@@ -336,6 +336,60 @@ mod tests {
         drop_scratch(admin, db, "self_key_cap_test").await;
     }
 
+    /// An issue waits while another holder has the account's lock, and an
+    /// issue for a different account does not. This is what makes the count
+    /// and the insert one step: without the lock two requests can both read
+    /// "one slot left". The key text is the one `issue_self` locks on.
+    #[tokio::test]
+    async fn an_issue_waits_for_the_accounts_lock_and_only_for_its_own() {
+        let Some((admin, db)) = scratch("self_key_lock_test").await else { return };
+        let mut holder = db.begin().await.expect("begin");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind("noo:self-keys:alice")
+            .execute(&mut *holder)
+            .await
+            .expect("take the lock");
+
+        let pool = db.clone();
+        let mut waiting = tokio::spawn(async move { issue(&pool, "alice", Some("laptop")).await });
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut waiting).await;
+        assert!(early.is_err(), "alice's issue must wait for alice's lock, it finished: {early:?}");
+        assert_eq!(own_count(&db, "alice").await, 0, "nothing is written while it waits");
+
+        // Another account is not held up by alice's lock.
+        let other = tokio::time::timeout(std::time::Duration::from_secs(10), issue(&db, "bob", Some("laptop"))).await;
+        assert_eq!(other.expect("bob is not blocked"), SelfIssue::Issued { replaced: 0 });
+
+        holder.commit().await.expect("release");
+        let done = tokio::time::timeout(std::time::Duration::from_secs(10), waiting).await.expect("finishes once released");
+        assert_eq!(done.expect("task"), SelfIssue::Issued { replaced: 0 });
+        assert_eq!(own_count(&db, "alice").await, 1);
+        drop_scratch(admin, db, "self_key_lock_test").await;
+    }
+
+    /// `_` is legal in an account name and is a wildcard in a SQL pattern.
+    /// The prefix is compared as text: a row bound to `a_ice` whose consumer
+    /// sits under `self:alice:` is not one of `a_ice`'s self keys, so it is
+    /// neither counted, listed nor revoked as one.
+    #[tokio::test]
+    async fn an_underscore_in_an_account_name_matches_only_itself() {
+        let Some((admin, db)) = scratch("self_key_wildcard_test").await else { return };
+        put_key(&db, "self:a_ice", Some("a_ice"), true).await;
+        put_key(&db, "self:a_ice:laptop", Some("a_ice"), true).await;
+        // Bound to a_ice, but under a name the pattern `self:a_ice:%` would match.
+        put_key(&db, "self:alice:odd", Some("a_ice"), true).await;
+        put_key(&db, "self:aXice:odd", Some("a_ice"), true).await;
+
+        assert_eq!(own_count(&db, "a_ice").await, 2);
+        let listed: Vec<String> = list(&db, "a_ice").await.expect("list").into_iter().map(|r| r.0).collect();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(listed.iter().all(|c| c == "self:a_ice" || c == "self:a_ice:laptop"), "{listed:?}");
+
+        assert_eq!(revoke_all(&db, "a_ice").await.expect("revoke all"), 2);
+        assert_eq!(active_consumers(&db).await, vec!["self:aXice:odd".to_string(), "self:alice:odd".to_string()]);
+        drop_scratch(admin, db, "self_key_wildcard_test").await;
+    }
+
     /// Two requests racing for the last slots cannot both take them.
     #[tokio::test]
     async fn concurrent_issues_cannot_exceed_the_cap() {
