@@ -324,6 +324,7 @@ a key act with more authority than any human account.
 | Symptom | Cause |
 |---|---|
 | `401` | no bearer presented (operator door: also an unknown key or the retired `NOO_MCP_TOKEN`) |
+| The client says "sign-in failed", "OAuth discovery failed" or "could not register" | The doors have no sign-in. A client with no key (or a refused one) tries OAuth discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`) and `POST /register`; those answer `404` with `{"error":"no_sign_in", ...}` on purpose, because a `200` would make the client believe OAuth exists. Do not sign in: set the header `Authorization: Bearer <key>` in the client's MCP config (the snippet under "Point Claude at it") and mint the key with `noo security service-key self --name <client>` |
 | `403 unknown or revoked key` | user door: key wrong, revoked or rotated out by a later `self` issue (allow up to 5 s after a change) |
 | `503 the service-key store could not be read` | the gateway cannot read its database and holds no key snapshot from the last minute. The key itself was not judged: retry, check the gateway's database, and do not rotate the key |
 | `403 key lacks the 'mcp' scope` | an operator-issued key without `--scopes mcp` |

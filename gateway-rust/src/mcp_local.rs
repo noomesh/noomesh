@@ -49,6 +49,7 @@ use serde_json::{json, Map, Value};
 use crate::mcp_external::{
     execute_spec, rpc_error, rpc_http_error, Manifest, ToolSpec, EXPECTED_MANIFEST_VERSION,
 };
+use crate::door_signin::NO_SIGN_IN;
 use crate::mcp_protocol::{self, Envelope};
 
 /// Server name reported in `serverInfo`. Unchanged from the Python hub.
@@ -310,7 +311,7 @@ async fn authenticate_over_tls(
             rpc_http_error(
                 StatusCode::UNAUTHORIZED,
                 &format!(
-                    "missing bearer: this door takes an '{OPERATOR_SCOPE}' service key bound to an admin — mint one with `{MINT_HINT}`"
+                    "missing bearer. {NO_SIGN_IN} This door takes an '{OPERATOR_SCOPE}' service key bound to an admin — mint one with `{MINT_HINT}`"
                 ),
             )
         })?;
@@ -323,7 +324,7 @@ async fn authenticate_over_tls(
         return Err(rpc_http_error(
             StatusCode::UNAUTHORIZED,
             &format!(
-                "invalid bearer: not an active service key. The shared NOO_MCP_TOKEN is retired; \
+                "invalid bearer: not an active service key. {NO_SIGN_IN} The shared NOO_MCP_TOKEN is retired; \
                  this door takes only an '{OPERATOR_SCOPE}' key bound to an admin — mint one with `{MINT_HINT}`"
             ),
         ));
@@ -701,6 +702,18 @@ mod tests {
             .expect_err("no credential, no door");
         let (status, text) = refusal_text(err).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(text.contains("service-key issue"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_operator_doors_401_says_there_is_no_sign_in_and_adds_no_www_authenticate() {
+        let err = authenticate_over_tls(&unreachable_pool(), None, &HeaderMap::new())
+            .await
+            .expect_err("no credential, no door");
+        assert!(err.headers().get("www-authenticate").is_none());
+        let (status, text) = refusal_text(err).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(text.contains(NO_SIGN_IN), "{text}");
         assert!(text.contains("service-key issue"), "{text}");
     }
 
