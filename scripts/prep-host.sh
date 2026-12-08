@@ -141,15 +141,17 @@ command -v say >/dev/null 2>&1 || say() { printf 'prep-host: %s\n' "$*"; }
 # Restarting dockerd stops every container on the machine, and one may not
 # come back. docker_restart_with_notice SNAPSHOT [SETTLE_SECS] [DAEMON_JSON]
 # restarts Docker only when it must: SNAPSHOT is a copy of daemon.json taken
-# before the toolkit configured it. When the running daemon already defaults
-# to the nvidia runtime and the file is unchanged there is nothing to apply.
+# before the toolkit configured it. When the running daemon already has a
+# runtime named nvidia registered (`docker info` .Runtimes) and the file is
+# unchanged there is nothing to apply.
 # Otherwise it names the running containers first, restarts, then waits up to
 # SETTLE_SECS for them and names any that did not return, with the command to
 # start each. It never starts one itself (the owner decides) and a container
 # that stays down is a warning, not a failure.
 docker_restart_with_notice() {
     _snap="$1"; _settle="${2:-30}"; _daemon_json="${3:-/etc/docker/daemon.json}"
-    if [ "$(docker info --format '{{.DefaultRuntime}}' 2>/dev/null)" = nvidia ] \
+    if docker info --format '{{json .Runtimes}}' 2>/dev/null \
+        | python3 -c 'import json, sys; sys.exit(0 if "nvidia" in json.load(sys.stdin) else 1)' 2>/dev/null \
         && cmp -s "$_snap" "$_daemon_json" 2>/dev/null; then
         say "docker already has the nvidia runtime configured; not restarting it"
         return 0
