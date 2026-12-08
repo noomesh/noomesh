@@ -2951,9 +2951,10 @@ pub(crate) fn data_root_row(n: &Value) -> Check {
         format!("noo cluster set-config {id} --data-root {}", rep.noo_data_root)
     } else {
         let env_file = if macos { "~/noomesh/agent.env" } else { "/etc/noo-node-agent.env" };
-        format!("{}\n{}",
+        format!("{}\n{}\n{}",
             remedy_line(RunOn::Node, id, &format!("make {env_file} declare NOO_DATA_ROOT (the node runs on {}, a built-in default it was not told)", rep.noo_data_root)),
-            remedy_line(RunOn::Controller, id, &format!("noo cluster restart-agent {id}; noo cluster provision {id} --wait re-renders the env from the declaration once the CLI release quotes values (#776)")))
+            remedy_line(RunOn::Controller, id, &format!("noo cluster restart-agent {id}")),
+            remedy_line(RunOn::Controller, id, &format!("noo cluster provision {id} --wait   # re-renders the env from the declaration once the CLI release quotes values (#776)")))
     };
     let mut problems: Vec<String> = Vec::new();
     if let Some(d) = &declared {
@@ -12933,9 +12934,13 @@ mod tests {
         // i1431a: two places, two lines: the env file is edited on the node;
         // restart-agent and provision run on the controller.
         let lines: Vec<&str> = r.lines().collect();
-        assert_eq!(lines.len(), 2, "{r}");
+        assert_eq!(lines.len(), 3, "{r}");
         assert!(lines[0].starts_with("on a-mac: make ~/noomesh/agent.env declare NOO_DATA_ROOT") && !lines[0].contains("noo cluster"), "{r}");
-        assert!(lines[1].starts_with("on the controller: noo cluster restart-agent a-mac;"), "{r}");
+        // One runnable command per line: the explanation rides behind `#`,
+        // so a paste never carries prose or a second command as arguments.
+        assert_eq!(lines[1], "on the controller: noo cluster restart-agent a-mac", "{r}");
+        assert!(lines[2].starts_with("on the controller: noo cluster provision a-mac --wait   # "), "{r}");
+        assert!(lines.iter().all(|l| !l.contains(';')), "{r}");
         assert!(!r.contains("--data-root /mnt/d/noo") && !r.contains("set-config"), "{r}");
 
         // Same fallback root on a Linux node: still not a declaration.
