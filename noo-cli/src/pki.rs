@@ -680,13 +680,29 @@ pub fn retired_leaf_rm_line(pki_dir: &Path, rel: &str) -> String {
     format!("rm {}", pki_dir.join(rel).display())
 }
 
-/// `services/tei/` and `services/tei-gpu/`: the leaves of the removed TEI
-/// compose services. The controller no longer issues them; an upgraded
-/// install may still hold the files, which the audit reports as
-/// `RetiredLeaf` and which are safe to delete by hand. The trailing slash
-/// matters: `services/teikit/` is another service.
-fn is_retired_tei_leaf(rel: &str) -> bool {
-    rel.starts_with("services/tei/") || rel.starts_with("services/tei-gpu/")
+/// Services removed from the stack, and the release that removed each.
+/// The ONE definition of "retired" for certificates and keys: the key audit,
+/// `pki status`'s retired section, verify's `cert expiry` row, `rotate-all`
+/// and `prune-retired` all ask `retired_service_of`. Add a row when a
+/// service's compose entry is removed; nothing else changes.
+pub const RETIRED_SERVICES: &[(&str, &str)] = &[("tei", "0.6.30"), ("tei-gpu", "0.6.30")];
+
+/// The retired service a PKI-relative path belongs to, with the release that
+/// retired it. Both layouts: `services/<svc>/…` and
+/// `nodes/<node>/services/<svc>/…`. Whole path components are compared, so
+/// `services/teikit/` (another service) never matches.
+pub fn retired_service_of(rel: &str) -> Option<(&'static str, &'static str)> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let svc = match parts.as_slice() {
+        ["services", svc, _, ..] => svc,
+        ["nodes", _, "services", svc, _, ..] => svc,
+        _ => return None,
+    };
+    RETIRED_SERVICES.iter().find(|(name, _)| name == svc).copied()
+}
+
+fn is_retired_leaf(rel: &str) -> bool {
+    retired_service_of(rel).is_some()
 }
 
 impl ClusterCa {
@@ -831,7 +847,7 @@ impl ClusterCa {
             // nothing reads it. It is dead private key material, so it is a
             // finding at ANY mode (never "unknown reader", which would imply
             // a reader to hand it to). Never deleted here.
-            if is_retired_tei_leaf(&rel) {
+            if is_retired_leaf(&rel) {
                 out.push(KeyIssue { rel, mode, reader, kind: KeyIssueKind::RetiredLeaf });
                 continue;
             }
@@ -2111,7 +2127,22 @@ impl ClusterCa {
     /// verify's `cert expiry`, `expiring_certs`, the CA rotation's leaf walks)
     /// wants the live tree only, so the one listing is the filtered one.
     /// Unparseable files are skipped silently, like Python.
+    ///
+    /// Certificates of a retired service (`RETIRED_SERVICES`) are NOT here:
+    /// they are `list_retired_certs`, so the expiry row, `rotate-all` and
+    /// the CA rotation never see them.
     pub fn list_certs(&self) -> Vec<CertInfo> {
+        self.certs_where(false)
+    }
+
+    /// The certificates of retired services, sorted by path: dead weight an
+    /// upgraded install may still hold. Listed by `pki status`, removed only
+    /// by `prune_retired`.
+    pub fn list_retired_certs(&self) -> Vec<CertInfo> {
+        self.certs_where(true)
+    }
+
+    fn certs_where(&self, retired: bool) -> Vec<CertInfo> {
         let mut paths: Vec<PathBuf> = Vec::new();
         collect_crts(&self.dir, &mut paths);
         // `public/` holds copies of certificates listed here already
@@ -2119,6 +2150,10 @@ impl ClusterCa {
         // never something `rotate-all` could pick up.
         let public = self.public_view_dir();
         paths.retain(|p| !p.starts_with(&public));
+        paths.retain(|p| {
+            let rel = p.strip_prefix(&self.dir).unwrap_or(p).to_string_lossy().into_owned();
+            is_retired_leaf(&rel) == retired
+        });
         paths.sort();
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let mut out = Vec::new();
@@ -2143,6 +2178,95 @@ impl ClusterCa {
             });
         }
         out
+    }
+
+    /// The exact files of retired services under the PKI dir (certificates
+    /// and keys alike), sorted: regular files only, never a symlink, never
+    /// under a dot-directory or `public/`. What `prune_retired` removes.
+    pub fn retired_files(&self) -> Vec<PathBuf> {
+        let mut all = Vec::new();
+        collect_entries(&self.dir, &mut all);
+        let public = self.public_view_dir();
+        let mut out: Vec<PathBuf> = all
+            .into_iter()
+            .filter(|p| !p.starts_with(&public))
+            .filter(|p| {
+                let Ok(rel) = p.strip_prefix(&self.dir) else { return false };
+                if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+                    return false;
+                }
+                std::fs::symlink_metadata(p).map(|m| m.is_file()).unwrap_or(false)
+                    && is_retired_leaf(&rel.to_string_lossy())
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Remove the retired-service files (`retired_files`), then each emptied
+    /// service directory. Returns the files removed; `Err` names the first
+    /// path it refused or could not remove. Every path passes
+    /// `check_prunable` first: inside this PKI dir, no `..`, a regular file
+    /// (not a symlink), and a retired service's.
+    pub fn prune_retired(&self) -> Result<Vec<PathBuf>, String> {
+        if !self.dir.is_dir() {
+            return Err(format!("no PKI directory at {}", self.dir.display()));
+        }
+        // The guard of a deleting function: only a directory that really is
+        // a cluster PKI (it holds the CA certificate) is ever pruned, so a
+        // mis-set NOO_PKI_DIR (a home or system directory) removes nothing.
+        if !self.ca_cert_path().is_file() {
+            return Err(format!("refusing to prune {}: no ca.crt, so it is not a cluster PKI directory", self.dir.display()));
+        }
+        let mut removed = Vec::new();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for p in self.retired_files() {
+            self.check_prunable(&p)?;
+            std::fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+            if let Some(d) = p.parent() {
+                if !dirs.contains(&d.to_path_buf()) {
+                    dirs.push(d.to_path_buf());
+                }
+            }
+            removed.push(p);
+        }
+        // A directory only if it is now empty (remove_dir, never recursive).
+        for d in dirs {
+            let _ = std::fs::remove_dir(&d);
+        }
+        if !removed.is_empty() {
+            let _ = self.sync_public_view();
+        }
+        Ok(removed)
+    }
+
+    /// The guard every deleting function here carries: `path` is a regular
+    /// file inside this PKI dir, reaches it without `..`, and belongs to a
+    /// retired service. Anything else is refused.
+    pub fn check_prunable(&self, path: &Path) -> Result<(), String> {
+        let rel = path
+            .strip_prefix(&self.dir)
+            .map_err(|_| format!("refusing {}: outside the PKI directory {}", path.display(), self.dir.display()))?;
+        if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return Err(format!("refusing {}: not a plain path inside the PKI directory", path.display()));
+        }
+        if !is_retired_leaf(&rel.to_string_lossy()) {
+            return Err(format!("refusing {}: not a retired service's file", path.display()));
+        }
+        // Resolved, not just spelled: a symlinked parent directory must not
+        // lead the removal out of the PKI tree.
+        let (real_dir, real_parent) = (
+            std::fs::canonicalize(&self.dir).map_err(|e| format!("refusing {}: {e}", self.dir.display()))?,
+            path.parent().map(std::fs::canonicalize).transpose().map_err(|e| format!("refusing {}: {e}", path.display()))?,
+        );
+        if !real_parent.is_some_and(|p| p.starts_with(&real_dir)) {
+            return Err(format!("refusing {}: resolves outside the PKI directory", path.display()));
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() => Ok(()),
+            Ok(_) => Err(format!("refusing {}: not a regular file", path.display())),
+            Err(e) => Err(format!("refusing {}: {e}", path.display())),
+        }
     }
 
     /// Certs under the PKI dir expiring within `warn_days` — ca.py
@@ -3398,7 +3522,7 @@ mod key_mode_tests {
         let f: Vec<&KeyIssue> = issues.iter().filter(|i| i.rel == "services/teikit/service.key").collect();
         assert_eq!(f.len(), 1, "{issues:?}");
         assert_eq!(f[0].kind, KeyIssueKind::UnknownReader);
-        assert!(!is_retired_tei_leaf("services/teikit/service.key"));
+        assert!(!is_retired_leaf("services/teikit/service.key"));
     }
 
     /// i277a, the ctrl shape: a third-party add-on's leaf
@@ -3672,6 +3796,180 @@ mod public_view_tests {
             ca.expiring_certs(100_000).iter().all(|c| !c.name.starts_with('.')),
             "rotate-all's scan must not reach a backup"
         );
+    }
+
+    /// A tree with live and retired certificates (the 0.6.30 TEI removal left
+    /// `nodes/<node>/services/tei/` and `services/tei-gpu/` in upgraded
+    /// installs): the live listing, the expiry row's input, and `rotate-all`
+    /// see the live ones only; the retired ones are listed apart.
+    fn live_and_retired_tree() -> ClusterCa {
+        let ca = ClusterCa::new(scratch());
+        ca.generate_ca("t", 3650).unwrap();
+        ca.issue_node_cert("host9", "10.0.0.2", 90, &[], &[], &crate::pki::NodeRole::Worker).unwrap();
+        ca.issue_node_service_cert("host9", "vllm", &[], 1).unwrap();
+        ca.issue_node_service_cert("host9", "tei", &[], 1).unwrap();
+        ca.issue_service_cert("loki", &[], &[], 1).unwrap();
+        ca.issue_service_cert("tei-gpu", &[], &[], 1).unwrap();
+        ca.issue_service_cert("teikit", &[], &[], 1).unwrap();
+        ca
+    }
+
+    #[test]
+    fn retired_service_certificates_are_not_in_the_live_listing() {
+        let ca = live_and_retired_tree();
+        let live: Vec<String> = ca.list_certs().into_iter().map(|c| c.name).collect();
+        assert!(live.iter().all(|n| !n.contains("/tei/") && !n.contains("/tei-gpu/")), "{live:?}");
+        for want in ["nodes/host9/services/vllm/service.crt", "services/loki/service.crt", "services/teikit/service.crt"] {
+            assert!(live.iter().any(|n| n == want), "{want} missing: {live:?}");
+        }
+        let retired: Vec<String> = ca.list_retired_certs().into_iter().map(|c| c.name).collect();
+        assert_eq!(retired, vec!["nodes/host9/services/tei/service.crt", "services/tei-gpu/service.crt"]);
+        assert!(ca.expiring_certs(100_000).iter().all(|c| !retired.contains(&c.name)));
+    }
+
+    #[test]
+    fn rotate_all_renews_only_live_certificates_and_never_a_retired_one() {
+        let ca = live_and_retired_tree();
+        let tei = ca.dir.join("nodes/host9/services/tei/service.crt");
+        let gpu = ca.dir.join("services/tei-gpu/service.crt");
+        let (tei_before, gpu_before) = (std::fs::read(&tei).unwrap(), std::fs::read(&gpu).unwrap());
+        let rotated = ca.rotate_all_expiring(36500, 90, |_| NodeRole::Worker);
+        let names: Vec<&str> = rotated.iter().map(|r| r.name.as_str()).collect();
+        assert!(names.contains(&"nodes/host9/services/vllm/service.crt"), "{names:?}");
+        assert!(names.contains(&"services/loki/service.crt"), "{names:?}");
+        assert!(names.iter().all(|n| !n.contains("tei/") && !n.contains("tei-gpu/")), "{names:?}");
+        assert_eq!(std::fs::read(&tei).unwrap(), tei_before, "a retired leaf must not be re-issued");
+        assert_eq!(std::fs::read(&gpu).unwrap(), gpu_before, "a retired leaf must not be re-issued");
+    }
+
+    #[test]
+    fn the_retired_table_names_the_release_and_matches_whole_components() {
+        assert_eq!(retired_service_of("services/tei/service.crt"), Some(("tei", "0.6.30")));
+        assert_eq!(retired_service_of("services/tei-gpu/service.key"), Some(("tei-gpu", "0.6.30")));
+        assert_eq!(retired_service_of("nodes/host9/services/tei/service.crt"), Some(("tei", "0.6.30")));
+        assert_eq!(retired_service_of("nodes/host9/services/vllm/service.crt"), None);
+        assert_eq!(retired_service_of("services/teikit/service.crt"), None);
+        assert_eq!(retired_service_of("nodes/tei/node.crt"), None, "a node NAMED tei is a live node");
+        assert_eq!(retired_service_of("services/tei"), None);
+    }
+
+    #[test]
+    fn prune_retired_removes_exactly_the_retired_files() {
+        let ca = live_and_retired_tree();
+        let live_before: Vec<String> = files_under(&ca.dir).into_iter().filter(|r| !is_retired_leaf(r) && !r.starts_with("public/")).collect();
+        let want: Vec<PathBuf> = [
+            "nodes/host9/services/tei/service.crt",
+            "nodes/host9/services/tei/service.key",
+            "services/tei-gpu/service.crt",
+            "services/tei-gpu/service.key",
+        ]
+        .iter()
+        .map(|r| ca.dir.join(r))
+        .collect();
+        assert_eq!(ca.retired_files(), want, "the dry-run listing is the exact set");
+        for f in &want {
+            assert!(f.exists());
+        }
+        let removed = ca.prune_retired().unwrap();
+        assert_eq!(removed, want);
+        for f in &want {
+            assert!(!f.exists(), "{}", f.display());
+        }
+        assert!(!ca.dir.join("services/tei-gpu").exists(), "the emptied service dir goes");
+        let live_after: Vec<String> = files_under(&ca.dir).into_iter().filter(|r| !r.starts_with("public/")).collect();
+        assert_eq!(live_after, live_before, "nothing else is touched");
+        assert!(ca.list_retired_certs().is_empty());
+        assert!(files_under(&ca.public_view_dir()).iter().all(|r| !is_retired_leaf(r)), "no stale public copy");
+        assert!(ca.prune_retired().unwrap().is_empty(), "idempotent");
+    }
+
+    #[test]
+    fn prune_refuses_a_path_outside_the_pki_tree_and_a_live_one() {
+        let ca = live_and_retired_tree();
+        let outside = ClusterCa::new(scratch());
+        let stray = outside.dir.join("services/tei/service.crt");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, b"x").unwrap();
+        let err = ca.check_prunable(&stray).unwrap_err();
+        assert!(err.contains("outside the PKI directory"), "{err}");
+        let dotdot = ca.dir.join("services/tei/../loki/service.crt");
+        assert!(ca.check_prunable(&dotdot).unwrap_err().contains("not a plain path"));
+        let live = ca.dir.join("services/loki/service.crt");
+        assert!(ca.check_prunable(&live).unwrap_err().contains("not a retired service"));
+        let kit = ca.dir.join("services/teikit/service.crt");
+        assert!(ca.check_prunable(&kit).is_err());
+        // A symlink named like a retired file is never followed or removed.
+        let link = ca.dir.join("services/tei/service.crt");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&stray, &link).unwrap();
+        assert!(ca.check_prunable(&link).unwrap_err().contains("not a regular file"));
+        assert!(!ca.retired_files().contains(&link));
+        ca.prune_retired().unwrap();
+        assert!(stray.exists() && live.exists() && kit.exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the link was left alone");
+    }
+
+    #[test]
+    fn prune_refuses_a_directory_that_is_not_a_cluster_pki() {
+        let dir = scratch();
+        let f = dir.join("services/tei/service.crt");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, b"x").unwrap();
+        let ca = ClusterCa::new(dir);
+        let err = ca.prune_retired().unwrap_err();
+        assert!(err.contains("not a cluster PKI directory"), "{err}");
+        assert!(f.exists(), "nothing is removed from a directory without a CA");
+    }
+
+    #[test]
+    fn prune_refuses_a_path_that_resolves_outside_through_a_symlinked_directory() {
+        let ca = live_and_retired_tree();
+        let outside = scratch();
+        let victim = outside.join("service.crt");
+        std::fs::write(&victim, b"x").unwrap();
+        // services/tei-gpu is now a link out of the tree.
+        std::fs::remove_dir_all(ca.dir.join("services/tei-gpu")).unwrap();
+        std::os::unix::fs::symlink(&outside, ca.dir.join("services/tei-gpu")).unwrap();
+        let through = ca.dir.join("services/tei-gpu/service.crt");
+        let err = ca.check_prunable(&through).unwrap_err();
+        assert!(err.contains("resolves outside"), "{err}");
+        assert!(!ca.retired_files().contains(&through));
+        ca.prune_retired().unwrap();
+        assert!(victim.exists(), "a file behind a symlinked directory is never removed");
+    }
+
+    /// `pki status` lists the retired section and `prune-retired` is the
+    /// only deleting command; the verify row and `rotate-all` stay on
+    /// `list_certs`/`expiring_certs`, which never return a retired leaf.
+    #[test]
+    fn the_command_surface_uses_the_one_definition() {
+        let cmd = include_str!("commands/pki.rs");
+        let status = crate::test_src::fn_body(cmd, "pub fn pki_status(");
+        assert!(status.contains("list_retired_certs()") && status.contains("print_retired_section(&retired)"));
+        let prune = crate::test_src::fn_body(cmd, "pub fn pki_prune_retired(");
+        assert!(prune.contains("--yes") && prune.contains("ca.prune_retired()"));
+    }
+
+    /// Nothing is removed without `--yes`: the dry-run listing returns before
+    /// the one call that deletes.
+    #[test]
+    fn prune_retired_removes_nothing_without_yes() {
+        let cmd = include_str!("commands/pki.rs");
+        let prune = crate::test_src::fn_body(cmd, "pub fn pki_prune_retired(");
+        let gate = prune.find("if !yes {").expect("the --yes gate is gone");
+        let del = prune.find("ca.prune_retired()").expect("the delete call is gone");
+        assert!(gate < del, "the confirmation must come before the deletion");
+        let between = &prune[gate..del];
+        assert!(between.contains("return Ok(0);"), "the dry-run path must return before deleting");
+        assert_eq!(prune.matches("ca.prune_retired()").count(), 1, "one deleting call, behind the gate");
+    }
+
+    #[test]
+    fn the_command_surface_checks_the_verify_row() {
+        let verify = include_str!("commands/cluster_verify.rs");
+        // The retired listing only feeds the note's COUNT; the judged set is `list_certs`.
+        assert!(verify.contains("ca.list_certs().into_iter().map(|c| (c.name, c.days_left))"), "the expiry row judges live certificates only");
+        assert!(verify.contains("ca.list_retired_certs().len()"), "retired certificates are noted, not dropped");
     }
 
     /// PLANT TARGET: rotation (`rotate-all`, `rotate`, the heartbeat's

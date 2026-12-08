@@ -88,6 +88,26 @@ pub enum Verdict {
     Accepted,
 }
 
+/// Where the command of a remedy line is typed. The prefix of a remedy line
+/// comes from this, never from the words of the command (i1431a): a Mac that
+/// printed `on <node>: noo models fetch …` sent the operator to a machine
+/// with no model store. `Node` is text typed on that machine; `Controller`
+/// is a command of the controller's own `noo` (`noo models fetch`, `noo
+/// cluster …`, `noo security …`), which already names the node it acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunOn {
+    Node,
+    Controller,
+}
+
+/// One remedy line: `on <node>: <text>` or `on the controller: <text>`.
+pub(crate) fn remedy_line(on: RunOn, id: &str, text: &str) -> String {
+    match on {
+        RunOn::Node => format!("on {id}: {text}"),
+        RunOn::Controller => format!("on the controller: {text}"),
+    }
+}
+
 pub(crate) fn ok(name: &'static str, detail: impl Into<String>) -> Check {
     Check { name, verdict: Verdict::Ok, detail: detail.into(), remedy: None }.checked()
 }
@@ -684,20 +704,20 @@ pub(crate) fn backend_starts_check(id: &str, n: &Value) -> Option<Check> {
         parts.push(format!("{}: {reason}", r["target"].as_str().unwrap_or("?")));
         let target = r["target"].as_str().unwrap_or("?");
         let remedy = match reason.find(SYNC) {
-            Some(i) => reason[i..].split(['`', ';']).next().unwrap_or(SYNC).trim_end().to_string(),
+            Some(i) => remedy_line(RunOn::Controller, id, reason[i..].split(['`', ';']).next().unwrap_or(SYNC).trim_end()),
             // A Mac's native Ollama is down (agent NativeDownError): its own
             // remedy, the text after the first ": ".
             None if reason.starts_with("the native Ollama isn't") => {
-                format!("on {id}: {}", reason.split_once(": ").map_or(reason, |(_, r)| r))
+                remedy_line(RunOn::Node, id, reason.split_once(": ").map_or(reason, |(_, r)| r))
             }
             None if is_no_space_refusal(reason) => no_space_remedy(id, target),
-            None => format!("noo cluster show {id}   # the node's refusal says why"),
+            None => remedy_line(RunOn::Controller, id, &format!("noo cluster show {id}   # the node's refusal says why")),
         };
         if !remedies.contains(&remedy) {
             remedies.push(remedy);
         }
     }
-    Some(fail(NAME, format!("{id}: {}", parts.join(" | ")), remedies.join("; ")))
+    Some(fail(NAME, format!("{id}: {}", parts.join(" | ")), remedies.join("\n")))
 }
 
 /// The refusal scopes another row already shows: `backend_start` and
@@ -737,9 +757,9 @@ pub(crate) fn reconcile_refusals_check(id: &str, n: &Value) -> Option<Check> {
             reason.to_string()
         };
         let remedy = if scope == OLLAMA_ENV_SCOPE {
-            format!("on {id}: noo enroll --resume   # asks for the Mac's admin password")
+            remedy_line(RunOn::Node, id, "noo enroll --resume   # asks for the Mac's admin password")
         } else {
-            format!("noo cluster show {id}   # the reason names its own fix")
+            remedy_line(RunOn::Controller, id, &format!("noo cluster show {id}   # the reason names its own fix"))
         };
         if !remedies.contains(&remedy) {
             remedies.push(remedy);
@@ -747,7 +767,7 @@ pub(crate) fn reconcile_refusals_check(id: &str, n: &Value) -> Option<Check> {
         let since = r["since"].as_str().map(|s| format!(" (since {s})")).unwrap_or_default();
         format!("{scope}={}: {reason}{since}", r["target"].as_str().unwrap_or("?"))
     }).collect();
-    Some(warn(NAME, format!("{id}: {}", parts.join(" | ")), Some(remedies.join("; "))))
+    Some(warn(NAME, format!("{id}: {}", parts.join(" | ")), Some(remedies.join("\n"))))
 }
 
 /// The refusal scope the Mac agent records when the native Ollama is a root
@@ -1030,7 +1050,7 @@ pub(crate) fn node_local_check(id: &str, n: &Value) -> Option<Check> {
         return Some(warn(
             NAME,
             format!("{id}: {}; in effect: {}", problems.join("; "), if named.is_empty() { "none".into() } else { named.join(", ") }),
-            Some(format!("on {id}: {}", if fixes.is_empty() { format!("remove those lines from {path}") } else { fixes.join("; ") })),
+            Some(remedy_line(RunOn::Node, id, &if fixes.is_empty() { format!("remove those lines from {path}") } else { fixes.join("; ") })),
         ));
     }
     if named.is_empty() {
@@ -1076,15 +1096,16 @@ pub(crate) fn model_stores_check(id: &str, n: &Value) -> Option<Check> {
     Some(warn(NAME, format!(
         "{} world-writable: any account on {id} can plant model bytes there: {}",
         bad.len(), parts.join("; ")),
-        Some(format!("on {id}: {}   # keep the owner; hand downloads: {}, or run them as the store's owner",
-            fixes.join(" && "),
-            // `noo models pull` reaches the gateway's Ollama only: the
-            // controller's own node. Elsewhere: stage, then import onto it.
-            if n["self_node"].as_bool() == Some(true) {
-                "`noo models pull <model>`".to_string()
+        Some(format!("{}\n{}",
+            remedy_line(RunOn::Node, id, &format!("{}   # keep the owner", fixes.join(" && "))),
+            // Hand downloads from the controller (or run them as the store's
+            // owner). `noo models pull` reaches the gateway's Ollama only:
+            // the controller's own node. Elsewhere: stage, then import onto it.
+            remedy_line(RunOn::Controller, id, &if n["self_node"].as_bool() == Some(true) {
+                "noo models pull <model>   # hand downloads, or run them as the store's owner".to_string()
             } else {
-                format!("`noo models fetch ollama:<tag>` then `noo cluster import-model {id} ollama:<tag>`")
-            }))))
+                format!("noo models fetch ollama:<tag> && noo cluster import-model {id} ollama:<tag>   # hand downloads, or run them as the store's owner")
+            })))))
 }
 
 /// The `ollama models` row (proposal 61 §7b): each placed Ollama model checked
@@ -1196,8 +1217,9 @@ fn ollama_models_check_at(id: &str, n: &Value, now: i64) -> Option<Check> {
     // Results older than OLLAMA_VERIFY_STALE_SECS (those that carry a time).
     let mut stale: Vec<String> = Vec::new();
     let mut remedies: Vec<String> = Vec::new();
-    // Remedies that are not a re-pull (an unreadable store): their own line.
-    let mut read_fixes: Vec<String> = Vec::new();
+    // Remedies that are not a re-pull (an unreadable store): their own lines,
+    // (re-pull, chmod): the first runs on the controller, the second on the node.
+    let mut read_fixes: Vec<(String, String)> = Vec::new();
     // harrier weights that are not the release's (the signed lock's GGUF).
     let mut not_release: Vec<String> = Vec::new();
     let release_gguf = n["release_harrier"]["gguf"].as_str().filter(|s| !s.is_empty());
@@ -1268,8 +1290,7 @@ fn ollama_models_check_at(id: &str, n: &Value, now: i64) -> Option<Check> {
                 const FALLBACK: &str = "; if the files stay unreadable: ";
                 let agent = r["remedy"].as_str().unwrap_or("");
                 let chmod = agent.rsplit_once(FALLBACK).map_or(agent, |(_, c)| c);
-                let mut fix = format!("{} (Ollama rewrites the blobs and the manifest with its own modes)", pull());
-                if !chmod.is_empty() { fix.push_str(&format!("{FALLBACK}{chmod}")); }
+                let fix = (pull(), chmod.to_string());
                 if !read_fixes.contains(&fix) { read_fixes.push(fix); }
             }
             _ => {
@@ -1283,9 +1304,15 @@ fn ollama_models_check_at(id: &str, n: &Value, now: i64) -> Option<Check> {
     }
     warns.extend(stale);
     let mut lines: Vec<String> = Vec::new();
-    if !remedies.is_empty() { lines.push(format!("on {id}: {}", remedies.join(" && "))); }
-    for fix in &read_fixes {
-        lines.push(format!("on {id}: {fix}"));
+    // The re-pulls are the controller's commands (`noo models …`, `noo
+    // cluster import-model <node> …`: the controller's model store); the
+    // chmod of an unreadable store is typed on the node (i1431a).
+    if !remedies.is_empty() { lines.push(remedy_line(RunOn::Controller, id, &remedies.join(" && "))); }
+    for (repull, chmod) in &read_fixes {
+        lines.push(remedy_line(RunOn::Controller, id, &format!("{repull} (Ollama rewrites the blobs and the manifest with its own modes)")));
+        if !chmod.is_empty() {
+            lines.push(remedy_line(RunOn::Node, id, &format!("if the files stay unreadable: {chmod}")));
+        }
     }
     let remedy = (!lines.is_empty()).then(|| lines.join("\n"));
     let not_yet = if pending.is_empty() { String::new() } else { format!("; {}", pending.join("; ")) };
@@ -1867,8 +1894,9 @@ pub(crate) fn llamacpp_offload_check(n: &Value) -> Option<Check> {
         if !good.is_empty() {
             d.push_str(&format!("; on the GPU: {}", good.join(", ")));
         }
-        return Some(warn(NAME, d, Some(format!(
-            "on {id}: check the card is in use (nvidia-smi shows the llama-server process holding VRAM); a model that serves at GPU speed is on the GPU"
+        return Some(warn(NAME, d, Some(remedy_line(
+            RunOn::Node, id,
+            "check the card is in use (nvidia-smi shows the llama-server process holding VRAM); a model that serves at GPU speed is on the GPU",
         ))));
     }
     (!good.is_empty()).then(|| ok(NAME, good.join(", ")))
@@ -1902,7 +1930,7 @@ pub(crate) fn docker_engine_check(n: &Value) -> Option<Check> {
     let kind = e.get("kind").and_then(Value::as_str).unwrap_or("dockerd");
     let cannot = |why: String| {
         warn(NAME, format!("cannot be checked: the Docker Engine version could not be read on {id} ({why})"),
-            Some(format!("on {id}: docker version   # is the daemon up, and can the agent reach its socket?")))
+            Some(remedy_line(RunOn::Node, id, "docker version   # is the daemon up, and can the agent reach its socket?")))
     };
     match state {
         "none" => Some(ok(NAME, "no Docker on this node (native backends only)")),
@@ -1913,7 +1941,9 @@ pub(crate) fn docker_engine_check(n: &Value) -> Option<Check> {
             }
             let by = e.get("installed_by").and_then(Value::as_str).unwrap_or("what showed it was not given");
             let detail = format!("Docker is installed on {id} but its daemon is not answering ({by})");
-            let remedy = format!("on {id} (run on that machine, with sudo): sudo systemctl start docker   # then, from the controller: noo cluster verify {id}");
+            let remedy = format!("{}\n{}",
+                remedy_line(RunOn::Node, id, "sudo systemctl start docker   # needs sudo"),
+                remedy_line(RunOn::Controller, id, &format!("noo cluster verify {id}   # then re-check")));
             let containers = container_lane_backends(n);
             if containers.is_empty() {
                 Some(warn(NAME, detail, Some(remedy)))
@@ -2680,13 +2710,13 @@ pub(crate) fn native_ollama_check(id: &str, n: &Value) -> Option<Check> {
         return Some(fail(
             NAME,
             format!("{id}: the native Ollama isn't installed on this Mac, so nothing serves Ollama there (the agent never runs it in a container on a Mac)"),
-            format!("on {id}: install it: `HOMEBREW_NO_ANALYTICS=1 brew install ollama`, then start it with `{MAC_OLLAMA_START}` (a boot service), or run `noo enroll --resume`"),
+            remedy_line(RunOn::Node, id, &format!("install it: `HOMEBREW_NO_ANALYTICS=1 brew install ollama`, then start it with `{MAC_OLLAMA_START}` (a boot service), or run `noo enroll --resume`")),
         ));
     }
     Some(fail(
         NAME,
         format!("{id}: the native Ollama isn't running on this Mac (nothing answers on 127.0.0.1:11434; launcher: {launcher}), so nothing serves Ollama there"),
-        format!("on {id}: start it with `{MAC_OLLAMA_START}` (a boot service), or run `noo enroll --resume`"),
+        remedy_line(RunOn::Node, id, &format!("start it with `{MAC_OLLAMA_START}` (a boot service), or run `noo enroll --resume`")),
     ))
 }
 
@@ -2921,9 +2951,10 @@ pub(crate) fn data_root_row(n: &Value) -> Check {
         format!("noo cluster set-config {id} --data-root {}", rep.noo_data_root)
     } else {
         let env_file = if macos { "~/noomesh/agent.env" } else { "/etc/noo-node-agent.env" };
-        format!("on {id}: make {env_file} declare NOO_DATA_ROOT (the node runs on {}, a built-in default it was not told), \
-                 then noo cluster restart-agent {id}; noo cluster provision {id} --wait re-renders the env from the declaration once the CLI release quotes values (#776)",
-                rep.noo_data_root)
+        format!("{}\n{}\n{}",
+            remedy_line(RunOn::Node, id, &format!("make {env_file} declare NOO_DATA_ROOT (the node runs on {}, a built-in default it was not told)", rep.noo_data_root)),
+            remedy_line(RunOn::Controller, id, &format!("noo cluster restart-agent {id}")),
+            remedy_line(RunOn::Controller, id, &format!("noo cluster provision {id} --wait   # re-renders the env from the declaration once the CLI release quotes values (#776)")))
     };
     let mut problems: Vec<String> = Vec::new();
     if let Some(d) = &declared {
@@ -3015,7 +3046,7 @@ pub(crate) fn data_root_policy_row(n: &Value) -> Option<Check> {
     } else if only_ownership && codes.contains(&"missing") {
         data_root_missing_remedy(id, root, pol["filesystem"]["meant"].as_str())
     } else if only_ownership {
-        format!("on {id}: sudo install -d -o noo-agent -g noo-agent {root} && sudo chmod go-w {root}")
+        remedy_line(RunOn::Node, id, &format!("sudo install -d -o noo-agent -g noo-agent {root} && sudo chmod go-w {root}"))
     } else {
         let (macos, home) = crate::commands::data_root::infer_os(root);
         let target = if macos && !home.is_empty() {
@@ -3081,14 +3112,14 @@ const DATA_ROOT_FS_RECORD: &str = "/var/lib/noo-node-agent/data-root-fs.json";
 /// directory on the ROOT disk, which the agent then fills and the mount
 /// later hides (i1160).
 pub(crate) fn data_root_mount_remedy(id: &str, root: &str) -> String {
-    format!("on {id}: the mount for {root} is not there: mount it (check `findmnt {root}`, your fstab or systemd mount unit) — do NOT create the directory, a mount would hide it; \
-             the agent clears this by itself once the mount is back")
+    remedy_line(RunOn::Node, id, &format!("the mount for {root} is not there: mount it (check `findmnt {root}`, your fstab or systemd mount unit) — do NOT create the directory, a mount would hide it; \
+             the agent clears this by itself once the mount is back"))
 }
 
 /// The remedy for a root that does not answer (a hung mount, a failing disk).
 fn data_root_hung_remedy(id: &str, root: &str) -> String {
-    format!("on {id}: the disk under {root} does not answer (a hung NFS mount or a failing disk): check `findmnt {root}` and \
-             `dmesg | grep -iE 'I/O error|nfs|usb|nvme'`; the agent keeps beating and refuses backend starts and fetches into it until it answers")
+    remedy_line(RunOn::Node, id, &format!("the disk under {root} does not answer (a hung NFS mount or a failing disk): check `findmnt {root}` and \
+             `dmesg | grep -iE 'I/O error|nfs|usb|nvme'`; the agent keeps beating and refuses backend starts and fetches into it until it answers"))
 }
 
 /// The remedy for a MISSING root: create it only when it is meant to be a
@@ -3098,7 +3129,7 @@ fn data_root_hung_remedy(id: &str, root: &str) -> String {
 pub(crate) fn data_root_missing_remedy(id: &str, root: &str, meant: Option<&str>) -> String {
     let create = format!("sudo install -d -o noo-agent -g noo-agent {root} && sudo chmod go-w {root}");
     match meant {
-        Some("directory") => format!("on {id}: {create}"),
+        Some("directory") => remedy_line(RunOn::Node, id, &create),
         Some("mount") => data_root_mount_remedy(id, root),
         _ => format!("{}; only if {root} is meant to be a plain directory on this disk (no mount): on {id}: {create}",
             data_root_mount_remedy(id, root)),
@@ -3388,7 +3419,7 @@ pub(crate) fn host_checks_with(id: &str, host: &Value, hostd_alive: bool, onboar
         } else {
             out.push(warn("holds",
                 holds_detail_with(&unheld, onboard),
-                Some(format!("on {id}: sudo apt-mark hold {}", unheld.join(" ")))));
+                Some(remedy_line(RunOn::Node, id, &format!("sudo apt-mark hold {}", unheld.join(" "))))));
         }
     }
 
@@ -3586,8 +3617,8 @@ pub(crate) fn boot_restore_check(id: &str, host: &Value) -> Option<Check> {
     if f.is_null() {
         return None;
     }
-    let remedy = Some(format!("on {id}: noo stack restart"));
-    let unreadable = || warn(NAME, "boot-restore left a marker this node could not read; the stack may be partly down", Some(format!("on {id}: noo stack restart")));
+    let remedy = Some(remedy_line(RunOn::Node, id, "noo stack restart"));
+    let unreadable = || warn(NAME, "boot-restore left a marker this node could not read; the stack may be partly down", Some(remedy_line(RunOn::Node, id, "noo stack restart")));
     let Some(at) = f["at"].as_str().filter(|a| !a.is_empty()) else {
         return Some(unreadable());
     };
@@ -10273,12 +10304,9 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         checks.push(storage_dirs_row(&crate::envfile::repo_root()));
         // The cluster's certificates by name and days left: the gateway's
         // 30-day alert says how many; this row says which.
-        let certs: Vec<(String, i64)> = crate::pki::ClusterCa::new(crate::pki::pki_dir())
-            .list_certs()
-            .into_iter()
-            .map(|c| (c.name, c.days_left))
-            .collect();
-        checks.push(cert_expiry_row(&certs));
+        let ca = crate::pki::ClusterCa::new(crate::pki::pki_dir());
+        let certs: Vec<(String, i64)> = ca.list_certs().into_iter().map(|c| (c.name, c.days_left)).collect();
+        checks.push(cert_expiry_row_noting_retired(&certs, ca.list_retired_certs().len()));
         checks.extend(stack_rows_here(&crate::envfile::repo_root()));
         checks.push(image_retention_row_here(&crate::envfile::repo_root()));
         if let Some(row) = staged_release_images_row_here() {
@@ -10970,6 +10998,19 @@ pub(crate) fn cert_expiry_row(certs: &[(String, i64)]) -> Check {
         return warn(NAME, format!("{} within {CERT_WARN_DAYS} days: {}", soon.len(), named_days(&soon)), Some(ROTATE.into()));
     }
     ok(NAME, format!("{} certificate(s); the soonest, {}, in {} days", certs.len(), sorted[0].0, sorted[0].1))
+}
+
+/// [`cert_expiry_row`] plus a note when certificates of retired services
+/// (`pki::RETIRED_SERVICES`) were left out of the judgement: reported, never
+/// silently dropped. Zero retired leaves the row exactly as it was.
+pub(crate) fn cert_expiry_row_noting_retired(certs: &[(String, i64)], retired: usize) -> Check {
+    let mut row = cert_expiry_row(certs);
+    if retired > 0 {
+        row.detail.push_str(&format!(
+            "; {retired} certificate(s) of retired services not counted (noo security pki prune-retired lists them)"
+        ));
+    }
+    row
 }
 
 /// The refusals of one report, each with Docker's reason (at most five
@@ -12890,6 +12931,16 @@ mod tests {
         assert_eq!(c.verdict, Verdict::Fail, "{}", c.detail);
         let r = c.remedy.unwrap();
         assert!(r.contains("~/noomesh/agent.env") && r.contains("noo cluster restart-agent a-mac"), "{r}");
+        // i1431a: two places, two lines: the env file is edited on the node;
+        // restart-agent and provision run on the controller.
+        let lines: Vec<&str> = r.lines().collect();
+        assert_eq!(lines.len(), 3, "{r}");
+        assert!(lines[0].starts_with("on a-mac: make ~/noomesh/agent.env declare NOO_DATA_ROOT") && !lines[0].contains("noo cluster"), "{r}");
+        // One runnable command per line: the explanation rides behind `#`,
+        // so a paste never carries prose or a second command as arguments.
+        assert_eq!(lines[1], "on the controller: noo cluster restart-agent a-mac", "{r}");
+        assert!(lines[2].starts_with("on the controller: noo cluster provision a-mac --wait   # "), "{r}");
+        assert!(lines.iter().all(|l| !l.contains(';')), "{r}");
         assert!(!r.contains("--data-root /mnt/d/noo") && !r.contains("set-config"), "{r}");
 
         // Same fallback root on a Linux node: still not a declaration.
@@ -18657,7 +18708,19 @@ mod cert_expiry_row_tests {
     fn the_row_is_in_the_controller_run() {
         let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
         let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
-        assert!(run.contains("checks.push(cert_expiry_row(&certs));"));
+        assert!(run.contains("checks.push(cert_expiry_row_noting_retired(&certs, ca.list_retired_certs().len()));"));
+    }
+
+    #[test]
+    fn retired_certificates_are_noted_not_dropped_and_zero_adds_nothing() {
+        let plain = cert_expiry_row(&[c("gateway", 200)]);
+        assert_eq!(cert_expiry_row_noting_retired(&[c("gateway", 200)], 0).detail, plain.detail);
+        let r = cert_expiry_row_noting_retired(&[c("gateway", 200)], 2);
+        assert_eq!(r.verdict, Verdict::Ok);
+        assert!(r.detail.starts_with(&plain.detail) && r.detail.contains("2 certificate(s) of retired services not counted"), "{}", r.detail);
+        let w = cert_expiry_row_noting_retired(&[c("gateway", 5)], 1);
+        assert_eq!(w.verdict, Verdict::Warn);
+        assert!(w.detail.contains("1 certificate(s) of retired services"), "{}", w.detail);
     }
 }
 
@@ -19391,11 +19454,15 @@ mod model_stores_tests {
         }
         let r = c.remedy.unwrap();
         assert!(r.starts_with("on node-a: sudo chmod o-w /data/noo/hf-cache && sudo chmod o-w /data/noo/ollama"), "{r}");
-        assert!(r.contains("noo cluster import-model node-a ollama:<tag>") && !r.contains("noo models pull"), "another node: {r}");
+        let lines: Vec<&str> = r.lines().collect();
+        assert_eq!(lines.len(), 2, "{r}");
+        assert!(lines[0].starts_with("on node-a: sudo chmod") && !lines[0].contains("noo "), "the chmod is typed on the node: {r}");
+        assert!(lines[1].starts_with("on the controller: noo models fetch ollama:<tag> && noo cluster import-model node-a ollama:<tag>"), "the downloads are the controller's: {r}");
+        assert!(!r.contains("noo models pull"), "another node: {r}");
         let mut own = n.clone();
         own["self_node"] = json!(true);
         let r = model_stores_check("ctrl", &own).unwrap().remedy.unwrap();
-        assert!(r.contains("`noo models pull <model>`"), "the controller's own node: {r}");
+        assert!(r.contains("\non the controller: noo models pull <model>"), "the controller's own node: {r}");
     }
 
     /// The row is part of every node's checks.
@@ -19518,7 +19585,7 @@ mod ollama_models_tests {
         assert_eq!(c.verdict, Verdict::Warn);
         assert!(c.detail.contains("gemma4:e4b-it-qat: unverified (no controller record)"), "{}", c.detail);
         assert_eq!(c.remedy.as_deref(),
-            Some("on node-mac: noo models fetch ollama:gemma4:e4b-it-qat && noo cluster import-model node-mac ollama:gemma4:e4b-it-qat"));
+            Some("on the controller: noo models fetch ollama:gemma4:e4b-it-qat && noo cluster import-model node-mac ollama:gemma4:e4b-it-qat"));
     }
 
     /// `noo models pull` reaches only the controller's own Ollama: it is the
@@ -19528,13 +19595,13 @@ mod ollama_models_tests {
         let n = json!({"self_node": true, "ollama_verify": [{"model": "gemma4:e2b", "state": "unverified", "anchor": "none",
             "reason": "no controller record"}]});
         let c = ollama_models_check("ctrl", &n).unwrap();
-        assert_eq!(c.remedy.as_deref(), Some("on ctrl: noo models pull gemma4:e2b"));
+        assert_eq!(c.remedy.as_deref(), Some("on the controller: noo models pull gemma4:e2b"));
         let n = json!({"self_node": false, "ollama_verify": [{"model": "gemma4:e2b", "state": "unverified", "anchor": "none",
             "reason": "no controller record"}]});
         let c = ollama_models_check("node-a", &n).unwrap();
         let r = c.remedy.unwrap_or_default();
         assert!(!r.contains("noo models pull"), "another node's Ollama is not the gateway's: {r}");
-        assert_eq!(r, "on node-a: noo models fetch ollama:gemma4:e2b && noo cluster import-model node-a ollama:gemma4:e2b");
+        assert_eq!(r, "on the controller: noo models fetch ollama:gemma4:e2b && noo cluster import-model node-a ollama:gemma4:e2b");
     }
 
     const REL_IMG: &str = "sha256:2fe41964a009bda0c55f299b632b122bcb4561ca4a833e3293c9f3cc685bab79";
@@ -19585,7 +19652,7 @@ mod ollama_models_tests {
         let n = json!({"ollama_verify": [{"model": "harrier", "state": "unverified", "anchor": "none",
             "reason": "no controller record"}]});
         let c = ollama_models_check("node-a", &n).unwrap();
-        assert_eq!(c.remedy.as_deref(), Some("on node-a: noo cluster import-model node-a harrier"));
+        assert_eq!(c.remedy.as_deref(), Some("on the controller: noo cluster import-model node-a harrier"));
     }
 
     /// i1067: harrier's artifact path wins on the controller's own node too.
@@ -19597,11 +19664,11 @@ mod ollama_models_tests {
         let n = json!({"self_node": true, "ollama_verify": [{"model": "harrier", "state": "unverified", "anchor": "none",
             "lane": "stack", "reason": "no controller record"}]});
         let c = ollama_models_check("ctrl", &n).unwrap();
-        assert_eq!(c.remedy.as_deref(), Some("on ctrl: noo models pull harrier"));
+        assert_eq!(c.remedy.as_deref(), Some("on the controller: noo models pull harrier"));
         // Another model on the same node keeps the gateway's re-pull.
         let n = json!({"self_node": true, "ollama_verify": [{"model": "qwen2.5:0.5b", "state": "unverified", "anchor": "none",
             "lane": "stack", "reason": "no controller record"}]});
-        assert_eq!(ollama_models_check("ctrl", &n).unwrap().remedy.as_deref(), Some("on ctrl: noo models pull qwen2.5:0.5b"));
+        assert_eq!(ollama_models_check("ctrl", &n).unwrap().remedy.as_deref(), Some("on the controller: noo models pull qwen2.5:0.5b"));
     }
 
     /// i1067: a held model whose check has not run (after an agent restart)
@@ -19661,7 +19728,7 @@ mod ollama_models_tests {
         assert_eq!(c.verdict, Verdict::Warn);
         assert!(c.detail.ends_with("; harrier: not yet checked"), "{}", c.detail);
         assert_eq!(c.remedy.as_deref(),
-            Some("on node-a: noo models fetch ollama:gemma4:e2b && noo cluster import-model node-a ollama:gemma4:e2b"));
+            Some("on the controller: noo models fetch ollama:gemma4:e2b && noo cluster import-model node-a ollama:gemma4:e2b"));
     }
 
     /// A mirror anchor says what it proves: the bytes are the ones the
@@ -19698,7 +19765,7 @@ mod ollama_models_tests {
         let c = ollama_models_check("node-pi", &n).unwrap();
         assert_eq!(c.verdict, Verdict::Fail);
         assert!(c.detail.contains("harrier: the local model layer is sha256:aaaa"), "{}", c.detail);
-        assert_eq!(c.remedy.as_deref(), Some("on node-pi: noo cluster import-model node-pi harrier"));
+        assert_eq!(c.remedy.as_deref(), Some("on the controller: noo cluster import-model node-pi harrier"));
     }
 
     /// i1021: the controller's own node checks the stack's Ollama: a mismatch
@@ -19712,7 +19779,7 @@ mod ollama_models_tests {
         assert_eq!(c.verdict, Verdict::Warn);
         assert!(c.detail.contains("qwen2.5:0.5b: does NOT match the controller (no local manifest); the stack's Ollama is compose-managed"), "{}", c.detail);
         assert!(!c.detail.contains("not repaired here"), "{}", c.detail);
-        assert_eq!(c.remedy.as_deref(), Some("on ctrl: noo models pull qwen2.5:0.5b"));
+        assert_eq!(c.remedy.as_deref(), Some("on the controller: noo models pull qwen2.5:0.5b"));
     }
 
     /// i1021: a store file the agent may not read is its own state, with its
@@ -19733,18 +19800,18 @@ mod ollama_models_tests {
         let remedy = c.remedy.unwrap_or_default();
         let lines: Vec<&str> = remedy.lines().collect();
         assert_eq!(lines, vec![
-            "on ctrl: noo models pull gemma4:e2b",
-            "on ctrl: noo models pull qwen2.5:0.5b (Ollama rewrites the blobs and the manifest with its own modes); if the files stay unreadable: sudo chmod -R o+rX /var/lib/noo/ollama/models",
+            "on the controller: noo models pull gemma4:e2b",
+            "on the controller: noo models pull qwen2.5:0.5b (Ollama rewrites the blobs and the manifest with its own modes)",
+            "on ctrl: if the files stay unreadable: sudo chmod -R o+rX /var/lib/noo/ollama/models",
         ], "{remedy}");
-        // The order: the re-pull leads, the sudo chmod is the labelled fallback.
-        let read = lines[1];
-        let (pull, chmod) = (read.find("noo models pull").unwrap(), read.find("sudo chmod").unwrap());
-        assert!(pull < chmod && read[pull..chmod].ends_with("; if the files stay unreadable: "), "{read}");
+        // The order: the re-pull (the controller's) leads, the sudo chmod
+        // (typed on the node) is the labelled fallback line after it.
+        assert!(remedy.find("noo models pull").unwrap() < remedy.find("sudo chmod").unwrap(), "{remedy}");
         // An older agent's chmod-only remedy is still put after the re-pull.
         let old = json!({"self_node": true, "ollama_verify": [{"model": "m:1b", "state": "cannot-read", "reason": "r",
             "remedy": "sudo chmod -R o+rX /s"}]});
         assert_eq!(ollama_models_check("ctrl", &old).unwrap().remedy.as_deref(),
-            Some("on ctrl: noo models pull m:1b (Ollama rewrites the blobs and the manifest with its own modes); if the files stay unreadable: sudo chmod -R o+rX /s"));
+            Some("on the controller: noo models pull m:1b (Ollama rewrites the blobs and the manifest with its own modes)\non ctrl: if the files stay unreadable: sudo chmod -R o+rX /s"));
     }
 
     /// Native Ollama reports a mismatch without repairing it: a WARN.
@@ -19850,7 +19917,7 @@ mod backend_starts_tests {
         let row = c.iter().find(|c| c.name == "backend starts").expect("a backend starts row");
         assert_eq!(row.verdict, Verdict::Fail);
         assert_eq!(row.detail, format!("node-a: llamacpp: {reason}"));
-        assert_eq!(row.remedy.as_deref(), Some("noo cluster sync-model-files node-a -m m.gguf"));
+        assert_eq!(row.remedy.as_deref(), Some("on the controller: noo cluster sync-model-files node-a -m m.gguf"));
     }
 
     #[test]
@@ -19858,7 +19925,7 @@ mod backend_starts_tests {
         let c = backend_starts_check("node-a", &node(json!([{"scope": "backend_start", "target": "vllm", "reason": "image pull: unauthorized"}]))).unwrap();
         assert_eq!(c.verdict, Verdict::Fail);
         assert_eq!(c.detail, "node-a: vllm: image pull: unauthorized");
-        assert_eq!(c.remedy.as_deref(), Some("noo cluster show node-a   # the node's refusal says why"));
+        assert_eq!(c.remedy.as_deref(), Some("on the controller: noo cluster show node-a   # the node's refusal says why"));
     }
 
     #[test]
@@ -20080,7 +20147,7 @@ mod docker_engine_tests {
         assert_eq!(podman.verdict, Verdict::Ok, "Podman's version is not a Docker Engine's: {podman:?}");
     }
 
-    const DOWN_REMEDY: &str = "on node_a (run on that machine, with sudo): sudo systemctl start docker   # then, from the controller: noo cluster verify node_a";
+    const DOWN_REMEDY: &str = "on node_a: sudo systemctl start docker   # needs sudo\non the controller: noo cluster verify node_a   # then re-check";
 
     /// rc.2 rehearsal: a Linux node whose dockerd was stopped read OK "no
     /// Docker on this node". The agent now says `down`: a WARN naming what
@@ -21121,7 +21188,7 @@ mod bundle_fetch_and_refusal_rows_tests {
         ]))).unwrap();
         assert_eq!(c.verdict, Verdict::Warn);
         assert_eq!(c.detail, "node-a: placement_env=vllm/HF_TOKEN: not a tuning key (since 2026-11-20T00:00:00Z) | models_dir=/models: not writable");
-        assert_eq!(c.remedy.as_deref(), Some("noo cluster show node-a   # the reason names its own fix"));
+        assert_eq!(c.remedy.as_deref(), Some("on the controller: noo cluster show node-a   # the reason names its own fix"));
     }
 
     #[test]
@@ -21153,7 +21220,7 @@ mod bundle_fetch_and_refusal_rows_tests {
             {"scope": "ollama_env", "target": "ollama", "reason": reason},
             {"scope": "models_dir", "target": "/m", "reason": "not writable"},
         ]))).unwrap();
-        assert_eq!(mixed.remedy.as_deref(), Some("on node-a: noo enroll --resume   # asks for the Mac's admin password; noo cluster show node-a   # the reason names its own fix"));
+        assert_eq!(mixed.remedy.as_deref(), Some("on node-a: noo enroll --resume   # asks for the Mac's admin password\non the controller: noo cluster show node-a   # the reason names its own fix"));
     }
 
     #[test]
@@ -21274,5 +21341,44 @@ mod bundle_fetch_and_refusal_rows_tests {
         let inject = crate::test_src::fn_body(&own, "fn with_harness_wanted(");
         assert!(inject.contains("obj.insert(BUNDLE_STATUS_KEY.into(), b);"));
         assert!(inject.contains("obj.insert(GATEWAY_UPTIME_KEY.into(), up.into());"));
+    }
+}
+
+/// i1431a: the prefix of a remedy line says where its command is typed, and
+/// comes from `RunOn`, never from the words of the command.
+#[cfg(test)]
+mod remedy_where_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_prefix_comes_from_the_enum() {
+        assert_eq!(remedy_line(RunOn::Node, "node-a", "sudo chmod o-w /x"), "on node-a: sudo chmod o-w /x");
+        assert_eq!(remedy_line(RunOn::Controller, "node-a", "noo cluster provision node-a"), "on the controller: noo cluster provision node-a");
+    }
+
+    /// The Mac's model remedy (`noo models fetch` stages into the
+    /// CONTROLLER's store): run on the Mac it failed with "Controller model
+    /// store not found".
+    #[test]
+    fn a_non_controller_nodes_model_remedy_is_the_controllers() {
+        let n = json!({"self_node": false, "ollama_verify": [{"model": "gemma4:e2b", "state": "unverified", "anchor": "none",
+            "reason": "no controller record"}]});
+        let r = ollama_models_check("node-mac", &n).unwrap().remedy.unwrap();
+        assert!(r.starts_with("on the controller: noo models fetch ") && !r.contains("on node-mac"), "{r}");
+    }
+
+    /// A source guard: no remedy builds its `on <node>:` prefix by hand,
+    /// and a `Node` line never carries a controller command.
+    #[test]
+    fn no_remedy_builds_the_node_prefix_by_hand() {
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let hand_built = own.matches("\"on {id}:").count();
+        assert_eq!(hand_built, 1, "only `remedy_line` writes `on {{id}}: `; use RunOn");
+        for (i, line) in own.lines().enumerate() {
+            if line.contains("RunOn::Node") && (line.contains("noo cluster ") || line.contains("noo models ")) {
+                panic!("line {}: a Node remedy line carries a controller command: {}", i + 1, line.trim());
+            }
+        }
     }
 }
