@@ -2785,9 +2785,9 @@ pub(crate) const SELF_KEY_LIST_SQL: &str = concat!(
     " ORDER BY created_at DESC"
 );
 
-/// Rotate: deactivate the active key(s) of exactly one consumer (`$1`).
-pub(crate) const SELF_KEY_ROTATE_SQL: &str =
-    "UPDATE noo_service_keys SET active = false WHERE consumer = $1 AND active = true";
+/// Rotate: deactivate the active key(s) of one consumer (`$2`) of the caller (`$1`).
+pub(crate) const SELF_KEY_ROTATE_SQL: &str = "UPDATE noo_service_keys SET active = false \
+     WHERE user_id = $1 AND consumer = $2 AND active = true";
 
 /// Revoke one key of the caller: bound to them (`$1`), exactly consumer `$2`.
 pub(crate) const SELF_KEY_REVOKE_ONE_SQL: &str = "UPDATE noo_service_keys SET active = false \
@@ -2900,6 +2900,7 @@ async fn issue_self_key(
     // accumulates live credentials it has no way to tell apart, since the raw
     // keys were shown once and never stored.
     let replaced = sqlx::query(SELF_KEY_ROTATE_SQL)
+        .bind(username)
         .bind(&consumer)
         .execute(&mut *tx)
         .await?
