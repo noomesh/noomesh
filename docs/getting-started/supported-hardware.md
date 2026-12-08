@@ -83,8 +83,8 @@ The tier is derived from the facts a node reports; see
 - Docker and `acl` are installed by prep if missing.
 - On a GPU box prep may restart Docker to apply the NVIDIA container toolkit
   configuration, which stops and restarts every container on the machine. It
-  does not restart Docker when the daemon already runs with the nvidia
-  runtime as its default. When it must, it first prints the names of the
+  does not restart Docker when the running daemon already has the nvidia
+  runtime registered and its configuration file is unchanged. When it must, it first prints the names of the
   containers running now. Afterwards it names any that is not running again,
   with the command to start it (`docker start <name>`). It starts none for
   you, and a container that stays down is a warning, not a failed prep.
