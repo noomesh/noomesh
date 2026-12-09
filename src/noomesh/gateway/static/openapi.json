@@ -4212,6 +4212,10 @@
                   "note": {
                     "type": "string",
                     "description": "Free-text label, e.g. \"work laptop\"."
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "Optional client name (1-32 chars: a lowercase letter or digit, then lowercase letters, digits, '.', '_' or '-'). Each name is its own key; omitted, the account's unnamed key."
                   }
                 },
                 "additionalProperties": false
@@ -4240,8 +4244,29 @@
           "auth"
         ],
         "summary": "Revoke my MCP key",
-        "description": "[native] Deactivates the caller's own MCP key. Takes effect within ~60s (gateway key cache TTL).",
+        "description": "[native] Deactivates the caller's own MCP key: the unnamed one by default, one client's with `name`, every one with `all`. Only the caller's own keys are ever touched.",
         "operationId": "security_service_key_self_revoke",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Revoke the key of this client name."
+                  },
+                  "all": {
+                    "type": "boolean",
+                    "description": "Revoke every self-issued key of the caller. Not together with name."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "OK",

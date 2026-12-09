@@ -94,15 +94,36 @@ noo security service-key self --note "work laptop"
 The raw key (`noo-sk-…`) is printed **once**. Only its SHA-256 hash is
 stored, so there is no recovery path — if you lose it, re-issue.
 
-Re-issuing **rotates**: you get one active key, and the previous one is
-revoked in the same call. The raw keys are never stored, so accumulating
-several would mean holding live credentials you cannot enumerate, revoke
-individually, or even recognise. Self-issued keys are named
-`self:<username>` and capped at 120 requests per minute.
+Re-issuing **rotates**: you get one active key under that name, and the
+previous one is revoked in the same call. The raw keys are never stored, so
+this keeps you from holding live credentials you cannot tell apart. Self-issued
+keys are named `self:<username>` and capped at 120 requests per minute.
+
+### One key per client
+
+A single unnamed key for everything stays valid. If you would rather be able
+to cut off one client without touching the others, give each its own key:
 
 ```bash
-noo security service-key self-status    # do I have one? when was it last used?
-noo security service-key self-revoke    # kill it
+noo security service-key self --name laptop --note "work laptop"
+noo security service-key self --name desktop
+```
+
+A name is 1-32 characters: a lowercase letter or digit first, then lowercase
+letters, digits, `.`, `_` or `-`. The key is `self:<username>:<name>`, bound to
+your account and limited exactly like the unnamed one (scope `mcp`, 120
+requests per minute). Re-issuing a name rotates only that key.
+
+An account may hold at most **20** active self keys, the unnamed one included.
+It is a safety limit on what a stolen login can mint. Asking for a key under a
+new name at the limit is refused (`409`); re-issuing a name you already have
+still works, and revoking a key frees its slot.
+
+```bash
+noo security service-key self-status               # your keys, when each was last used
+noo security service-key self-revoke               # the unnamed key
+noo security service-key self-revoke --name laptop # one client's key only
+noo security service-key self-revoke --all         # every key you hold
 ```
 
 Changes reach the gateway within 5 s (the key cache TTL); disabling or demoting the account takes effect at once. A key with no per-key `--rpm` is still metered on the MCP doors (600 requests per minute per key by default; the Redis counter falls back to a per-process one if Redis is down).
@@ -167,7 +188,7 @@ upgrades:
 | Thing | Where it lives | When you redo it |
 |---|---|---|
 | `NOO_MCP_EXTERNAL_ENABLED` | the posture store (database) | never, unless you turn the door off |
-| your service key | `noo_service_keys`, hashed | if you revoke it, or `service-key self` rotates it |
+| your service key | `noo_service_keys`, hashed | if you revoke it, or `service-key self` (with the same `--name`) rotates it |
 | the client entry | your own `~/.claude.json` | never — restarting the client re-reads it |
 
 The one thing that does reset all of it: **`noo offboard` followed by a fresh
@@ -303,6 +324,7 @@ a key act with more authority than any human account.
 | Symptom | Cause |
 |---|---|
 | `401` | no bearer presented (operator door: also an unknown key or the retired `NOO_MCP_TOKEN`) |
+| The client says "sign-in failed", "OAuth discovery failed" or "could not register" | The doors have no sign-in. A client with no key (or a refused one) tries OAuth discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`) and `POST /register`; those answer `404` with `{"error":"no_sign_in", ...}` on purpose, because a `200` would make the client believe OAuth exists. Do not sign in: set the header `Authorization: Bearer <key>` in the client's MCP config (the snippet under "Point Claude at it") and mint the key with `noo security service-key self --name <client>` |
 | `403 unknown or revoked key` | user door: key wrong, revoked or rotated out by a later `self` issue (allow up to 5 s after a change) |
 | `503 the service-key store could not be read` | the gateway cannot read its database and holds no key snapshot from the last minute. The key itself was not judged: retry, check the gateway's database, and do not rotate the key |
 | `403 key lacks the 'mcp' scope` | an operator-issued key without `--scopes mcp` |

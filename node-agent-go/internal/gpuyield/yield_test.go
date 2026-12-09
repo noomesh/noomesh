@@ -590,3 +590,49 @@ func TestLlamacppIsAGPUUserExactlyWhenTheNodeCanUseTheGPUBuild(t *testing.T) {
 		t.Fatal("vllm, and ollama on gpu, are placed on the GPU")
 	}
 }
+
+func TestAVllmSpreadOverBothCardsIsExpectedToHoldBothCardsAndNothingOfItsIsForeign(t *testing.T) {
+	c, p, _, _ := rig(t, nil)
+	c.SetPlacements([]Placed{{Backend: "vllm", Env: map[string]string{"GPU_MEMORY_UTILIZATION": "0.5", "GPU_COUNT": "2"}}})
+	// Two 16 GB cards summed: 0.5 x 32768 = 16384 MB held by vLLM across both.
+	p.r = Reading{Measured: true, TotalMB: 32768, UsedMB: 16384, Cards: 2, AppsResolved: false}
+	c.Tick(context.Background())
+	if r := c.Report(); r.Method != MethodAccounting || r.ForeignMB != 0 || r.NoomeshMB != 16384 {
+		t.Fatalf("want accounting, foreign 0, ours 16384: %+v", r)
+	}
+}
+
+func TestAVllmOnTwoOfFourCardsIsExpectedToHoldHalfTheSummedMemory(t *testing.T) {
+	c, p, _, _ := rig(t, nil)
+	c.SetPlacements([]Placed{{Backend: "vllm", Env: map[string]string{"GPU_MEMORY_UTILIZATION": "0.5", "GPU_COUNT": "2"}}})
+	// Four 16 GB cards: vLLM holds 2 x 8192 = 16384 MB; 11000 MB is someone else's.
+	p.r = Reading{Measured: true, TotalMB: 65536, UsedMB: 16384 + 11000, Cards: 4, AppsResolved: false}
+	c.Tick(context.Background())
+	if r := c.Report(); r.ForeignMB != 11000 || r.NoomeshMB != 16384 {
+		t.Fatalf("want foreign 11000, ours 16384: %+v", r)
+	}
+}
+
+func TestAVllmPlacementWithNoGPUCountKeepsTheWholeSummedFootprintAsBefore(t *testing.T) {
+	c, p, _, _ := rig(t, nil)
+	p.r = Reading{Measured: true, TotalMB: 65536, UsedMB: 32768, Cards: 4, AppsResolved: false}
+	c.Tick(context.Background())
+	if r := c.Report(); r.ForeignMB != 0 || r.NoomeshMB != 32768 {
+		t.Fatalf("no count asked: want expected 0.5 x 65536, got %+v", r)
+	}
+}
+
+func TestTheProbeCountsOneCardPerRowOfNvidiaSmi(t *testing.T) {
+	if n := countGPURows("100, 16384\n200, 16384\n"); n != 2 {
+		t.Fatalf("countGPURows = %d, want 2", n)
+	}
+	p := &SMIProbe{goos: "linux", run: func(args ...string) (string, error) {
+		if strings.Contains(args[0], "memory") {
+			return "100, 16384\n200, 16384\n", nil
+		}
+		return "", nil
+	}}
+	if r := p.Read(context.Background()); r.Cards != 2 || r.TotalMB != 32768 {
+		t.Fatalf("Read = cards %d total %d, want 2 and 32768", r.Cards, r.TotalMB)
+	}
+}

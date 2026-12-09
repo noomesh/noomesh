@@ -2045,6 +2045,52 @@ pub fn security_posture_apply_profile(g: &Globals, args: &[String]) -> Result<i3
 
 // ── security service-key ────────────────────────────────────────────────────
 
+/// The two addresses that reach an MCP door, as the docs word them: an
+/// enrolled node uses the controller's gateway address on 8080 (cluster CA);
+/// any other tailnet machine uses the controller's tailnet HTTPS name.
+fn mcp_door_urls(door: &str) -> (String, String) {
+    (
+        format!("https://<controller>:8080/mcp/{door}"),
+        format!("https://<controller>.<your-tailnet>.ts.net/mcp/{door}"),
+    )
+}
+
+/// One muted line saying which address form applies to a door.
+fn mcp_address_note(door: &str) -> String {
+    let (node, tailnet) = mcp_door_urls(door);
+    format!("an enrolled node uses {node}; any other tailnet machine uses {tailnet}")
+}
+
+/// What `service-key issue` / `rotate` tell the holder about using the key:
+/// the inference API line for a non-MCP scope, the MCP door line for `mcp`
+/// (user door) and `mcp:operator` (operator door, gateway port). No scopes known: the API line.
+fn issued_client_hints(scopes: &[String]) -> Vec<String> {
+    let has = |s: &str| scopes.iter().any(|x| x == s);
+    let mut out = Vec::new();
+    if scopes.is_empty() || scopes.iter().any(|x| !x.starts_with("mcp")) {
+        out.push("client config: base_url=https://<gateway>:8080/api/external, Authorization: Bearer <key>".to_string());
+    }
+    if has("mcp") {
+        out.push(format!("mcp client (user door), Authorization: Bearer <key>: {}", mcp_address_note("user")));
+    }
+    if has("mcp:operator") {
+        // The operator door is documented on the gateway port only.
+        out.push(
+            "mcp client (operator door), Authorization: Bearer <key>: https://<controller>.<your-tailnet>.ts.net:8080/mcp/operator"
+                .to_string(),
+        );
+    }
+    out
+}
+
+/// The `~/.claude.json` entry for the user door (the docs' `noomesh` entry).
+fn mcp_self_snippet() -> String {
+    let (_, tailnet) = mcp_door_urls("user");
+    format!(
+        "  \"noomesh\": {{\n    \"type\": \"http\",\n    \"url\": \"{tailnet}\",\n    \"headers\": {{ \"Authorization\": \"Bearer <key>\" }}\n  }}"
+    )
+}
+
 /// Python `_print_issued` parity — the raw key is shown ONCE by design (the
 /// gateway stores only its hash), so printing it here is the contract.
 fn print_issued(body: &Value) {
@@ -2058,7 +2104,13 @@ fn print_issued(body: &Value) {
     // The key itself: the captured value (plain; the only line under --quiet).
     ui::value(&cell(&body["key"]));
     println!();
-    println!("{}", ui::muted("client config: base_url=https://<gateway>:8080/api/external, Authorization: Bearer <key>"));
+    let scopes: Vec<String> = body["scopes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    for line in issued_client_hints(&scopes) {
+        println!("{}", ui::muted(&line));
+    }
     ui::guide(&[
         ("noo security service-key list", "shows every consumer and its last use"),
         (&format!("noo security service-key rotate {}", cell(&body["consumer"])), "mints a new key; the old one stays live until `retire`"),
@@ -2362,20 +2414,31 @@ mod service_key_list_tests {
 // drift: identity and scopes come from the caller's JWT server-side, and
 // neither frontend can name a consumer or pick a scope set.
 
-pub(crate) fn parse_service_key_self_with(a: &mut Args) -> Result<Option<String>, ArgError> {
+pub(crate) fn parse_service_key_self_with(a: &mut Args) -> Result<(Option<String>, Option<String>), ArgError> {
+    let name = a.value(&["--name"])?;
     let note = a.value(&["--note"])?;
     a.finish()?;
-    Ok(note)
+    Ok((name, note))
 }
 
-/// `noo security service-key self [--note LABEL]`
-/// POST /api/security/service-keys/self — mint or rotate the CALLER's mcp key.
+/// The request body of `service-key self`: the name only when one was given,
+/// so an unnamed request is the body the gateway has always taken.
+fn self_issue_body(name: &Option<String>, note: &Option<String>) -> Value {
+    match name {
+        Some(n) => json!({ "name": n, "note": note }),
+        None => json!({ "note": note }),
+    }
+}
+
+/// `noo security service-key self [--name CLIENT] [--note LABEL]`
+/// POST /api/security/service-keys/self — mint or rotate one of the CALLER's
+/// mcp keys: the unnamed one, or the one named for a client.
 pub fn security_service_key_self(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
-    let note = parse_service_key_self_with(&mut Args::new(args))?;
+    let (name, note) = parse_service_key_self_with(&mut Args::new(args))?;
     let body = post_json(
         g,
         "/api/security/service-keys/self",
-        &json!({ "note": note }),
+        &self_issue_body(&name, &note),
         true,
         TIMEOUT,
     );
@@ -2384,28 +2447,65 @@ pub fn security_service_key_self(g: &Globals, args: &[String]) -> Result<i32, Un
         return Ok(0);
     }
     if body["replaced_active"].as_u64().unwrap_or(0) > 0 {
-        ui::warned("rotated: your previous key has been revoked and will stop working");
+        ui::warned(&match &name {
+            Some(n) => format!("rotated: your previous '{n}' key has been revoked and will stop working"),
+            None => "rotated: your previous key has been revoked and will stop working".to_string(),
+        });
     }
     println!("{}", ui::header("mcp key issued", Some(&cell(&body["user_id"]))));
-    print!("{}", ui::kv(&[("user", cell(&body["user_id"])), ("rpm cap", cell(&body["rpm_limit"]))]));
+    let mut rows = vec![("user", cell(&body["user_id"]))];
+    if let Some(n) = &name {
+        rows.push(("name", n.clone()));
+    }
+    rows.push(("rpm cap", cell(&body["rpm_limit"])));
+    print!("{}", ui::kv(&rows));
     println!("{}", ui::section("raw key (shown once, store it now)"));
     // The key itself: plain, on its own line, so a script can capture it.
     ui::value(&cell(&body["key"]));
     println!("{}", ui::section("add to ~/.claude.json under \"mcpServers\""));
-    println!(
-        "  \"mesh\": {{\n\
-         \x20   \"type\": \"http\",\n\
-         \x20   \"url\": \"https://<gateway>/mcp\",\n\
-         \x20   \"headers\": {{ \"Authorization\": \"Bearer <key>\" }}\n\
-         \x20 }}"
-    );
+    println!("{}", mcp_self_snippet());
+    println!("{}", ui::muted(&mcp_address_note("user")));
     println!();
     println!("{}", ui::muted("the key carries your account: tool calls run with your scopes and knowledge-base access, not more"));
+    let revoke = match &name {
+        Some(n) => format!("noo security service-key self-revoke --name {n}"),
+        None => "noo security service-key self-revoke".to_string(),
+    };
     ui::guide(&[
-        ("noo security service-key self-status", "shows the key's id, cap and last use"),
-        ("noo security service-key self-revoke", "kills it if it leaks"),
+        ("noo security service-key self-status", "lists your keys, their cap and last use"),
+        (&revoke, "kills this one if it leaks; your other keys keep working"),
     ]);
     Ok(0)
+}
+
+/// The `keys` rows of a status body as table rows (name, issued, last used,
+/// note), the unnamed key shown as `(default)`. Empty when the gateway sent
+/// no list (an older gateway).
+fn self_key_rows(body: &Value) -> Vec<Vec<String>> {
+    body["keys"]
+        .as_array()
+        .map(|keys| {
+            keys.iter()
+                .map(|k| {
+                    vec![
+                        match k["name"].as_str() {
+                            Some(n) => n.to_string(),
+                            None => "(default)".to_string(),
+                        },
+                        ts(&k["created_at"], ""),
+                        ts(&k["last_used_at"], "never"),
+                        cell(&k["note"]),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Does the status body hold anything beyond the one unnamed key? Only then
+/// is a list worth printing; one unnamed key reads as it always has.
+fn self_keys_need_a_table(body: &Value) -> bool {
+    body["keys"].as_array().is_some_and(|k| k.iter().any(|x| x["name"].is_string()))
 }
 
 /// `noo security service-key self-status` — GET /api/security/service-keys/self
@@ -2418,9 +2518,31 @@ pub fn security_service_key_self_status(g: &Globals, args: &[String]) -> Result<
         println!("{body}");
         return Ok(0);
     }
-    if !body["active"].as_bool().unwrap_or(false) {
+    let table = self_keys_need_a_table(&body);
+    if !body["active"].as_bool().unwrap_or(false) && !table {
         println!("{}", ui::muted("no active MCP key"));
         ui::guide(&[("noo security service-key self", "issues your personal MCP key for Claude / MCP clients")]);
+        return Ok(0);
+    }
+    if table {
+        let rows = self_key_rows(&body);
+        let count = match body["limit"].as_u64() {
+            Some(limit) => format!("{} of {limit}", rows.len()),
+            None => format!("{} keys", rows.len()),
+        };
+        println!("{}", ui::header("mcp keys", Some(&count)));
+        println!("{}", ui::section("keys"));
+        print!(
+            "{}",
+            ui::table(&[Col::left("name"), Col::left("issued"), Col::left("last used"), Col::left("note")], &rows)
+        );
+        println!();
+        println!("{}", ui::muted("the raw keys are not recoverable"));
+        ui::guide(&[
+            ("noo security service-key self --name laptop", "mints or re-issues the key for one client"),
+            ("noo security service-key self-revoke --name laptop", "revokes that client's key alone"),
+            ("noo security service-key self-revoke --all", "revokes every key you hold"),
+        ]);
         return Ok(0);
     }
     println!("{}", ui::header("mcp key", Some(&cell(&body["user_id"]))));
@@ -2439,20 +2561,39 @@ pub fn security_service_key_self_status(g: &Globals, args: &[String]) -> Result<
     ui::guide(&[
         ("noo security service-key self", "re-issues your key (the old one is revoked)"),
         ("noo security service-key self-revoke", "revokes it without issuing a new one"),
+        ("noo security service-key self --name laptop", "adds a separate key for one client"),
     ]);
     Ok(0)
 }
 
-/// `noo security service-key self-revoke`
+pub(crate) fn parse_service_key_self_revoke_with(a: &mut Args) -> Result<(Option<String>, bool), ArgError> {
+    let name = a.value(&["--name"])?;
+    let all = a.flag(&["--all"]);
+    a.finish()?;
+    if name.is_some() && all {
+        return Err(ArgError::new("--name and --all cannot be used together"));
+    }
+    Ok((name, all))
+}
+
+/// The request body of `service-key self-revoke`: `{}` (the unnamed key), one
+/// name, or everything.
+fn self_revoke_body(name: &Option<String>, all: bool) -> Value {
+    match (name, all) {
+        (_, true) => json!({ "all": true }),
+        (Some(n), false) => json!({ "name": n }),
+        (None, false) => json!({}),
+    }
+}
+
+/// `noo security service-key self-revoke [--name CLIENT | --all]`
 /// POST /api/security/service-keys/self/revoke.
 pub fn security_service_key_self_revoke(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
-    if !args.is_empty() {
-        return Err(Unhandled);
-    }
+    let (name, all) = parse_service_key_self_revoke_with(&mut Args::new(args))?;
     let body = post_json(
         g,
         "/api/security/service-keys/self/revoke",
-        &json!({}),
+        &self_revoke_body(&name, all),
         true,
         TIMEOUT,
     );
@@ -2462,10 +2603,21 @@ pub fn security_service_key_self_revoke(g: &Globals, args: &[String]) -> Result<
     }
     let n = body["revoked"].as_u64().unwrap_or(0);
     if n > 0 {
-        ui::done("revoked your MCP key");
+        ui::done(&match (&name, all) {
+            (_, true) => format!("revoked {n} MCP key{}", if n == 1 { "" } else { "s" }),
+            (Some(c), false) => format!("revoked your '{c}' MCP key"),
+            (None, false) => "revoked your MCP key".to_string(),
+        });
         println!("{}", ui::note("the gateway reflects this within ~60s (key cache TTL)"));
     } else {
-        println!("{}", ui::muted("you have no active MCP key"));
+        println!(
+            "{}",
+            ui::muted(&match (&name, all) {
+                (_, true) => "you have no active MCP keys".to_string(),
+                (Some(c), false) => format!("you have no active '{c}' MCP key"),
+                (None, false) => "you have no active unnamed MCP key".to_string(),
+            })
+        );
     }
     ui::guide(&[("noo security service-key self", "issues a fresh key when you need MCP access again")]);
     Ok(0)
@@ -3711,5 +3863,106 @@ mod parse_pin_tests {
             (&["agent-1", "--force"], None),
             (&["-"], None),
         ]);
+    }
+
+    fn sc(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn self_snippet_names_the_user_door_not_the_removed_mcp_path() {
+        let snip = mcp_self_snippet();
+        assert!(snip.contains("\"noomesh\": {"), "{snip}");
+        assert!(snip.contains("https://<controller>.<your-tailnet>.ts.net/mcp/user\""), "{snip}");
+        assert!(!snip.contains("\"mesh\""), "{snip}");
+        assert!(snip.lines().all(|l| !l.contains("/mcp\"")), "{snip}");
+        let note = mcp_address_note("user");
+        assert!(note.contains("https://<controller>:8080/mcp/user"), "{note}");
+        assert!(note.contains("enrolled node") && note.contains("any other tailnet machine"), "{note}");
+    }
+
+    #[test]
+    fn self_key_flags_parse_and_the_pair_is_exclusive() {
+        let p = |v: &[&str]| parse_service_key_self_with(&mut Args::new(&sc(v)));
+        assert_eq!(p(&[]).unwrap(), (None, None));
+        assert_eq!(p(&["--name", "laptop"]).unwrap(), (Some("laptop".into()), None));
+        assert_eq!(
+            p(&["--note", "work laptop", "--name", "laptop"]).unwrap(),
+            (Some("laptop".into()), Some("work laptop".into()))
+        );
+        assert!(p(&["--name"]).is_err(), "a flag with no value");
+        assert!(p(&["laptop"]).is_err(), "the name is a flag, not a positional");
+        assert!(p(&["--all"]).is_err());
+
+        let r = |v: &[&str]| parse_service_key_self_revoke_with(&mut Args::new(&sc(v)));
+        assert_eq!(r(&[]).unwrap(), (None, false));
+        assert_eq!(r(&["--name", "laptop"]).unwrap(), (Some("laptop".into()), false));
+        assert_eq!(r(&["--all"]).unwrap(), (None, true));
+        assert!(r(&["--name", "laptop", "--all"]).is_err(), "one or the other");
+        assert!(r(&["--name"]).is_err());
+        assert!(r(&["laptop"]).is_err());
+        assert!(r(&["--note", "x"]).is_err());
+    }
+
+    #[test]
+    fn self_key_request_bodies() {
+        assert_eq!(self_issue_body(&None, &None), json!({ "note": null }), "unnamed: the body it always was");
+        assert_eq!(self_issue_body(&None, &Some("a".into())), json!({ "note": "a" }));
+        assert_eq!(
+            self_issue_body(&Some("laptop".into()), &Some("a".into())),
+            json!({ "name": "laptop", "note": "a" })
+        );
+        assert_eq!(self_revoke_body(&None, false), json!({}));
+        assert_eq!(self_revoke_body(&Some("laptop".into()), false), json!({ "name": "laptop" }));
+        assert_eq!(self_revoke_body(&None, true), json!({ "all": true }));
+    }
+
+    #[test]
+    fn self_status_lists_keys_only_when_there_is_more_than_the_unnamed_one() {
+        let only_default = json!({ "active": true, "keys": [ { "name": null, "created_at": "2026-12-01T10:00:00Z" } ], "limit": 20 });
+        assert!(!self_keys_need_a_table(&only_default));
+        assert!(!self_keys_need_a_table(&json!({ "active": false })), "an older gateway sends no list");
+
+        let several = json!({
+            "active": true,
+            "limit": 20,
+            "keys": [
+                { "name": "laptop", "created_at": "2026-12-02T10:00:00Z", "last_used_at": null, "note": "work" },
+                { "name": null, "created_at": "2026-12-01T10:00:00.123Z", "last_used_at": "2026-12-03T09:30:00Z", "note": null },
+            ]
+        });
+        assert!(self_keys_need_a_table(&several));
+        let rows = self_key_rows(&several);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], vec!["laptop", "2026-12-02T10:00:00", "never", "work"]);
+        assert_eq!(rows[1], vec!["(default)", "2026-12-01T10:00:00", "2026-12-03T09:30:00", ""]);
+
+        let named_only = json!({ "active": false, "keys": [ { "name": "desktop" } ], "limit": 20 });
+        assert!(self_keys_need_a_table(&named_only), "named keys without the unnamed one still list");
+    }
+
+    #[test]
+    fn issued_hints_follow_the_scopes() {
+        // inference scopes: the /api/external line, no MCP hint
+        let api = issued_client_hints(&sc(&["chat", "embeddings"]));
+        assert_eq!(api.len(), 1);
+        assert!(api[0].contains("/api/external"), "{api:?}");
+        // mcp only: the user door, no /api/external
+        let m = issued_client_hints(&sc(&["mcp"]));
+        assert_eq!(m.len(), 1);
+        assert!(m[0].contains("/mcp/user") && !m[0].contains("/api/external"), "{m:?}");
+        // both: both lines
+        let both = issued_client_hints(&sc(&["chat", "mcp"]));
+        assert_eq!(both.len(), 2);
+        assert!(both[0].contains("/api/external") && both[1].contains("/mcp/user"), "{both:?}");
+        // operator scope: the operator door
+        let op = issued_client_hints(&sc(&["mcp:operator"]));
+        assert_eq!(op.len(), 1);
+        assert!(op[0].contains(".ts.net:8080/mcp/operator") && !op[0].contains("/mcp/user"), "{op:?}");
+        // unknown scopes: the API line, as before
+        assert!(issued_client_hints(&[])[0].contains("/api/external"));
+        for l in both.iter().chain(m.iter()).chain(op.iter()) {
+            assert!(!l.contains("/mcp\""), "{l}");
+        }
     }
 }

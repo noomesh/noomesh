@@ -381,6 +381,10 @@ the body cannot select another owner. Permission and labeling stay in Noomesh.
 Connection labels resolve to the same account for memory search/conversation
 reads; another account stays outside that scope.
 
+A memory search made through the user MCP door (`/mcp/user`) answers for the
+key's own account, whatever role that account holds. The all-accounts view is
+the operator door's (`/mcp/operator`).
+
 The import adapter delegates transcript storage to the gateway's existing
 conversation writer, sharing attribution, organization resolution and message
 counts with native chat. It does not call a Trellion worker or inference model.

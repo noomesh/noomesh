@@ -81,6 +81,17 @@ The tier is derived from the facts a node reports; see
 - The NVIDIA **driver** already installed when the box has a GPU. Prep
   installs the container toolkit, not the driver.
 - Docker and `acl` are installed by prep if missing.
+- On a GPU box prep may restart Docker to apply the NVIDIA container toolkit
+  configuration, which stops and restarts every container on the machine. It
+  does not restart Docker when the running daemon already has the nvidia
+  runtime registered and its configuration file is unchanged. When it must, it first prints the names of the
+  containers running now. Afterwards it names any that is not running again,
+  with the command to start it (`docker start <name>`). It starts none for
+  you, and a container that stays down is a warning, not a failed prep.
+  `noo onboard` does the same when it installs the toolkit or moves the Docker
+  data root: it names the running containers before the restart and any that
+  is not running afterwards, and if Docker cannot be listed beforehand it
+  restarts anyway and says the comparison could not be made.
 - A data root on a disk that is mounted at boot. Drives under
   `/media/<user>/` are mounted by the desktop at login, so a node that
   restarts unattended will not see them: add an `/etc/fstab` entry and point

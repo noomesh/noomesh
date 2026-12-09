@@ -684,7 +684,21 @@ pub(crate) fn desired_cell(p: &serde_json::Value) -> String {
     if p["keep_warm"].as_bool() == Some(true) {
         return format!("{state} {}", ui::muted("· warm (declared)"));
     }
-    state
+    match vllm_gpus(p) {
+        Some(n) => format!("{state} {}", ui::muted(&format!("· {n} GPUs"))),
+        None => state,
+    }
+}
+
+/// The GPU count a vLLM placement asked for (`--gpus`, env GPU_COUNT) when it
+/// is more than one; None otherwise, so the usual placement shows nothing new.
+pub(crate) fn vllm_gpus(p: &serde_json::Value) -> Option<u64> {
+    if p["backend"].as_str() != Some("vllm") {
+        return None;
+    }
+    let raw = &p["env"]["GPU_COUNT"];
+    let n = raw.as_str().and_then(|s| s.trim().parse::<u64>().ok()).or_else(|| raw.as_u64())?;
+    (n > 1).then_some(n)
 }
 
 /// The `on` cell: the placement's declared hardware target, or what it falls
@@ -1138,6 +1152,8 @@ pub(crate) fn parse_place_with(a: &mut Args) -> Result<PlaceArgs, ArgError> {
         let change = parse_env_change(&raw).ok_or_else(|| ArgError::new(format!("--env needs KEY=VALUE, got `{raw}`")))?;
         env_changes.push(change);
     }
+    // How many GPUs a vLLM placement spreads its model over (stored as GPU_COUNT).
+    let gpus = a.number::<i64>(&["--gpus"])?;
     let port = a.number::<i64>(&["--port"])?;
     let tls = a.flag(&["--tls"]);
     let image = a.value(&["--image"])?;
@@ -1148,7 +1164,29 @@ pub(crate) fn parse_place_with(a: &mut Args) -> Result<PlaceArgs, ArgError> {
     let kind = a.value(&["--kind"])?;
     let [node, backend, model]: [String; 3] =
         a.positionals()?.try_into().map_err(|_| ArgError::new("expected <node> <backend> <model>"))?;
+    if let Some(change) = gpus_env_change(&backend, gpus, &env_changes).map_err(ArgError::new)? {
+        env_changes.push(change);
+    }
     Ok(PlaceArgs { node, backend, model, port, tls, image, stopped, force, role, kind, env_changes, on, keep_warm, retune })
+}
+
+/// `--gpus N` as the placement env change it stands for: `GPU_COUNT=N`, which
+/// the node agent turns into N cards in the device request and tensor-parallel
+/// size N. vLLM only, N a whole number of 1 or more, and not beside an
+/// `--env GPU_COUNT=...` that would say it twice. None when no flag was given
+/// (the placement then behaves as it always did). Pure.
+pub(crate) fn gpus_env_change(backend: &str, gpus: Option<i64>, env_changes: &[(String, Option<String>)]) -> Result<Option<(String, Option<String>)>, String> {
+    let Some(n) = gpus else { return Ok(None) };
+    if backend != "vllm" {
+        return Err(format!("--gpus is for a vllm placement: {backend} does not spread a model over GPUs this way"));
+    }
+    if n < 1 {
+        return Err(format!("--gpus needs a whole number of GPUs, 1 or more, got `{n}`"));
+    }
+    if env_changes.iter().any(|(k, _)| k == "GPU_COUNT") {
+        return Err("--gpus and --env GPU_COUNT=... say the same thing twice: pass one".to_string());
+    }
+    Ok(Some(("GPU_COUNT".to_string(), Some(n.to_string()))))
 }
 
 /// `auto` as the model is resolved only for the `harness` backend (the
@@ -2127,7 +2165,7 @@ pub(crate) fn unplace_note(node: &str, backend: &str, deleted: u64, desired: Opt
     })
 }
 
-/// `noo cluster fit NODE [--with BACKEND MODEL [--on cpu|gpu] [--role R] [--env K=V]...]` -
+/// `noo cluster fit NODE [--with BACKEND MODEL [--on cpu|gpu] [--role R] [--gpus N] [--env K=V]...]` -
 /// POST /api/cluster/nodes/{node}/fit. Prints each placement's estimated or
 /// measured resident memory against its pool (GPU memory for a gpu
 /// placement, RAM for a cpu one) and the verdict (fits / tight / does not fit
@@ -2139,6 +2177,7 @@ pub fn cluster_fit(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let mut role: Option<String> = None;
     let mut on: Option<String> = None;
     let mut env = serde_json::Map::new();
+    let mut gpus: Option<i64> = None;
     let mut iter = args.iter();
     while let Some(tok) = iter.next() {
         match tok.as_str() {
@@ -2155,6 +2194,10 @@ pub fn cluster_fit(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
                 with = Some((b, m));
             }
             "--role" => role = Some(iter.next().ok_or(Unhandled)?.clone()),
+            "--gpus" => {
+                let n = iter.next().and_then(|v| v.trim().parse::<i64>().ok()).ok_or(Unhandled)?;
+                gpus = Some(n);
+            }
             "--env" => {
                 let (k, v) = parse_env_change(iter.next().ok_or(Unhandled)?).ok_or(Unhandled)?;
                 if let Some(v) = v {
@@ -2167,8 +2210,18 @@ pub fn cluster_fit(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         }
     }
     let Some(node) = node else { return Err(Unhandled) };
-    if with.is_none() && (role.is_some() || !env.is_empty() || on.is_some()) {
+    if with.is_none() && (role.is_some() || !env.is_empty() || on.is_some() || gpus.is_some()) {
         return Err(Unhandled);
+    }
+    if let (Some((b, _)), Some(_)) = (&with, gpus) {
+        let have: Vec<(String, Option<String>)> = env.keys().map(|k| (k.clone(), None)).collect();
+        match gpus_env_change(b, gpus, &have) {
+            Ok(Some((k, Some(v)))) => {
+                env.insert(k, serde_json::json!(v));
+            }
+            Ok(_) => {}
+            Err(why) => fail(g.json, ExitCode::Usage, "bad_gpus", &why, None),
+        }
     }
     let mut body = serde_json::json!({});
     if let Some((b, m)) = &with {
@@ -4395,6 +4448,44 @@ mod keep_warm_tests {
         assert_eq!(parse(&["n", "ollama", "gemma4:12b", "--no-keep-warm"]).unwrap(), Some(false));
         let e = parse(&["n", "ollama", "m", "--keep-warm", "--no-keep-warm"]).unwrap_err();
         assert!(e.contains("contradict"), "{e}");
+    }
+
+    fn parse_env(args: &[&str]) -> Result<Vec<(String, Option<String>)>, String> {
+        let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse_place_with(&mut Args::new(&v)).map(|p| p.env_changes).map_err(|e| e.0)
+    }
+
+    /// `--gpus N` is the placement env `GPU_COUNT=N`, for vllm only; with no
+    /// flag nothing is added, so a placement that does not ask is unchanged.
+    #[test]
+    fn gpus_flag_becomes_gpu_count_for_vllm_and_is_absent_otherwise() {
+        assert_eq!(parse_env(&["n", "vllm", "m", "--gpus", "2"]).unwrap(), vec![("GPU_COUNT".to_string(), Some("2".to_string()))]);
+        assert!(parse_env(&["n", "vllm", "m"]).unwrap().is_empty(), "no flag, no GPU_COUNT");
+        assert!(parse_env(&["n", "vllm", "m", "--env", "VLLM_MAX_MODEL_LEN=8192"]).unwrap().iter().all(|(k, _)| k != "GPU_COUNT"));
+    }
+
+    /// Refused before anything is sent: another backend, 0 or less, not a
+    /// number, and the flag beside an --env that sets the same key.
+    #[test]
+    fn gpus_flag_refusals() {
+        assert!(parse_env(&["n", "ollama", "m", "--gpus", "2"]).unwrap_err().contains("vllm placement"));
+        assert!(parse_env(&["n", "vllm", "m", "--gpus", "0"]).unwrap_err().contains("1 or more"));
+        assert!(parse_env(&["n", "vllm", "m", "--gpus", "two"]).unwrap_err().contains("needs a number"));
+        assert!(parse_env(&["n", "vllm", "m", "--gpus", "2", "--env", "GPU_COUNT=2"]).unwrap_err().contains("twice"));
+    }
+
+    /// `desired` / `show` name the count when it is more than one, and only then.
+    #[test]
+    fn desired_shows_the_gpu_count_only_when_it_is_not_one() {
+        let two = json!({"backend": "vllm", "desired_state": "running", "env": {"GPU_COUNT": "2"}});
+        assert!(desired_cell(&two).contains("2 GPUs"), "{}", desired_cell(&two));
+        for p in [
+            json!({"backend": "vllm", "desired_state": "running", "env": {"GPU_COUNT": "1"}}),
+            json!({"backend": "vllm", "desired_state": "running", "env": {}}),
+            json!({"backend": "ollama", "desired_state": "running", "env": {"GPU_COUNT": "2"}}),
+        ] {
+            assert!(!desired_cell(&p).contains("GPUs"), "{}", desired_cell(&p));
+        }
     }
 
     /// The flag reaches the PUT body as `keep_warm` only when given: with no

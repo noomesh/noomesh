@@ -175,6 +175,24 @@ struct Caller {
     user_role: crate::auth::Role,
 }
 
+/// The user door's 401 for a request with no key. Says the door has no
+/// sign-in and where the key goes (`door_signin`); carries no
+/// `WWW-Authenticate`, which would send a client into OAuth discovery.
+fn missing_bearer() -> Response {
+    rpc_http_error(
+        StatusCode::UNAUTHORIZED,
+        &format!("missing bearer token. {}", crate::door_signin::NO_SIGN_IN_FULL),
+    )
+}
+
+/// The user door's refusal of a key it does not know (still a 403).
+fn unknown_key() -> Response {
+    rpc_http_error(
+        StatusCode::FORBIDDEN,
+        &format!("unknown or revoked key. {}", crate::door_signin::NO_SIGN_IN_FULL),
+    )
+}
+
 /// Resolve the bearer to a named, user-bound key.
 ///
 /// An unbound (machine) key is REFUSED rather than falling back to the
@@ -189,13 +207,13 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, R
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| rpc_http_error(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
+        .ok_or_else(missing_bearer)?;
 
     // An unreadable key store is a 503 naming it, not "unknown key" (i437).
     let consumer = crate::service_keys::resolve(&state.db, bearer)
         .await
         .map_err(|u| rpc_http_error(StatusCode::SERVICE_UNAVAILABLE, &u.message()))?
-        .ok_or_else(|| rpc_http_error(StatusCode::FORBIDDEN, "unknown or revoked key"))?;
+        .ok_or_else(unknown_key)?;
     // The door checks its own key (the auth layer lets /mcp/* through), so
     // it tells the request trace who called: without this the door's own
     // call left no trace row, and its overhead could not be measured.
@@ -239,9 +257,10 @@ where
         return Err(rpc_http_error(
             StatusCode::FORBIDDEN,
             "this key is not bound to a user, so there is no identity to run \
-             tool calls as. `noo security service-key issue <consumer>` mints unbound \
-             machine keys for /api/external and cannot bind one. The account \
-             owner mints a bound key for themselves: `noo auth login` then \
+             tool calls as. `noo security service-key issue <consumer>` mints an \
+             unbound machine key unless an operator adds `--user <account>`, \
+             which binds it to that account. The account owner mints a bound \
+             key for themselves: `noo auth login` then \
              `noo security service-key self` (or the dashboard's MCP key \
              button, which is the same endpoint)",
         ));
@@ -1010,6 +1029,37 @@ fn instructions() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_user_doors_no_key_401_says_there_is_no_sign_in_and_adds_no_www_authenticate() {
+        let resp = missing_bearer();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp.headers().get("www-authenticate").is_none());
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let msg = v["error"].as_str().unwrap();
+        assert!(msg.starts_with("missing bearer token"), "{msg}");
+        assert!(msg.contains(crate::door_signin::NO_SIGN_IN_FULL), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn the_user_doors_unknown_key_refusal_stays_a_403_and_says_there_is_no_sign_in() {
+        let resp = unknown_key();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.headers().get("www-authenticate").is_none());
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let msg = v["error"].as_str().unwrap();
+        assert!(msg.starts_with("unknown or revoked key"), "{msg}");
+        assert!(msg.contains(crate::door_signin::NO_SIGN_IN_FULL), "{msg}");
+    }
+
+    #[test]
+    fn the_user_door_authenticate_uses_those_two_refusals() {
+        let own = crate::test_src::own_code(include_str!("mcp_external.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn authenticate(");
+        assert!(body.contains("ok_or_else(missing_bearer)") && body.contains("ok_or_else(unknown_key)"));
+    }
 
     /// A local server that answers 200 and records the peer address of each
     /// request: the same peer port twice means the same TCP connection.

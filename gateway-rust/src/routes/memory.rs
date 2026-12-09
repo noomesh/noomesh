@@ -30,8 +30,14 @@ use super::delegation::delegate_post;
 
 // Memory belongs to the person across connection labels. Apply the existing
 // tier clamp after resolving the credential through the platform account seam.
+// A token the user door minted answers for its key's own account whatever
+// role that account holds; the all-accounts view is the operator door's.
 fn memory_scope(requester: Option<&RequesterCtx>, cluster: Option<&ClusterNode>, requested: Option<&str>) -> Result<Option<String>,String> {
-    let caller=requester.cloned().map(|mut r| {r.sub=account_of(&r.sub).to_string();r});
+    let caller=requester.cloned().map(|mut r| {
+        r.sub=account_of(&r.sub).to_string();
+        if crate::person_gate::user_door_token(&r) {r.role=crate::auth::Role::User;}
+        r
+    });
     scoped_user(caller.as_ref(),cluster,requested.map(account_of))
 }
 
@@ -1561,5 +1567,69 @@ mod publication_scope_tests {
         assert_eq!(memory_scope(Some(&requester),None,None).unwrap(),Some("alice".into()));
         assert_eq!(memory_scope(Some(&requester),None,Some("alice/desktop")).unwrap(),Some("alice".into()));
         assert!(memory_scope(Some(&requester),None,Some("bob/voice")).is_err());
+    }
+
+    /// The requester a door's self-call carries, built from the claims a real
+    /// mint signs (`consumer` is `laptop` for the user door, `operator:laptop`
+    /// for the operator door).
+    fn door_requester(role: crate::auth::Role, consumer: &str) -> RequesterCtx {
+        let c = crate::mcp_external::caller_claims("alice", role, &[], consumer, Some("laptop"), 0);
+        RequesterCtx {
+            sub: c["sub"].as_str().unwrap().into(),
+            scopes: vec![],
+            role,
+            harness: c["harness"].as_str().map(str::to_string),
+            act: serde_json::from_value(c["act"].clone()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_user_door_memory_search_by_an_admin_account_answers_for_that_account_only() {
+        let r = door_requester(crate::auth::Role::Admin, "laptop");
+        assert_eq!(memory_scope(Some(&r), None, None).unwrap(), Some("alice".into()));
+        assert!(memory_scope(Some(&r), None, Some("bob")).is_err(), "naming another account is refused");
+    }
+
+    #[test]
+    fn a_user_door_memory_search_by_an_operator_account_answers_for_that_account_only() {
+        let r = door_requester(crate::auth::Role::Operator, "laptop");
+        assert_eq!(memory_scope(Some(&r), None, None).unwrap(), Some("alice".into()));
+    }
+
+    #[test]
+    fn a_user_door_memory_search_by_an_ordinary_user_is_unchanged() {
+        let r = door_requester(crate::auth::Role::User, "laptop");
+        assert_eq!(memory_scope(Some(&r), None, None).unwrap(), Some("alice".into()));
+        assert!(memory_scope(Some(&r), None, Some("bob/voice")).is_err());
+    }
+
+    #[test]
+    fn an_operator_door_memory_search_keeps_the_all_accounts_view() {
+        let r = door_requester(crate::auth::Role::Admin, "operator:laptop");
+        assert_eq!(memory_scope(Some(&r), None, None).unwrap(), None);
+        assert_eq!(memory_scope(Some(&r), None, Some("bob")).unwrap(), Some("bob".into()));
+    }
+
+    #[test]
+    fn a_person_with_the_admin_role_keeps_the_all_accounts_view_off_the_doors() {
+        let r = RequesterCtx { sub: "alice".into(), scopes: vec!["admin".into()], role: crate::auth::Role::Admin, harness: None, act: None };
+        assert_eq!(memory_scope(Some(&r), None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn a_memory_search_request_body_or_query_cannot_change_which_door_it_came_through() {
+        // The door is decided from the signed claims alone. The only thing a
+        // client sends that reaches the scope is the account it names, and a
+        // user-door caller naming another account is refused.
+        let r = door_requester(crate::auth::Role::Admin, "laptop");
+        for named in ["bob", "bob/voice", "*", "", "  ", "operator:laptop"] {
+            let got = memory_scope(Some(&r), None, Some(named));
+            assert!(got == Ok(Some("alice".into())) || got.is_err(), "{named:?}: {got:?}");
+        }
+        // A claimed harness on a token that is not the door's own is not the door.
+        let mut forged = RequesterCtx { sub: "alice".into(), scopes: vec![], role: crate::auth::Role::Admin, harness: Some("mcp-external:laptop".into()), act: None };
+        assert_eq!(memory_scope(Some(&forged), None, None).unwrap(), None);
+        forged.act = Some(crate::auth::Actor { sub: "key:other".into(), iss_user: None, task: None, feature: None });
+        assert_eq!(memory_scope(Some(&forged), None, None).unwrap(), None);
     }
 }

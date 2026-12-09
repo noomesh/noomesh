@@ -136,6 +136,48 @@ docker_release_exists() {
 # right before it creates the data root (step 7, data-dirs).
 # The optional arguments are for tests: FSTAB MOUNTINFO "UNIT_DIR...".
 command -v say >/dev/null 2>&1 || say() { printf 'prep-host: %s\n' "$*"; }
+
+# >>> docker-restart-notice (tests/test_prep_host_docker_restart.py runs this block)
+# Restarting dockerd stops every container on the machine, and one may not
+# come back. docker_restart_with_notice SNAPSHOT [SETTLE_SECS] [DAEMON_JSON]
+# restarts Docker only when it must: SNAPSHOT is a copy of daemon.json taken
+# before the toolkit configured it. When the running daemon already has a
+# runtime named nvidia registered (`docker info` .Runtimes) and the file is
+# unchanged there is nothing to apply.
+# Otherwise it names the running containers first, restarts, then waits up to
+# SETTLE_SECS for them and names any that did not return, with the command to
+# start each. It never starts one itself (the owner decides) and a container
+# that stays down is a warning, not a failure.
+docker_restart_with_notice() {
+    _snap="$1"; _settle="${2:-30}"; _daemon_json="${3:-/etc/docker/daemon.json}"
+    if docker info --format '{{json .Runtimes}}' 2>/dev/null \
+        | python3 -c 'import json, sys; sys.exit(0 if "nvidia" in json.load(sys.stdin) else 1)' 2>/dev/null \
+        && cmp -s "$_snap" "$_daemon_json" 2>/dev/null; then
+        say "docker already has the nvidia runtime configured; not restarting it"
+        return 0
+    fi
+    _before="$(docker ps --format '{{.Names}}' 2>/dev/null | sort || true)"
+    if [ -n "$_before" ]; then
+        say "restarting docker stops and restarts the containers running now: $(printf '%s' "$_before" | tr '\n' ' ')"
+    fi
+    systemctl restart docker
+    _i=0
+    while :; do
+        _after="$(docker ps --format '{{.Names}}' 2>/dev/null | sort || true)"
+        _missing=""
+        for _n in $_before; do
+            printf '%s\n' "$_after" | grep -qxF -- "$_n" || _missing="$_missing $_n"
+        done
+        [ -z "$_missing" ] && break
+        [ "$_i" -ge "$_settle" ] && break
+        sleep 1; _i=$((_i + 1))
+    done
+    for _n in $_missing; do
+        say "WARNING: container $_n was running before the docker restart and is not running now; start it with: docker start $_n"
+    done
+    return 0
+}
+# <<< docker-restart-notice
 DRMG_AWK_UNESC='
 function oct(s,  n, i) { n = 0; for (i = 1; i <= length(s); i++) n = n * 8 + substr(s, i, 1); return n }
 function unesc(s,  out, i, c) {
@@ -543,6 +585,8 @@ if [ "$GPU_PRESENT" = 1 ]; then
             > /etc/apt/sources.list.d/nvidia-container-toolkit.list
         apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nvidia-container-toolkit >/dev/null
+        DOCKER_JSON_SNAP="$(mktemp)"
+        cp /etc/docker/daemon.json "$DOCKER_JSON_SNAP" 2>/dev/null || : > "$DOCKER_JSON_SNAP"
         nvidia-ctk runtime configure --runtime=docker
         python3 - <<'PY'
 import json, os
@@ -555,7 +599,8 @@ cfg["default-runtime"] = "nvidia"
 with open(p, "w") as f:
     json.dump(cfg, f, indent=4)
 PY
-        systemctl restart docker
+        docker_restart_with_notice "$DOCKER_JSON_SNAP"
+        rm -f "$DOCKER_JSON_SNAP"
     fi
 
     # nvidia-persistenced — see the header comment for why this is not a

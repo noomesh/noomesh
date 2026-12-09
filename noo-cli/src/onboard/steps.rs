@@ -608,7 +608,7 @@ pub fn prerequisites(ctx: &mut Ctx) -> bool {
     let runtime_ready = Command::new("docker")
         .args(["info", "--format", "{{json .Runtimes}}"])
         .output().ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("nvidia"))
+        .map(|o| nvidia_runtime_registered(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or(false);
     if have_driver && !runtime_ready
         && !ctx.non_interactive && !ctx.dry_run && ctx.ui.inherit_stdio()
@@ -625,12 +625,19 @@ curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey |   gpg --dearmor
 curl -sL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list |   sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g'   > /etc/apt/sources.list.d/nvidia-container-toolkit.list
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nvidia-container-toolkit
-nvidia-ctk runtime configure --runtime=docker
-systemctl restart docker"#;
+nvidia-ctk runtime configure --runtime=docker"#;
             let ok = ctx_sudo(ctx).args(["sh", "-c", script])
                 .status().map(|st| st.success()).unwrap_or(false);
-            if ok {
+            // The restart is its own step so the owner is told which of their
+            // containers it took down. This branch is reached only when the
+            // running daemon lacks the nvidia runtime, so the restart is
+            // always needed here (prep-host.sh's "already registered, file
+            // unchanged: skip" case cannot arise).
+            if ok && restart_docker_with_notice(ctx) {
                 ctx.success("NVIDIA Container Toolkit installed; Docker restarted with the nvidia runtime");
+            } else if ok {
+                ctx.warn("NVIDIA Container Toolkit installed but Docker did not restart, so GPU backends run CPU-only until it does. Run:");
+                ctx.warn("  sudo systemctl restart docker");
             } else {
                 ctx.warn("Toolkit install failed — GPU backends will run CPU-only;");
                 ctx.warn("see https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/");
@@ -5024,8 +5031,7 @@ fn maybe_relocate_docker(ctx: &mut Ctx, chosen_root: &str, _home: &str) {
         ctx.warn("Failed to write /etc/docker/daemon.json");
         return;
     }
-    let ok = ctx_sudo(ctx).args(["systemctl", "restart", "docker"])
-        .status().map(|s| s.success()).unwrap_or(false);
+    let ok = restart_docker_with_notice(ctx);
     if ok {
         ctx.success(&format!("Docker data-root set to {target} — Docker restarted"));
         ctx.state.docker_root_changed = true;
@@ -5034,6 +5040,91 @@ fn maybe_relocate_docker(ctx: &mut Ctx, chosen_root: &str, _home: &str) {
             "/etc/docker/daemon.json now names {target} but Docker did NOT restart — run: sudo systemctl restart docker BEFORE noo stack start, or the stack pulls onto the old root and vanishes on reboot"
         ));
     }
+}
+
+/// Does a `docker info --format '{{json .Runtimes}}'` answer register a
+/// runtime named `nvidia`? An exact key, as prep-host.sh checks it; anything
+/// that is not a JSON object (empty, an error text) is "no".
+fn nvidia_runtime_registered(docker_info_runtimes: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(docker_info_runtimes.trim())
+        .ok()
+        .and_then(|v| v.as_object().map(|m| m.contains_key("nvidia")))
+        .unwrap_or(false)
+}
+
+/// Container names from `docker ps --format '{{.Names}}'`: one per line,
+/// blank lines dropped, sorted and de-duplicated.
+fn running_containers(docker_ps_names: &str) -> Vec<String> {
+    let mut v: Vec<String> = docker_ps_names
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The containers running `before` a Docker restart that are not running
+/// `after` it, in `before`'s order. One that started after is not reported.
+fn stopped_by_restart(before: &[String], after: &[String]) -> Vec<String> {
+    before.iter().filter(|n| !after.contains(n)).cloned().collect()
+}
+
+/// `docker ps` names, or None when Docker would not answer.
+fn docker_running_names() -> Option<Vec<String>> {
+    let o = Command::new("docker").args(["ps", "--format", "{{.Names}}"]).output().ok()?;
+    o.status.success().then(|| running_containers(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// Restart Docker (`sudo systemctl restart docker`) and tell the owner which
+/// of their running containers did not come back, each with the command to
+/// start it. Mirrors prep-host.sh's `docker_restart_with_notice`: it names the
+/// running containers first, waits up to 30 s for them afterwards, never
+/// starts one itself, and a container that stays down is a warning, not a
+/// failure. When Docker cannot be listed beforehand it restarts anyway and
+/// says the comparison could not be made. Returns whether the restart ran.
+fn restart_docker_with_notice(ctx: &Ctx) -> bool {
+    let before = docker_running_names();
+    match &before {
+        Some(b) if !b.is_empty() => ctx.warn(&format!(
+            "Restarting Docker stops and restarts the containers running now: {}",
+            b.join(" ")
+        )),
+        Some(_) => {}
+        None => ctx.warn(
+            "Could not list the running containers before the Docker restart, so it cannot name any that stay stopped afterwards.",
+        ),
+    }
+    let ok = ctx_sudo(ctx).args(["systemctl", "restart", "docker"])
+        .status().map(|s| s.success()).unwrap_or(false);
+    let Some(before) = before else { return ok };
+    if !ok || before.is_empty() {
+        return ok;
+    }
+    let mut stopped = Vec::new();
+    let mut listed = false;
+    for i in 0..=30 {
+        if let Some(after) = docker_running_names() {
+            listed = true;
+            stopped = stopped_by_restart(&before, &after);
+            if stopped.is_empty() {
+                break;
+            }
+        }
+        if i < 30 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    if !listed {
+        ctx.warn("Could not list the running containers after the Docker restart. Check which are running:");
+        ctx.warn("  docker ps");
+    }
+    for n in &stopped {
+        ctx.warn(&format!("Container {n} was running before the Docker restart and is not running now. Start it:"));
+        ctx.warn(&format!("  docker start {n}"));
+    }
+    ok
 }
 
 /// The block device under the nearest existing ancestor of `path`.
@@ -11965,5 +12056,70 @@ mod hostd_linger_tests {
         let run = step.find("ctx_sudo(ctx).args(&cmd)").expect("the command runs through the run's sudo");
         assert!(plan < run, "{step}");
         assert!(step.contains("sudo_refused(ctx,"), "a refused sudo in a non-interactive run is a hard failure");
+    }
+}
+
+#[cfg(test)]
+mod docker_restart_notice_tests {
+    use super::{nvidia_runtime_registered, running_containers, stopped_by_restart};
+
+    fn v(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn nvidia_runtime_is_an_exact_key_of_the_runtimes_object() {
+        assert!(nvidia_runtime_registered(r#"{"io.containerd.runc.v2":{"path":"runc"},"nvidia":{"path":"nvidia-container-runtime"},"runc":{"path":"runc"}}"#));
+        assert!(nvidia_runtime_registered("  {\"nvidia\":{}}\n"));
+        assert!(!nvidia_runtime_registered(r#"{"runc":{"path":"runc"}}"#));
+        assert!(!nvidia_runtime_registered("{}"));
+        // A value or a longer key that merely mentions nvidia is not the runtime.
+        assert!(!nvidia_runtime_registered(r#"{"runc":{"path":"/usr/bin/nvidia-runtime"}}"#));
+        assert!(!nvidia_runtime_registered(r#"{"nvidia-legacy":{}}"#));
+    }
+
+    #[test]
+    fn garbage_runtime_output_is_not_registered() {
+        for g in ["", "\n", "null", "[]", "[\"nvidia\"]", "\"nvidia\"", "nvidia", "{not json nvidia", "Cannot connect to the Docker daemon"] {
+            assert!(!nvidia_runtime_registered(g), "{g:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_stopped_when_every_container_is_back() {
+        assert!(stopped_by_restart(&v(&["my-db", "web"]), &v(&["web", "my-db"])).is_empty());
+    }
+
+    #[test]
+    fn names_the_one_that_stayed_down() {
+        assert_eq!(stopped_by_restart(&v(&["my-db", "web"]), &v(&["web"])), v(&["my-db"]));
+    }
+
+    #[test]
+    fn a_container_that_started_after_is_not_reported() {
+        assert!(stopped_by_restart(&v(&["web"]), &v(&["web", "new-one"])).is_empty());
+        assert_eq!(stopped_by_restart(&v(&["web"]), &v(&["new-one"])), v(&["web"]));
+    }
+
+    #[test]
+    fn empty_lists() {
+        assert!(stopped_by_restart(&[], &[]).is_empty());
+        assert!(stopped_by_restart(&[], &v(&["web"])).is_empty());
+        assert_eq!(stopped_by_restart(&v(&["web", "my-db"]), &[]), v(&["web", "my-db"]));
+    }
+
+    #[test]
+    fn legal_but_unusual_names_compare_exactly() {
+        let before = v(&["a.b_c-1", "A", "9lives", "db.v2", "db"]);
+        let after = v(&["a", "db.v2"]);
+        // Case and prefixes matter: "A" is not "a", "db" is not "db.v2".
+        assert_eq!(stopped_by_restart(&before, &after), v(&["a.b_c-1", "A", "9lives", "db"]));
+    }
+
+    #[test]
+    fn the_listing_is_trimmed_sorted_and_deduplicated() {
+        assert_eq!(running_containers("web\r\n\n my-db \nweb\n"), v(&["my-db", "web"]));
+        assert!(running_containers("").is_empty());
+        assert!(running_containers("\n\n").is_empty());
     }
 }

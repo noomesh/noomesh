@@ -5238,6 +5238,56 @@ pub(crate) fn validate_vllm_compute(node_id: &str, backend: &str, desired: &str,
     }
 }
 
+/// A vLLM placement's GPU ask (`noo cluster place <node> vllm <model> --gpus N`,
+/// stored as env `GPU_COUNT`), judged against what the placement says and what
+/// the node's last heartbeat shows. `env` is the env the request sends (None:
+/// the request leaves the stored env alone, nothing to judge).
+///
+/// Refused: a count that is not a whole number of 1 or more; a
+/// `TENSOR_PARALLEL_SIZE` that differs from the count (the node sets it to the
+/// count when the placement does not, and never runs the two apart); a count
+/// above the cards the node reports, unless `force`, which places it with a
+/// warning (the node agent still refuses to start on fewer cards than asked,
+/// and says so). A node that reports no card count is not refused. Only the
+/// `vllm` backend carries the ask: the node agent reads it for no other.
+pub(crate) fn validate_vllm_gpus(node_id: &str, backend: &str, desired: &str, env: Option<&Value>, node: &Value, force: bool) -> Result<Option<String>, String> {
+    if desired != "running" || backend != "vllm" {
+        return Ok(None);
+    }
+    let Some(env) = env.and_then(Value::as_object) else { return Ok(None) };
+    fn whole(v: &Value) -> Option<u64> {
+        match v {
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            v => v.as_u64(),
+        }
+    }
+    let present = |k: &str| env.get(k).filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+    let Some(raw) = present("GPU_COUNT") else { return Ok(None) };
+    let count = whole(raw).filter(|n| *n >= 1).ok_or_else(|| {
+        format!("GPU_COUNT must be a whole number of GPUs, 1 or more (noo cluster place {node_id} vllm <model> --gpus 2), not {raw}")
+    })?;
+    if let Some(tp) = present("TENSOR_PARALLEL_SIZE") {
+        if whole(tp) != Some(count) {
+            return Err(format!(
+                "TENSOR_PARALLEL_SIZE={tp} disagrees with GPU_COUNT={count}: a placement on {count} GPUs runs tensor-parallel {count}. Drop TENSOR_PARALLEL_SIZE and the node sets it"
+            ));
+        }
+    }
+    match crate::placement_fit::node_card_count(node) {
+        Some(have) if count > have => {
+            let why = format!(
+                "vllm on {node_id} is asked for {count} GPUs and the node's last heartbeat shows {have} NVIDIA card(s); the node will not start it on fewer"
+            );
+            if force {
+                Ok(Some(format!("forced past a GPU count the node cannot give: {why}")))
+            } else {
+                Err(format!("{why}. Place it with --gpus {have} or fewer, or on a node with {count} cards (--force places it anyway)"))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The node agent's image-pull space constants (node-agent-go
 /// `docker/image_space.go`): the headroom kept on each filesystem
 /// (`imageSpaceMargin`), and the floor of its load estimate's tar + N GiB arm
@@ -6076,9 +6126,11 @@ async fn placement_put(
     // CUDA is known not to drive is refused here, not left to crash-loop on
     // the node; an unknown capability proceeds with a warning.
     let mut compute_warning: Option<String> = None;
+    let mut gpu_warning: Option<String> = None;
     if desired == "running" && is_vllm_backend(&backend) {
         let node = node_fit_facts(&state, &node_id).await?;
         compute_warning = validate_vllm_compute(&node_id, &backend, &desired, &node).map_err(AppError::BadRequest)?;
+        gpu_warning = validate_vllm_gpus(&node_id, &backend, &desired, body.env.as_ref(), &node, body.force).map_err(AppError::BadRequest)?;
     }
     validate_keep_warm(&backend, &role, body.keep_warm).map_err(AppError::BadRequest)?;
 
@@ -6086,6 +6138,7 @@ async fn placement_put(
     // no memory and a harness is a host service; neither is judged.
     let mut fit_json = Value::Null;
     let mut fit_warnings: Vec<String> = compute_warning.into_iter().collect();
+    fit_warnings.extend(gpu_warning);
     let mut memory_limit: Option<(u64, String)> = None;
     if desired == "running" && backend != "harness" {
         let existing = stored_placements(&state, &node_id).await?;
@@ -11268,6 +11321,45 @@ mod vllm_compute_floor_tests {
         assert_eq!(plan_placement(&cuda(8.0, Some("8.6")), None).backend, "llamacpp", "the VRAM rule still applies");
         let forced = plan_placement(&cuda(24.0, Some("6.1")), Some("vllm"));
         assert!(forced.warnings.iter().any(|w| w.contains("override=vllm") && w.contains("6.1")), "{:?}", forced.warnings);
+    }
+
+    /// A vLLM placement's GPU ask (`--gpus N`, env GPU_COUNT) is judged at
+    /// place time: a bad count, a tensor-parallel size that disagrees, and more
+    /// cards than the heartbeat shows are refused (--force places with a
+    /// warning); no ask, a stop, another backend and an unreported card count
+    /// are not judged. The place route runs it.
+    #[test]
+    fn a_vllm_gpu_count_is_judged_against_the_nodes_cards_at_place_time() {
+        let two = json!({"gpu_count": 2, "gpu_vram_gb": [24.0, 24.0]});
+        let one = json!({"gpu_count": 1, "gpu_vram_gb": [24.0]});
+        let ask = |n: Value| json!({"GPU_COUNT": n});
+        let judge = |env: &Value, node: &Value, force: bool| validate_vllm_gpus("node-a", "vllm", "running", Some(env), node, force);
+        assert_eq!(judge(&ask(json!("2")), &two, false), Ok(None), "two cards asked of two");
+        assert_eq!(judge(&ask(json!(2)), &two, false), Ok(None), "a JSON number is a count too");
+        assert_eq!(judge(&ask(json!("1")), &one, false), Ok(None));
+        let e = judge(&ask(json!("2")), &one, false).unwrap_err();
+        assert!(e.contains("node-a") && e.contains("2 GPUs") && e.contains("1 NVIDIA card") && e.contains("--gpus 1") && e.contains("--force"), "{e}");
+        let w = judge(&ask(json!("2")), &one, true).unwrap().expect("forced: a warning, not a refusal");
+        assert!(w.contains("forced") && w.contains("will not start it on fewer"), "{w}");
+        for bad in [json!("0"), json!("two"), json!("-1"), json!("1.5"), json!(0), json!(true)] {
+            let e = judge(&ask(bad.clone()), &two, false).unwrap_err();
+            assert!(e.contains("GPU_COUNT must be a whole number"), "{bad}: {e}");
+        }
+        let both = json!({"GPU_COUNT": "2", "TENSOR_PARALLEL_SIZE": "2"});
+        assert_eq!(judge(&both, &two, false), Ok(None), "an explicit size equal to the count is fine");
+        let apart = json!({"GPU_COUNT": "2", "TENSOR_PARALLEL_SIZE": "4"});
+        assert!(judge(&apart, &two, false).unwrap_err().contains("disagrees"));
+        // Not judged: no ask, an empty ask, a node that reports no cards, a stop, another backend, no env sent.
+        assert_eq!(judge(&json!({}), &one, false), Ok(None));
+        assert_eq!(judge(&ask(json!("")), &one, false), Ok(None));
+        assert_eq!(judge(&ask(json!("4")), &json!({}), false), Ok(None), "unknown is not none");
+        assert_eq!(validate_vllm_gpus("node-a", "vllm", "stopped", Some(&ask(json!("4"))), &one, false), Ok(None));
+        assert_eq!(validate_vllm_gpus("node-a", "ollama", "running", Some(&ask(json!("4"))), &one, false), Ok(None));
+        assert_eq!(validate_vllm_gpus("node-a", "vllm", "running", None, &one, false), Ok(None));
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        assert!(put.contains("gpu_warning = validate_vllm_gpus(&node_id, &backend, &desired, body.env.as_ref(), &node, body.force)"), "the place route checks the GPU ask");
+        assert!(put.contains("fit_warnings.extend(gpu_warning);"), "and its warning reaches the answer");
     }
 
     /// Placing vLLM on a node KNOWN to be below the floor is refused, naming
