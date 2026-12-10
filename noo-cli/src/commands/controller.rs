@@ -104,7 +104,7 @@ pub fn controller_promote(g: &Globals, args: &[String]) -> Result<i32, Unhandled
             if applied.granted_operator {
                 println!("{}", ui::note("granted tailscale operator to this user (one-time) — mappings written on retry"));
             }
-            ui::done("tailscale serve rebound to the gateway (/, /mcp, /mcp/user, /mcp/operator)");
+            ui::done("tailscale serve rebound to the gateway (/, /mcp/user, /mcp/operator)");
         }
         Err(f) => {
             ui::warned(&format!("tailscale serve NOT rebound — `{}` failed: {}", f.command, f.detail));

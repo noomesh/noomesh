@@ -30,6 +30,11 @@ type Reading struct {
 	Measured bool
 	TotalMB  int
 	UsedMB   int
+	// Cards is how many GPUs TotalMB and UsedMB add up (0 = not counted).
+	// Both are sums over every card, so a vLLM spread over all of them
+	// already holds util x TotalMB; Cards is what lets a placement that
+	// holds only some of them be scaled down to its share.
+	Cards int
 	// Apps are the compute processes, when nvidia-smi could name them.
 	Apps []ComputeApp
 	// AppsResolved is true only when EVERY compute-app row carried a real
@@ -143,7 +148,7 @@ func (p *SMIProbe) Read(ctx context.Context) Reading {
 		_, detail := classifyUnmeasured(out, nil)
 		return Reading{Unmeasured: UnmeasuredDriverLost, UnmeasuredDetail: detail}
 	}
-	r := Reading{Measured: true, TotalMB: total, UsedMB: used}
+	r := Reading{Measured: true, TotalMB: total, UsedMB: used, Cards: countGPURows(out)}
 	apps, aerr := p.run("--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits")
 	if aerr == nil {
 		r.Apps, r.AppsResolved = parseComputeApps(apps)
@@ -168,6 +173,24 @@ func parseGPUMemory(out string) (used, total int, ok bool) {
 		ok = true
 	}
 	return used, total, ok && total > 0
+}
+
+// countGPURows is the number of `used, total` rows parseGPUMemory counted:
+// one per GPU.
+func countGPURows(out string) int {
+	n := 0
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		parts := strings.Split(line, ",")
+		if len(parts) < 2 {
+			continue
+		}
+		_, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		_, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 == nil && err2 == nil {
+			n++
+		}
+	}
+	return n
 }
 
 // parseComputeApps parses `pid, used_memory` rows. resolved is false when

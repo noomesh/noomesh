@@ -2589,6 +2589,7 @@ async fn service_key_issue(
     if body.consumer.trim().is_empty() {
         return Err(AppError::BadRequest("consumer is required".into()));
     }
+    refuse_self_namespace(&body.consumer)?;
     validate_key_scopes(&body.scopes)?;
     validate_key_user(&state.db, &body.user_id).await?;
     // a user-bound key is a bearer form of that account — the MCP door
@@ -2657,7 +2658,19 @@ async fn service_key_issue(
 /// is a bulk UPDATE, so a collision would make `noo security service-key
 /// revoke alice` silently kill Alice's personal key too (or the reverse).
 fn self_consumer(username: &str) -> String {
-    format!("self:{username}")
+    crate::repo::service_keys::unnamed_consumer(username)
+}
+
+/// The leading text every consumer of this account's named keys carries.
+fn self_named_prefix(username: &str) -> String {
+    crate::repo::service_keys::named_prefix(username)
+}
+
+/// The name a self-key consumer carries for `username`: `None` for the
+/// unnamed key, the label for a named one. `None` also for a consumer that is
+/// not this account's self key at all.
+fn self_key_name(username: &str, consumer: &str) -> Option<String> {
+    consumer.strip_prefix(self_named_prefix(username).as_str()).map(str::to_string)
 }
 
 /// Default rate cap for a self-issued key. Operator-issued keys may be
@@ -2665,12 +2678,75 @@ fn self_consumer(username: &str) -> String {
 /// something other than trust.
 const SELF_KEY_DEFAULT_RPM: i64 = 120;
 
+/// The most ACTIVE self-issued keys one account may hold (the unnamed key
+/// counts). A safety limit on what a stolen login can mint: every key is a
+/// standing credential for the account, so the number a session can create
+/// without an operator is bounded. Re-issuing a name that is already active
+/// replaces it and so never needs a free slot.
+pub(crate) const SELF_KEY_MAX_PER_ACCOUNT: i64 = 20;
+
+/// Longest key name, in bytes (the name is ASCII).
+const SELF_KEY_NAME_MAX: usize = 32;
+
+/// The rule, in the words a refusal shows the caller.
+const SELF_KEY_NAME_RULE: &str = "a key name is 1-32 characters: a lowercase letter or digit \
+     first, then lowercase letters, digits, '.', '_' or '-'";
+
+/// `[a-z0-9][a-z0-9._-]{0,31}`.
+fn valid_self_key_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    !b.is_empty()
+        && b.len() <= SELF_KEY_NAME_MAX
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+        })
+}
+
+/// The caller-supplied key name, checked. `None` is the unnamed key.
+fn checked_self_key_name(name: &Option<String>) -> Result<Option<&str>, AppError> {
+    match name.as_deref() {
+        None => Ok(None),
+        Some(n) if valid_self_key_name(n) => Ok(Some(n)),
+        Some(_) => Err(AppError::BadRequest(format!("invalid key name: {SELF_KEY_NAME_RULE}"))),
+    }
+}
+
+/// The consumer namespace self-service owns. An operator-issued key may not
+/// live in it: a consumer named `self:alice` would read as Alice's own key in
+/// the listing, and a self-service rotate or revoke of that name would act on
+/// a row the account never made.
+fn refuse_self_namespace(consumer: &str) -> Result<(), AppError> {
+    let c = consumer.trim_start();
+    if c.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("self:")) {
+        return Err(AppError::BadRequest(
+            "consumer names starting with 'self:' belong to self-service keys \
+             (`noo security service-key self`); choose another consumer name"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct SelfKeyBody {
     /// Free-text label ("laptop", "work desktop") so a user with several
     /// machines can tell issuances apart in the listing.
     #[serde(default)]
     note: Option<String>,
+    /// The client this key is for (`laptop`). Absent = the one unnamed key.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SelfRevokeBody {
+    /// Revoke only this named key. Absent = the unnamed key.
+    #[serde(default)]
+    name: Option<String>,
+    /// Revoke every self key of the caller.
+    #[serde(default)]
+    all: bool,
 }
 
 /// The caller, or a 400 explaining why an unattributable credential cannot
@@ -2703,6 +2779,50 @@ fn self_requester(ctx: &Option<Extension<RequesterCtx>>) -> Result<&RequesterCtx
     }
 }
 
+/// Mint (or rotate) one of `username`'s own keys. Returns `(consumer, raw
+/// key, rows replaced)`.
+///
+/// The count, the rotation and the insert are one transaction under a
+/// per-account lock (`repo::service_keys::issue_self`), so two concurrent
+/// issues cannot both take the last slot.
+async fn issue_self_key(
+    db: &sqlx::PgPool,
+    username: &str,
+    name: Option<&str>,
+    note: &Option<String>,
+) -> Result<(String, String, u64), AppError> {
+    // A named key's consumer is `self:<username>:<name>`; two accounts can
+    // share one only if a username holds ':', which no username can (the
+    // database refuses it, see `a_username_can_never_contain_the_consumer_separator`)
+    // and `<name>` never does either. Refuse rather than assume if a stray
+    // legacy row ever does.
+    if name.is_some() && username.contains(':') {
+        return Err(AppError::BadRequest(
+            "this account name cannot hold named keys; use the unnamed key".into(),
+        ));
+    }
+    let consumer = crate::repo::service_keys::consumer_of(username, name);
+    let raw = new_raw_key();
+    let issued = crate::repo::service_keys::issue_self(
+        db,
+        username,
+        &consumer,
+        note,
+        &sha256_hex(&raw),
+        SELF_KEY_DEFAULT_RPM,
+        SELF_KEY_MAX_PER_ACCOUNT,
+    )
+    .await?;
+    match issued {
+        crate::repo::service_keys::SelfIssue::Issued { replaced } => Ok((consumer, raw, replaced)),
+        crate::repo::service_keys::SelfIssue::AtLimit { active } => Err(AppError::Conflict(format!(
+            "this account already has {active} active keys and the limit is {SELF_KEY_MAX_PER_ACCOUNT}. \
+             Revoke one first: `noo security service-key self-revoke --name <name>` \
+             (`noo security service-key self-status` lists them)"
+        ))),
+    }
+}
+
 /// POST /api/security/service-keys/self — mint (or rotate) the caller's own
 /// MCP key. Returns the raw key exactly once; only its hash is stored.
 async fn service_key_self_issue(
@@ -2711,48 +2831,28 @@ async fn service_key_self_issue(
     Json(body): Json<SelfKeyBody>,
 ) -> AppResult {
     let username = self_requester(&ctx)?.sub.clone();
+    let name = checked_self_key_name(&body.name)?;
     // Catches the disabled-account case the JWT cannot: tokens outlive the
     // `disabled` flag, so a just-disabled user could otherwise mint a fresh
     // credential on the way out.
     validate_key_user(&state.db, &Some(username.clone())).await?;
-    let consumer = self_consumer(&username);
 
-    // One active self-key per account: re-issuing ROTATES. Anything else and
-    // a user accumulates live credentials they have no way to enumerate,
-    // since the raw keys were shown once and never stored.
-    let replaced = sqlx::query(
-        "UPDATE noo_service_keys SET active = false WHERE consumer = $1 AND active = true",
-    )
-    .bind(&consumer)
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    crate::service_keys::invalidate_cache();
-
-    let scopes = vec!["mcp".to_string()];
-    let raw = insert_key(
-        &state.db,
-        &consumer,
-        &scopes,
-        &body.note,
-        Some(SELF_KEY_DEFAULT_RPM),
-        &Some(username.clone()),
-    )
-    .await?;
+    let (consumer, raw, replaced) = issue_self_key(&state.db, &username, name, &body.note).await?;
 
     tracing::info!(consumer = %consumer, user = %username, replaced, "service_key_self_issued");
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::ServiceKeySelfIssue, &username, &consumer)
-            .details(json!({ "replaced_active": replaced, "rpm_limit": SELF_KEY_DEFAULT_RPM })),
+            .details(json!({ "replaced_active": replaced, "rpm_limit": SELF_KEY_DEFAULT_RPM, "name": name })),
     )
     .await;
 
     Ok(Json(json!({
         "status": "ok",
         "consumer": consumer,
+        "name": name,
         "user_id": username,
-        "scopes": scopes,
+        "scopes": ["mcp"],
         "rpm_limit": SELF_KEY_DEFAULT_RPM,
         "replaced_active": replaced,
         "key": raw,
@@ -2763,6 +2863,10 @@ async fn service_key_self_issue(
 /// GET /api/security/service-keys/self — whether the caller has an active key,
 /// and when it was last used. Never returns the key or its hash: there is no
 /// recovery path for a lost key, only re-issue.
+///
+/// The top-level fields describe the UNNAMED key, as they always have; `keys`
+/// lists every active self key of the account (named or not) and `limit` is
+/// the most an account may hold.
 async fn service_key_self_status(
     State(state): State<Arc<AppState>>,
     ctx: Option<Extension<RequesterCtx>>,
@@ -2782,7 +2886,22 @@ async fn service_key_self_status(
     .fetch_optional(&state.db)
     .await?;
 
-    Ok(Json(match row {
+    let listed = crate::repo::service_keys::list(&state.db, &username).await?;
+    let keys: Vec<Value> = listed
+        .into_iter()
+        .map(|(c, created, last_used, note, rpm)| {
+            json!({
+                "name": self_key_name(&username, &c),
+                "consumer": c,
+                "created_at": created.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
+                "last_used_at": last_used.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
+                "note": note,
+                "rpm_limit": rpm,
+            })
+        })
+        .collect();
+
+    let mut out = match row {
         Some((created, last_used, note, rpm)) => json!({
             "active": true,
             "consumer": consumer,
@@ -2794,33 +2913,58 @@ async fn service_key_self_status(
             "rpm_limit": rpm,
         }),
         None => json!({ "active": false, "consumer": consumer, "user_id": username }),
-    }))
+    };
+    out["keys"] = Value::Array(keys);
+    out["limit"] = json!(SELF_KEY_MAX_PER_ACCOUNT);
+    Ok(Json(out))
 }
 
-/// POST /api/security/service-keys/self/revoke — kill the caller's own key.
+/// Deactivate the caller's own keys: one named key, every key, or (neither)
+/// the unnamed one. Returns `(audit target, rows revoked)`. Only rows bound
+/// to `username` are ever touched.
+async fn revoke_self_keys(
+    db: &sqlx::PgPool,
+    username: &str,
+    name: Option<&str>,
+    all: bool,
+) -> Result<(String, u64), AppError> {
+    let exact = self_consumer(username);
+    if all {
+        let n = crate::repo::service_keys::revoke_all(db, username).await?;
+        return Ok((format!("{exact}:*"), n));
+    }
+    let consumer = crate::repo::service_keys::consumer_of(username, name);
+    let n = crate::repo::service_keys::revoke_one(db, username, &consumer).await?;
+    Ok((consumer, n))
+}
+
+/// POST /api/security/service-keys/self/revoke — kill the caller's own key:
+/// `{"name": "laptop"}` one named key, `{"all": true}` every one, no body the
+/// unnamed key.
 async fn service_key_self_revoke(
     State(state): State<Arc<AppState>>,
     ctx: Option<Extension<RequesterCtx>>,
+    body: Option<Json<SelfRevokeBody>>,
 ) -> AppResult {
     let username = self_requester(&ctx)?.sub.clone();
-    let consumer = self_consumer(&username);
-    let revoked = sqlx::query(
-        "UPDATE noo_service_keys SET active = false WHERE consumer = $1 AND active = true",
-    )
-    .bind(&consumer)
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    // A revoked key stops answering NOW, not up to one cache TTL later.
-    crate::service_keys::invalidate_cache();
+    let body = body.map(|Json(b)| b).unwrap_or(SelfRevokeBody { name: None, all: false });
+    if body.all && body.name.is_some() {
+        return Err(AppError::BadRequest(
+            "pass either a key name or all, not both".into(),
+        ));
+    }
+    let name = checked_self_key_name(&body.name)?;
+    let (consumer, revoked) = revoke_self_keys(&state.db, &username, name, body.all).await?;
     tracing::info!(consumer = %consumer, n = revoked, "service_key_self_revoked");
     crate::audit::record(
         &state.db,
-        AuditEvent::new(AuditKind::ServiceKeySelfRevoke, &username, &consumer)
-            .details(json!({ "revoked": revoked })),
+        AuditEvent::new(AuditKind::ServiceKeySelfRevoke, &username, &consumer).details(json!({
+            "revoked": revoked,
+            "name": if body.all { Some("all") } else { name },
+        })),
     )
     .await;
-    Ok(Json(json!({ "status": "ok", "consumer": consumer, "revoked": revoked })))
+    Ok(Json(json!({ "status": "ok", "consumer": consumer, "name": name, "all": body.all, "revoked": revoked })))
 }
 
 /// POST /api/security/service-keys/{consumer}/revoke
@@ -3299,7 +3443,7 @@ async fn service_key_set_context_overflow(
 // audience-scoped graph query routes) and nothing else, per account.
 const KNOWN_USER_SCOPES: &[&str] = &["admin", "peer", "read", "write", "ingest", "graph"];
 
-/// `_USERNAME_RE`: `^[A-Za-z0-9._-]{1,128}$`.
+/// `_USERNAME_RE`: `^[A-Za-z0-9_-]{1,128}$`.
 ///
 /// Delegates to [`crate::auth::valid_name_segment`] so an account name and
 /// a connection label obey ONE rule. They are both halves of
@@ -3835,7 +3979,7 @@ fn py_list_repr(items: &[String]) -> String {
 fn validate_user_proposal(action: &str, payload: &Value) -> Option<String> {
     let username = body_str(payload, "username");
     if !valid_username(username.trim()) {
-        return Some("payload.username must be 1-128 chars of [A-Za-z0-9._-]".into());
+        return Some("payload.username must be 1-128 chars of [A-Za-z0-9_-]".into());
     }
     if payload.get("password").is_some() {
         return Some(
@@ -5073,6 +5217,101 @@ pub(crate) mod tests {
         let _ = sqlx::raw_sql("DROP DATABASE svc_key_overlap_test (FORCE)")
             .execute(&admin)
             .await;
+    }
+
+    // ── Named self-service keys ────────────────────────────────────────
+
+    /// The consumer namespace `self:<username>:<name>` is unambiguous only
+    /// while no username can contain `:`. Two accounts would otherwise be able
+    /// to share a consumer (`bob` with name `x` against an account called
+    /// `bob:x`), and a revoke by consumer would reach across them. Every
+    /// writer of `noo_users` is held to this class: the application validator
+    /// below, and the CHECK constraint of migration 072 that backs every
+    /// other writer. If either is ever widened to allow `:`, this fails first.
+    #[test]
+    fn a_username_can_never_contain_the_consumer_separator() {
+        assert!(!super::valid_username("bob:x"));
+        assert!(!super::valid_username(":"));
+        assert!(!super::valid_username("self:bob"));
+        assert!(super::valid_username("bob"));
+        assert!(super::valid_username("a_ice-1"));
+        let msg = super::validate_user_proposal("create", &serde_json::json!({ "username": "a:b" })).expect("refused");
+        assert!(msg.contains("[A-Za-z0-9_-]") && !msg.contains("._-"), "the message states the rule the validator enforces: {msg}");
+        let migration = include_str!("../mesh_migrate.rs");
+        assert!(
+            migration.contains("CHECK (username ~ '^[A-Za-z0-9_-]{1,128}$')"),
+            "the database must keep refusing ':' in a username for every writer"
+        );
+    }
+
+    #[test]
+    fn the_self_key_limit_is_twenty() {
+        assert_eq!(super::SELF_KEY_MAX_PER_ACCOUNT, 20);
+    }
+
+    /// 1-32 chars, `[a-z0-9]` first, then `[a-z0-9._-]`.
+    #[test]
+    fn a_key_name_is_one_label_of_a_small_alphabet() {
+        for bad in [
+            "", "Laptop", "-x", ".x", "_x", "a:b", "a/b", "a b", "a%b", "a*b", "é", "a\n", " a",
+        ] {
+            assert!(!super::valid_self_key_name(bad), "{bad:?} must be refused");
+        }
+        assert!(!super::valid_self_key_name(&"a".repeat(33)), "33 chars is too long");
+        for good in ["laptop", "a", "0", "work-desktop", "claude.code", "x_1", &"a".repeat(32)] {
+            assert!(super::valid_self_key_name(good), "{good:?} must be accepted");
+        }
+        let refusal = super::checked_self_key_name(&Some("Bad Name".into())).unwrap_err();
+        match refusal {
+            super::AppError::BadRequest(m) => assert!(m.contains("1-32 characters"), "{m}"),
+            other => panic!("expected a 400, got {other:?}"),
+        }
+        assert_eq!(super::checked_self_key_name(&None).unwrap(), None);
+        assert_eq!(super::checked_self_key_name(&Some("laptop".into())).unwrap(), Some("laptop"));
+    }
+
+    #[test]
+    fn consumer_names_and_the_name_read_back() {
+        assert_eq!(super::self_consumer("alice"), "self:alice");
+        assert_eq!(crate::repo::service_keys::consumer_of("alice", Some("laptop")), "self:alice:laptop");
+        assert_eq!(super::self_key_name("alice", "self:alice"), None);
+        assert_eq!(super::self_key_name("alice", "self:alice:laptop").as_deref(), Some("laptop"));
+        assert_eq!(super::self_key_name("alice", "self:alicex:laptop"), None);
+        assert_eq!(super::self_key_name("alice", "self:alice.b"), None);
+    }
+
+    /// An operator-issued key may not take a `self:` consumer.
+    #[test]
+    fn an_operator_key_cannot_take_a_self_consumer() {
+        for bad in ["self:alice", "self:alice:laptop", "self:", " self:alice", "SELF:alice"] {
+            assert!(super::refuse_self_namespace(bad).is_err(), "{bad:?} must be refused");
+        }
+        for ok in ["svc", "self", "selfish:x", "myself:x", "noo-trading", ""] {
+            assert!(super::refuse_self_namespace(ok).is_ok(), "{ok:?} must be allowed");
+        }
+    }
+
+    /// A delegated token cannot mint a standing key, named or not: the check
+    /// runs before the body (and so the name) is looked at.
+    #[test]
+    fn a_delegated_token_cannot_mint_a_named_key() {
+        let delegated = Some(Extension(RequesterCtx {
+            sub: "alice".into(),
+            scopes: vec![],
+            role: crate::auth::Role::User,
+            harness: None,
+            act: Some(crate::auth::Actor { sub: "key:svc".into(), iss_user: None, task: None, feature: None }),
+        }));
+        assert!(matches!(super::self_requester(&delegated), Err(super::AppError::Forbidden(_))));
+        let plain = Some(Extension(RequesterCtx {
+            sub: "alice".into(),
+            scopes: vec![],
+            role: crate::auth::Role::User,
+            harness: None,
+            act: None,
+        }));
+        assert_eq!(super::self_requester(&plain).unwrap().sub, "alice");
+        assert!(matches!(super::self_requester(&None), Err(super::AppError::BadRequest(_))));
     }
 
     use jiff::{SignedDuration, Timestamp};

@@ -283,7 +283,9 @@ async fn jwks() -> Response {
 /// document the forger sent to themselves.
 async fn metadata(uri: axum::http::Uri, headers: HeaderMap) -> Response {
     if !crate::addons::identity_enabled() {
-        return StatusCode::NOT_FOUND.into_response();
+        // The same constant 404 body as every other discovery probe the
+        // MCP doors answer (`door_signin`).
+        return (StatusCode::NOT_FOUND, Json(crate::door_signin::body())).into_response();
     }
     let base = issuer_from(&uri, &headers);
     Json(json!({

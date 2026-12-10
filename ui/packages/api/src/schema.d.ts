@@ -2011,7 +2011,7 @@ export interface paths {
         put?: never;
         /**
          * Revoke my MCP key
-         * @description [native] Deactivates the caller's own MCP key. Takes effect within ~60s (gateway key cache TTL).
+         * @description [native] Deactivates the caller's own MCP key: the unnamed one by default, one client's with `name`, every one with `all`. Only the caller's own keys are ever touched.
          */
         post: operations["security_service_key_self_revoke"];
         delete?: never;
@@ -14506,6 +14506,8 @@ export interface operations {
                 "application/json": {
                     /** @description Free-text label, e.g. "work laptop". */
                     note?: string;
+                    /** @description Optional client name (1-32 chars: a lowercase letter or digit, then lowercase letters, digits, '.', '_' or '-'). Each name is its own key; omitted, the account's unnamed key. */
+                    name?: string;
                 };
             };
         };
@@ -14530,7 +14532,16 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Revoke the key of this client name. */
+                    name?: string;
+                    /** @description Revoke every self-issued key of the caller. Not together with name. */
+                    all?: boolean;
+                };
+            };
+        };
         responses: {
             /** @description OK */
             200: {

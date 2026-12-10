@@ -356,6 +356,7 @@ mod tests {
             row(&["security", "audit", "list"], |a| { let _ = security::parse_audit_list_with(a); }),
             row(&["security", "service-key", "issue"], |a| { let _ = security::parse_service_key_issue_with(a); }),
             row(&["security", "service-key", "self"], |a| { let _ = security::parse_service_key_self_with(a); }),
+            row(&["security", "service-key", "self-revoke"], |a| { let _ = security::parse_service_key_self_revoke_with(a); }),
             row(&["security", "service-key", "provision"], |a| { let _ = security::parse_service_key_provision_with(a); }),
             row(&["security", "service-key", "rotate"], |a| { let _ = security::parse_service_key_rotate_with(a); }),
             row(&["security", "generate-secret"], |a| { let _ = security_local::parse_generate_secret_with(a); }),
