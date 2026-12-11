@@ -116,10 +116,14 @@ def test_output_without_config_fails(tmp_path):
     assert run(tmp_path, [], stream=[]).returncode == 1
 
 
-def test_real_govulncheck_output_passes_with_real_exceptions(tmp_path):
+def test_real_govulncheck_output_passes_with_matching_exception(tmp_path):
     """REAL_OUT is `govulncheck -format json ./...` (v1.1.4) run in
-    node-agent-go on dev, so this proves the gate reads the real format."""
-    r = subprocess.run([sys.executable, str(GATE), str(REAL_OUT), str(REAL_EXC),
+    node-agent-go on dev, so this proves the gate reads the real format.
+    The snapshot holds one reachable finding; the exception that covers it is
+    written here, so the test does not depend on the live exceptions file."""
+    exc = tmp_path / "exceptions.json"
+    exc.write_text(json.dumps([EXC]), encoding="utf-8")
+    r = subprocess.run([sys.executable, str(GATE), str(REAL_OUT), str(exc),
                         "--today", "2026-11-23"], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout
     assert "GO-2026-6278" in r.stdout
