@@ -495,10 +495,19 @@ func (r *Reconciler) Run(ctx context.Context) {
 	// reserve right after an agent restart would meet 404 not_declared.
 	r.loadAddonWorkloads(ctx)
 	go r.watchLeaves(ctx, leafWatchInterval)
+	started := time.Now()
 	if !r.awaitFirstPass(ctx) {
 		return
 	}
 	r.pass(ctx)
+
+	// A pass that ran before the ceiling is followed by one at the ceiling:
+	// what a node still settling after a boot (Docker restoring containers,
+	// the controller's stack coming up, a GPU runtime registering) refused
+	// or skipped in the early pass is met again at the time the fixed wait
+	// used to bring the only first pass, not five minutes later.
+	settle, stopSettle := settleTimer(started, time.Now())
+	defer stopSettle()
 
 	t := time.NewTicker(defaultInterval)
 	defer t.Stop()
@@ -506,12 +515,26 @@ func (r *Reconciler) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-settle:
+			settle = nil
+			r.pass(ctx)
 		case <-t.C:
 			r.pass(ctx)
 		case <-r.nudgeCh():
 			r.pass(ctx)
 		}
 	}
+}
+
+// settleTimer fires once when firstPassCeiling has passed since started; nil
+// (never fires) when it already has.
+func settleTimer(started, now time.Time) (<-chan time.Time, func()) {
+	left := firstPassCeiling - now.Sub(started)
+	if left <= 0 {
+		return nil, func() {}
+	}
+	tm := time.NewTimer(left)
+	return tm.C, func() { tm.Stop() }
 }
 
 // pass is one reconcile pass; onPass replaces it in tests.

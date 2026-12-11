@@ -353,7 +353,7 @@ func (a *Agent) Run() error {
 
 	// 2b. Seed the adopted ollama's held model from the last reconcile, so the
 	// first heartbeat names it. Without this it reports no model until the
-	// first reconcile pass (30 s after start, then the class-table refresh)
+	// first reconcile pass (once the first heartbeat is acknowledged, then the class-table refresh)
 	// and chat to the node 404s meanwhile (followup i418). The reconciler
 	// stays the authority; a missing or corrupt file means start empty.
 	if a.native != nil {
