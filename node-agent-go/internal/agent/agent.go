@@ -499,6 +499,7 @@ func (a *Agent) Run() error {
 	rec.SetGatewayFeaturesSink(a.drain.SetFeatures)
 	a.server.SetDiskReclaim(func() any { return reclaimer.State() })
 	go reclaimer.Run(ctx)
+	rec.SetFirstPassGate(a.hb.Acked())
 	go rec.Run(ctx)
 
 	// 4c. Log shipping (fleet logging phase 3): container stdout/stderr

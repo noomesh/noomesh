@@ -36,6 +36,7 @@ import (
 	"github.com/noomesh/noomesh/node-agent-go/internal/diskreclaim"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"slices"
@@ -262,6 +263,10 @@ type Reconciler struct {
 	// desired hash to change. Single-goroutine (ticker) access; no lock.
 	driftRecreated map[string]string
 
+	// firstPassGate: see SetFirstPassGate. onPass: a test seam for Once.
+	firstPassGate <-chan struct{}
+	onPass        func(context.Context)
+
 	// hashWaits counts, per backend, the quick retries spent on a start the
 	// controller could not vouch for yet because it was still hashing the
 	// image tar (docker.ImageHashingError). Tick goroutine only.
@@ -440,20 +445,60 @@ func (r *Reconciler) nativeDownError(backend string) *backendrt.NativeDownError 
 	return r.native.DownError(backend)
 }
 
-// Run blocks until ctx cancels. First pass after a short delay (so
-// registration/heartbeat win the race), then every interval.
+// The first pass runs once the controller has acknowledged this node's first
+// heartbeat (SetFirstPassGate), so it never meets a node the controller does
+// not yet route to; firstPassCeiling bounds that wait when no ack arrives
+// (controller away, or no gate installed), and firstPassSpread is a random
+// extra of up to that much so a fleet that restarts together does not fetch
+// desired state in the same instant. The interval after it is unchanged.
+var (
+	firstPassCeiling = 30 * time.Second
+	firstPassSpread  = 2 * time.Second
+)
+
+// SetFirstPassGate installs the channel whose close means the controller has
+// acknowledged this node's first heartbeat. Without one the first pass waits
+// out firstPassCeiling.
+func (r *Reconciler) SetFirstPassGate(ready <-chan struct{}) { r.firstPassGate = ready }
+
+// awaitFirstPass blocks until the first pass may run: the gate closed (plus
+// the spread) or the ceiling passed. false when ctx ended first.
+func (r *Reconciler) awaitFirstPass(ctx context.Context) bool {
+	ceiling := time.NewTimer(firstPassCeiling)
+	defer ceiling.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-r.firstPassGate: // nil blocks: only the ceiling applies
+	case <-ceiling.C:
+		return true
+	}
+	if firstPassSpread <= 0 {
+		return true
+	}
+	spread := time.NewTimer(rand.N(firstPassSpread))
+	defer spread.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-spread.C:
+		return true
+	}
+}
+
+// Run blocks until ctx cancels. First pass once the controller has
+// acknowledged the first heartbeat (or after firstPassCeiling), then every
+// interval.
 func (r *Reconciler) Run(ctx context.Context) {
 	// The actuator routes answer from registration on, so the add-on
-	// workload declarations load now, not at the first tick 30 s away: a
+	// workload declarations load now, not at the first pass: a
 	// reserve right after an agent restart would meet 404 not_declared.
 	r.loadAddonWorkloads(ctx)
 	go r.watchLeaves(ctx, leafWatchInterval)
-	select {
-	case <-ctx.Done():
+	if !r.awaitFirstPass(ctx) {
 		return
-	case <-time.After(30 * time.Second):
 	}
-	r.Once(ctx)
+	r.pass(ctx)
 
 	t := time.NewTicker(defaultInterval)
 	defer t.Stop()
@@ -462,11 +507,20 @@ func (r *Reconciler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			r.Once(ctx)
+			r.pass(ctx)
 		case <-r.nudgeCh():
-			r.Once(ctx)
+			r.pass(ctx)
 		}
 	}
+}
+
+// pass is one reconcile pass; onPass replaces it in tests.
+func (r *Reconciler) pass(ctx context.Context) {
+	if r.onPass != nil {
+		r.onPass(ctx)
+		return
+	}
+	r.Once(ctx)
 }
 
 // Nudge asks for a reconcile pass now instead of at the next tick (the GPU
