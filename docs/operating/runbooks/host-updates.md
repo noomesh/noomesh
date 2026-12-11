@@ -32,19 +32,58 @@ runtime the backends can use, and Tailscale for the tailnet bind and the
 
 ### Hold the platform packages (once per Linux node)
 
-The package names differ by distribution (Pop!_OS ships `linux-system76`,
-Ubuntu `linux-generic`, Raspberry Pi OS its own kernel packages), so hold
-whatever of the set is installed rather than a fixed list:
+The package names differ by distribution and install (Pop!_OS ships
+`linux-system76`; Ubuntu `linux-generic`, or the HWE variants
+`linux-generic-hwe-<release>` with `linux-image-` and `linux-headers-` twins,
+sometimes for two releases at once and sometimes `-edge`; Ubuntu on a
+Raspberry Pi `linux-raspi`; Raspberry Pi OS its own kernel packages; and
+lowlatency, virtual, oem and cloud flavours), so hold whatever of the set is
+installed rather than a fixed list. The set includes the prebuilt NVIDIA module
+meta-package (`linux-modules-nvidia-<n>-generic`, with `-hwe-<release>` on an
+HWE install):
 
 ```sh
 dpkg-query -W -f='${Package}\n' \
-  | grep -E '^(linux-(generic|image-generic|headers-generic|system76)|linux-image-rpi.*|raspberrypi-kernel|nvidia-(driver|dkms|utils|kernel-common|kernel-source)-[0-9]+|system76-driver-nvidia|nvidia-container-toolkit(-base)?|libnvidia-container(1|-tools)|docker-ce(-cli)?|docker-(compose|buildx)-plugin|containerd\.io|tailscale)$' \
+  | grep -E '^(linux-((image-|headers-)?(generic|lowlatency|virtual)(-hwe-[0-9.]+(-edge)?)?|(image-|headers-)?(oem-[0-9.]+[a-z]?|aws|azure|gcp|raspi)|system76)|linux-image-rpi.*|raspberrypi-kernel|linux-modules-nvidia-[0-9]+(-open|-server)?-(generic|lowlatency)(-hwe-[0-9.]+(-edge)?)?|nvidia-(driver|dkms|utils|kernel-common|kernel-source)-[0-9]+|system76-driver-nvidia|nvidia-container-toolkit(-base)?|libnvidia-container(1|-tools)|docker-ce(-cli)?|docker-(compose|buildx)-plugin|containerd\.io|tailscale)$' \
   | xargs -r sudo apt-mark hold
 apt-mark showhold
 ```
 
 `sudo apt upgrade` then lists these as "kept back". That is the point; it is
 not an error.
+
+**Hold the kernel and the NVIDIA packages together.** The prebuilt NVIDIA
+module of a new kernel needs the `nvidia-kernel-common` of its own driver
+build, which can be newer than the one a hold keeps. If only the NVIDIA
+userspace is held, a kernel meta-package keeps installing newer kernels whose
+module package cannot install: the next boot has no GPU driver. `noo cluster verify`
+shows it as `gpu driver` failing for the next boot, `next boot` naming
+a kernel that has not been booted, and a `holds` row that names the kernel
+meta-packages it finds unheld. Two ways out:
+
+- **Keep the pairing (stay on the kernel the driver matches).**
+  1. Dry-run the removal of the newer kernel: `sudo apt -s remove
+     linux-image-<new> linux-headers-<new> linux-modules-<new>
+     linux-<meta-packages>` (the per-version packages of that kernel, and the
+     unheld kernel meta-packages). Read the list: it must contain only that
+     kernel version and the kernel meta-packages.
+  2. Read the dry run's "no longer required" list. Anything the meta-package
+     had pulled in that must stay (CPU microcode packages such as
+     `amd64-microcode` and `intel-microcode`, the thermal daemon `thermald`)
+     is marked as manually installed first: `sudo apt-mark manual <packages>`.
+     Do this before any `autoremove`.
+  3. Run the removal without `-s`, hold the NVIDIA module meta-package
+     (`sudo apt-mark hold linux-modules-nvidia-<n>-generic[-hwe-<release>]`),
+     and run the hold command above so every kernel meta-package that remains
+     is held.
+  4. After the removal the default boot entry is the newest kernel that
+     remains, which may not be the one running. `noo cluster verify <node>`
+     shows it in the `next boot` row (a `!` there means a kernel that has not
+     been booted on this node); reboot into it when it is the one you want.
+- **Move both forward.** Treat the kernel and the NVIDIA packages as one
+  update on a canary, with the steps under "Release a platform update": unhold
+  the kernel meta-packages and the NVIDIA packages together, upgrade, reboot,
+  verify, then hold them all again on that node and move to the next.
 
 **The Docker that `noo onboard` installs is already held.** When the wizard
 installs Docker itself (get.docker.com, on apt systems), it holds the Docker

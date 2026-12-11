@@ -7,6 +7,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"testing"
 )
 
@@ -187,5 +189,42 @@ func TestNvidiaDriverLayoutIsReported(t *testing.T) {
 	}
 	if !f.NvidiaModule["6.8.0-1-generic"] {
 		t.Fatal("the module itself is still found")
+	}
+}
+
+// The platform set names every installed kernel meta-package of the Ubuntu
+// flavours (generic, HWE with any release, raspi) and the prebuilt NVIDIA
+// module meta, and never a per-version kernel package.
+func TestPlatformPackagesNameEveryKernelMeta(t *testing.T) {
+	cases := []struct {
+		name string
+		dpkg string
+		want []string
+	}{
+		{"generic", "linux-generic\t6.8.0\nlinux-image-generic\t6.8.0\nlinux-headers-generic\t6.8.0\nlinux-image-6.8.0-31-generic\t6.8.0\nvim\t1\n",
+			[]string{"linux-generic", "linux-headers-generic", "linux-image-generic"}},
+		{"hwe with two releases", "linux-generic-hwe-24.04\t1\nlinux-generic-hwe-26.04\t1\nlinux-image-generic-hwe-26.04\t1\nlinux-headers-generic-hwe-26.04\t1\n" +
+			"linux-modules-nvidia-580-generic-hwe-26.04\t1\nlinux-modules-nvidia-580-7.0.0-48-generic\t1\nlinux-image-7.0.0-48-generic\t1\nnvidia-kernel-common-580\t580\n",
+			[]string{"linux-generic-hwe-24.04", "linux-generic-hwe-26.04", "linux-headers-generic-hwe-26.04", "linux-image-generic-hwe-26.04",
+				"linux-modules-nvidia-580-generic-hwe-26.04", "nvidia-kernel-common-580"}},
+		{"raspi", "linux-raspi\t1\nlinux-image-raspi\t1\nlinux-headers-raspi\t1\nlinux-image-6.8.0-1068-raspi\t1\n",
+			[]string{"linux-headers-raspi", "linux-image-raspi", "linux-raspi"}},
+		{"system76", "linux-system76\t1\nlinux-image-6.9.3-76060903-generic\t1\n", []string{"linux-system76"}},
+		{"no nvidia", "linux-generic-hwe-24.04-edge\t1\nlinux-lowlatency\t1\nlinux-virtual\t1\nlibc6\t1\n",
+			[]string{"linux-generic-hwe-24.04-edge", "linux-lowlatency", "linux-virtual"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := &fakeRunner{stdout: map[string]string{"dpkg-query": c.dpkg}}
+			got := platformPackages(context.Background(), r)
+			var names []string
+			for n := range got {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			if !reflect.DeepEqual(names, c.want) {
+				t.Fatalf("platform = %v, want %v", names, c.want)
+			}
+		})
 	}
 }
