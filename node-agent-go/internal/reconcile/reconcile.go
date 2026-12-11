@@ -53,6 +53,7 @@ import (
 	"github.com/noomesh/noomesh/node-agent-go/internal/embedtarget"
 	"github.com/noomesh/noomesh/node-agent-go/internal/gpuyield"
 	"github.com/noomesh/noomesh/node-agent-go/internal/harnessprofile"
+	"github.com/noomesh/noomesh/node-agent-go/internal/hostd"
 	"github.com/noomesh/noomesh/node-agent-go/internal/hostsvc"
 	"github.com/noomesh/noomesh/node-agent-go/internal/mcpsrv"
 	"github.com/noomesh/noomesh/node-agent-go/internal/modelname"
@@ -451,10 +452,29 @@ func (r *Reconciler) nativeDownError(backend string) *backendrt.NativeDownError 
 // (controller away, or no gate installed), and firstPassSpread is a random
 // extra of up to that much so a fleet that restarts together does not fetch
 // desired state in the same instant. The interval after it is unchanged.
+//
+// Right after a host boot the early pass is not taken: Docker is still
+// restoring its restart-policy containers and a stack may still be coming
+// up, and a pass then would cut off a model load or record a refusal for a
+// backend that is about to answer. A host that booted less than
+// recentBootWindow ago, or whose boot time is unknown (macOS, Windows), waits
+// the full ceiling exactly as before. Docker restores its containers within
+// a few seconds of the daemon starting and the agent unit starts after it,
+// so two minutes covers the restore and the stack's own start with margin.
 var (
 	firstPassCeiling = 30 * time.Second
 	firstPassSpread  = 2 * time.Second
+	recentBootWindow = 120 * time.Second
+	// hostBootedAt is replaced in tests.
+	hostBootedAt = hostd.HostBootedAt
 )
+
+// recentlyBooted reports whether the first pass must wait the ceiling: the
+// host booted within recentBootWindow, or its boot time is unknown.
+func recentlyBooted(now time.Time) bool {
+	at, ok := hostBootedAt()
+	return !ok || now.Sub(at) < recentBootWindow
+}
 
 // SetFirstPassGate installs the channel whose close means the controller has
 // acknowledged this node's first heartbeat. Without one the first pass waits
@@ -466,13 +486,20 @@ func (r *Reconciler) SetFirstPassGate(ready <-chan struct{}) { r.firstPassGate =
 func (r *Reconciler) awaitFirstPass(ctx context.Context) bool {
 	ceiling := time.NewTimer(firstPassCeiling)
 	defer ceiling.Stop()
+	gate := r.firstPassGate
+	path := "ceiling: no ack"
+	if recentlyBooted(time.Now()) {
+		gate, path = nil, "ceiling: recent boot"
+	}
 	select {
 	case <-ctx.Done():
 		return false
-	case <-r.firstPassGate: // nil blocks: only the ceiling applies
+	case <-gate: // nil blocks: only the ceiling applies
 	case <-ceiling.C:
+		slog.Info("reconcile.first_pass", "path", path)
 		return true
 	}
+	slog.Info("reconcile.first_pass", "path", "early after ack")
 	if firstPassSpread <= 0 {
 		return true
 	}
