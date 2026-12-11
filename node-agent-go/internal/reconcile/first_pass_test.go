@@ -13,9 +13,11 @@ import (
 // setFirstPass overrides the first-pass bounds for one test.
 func setFirstPass(t *testing.T, ceiling, spread time.Duration) {
 	t.Helper()
-	c, s := firstPassCeiling, firstPassSpread
+	c, s, b := firstPassCeiling, firstPassSpread, hostBootedAt
 	firstPassCeiling, firstPassSpread = ceiling, spread
-	t.Cleanup(func() { firstPassCeiling, firstPassSpread = c, s })
+	// An old boot unless a test says otherwise.
+	hostBootedAt = func() (time.Time, bool) { return time.Now().Add(-24 * time.Hour), true }
+	t.Cleanup(func() { firstPassCeiling, firstPassSpread, hostBootedAt = c, s, b })
 }
 
 func TestFirstPassWaitsForTheGate(t *testing.T) {
@@ -156,5 +158,53 @@ func TestRunPassesAgainAtTheCeiling(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("pass %d did not happen", i+1)
 		}
+	}
+}
+
+// After a host boot the first pass waits the ceiling even with the gate
+// closed; so does a host whose boot time is unknown.
+func TestFirstPassAfterARecentOrUnknownBootWaitsTheCeiling(t *testing.T) {
+	for name, boot := range map[string]func() (time.Time, bool){
+		"recent":  func() (time.Time, bool) { return time.Now().Add(-10 * time.Second), true },
+		"unknown": func() (time.Time, bool) { return time.Time{}, false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			setFirstPass(t, time.Hour, 0)
+			hostBootedAt = boot
+			gate := make(chan struct{})
+			close(gate)
+			r := &Reconciler{}
+			r.SetFirstPassGate(gate)
+			ctx, cancel := context.WithCancel(context.Background())
+			got := make(chan bool, 1)
+			go func() { got <- r.awaitFirstPass(ctx) }()
+			// The ceiling is an hour away and the gate is closed: only the
+			// cancel ends the wait, so the pass did not take the early path.
+			cancel()
+			if ok := <-got; ok {
+				t.Fatal("first pass ran early after a recent or unknown boot")
+			}
+		})
+	}
+}
+
+func TestRecentBootReleasesAtTheCeiling(t *testing.T) {
+	setFirstPass(t, 10*time.Millisecond, 0)
+	hostBootedAt = func() (time.Time, bool) { return time.Now(), true }
+	gate := make(chan struct{})
+	close(gate)
+	r := &Reconciler{}
+	r.SetFirstPassGate(gate)
+	if !r.awaitFirstPass(context.Background()) {
+		t.Fatal("the ceiling must release the first pass after a recent boot")
+	}
+}
+
+func TestRecentlyBootedBoundary(t *testing.T) {
+	setFirstPass(t, time.Hour, 0)
+	now := time.Now()
+	hostBootedAt = func() (time.Time, bool) { return now.Add(-recentBootWindow - time.Second), true }
+	if recentlyBooted(now) {
+		t.Fatal("a boot older than the window is not recent")
 	}
 }

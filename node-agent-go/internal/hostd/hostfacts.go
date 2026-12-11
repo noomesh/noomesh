@@ -374,6 +374,17 @@ func bootTime(procStat string) string {
 	return ""
 }
 
+// HostBootedAt is when this host's kernel booted, read from /proc/stat. ok is
+// false where the file does not exist (macOS, Windows) or has no usable
+// btime: the boot time is unknown there.
+func HostBootedAt() (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, bootTime(readFile("/", "proc/stat")))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
 func tailscaleState(ctx context.Context, r Runner) (string, *bool) {
 	rc, out := r.Capture(ctx, "", "tailscale", "status", "--json")
 	if rc != 0 || strings.TrimSpace(out) == "" {
