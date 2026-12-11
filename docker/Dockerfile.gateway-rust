@@ -334,7 +334,15 @@ EXPOSE 8080
 #
 # Docker treats a non-zero exit as unhealthy, so `|| exit 1` was always
 # redundant; health_probe exits 1 explicitly on every failure path.
+#
+# The gateway answers /health a few seconds after it starts, so during the
+# first 30 s the probe runs every 2 s and the container turns healthy on the
+# first pass; probe failures in that window do not count against --retries.
+# After the first pass, or after the 30 s, the steady 30 s interval applies.
+# --start-interval needs Docker Engine 25.0 or later; the product's floor is
+# Engine 28.
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
+    --start-period=30s --start-interval=2s \
     CMD ["/usr/local/bin/noo-gateway", "--health"]
 
 USER nonroot
