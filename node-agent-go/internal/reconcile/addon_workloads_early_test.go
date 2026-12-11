@@ -11,7 +11,7 @@ import (
 	"github.com/noomesh/noomesh/node-agent-go/internal/config"
 )
 
-// A lookup straight after registration, before the first 30 s tick, must
+// A lookup straight after registration, before the first pass, must
 // resolve: Run loads addon_workloads from the first desired-config fetch.
 func TestAddonWorkloadsDeclaredBeforeFirstTick(t *testing.T) {
 	addonwl.SetDeclared(nil)
@@ -35,5 +35,5 @@ func TestAddonWorkloadsDeclaredBeforeFirstTick(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("addon workload not declared within 5 s of Run (waited for the 30 s tick)")
+	t.Fatal("addon workload not declared within 5 s of Run (waited for the first pass)")
 }
