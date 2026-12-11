@@ -157,7 +157,7 @@ const ResultPoll = 30 * time.Second
 // result every ResultPoll in between.
 func (r *Reclaimer) Run(ctx context.Context) {
 	// First check soon after start (the reconciler's first pass delivers the
-	// policy at ~30 s), then every Interval.
+	// policy within seconds of the first heartbeat ack), then every Interval.
 	select {
 	case <-ctx.Done():
 		return

@@ -116,3 +116,45 @@ func TestEarlyPassLeavesALabelledStartingBackendAlone(t *testing.T) {
 		t.Fatalf("decision = %v, want converged", d)
 	}
 }
+
+func TestSettleTimerOnlyWhenThePassCameBeforeTheCeiling(t *testing.T) {
+	setFirstPass(t, time.Hour, 0)
+	now := time.Now()
+	if c, stop := settleTimer(now.Add(-2*time.Hour), now); c != nil {
+		stop()
+		t.Fatal("a pass at the ceiling needs no settle pass")
+	}
+	c, stop := settleTimer(now, now)
+	defer stop()
+	if c == nil {
+		t.Fatal("an early pass must be followed by a pass at the ceiling")
+	}
+}
+
+// An early first pass is followed by a second at the ceiling.
+func TestRunPassesAgainAtTheCeiling(t *testing.T) {
+	setFirstPass(t, 50*time.Millisecond, 0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	gate := make(chan struct{})
+	close(gate)
+	passed := make(chan struct{}, 4)
+	r := &Reconciler{
+		cfg:    &config.Config{ControllerURL: srv.URL, NodeID: "node-a"},
+		client: srv.Client(),
+		onPass: func(context.Context) { passed <- struct{}{} },
+	}
+	r.SetFirstPassGate(gate)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-passed:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("pass %d did not happen", i+1)
+		}
+	}
+}
