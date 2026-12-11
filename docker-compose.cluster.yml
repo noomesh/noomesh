@@ -2523,6 +2523,9 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+      # First probe within seconds of start (every 5 s for the first 30 s).
+      start_period: 30s
+      start_interval: 5s
 
   # Grafana: optional like Loki (cluster.monitoring; header above loki)
   grafana:
@@ -3150,6 +3153,9 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      # First probe within seconds of start (every 5 s for the first 30 s).
+      start_period: 30s
+      start_interval: 5s
 
 networks:
   noo-cluster:
