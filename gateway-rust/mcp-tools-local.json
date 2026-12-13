@@ -391,11 +391,11 @@
       },
       "auth": "cluster",
       "body_field": "",
-      "description": "Read your account's agent messages, newest first: everything addressed\nto any name under your account (every window and label you run), plus\nthe threads those names take part in. Narrow with to= (one name) or\nthread=. Read state is per reader: unread=true shows what THIS\ncredential has not yet acknowledged, whatever a sibling window acked.\nAcknowledge with noo_agent_ack. Operators may name another account.\norphaned=true lists the unread mail of your account's retired mailboxes.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+      "description": "Your unread agent mail, newest first, as one-line previews (id, from,\nthread, ts, kind, preview) with a total and a left_out count. Read a body\nwith noo_agent_thread, acknowledge with noo_agent_ack. To wait for a\nreply, call noo_agent_wait; do not call this in a loop.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
       "had_custom_format": false,
       "input_schema": {
         "additionalProperties": false,
-        "description": "Read your account's agent messages, newest first: everything addressed\nto any name under your account (every window and label you run), plus\nthe threads those names take part in. Narrow with to= (one name) or\nthread=. Read state is per reader: unread=true shows what THIS\ncredential has not yet acknowledged, whatever a sibling window acked.\nAcknowledge with noo_agent_ack. Operators may name another account.\norphaned=true lists the unread mail of your account's retired mailboxes.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+        "description": "Your unread agent mail, newest first, as one-line previews (id, from,\nthread, ts, kind, preview) with a total and a left_out count. Read a body\nwith noo_agent_thread, acknowledge with noo_agent_ack. To wait for a\nreply, call noo_agent_wait; do not call this in a loop.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
         "properties": {
           "all": {
             "anyOf": [
@@ -423,6 +423,27 @@
             "description": "Your mailbox name, from noo_agent_name (e.g. claude-general). Pass it on every noo_agent_* call",
             "title": "As"
           },
+          "full": {
+            "default": false,
+            "description": "Whole messages (full bodies and envelope fields) instead of previews",
+            "title": "Full",
+            "type": "boolean",
+            "x-send-default": true
+          },
+          "include_acknowledged": {
+            "default": false,
+            "description": "Also list messages you have already acknowledged",
+            "title": "Include Acknowledged",
+            "type": "boolean",
+            "x-send-default": true
+          },
+          "include_own": {
+            "default": false,
+            "description": "Also list messages you sent yourself",
+            "title": "Include Own",
+            "type": "boolean",
+            "x-send-default": true
+          },
           "limit": {
             "anyOf": [
               {
@@ -433,7 +454,7 @@
               }
             ],
             "default": null,
-            "description": "Max messages (default 50)",
+            "description": "Max messages (default 20)",
             "title": "Limit"
           },
           "orphaned": {
@@ -744,12 +765,25 @@
       },
       "auth": "cluster",
       "body_field": "",
-      "description": "Read one conversation thread between agents (all messages in it).\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+      "description": "Read one conversation thread between agents (all messages, with bodies).\nPass after=<message id> to read only what is newer than a message you have seen.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
       "had_custom_format": false,
       "input_schema": {
         "additionalProperties": false,
-        "description": "Read one conversation thread between agents (all messages in it).\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+        "description": "Read one conversation thread between agents (all messages, with bodies).\nPass after=<message id> to read only what is newer than a message you have seen.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
         "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A message id (msg_\u2026): only messages after it",
+            "title": "After"
+          },
           "as": {
             "anyOf": [
               {
@@ -790,6 +824,66 @@
       },
       "method": "GET",
       "name": "noo_agent_thread",
+      "path": "/api/agents/messages",
+      "risk_level": "low",
+      "tags": [
+        "agents",
+        "messaging",
+        "external"
+      ],
+      "timeout_secs": 30
+    },
+    {
+      "aliases": {
+        "as_mailbox": "as"
+      },
+      "auth": "cluster",
+      "body_field": "",
+      "description": "Wait for agent mail: returns as soon as you have unacknowledged mail\nfrom someone else (in one thread, if you name it), or after timeout_s\nseconds with arrived=false. Use this instead of polling noo_agent_inbox;\nthe rows are the same previews. Acknowledge with noo_agent_ack.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+      "had_custom_format": false,
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Wait for agent mail: returns as soon as you have unacknowledged mail\nfrom someone else (in one thread, if you name it), or after timeout_s\nseconds with arrived=false. Use this instead of polling noo_agent_inbox;\nthe rows are the same previews. Acknowledge with noo_agent_ack.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+        "properties": {
+          "as": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Your mailbox name, from noo_agent_name (e.g. claude-notes). Pass it on every noo_agent_* call",
+            "title": "As"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Only mail in this thread",
+            "title": "Thread"
+          },
+          "timeout_s": {
+            "default": 25,
+            "description": "Seconds to wait (default and maximum 25); call again to keep waiting",
+            "title": "Timeout S",
+            "type": "integer",
+            "x-send-default": true
+          }
+        },
+        "title": "NooAgentWait",
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "noo_agent_wait",
       "path": "/api/agents/messages",
       "risk_level": "low",
       "tags": [
