@@ -150,6 +150,7 @@ mod agent_meta_loop;
 mod audit;
 mod audit_partition;
 mod agent_mail_archive;
+mod agent_mail_lean;
 mod audit_integrity;
 mod audit_chain;
 mod audit_head_export;

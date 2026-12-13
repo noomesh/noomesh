@@ -46,7 +46,19 @@ pub async fn insert(db: &PgPool, e: &Envelope, sig_verified: bool) -> Result<(),
     .bind(sig_verified)
     .execute(db)
     .await?;
+    // Wake every wait on a mailbox (`agent_mail_lean::wait_for`): the row is
+    // readable now. A wait re-reads the table itself, so this carries no data.
+    ARRIVED.notify_waiters();
     Ok(())
+}
+
+/// Woken by [`insert`] when a message row lands. Process-local: a wait on a
+/// replica that did not record the row finds it on its short fallback poll.
+static ARRIVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The notify a mailbox wait sleeps on.
+pub fn arrived() -> &'static tokio::sync::Notify {
+    &ARRIVED
 }
 
 /// Is `agent` a sender or recipient somewhere in `thread`? Used to keep
@@ -109,11 +121,41 @@ pub struct Filter<'a> {
     /// with no acting identity should reach that.
     pub reader: Option<&'a str>,
     pub limit: i64,
+    /// The mailbox view: what `me` has not acknowledged and did not send,
+    /// with the two exclusions switchable. Supersedes `unread_only`.
+    pub inbox: Option<InboxView<'a>>,
     /// Mail orphaned by a retired name (migration 119). Hidden from every
     /// ordinary view: a name that is reused must not inherit the unread
     /// mail of the conversation that held it before. `OnlyOf(account)` is
     /// the account owner's view of exactly that mail.
     pub orphans: OrphanView<'a>,
+}
+
+/// Which of a mailbox's messages a listing keeps (see [`Filter::inbox`]).
+/// `me` is the name the caller reads as: its own acknowledgements decide
+/// "acknowledged" ([`Filter::reader`]) and its own posts are "own".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboxView<'a> {
+    pub me: &'a str,
+    pub include_own: bool,
+    pub include_acknowledged: bool,
+}
+
+/// How many messages of the mailbox view fall in each bucket. The buckets do
+/// not overlap: `own` is what `me` sent (acknowledged or not), the other two
+/// are what others sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Breakdown {
+    pub unread: i64,
+    pub acknowledged: i64,
+    pub own: i64,
+}
+
+impl Breakdown {
+    /// What a listing with these inclusions returns before its limit.
+    pub fn total(&self, v: &InboxView<'_>) -> i64 {
+        self.unread + if v.include_acknowledged { self.acknowledged } else { 0 } + if v.include_own { self.own } else { 0 }
+    }
 }
 
 /// See [`Filter::orphans`].
@@ -200,13 +242,17 @@ fn owner_clause() -> String {
     )
 }
 
-/// Newest first. Every filter is optional; SQL built from fixed fragments
-/// with positional binds — no interpolated values.
-pub async fn list(db: &PgPool, f: &Filter<'_>) -> Result<Vec<Value>, sqlx::Error> {
-    let mut sql = String::from(
-        "SELECT id, thread_id, from_agent, to_agent, kind, body, refs, ts, delivered_at, read_at, enc, from_user, from_node, from_harness, to_user, to_node, to_harness, enc_meta, received_at, sig_verified \
-         FROM noo_agent_messages WHERE 1=1",
-    );
+/// The WHERE fragments every read of the table shares, with their binds:
+/// the text binds in order, then the `since` bound, `n` placeholders used.
+struct Where {
+    sql: String,
+    binds: Vec<String>,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    n: usize,
+}
+
+fn where_clause(f: &Filter<'_>) -> Where {
+    let mut sql = String::new();
     let mut n = 0;
     let mut binds: Vec<String> = Vec::new();
     let mut push = |sql: &mut String, clause: &str, v: &str| {
@@ -240,34 +286,122 @@ pub async fn list(db: &PgPool, f: &Filter<'_>) -> Result<Vec<Value>, sqlx::Error
         OrphanView::Hide => sql.push_str(" AND NOT EXISTS (SELECT 1 FROM noo_agent_orphans o WHERE o.message_id = noo_agent_messages.id)"),
         OrphanView::OnlyOf(account) => push(&mut sql, " AND EXISTS (SELECT 1 FROM noo_agent_orphans o WHERE o.message_id = noo_agent_messages.id AND o.account = $N)", account),
     }
-    let since_idx = f.since.map(|_| { n += 1; sql.push_str(&format!(" AND ts >= ${n}")); n });
-    // Past this point `push` is not used again: `since_idx` above touched
-    // `n` directly, so the closure's borrow is over and the unread clause
-    // binds by hand rather than re-borrowing it.
-    let reader_idx = match (f.unread_only, f.reader) {
-        (true, Some(_)) => {
+    // Past this point `push` is not used again, so its borrow of `n` is over.
+    if f.since.is_some() {
+        n += 1;
+        sql.push_str(&format!(" AND ts >= ${n}"));
+    }
+    Where { sql, binds, since: f.since, n }
+}
+
+/// "This reader has acknowledged the message", as SQL: the per-reader row
+/// when the reader is known (placeholder `reader_idx`), else the whole-message
+/// `read_at` (a privileged caller with no identity of its own).
+fn acked_expr(reader_idx: Option<usize>) -> String {
+    match reader_idx {
+        Some(r) => format!(
+            "EXISTS (SELECT 1 FROM noo_agent_message_reads x WHERE x.message_id = noo_agent_messages.id AND x.reader = ${r})"
+        ),
+        None => "read_at IS NOT NULL".to_string(),
+    }
+}
+
+/// The condition a mailbox view keeps (without the leading `AND`), or `None`
+/// when it keeps everything. `me_idx` is the placeholder holding the reader's
+/// own name, `acked` the SQL from [`acked_expr`].
+fn inbox_condition(v: &InboxView<'_>, acked: &str, me_idx: usize) -> Option<String> {
+    let others = format!("from_agent <> ${me_idx}");
+    let own = format!("from_agent = ${me_idx}");
+    match (v.include_own, v.include_acknowledged) {
+        (true, true) => None,
+        (false, true) => Some(others),
+        (false, false) => Some(format!("{others} AND NOT {acked}")),
+        (true, false) => Some(format!("(({others} AND NOT {acked}) OR {own})")),
+    }
+}
+
+/// Newest first. Every filter is optional; SQL built from fixed fragments
+/// with positional binds — no interpolated values.
+pub async fn list(db: &PgPool, f: &Filter<'_>) -> Result<Vec<Value>, sqlx::Error> {
+    let w = where_clause(f);
+    let mut sql = format!(
+        "SELECT id, thread_id, from_agent, to_agent, kind, body, refs, ts, delivered_at, read_at, enc, from_user, from_node, from_harness, to_user, to_node, to_harness, enc_meta, received_at, sig_verified \
+         FROM noo_agent_messages WHERE 1=1{}",
+        w.sql
+    );
+    let mut n = w.n;
+    // Text binds that follow `since`, in placeholder order.
+    let mut extra: Vec<&str> = Vec::new();
+    if let Some(v) = &f.inbox {
+        // The mailbox view decides which messages count, in place of the
+        // plain unread flag.
+        let reader_idx = match (v.include_acknowledged, f.reader) {
+            (false, Some(r)) => {
+                n += 1;
+                extra.push(r);
+                Some(n)
+            }
+            _ => None,
+        };
+        if !(v.include_own && v.include_acknowledged) {
             n += 1;
-            sql.push_str(&format!(
-                " AND NOT EXISTS (SELECT 1 FROM noo_agent_message_reads x \
-                   WHERE x.message_id = noo_agent_messages.id AND x.reader = ${n})"
-            ));
-            Some(n)
+            extra.push(v.me);
+            if let Some(c) = inbox_condition(v, &acked_expr(reader_idx), n) {
+                sql.push_str(&format!(" AND {c}"));
+            }
         }
-        (true, None) => {
-            sql.push_str(" AND read_at IS NULL");
-            None
+    } else {
+        match (f.unread_only, f.reader) {
+            (true, Some(r)) => {
+                n += 1;
+                extra.push(r);
+                sql.push_str(&format!(" AND NOT {}", acked_expr(Some(n))));
+            }
+            (true, None) => sql.push_str(" AND read_at IS NULL"),
+            _ => {}
         }
-        _ => None,
-    };
+    }
     n += 1;
     sql.push_str(&format!(" ORDER BY ts DESC LIMIT ${n}"));
     let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
-    for b in &binds { q = q.bind(b); }
-    if let (Some(_), Some(s)) = (since_idx, f.since) { q = q.bind(s); }
-    if let (Some(_), Some(r)) = (reader_idx, f.reader) { q = q.bind(r); }
+    for b in &w.binds { q = q.bind(b); }
+    if let Some(s) = w.since { q = q.bind(s); }
+    for e in &extra { q = q.bind(*e); }
     q = q.bind(f.limit.clamp(1, 1000));
     let rows = q.fetch_all(db).await?;
     Ok(rows.iter().map(row_json).collect())
+}
+
+/// How the messages in `f`'s scope split between unread, acknowledged and
+/// `me`'s own, ignoring `f.inbox`, `f.unread_only` and the limit.
+pub async fn breakdown(db: &PgPool, f: &Filter<'_>, me: &str) -> Result<Breakdown, sqlx::Error> {
+    use sqlx::Row;
+    let w = where_clause(f);
+    let mut n = w.n;
+    let reader_idx = f.reader.map(|_| {
+        n += 1;
+        n
+    });
+    n += 1;
+    let acked = acked_expr(reader_idx);
+    let sql = format!(
+        "SELECT COUNT(*) FILTER (WHERE from_agent = ${n}) AS own, \
+                COUNT(*) FILTER (WHERE from_agent <> ${n} AND {acked}) AS acknowledged, \
+                COUNT(*) FILTER (WHERE from_agent <> ${n} AND NOT {acked}) AS unread \
+         FROM noo_agent_messages WHERE 1=1{}",
+        w.sql
+    );
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
+    for b in &w.binds { q = q.bind(b); }
+    if let Some(s) = w.since { q = q.bind(s); }
+    if let Some(r) = f.reader { q = q.bind(r); }
+    q = q.bind(me);
+    let row = q.fetch_one(db).await?;
+    Ok(Breakdown {
+        unread: row.get("unread"),
+        acknowledged: row.get("acknowledged"),
+        own: row.get("own"),
+    })
 }
 
 pub async fn get(db: &PgPool, id: &str) -> Result<Option<Value>, sqlx::Error> {
@@ -480,5 +614,130 @@ mod owner_tests {
         // The list() dispatch: a compound holder takes the exact clause.
         assert!("bob/harness-node-a".contains(crate::auth::CONNECTION_SEP));
         assert!(!"bob".contains(crate::auth::CONNECTION_SEP));
+    }
+}
+
+#[cfg(test)]
+mod inbox_view_tests {
+    use super::*;
+
+    fn view(include_own: bool, include_acknowledged: bool) -> InboxView<'static> {
+        InboxView { me: "alice/claude-a", include_own, include_acknowledged }
+    }
+
+    /// The four inclusions, as the SQL each one adds. The lean default hides
+    /// what the reader sent and what it has acknowledged; each flag lifts one
+    /// of the two; lifting both adds no condition at all (and binds nothing).
+    #[test]
+    fn each_inclusion_is_its_own_condition() {
+        let acked = acked_expr(Some(3));
+        assert_eq!(inbox_condition(&view(true, true), &acked, 4), None);
+        assert_eq!(inbox_condition(&view(false, true), &acked, 4).as_deref(), Some("from_agent <> $4"));
+        assert_eq!(
+            inbox_condition(&view(false, false), &acked, 4).as_deref(),
+            Some(format!("from_agent <> $4 AND NOT {acked}").as_str())
+        );
+        assert_eq!(
+            inbox_condition(&view(true, false), &acked, 4).as_deref(),
+            Some(format!("((from_agent <> $4 AND NOT {acked}) OR from_agent = $4)").as_str())
+        );
+    }
+
+    #[test]
+    fn acknowledged_is_this_readers_row_else_the_whole_message_flag() {
+        let per_reader = acked_expr(Some(2));
+        assert!(per_reader.contains("noo_agent_message_reads") && per_reader.contains("x.reader = $2"), "{per_reader}");
+        assert_eq!(acked_expr(None), "read_at IS NOT NULL");
+    }
+
+    #[test]
+    fn the_breakdown_totals_follow_the_inclusions() {
+        let b = Breakdown { unread: 2, acknowledged: 1, own: 1 };
+        assert_eq!(b.total(&view(false, false)), 2);
+        assert_eq!(b.total(&view(true, false)), 3);
+        assert_eq!(b.total(&view(false, true)), 3);
+        assert_eq!(b.total(&view(true, true)), 4);
+    }
+
+    #[test]
+    fn the_listing_and_the_counts_share_one_scope() {
+        let src = crate::test_src::own_code(include_str!("agent_messages.rs"));
+        for f in ["pub async fn list(", "pub async fn breakdown("] {
+            assert!(crate::test_src::fn_body(&src, f).contains("where_clause(f)"), "{f} must build its scope with where_clause");
+        }
+    }
+
+    async fn put(db: &PgPool, from: &str, to: &str, thread: &str, text: &str) -> String {
+        let env = Envelope::new(from, to, "message", json!({ "text": text }), Some(thread), vec![]);
+        insert(db, &env, false).await.unwrap();
+        env.id.clone()
+    }
+
+    /// Against a database: a mailbox with one acknowledged message from a
+    /// peer, one unread, one the reader sent, and one unread in another thread.
+    #[tokio::test]
+    async fn the_default_view_omits_acknowledged_and_own_and_each_flag_brings_its_back() {
+        let Some(db) = crate::repo::agent_names::fixtures::scratch().await else { return };
+        let acct = format!("lean{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let (me, peer) = (format!("{acct}/claude-a"), format!("{acct}/claude-b"));
+        let thr = format!("thr_{}", uuid::Uuid::new_v4().simple());
+        let other = format!("thr_{}", uuid::Uuid::new_v4().simple());
+        let old = put(&db, &peer, &me, &thr, "answered long ago").await;
+        let new = put(&db, &peer, &me, &thr, "please look at this").await;
+        let mine = put(&db, &me, &peer, &thr, "my own post").await;
+        let elsewhere = put(&db, &peer, &me, &other, "another thread").await;
+        mark_read(&db, &old, &me).await.unwrap();
+
+        let ids = |rows: Vec<Value>| -> std::collections::BTreeSet<String> { rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect() };
+        let set = |v: &[&String]| -> std::collections::BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
+        let f = |inc_own: bool, inc_ack: bool| Filter {
+            owner: Some(&me),
+            reader: Some(&me),
+            limit: 50,
+            inbox: Some(InboxView { me: &me, include_own: inc_own, include_acknowledged: inc_ack }),
+            ..Default::default()
+        };
+        assert_eq!(ids(list(&db, &f(false, false)).await.unwrap()), set(&[&new, &elsewhere]), "default: unread, from others");
+        assert_eq!(ids(list(&db, &f(true, false)).await.unwrap()), set(&[&new, &elsewhere, &mine]), "include_own");
+        assert_eq!(ids(list(&db, &f(false, true)).await.unwrap()), set(&[&old, &new, &elsewhere]), "include_acknowledged");
+        assert_eq!(ids(list(&db, &f(true, true)).await.unwrap()), set(&[&old, &new, &mine, &elsewhere]), "both: the whole record");
+
+        let one_thread = Filter { thread: Some(&thr), ..f(false, false) };
+        assert_eq!(ids(list(&db, &one_thread).await.unwrap()), set(&[&new]), "a thread filter narrows the view");
+
+        let b = breakdown(&db, &f(false, false), &me).await.unwrap();
+        assert_eq!(b, Breakdown { unread: 2, acknowledged: 1, own: 1 });
+        let b = breakdown(&db, &one_thread, &me).await.unwrap();
+        assert_eq!(b, Breakdown { unread: 1, acknowledged: 1, own: 1 });
+        assert_eq!(b.total(&view(false, false)), 1);
+    }
+
+    /// Storing a row wakes a wait that is sleeping on the notify.
+    #[tokio::test]
+    async fn storing_a_message_wakes_a_waiting_reader() {
+        let Some(db) = crate::repo::agent_names::fixtures::scratch().await else { return };
+        let acct = format!("lean{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let (me, peer) = (format!("{acct}/claude-a"), format!("{acct}/claude-b"));
+        let thr = format!("thr_{}", uuid::Uuid::new_v4().simple());
+        let filter = Filter {
+            owner: Some(&me),
+            reader: Some(&me),
+            limit: 20,
+            inbox: Some(InboxView { me: &me, include_own: false, include_acknowledged: false }),
+            ..Default::default()
+        };
+        let sender = {
+            let (db, peer, me, thr) = (db.clone(), peer.clone(), me.clone(), thr.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                put(&db, &peer, &me, &thr, "arrived during the wait").await
+            })
+        };
+        let started = std::time::Instant::now();
+        let out = crate::agent_mail_lean::wait_inbox(&db, &filter, true, 20).await.unwrap();
+        let id = sender.await.unwrap();
+        assert_eq!(out["arrived"], json!(true));
+        assert_eq!(out["messages"][0]["id"], json!(id));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "woken by the insert, not by the 2 s poll");
     }
 }

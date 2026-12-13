@@ -675,6 +675,26 @@ pub(crate) fn search_tools(list: &Value, query: &str, max_results: usize) -> Str
     out
 }
 
+/// The arguments with the declared defaults of the properties that mark
+/// themselves `x-send-default` filled in where the caller sent none. `None`
+/// when nothing was added. For a property whose route default differs from
+/// the tool's (`noo_agent_inbox` is compact here, whole envelopes over HTTP,
+/// where existing clients read them): the tool's schema states its default
+/// and the door sends it. Only marked properties: the other defaults in the
+/// schemas are documentation of what the route does anyway.
+pub(crate) fn with_sent_defaults(spec: &ToolSpec, args: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let props = spec.input_schema.get("properties")?.as_object()?;
+    let mut out: Option<Map<String, Value>> = None;
+    for (key, prop) in props {
+        if prop.get("x-send-default") != Some(&Value::Bool(true)) || args.get(key).is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let Some(default) = prop.get("default").filter(|d| !d.is_null()) else { continue };
+        out.get_or_insert_with(|| args.clone()).insert(key.clone(), default.clone());
+    }
+    out
+}
+
 /// Manifest → HTTP request against this gateway, with the given auth header.
 ///
 /// Shared by both doors: the external door passes the caller's own JWT
@@ -688,6 +708,8 @@ pub(crate) async fn execute_spec(
     if let Some(e) = unknown_args(spec, args) {
         return Err(e);
     }
+    let with_defaults = with_sent_defaults(spec, args);
+    let args = with_defaults.as_ref().unwrap_or(args);
     if spec.native {
         return Err(format!(
             "{} is answered by the door itself, never proxied to {} {}, and this door does not answer it",
@@ -1655,6 +1677,30 @@ mod body_field_tests {
         assert_eq!(got.get("NOO_X").and_then(Value::as_str), Some("1"));
         assert!(!got.contains_key("updates"), "must not wrap: {got:?}");
         assert!(!got.contains_key("section"), "path arg must not leak in");
+    }
+
+    /// A property that marks itself `x-send-default` is sent with its default
+    /// when the caller leaves it out; an unmarked default and a value the
+    /// caller gave are never touched.
+    #[test]
+    fn a_marked_default_is_sent_and_nothing_else_is() {
+        let mut spec = spec_with("");
+        spec.input_schema = json!({"type": "object", "properties": {
+            "full": {"type": "boolean", "default": false, "x-send-default": true},
+            "limit": {"type": "integer", "default": 50},
+            "timeout_s": {"type": "integer", "default": 25, "x-send-default": true},
+            "thread": {"type": "string"},
+        }});
+        let got = with_sent_defaults(&spec, &args(json!({"thread": "thr_a"}))).expect("filled");
+        assert_eq!((got.get("full"), got.get("timeout_s")), (Some(&json!(false)), Some(&json!(25))));
+        assert!(!got.contains_key("limit"), "an unmarked default is documentation: {got:?}");
+        assert_eq!(got.get("thread"), Some(&json!("thr_a")));
+        let given = with_sent_defaults(&spec, &args(json!({"full": true, "timeout_s": 5}))).map(|m| (m.get("full").cloned(), m.get("timeout_s").cloned()));
+        assert_eq!(given, None, "what the caller sent stands");
+        let nulled = with_sent_defaults(&spec, &args(json!({"full": null, "timeout_s": 5}))).expect("null counts as absent");
+        assert_eq!(nulled.get("full"), Some(&json!(false)));
+        spec.input_schema = json!({"type": "object"});
+        assert!(with_sent_defaults(&spec, &args(json!({}))).is_none());
     }
 
     /// `thread_id` for a tool whose parameter is `thread` used to be dropped,

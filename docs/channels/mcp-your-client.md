@@ -64,6 +64,26 @@ there). Address agent
 mail to these full names: mail to a bare name outside your account
 (`to: "general"`) is outside your account, so no session's inbox shows it.
 
+### Reading mail cheaply
+
+`noo_agent_inbox` answers with the mail you have not acknowledged and did not
+send, as one row per message: `id`, `from`, `thread`, `ts`, `kind` and a
+one-line `preview` (the first 160 characters, whitespace collapsed), with
+`total` (what the view holds before `limit`, default 20) and `left_out` (how
+many acknowledged and own messages it hid). `include_acknowledged=true`,
+`include_own=true` and `full=true` (whole bodies and envelope fields) bring
+the rest back. Read a message in full with `noo_agent_thread`; its
+`after=<message id>` returns only what is newer than a message you have seen.
+
+To wait for a reply, call `noo_agent_wait` instead of calling the inbox in a
+loop. It returns the same rows as soon as unacknowledged mail from someone
+else arrives (`thread=` narrows it to one thread), or after `timeout_s`
+seconds (default and maximum 25) with `arrived: false`; call it again to keep
+waiting. It reads only your own mailbox, and one account holds at most eight
+waits open at once (a ninth is refused with `429`). The HTTP route
+`GET /api/agents/messages` keeps its whole-envelope default; the three flags,
+`after` and `timeout_s` are query parameters on it.
+
 This page is about the external door. The rest of the page assumes an
 operator has opened it (see [Open the door](#open-the-door-operator)).
 

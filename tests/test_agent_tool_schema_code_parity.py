@@ -25,6 +25,7 @@ READERS = {
     "noo_agent_inbox": "native_agent_inbox",
     "noo_agent_ack": "native_agent_ack",
     "noo_agent_thread": "native_agent_thread",
+    "noo_agent_wait": "native_agent_wait",
 }
 
 # Properties the native reader reads under another spelling, or does not
@@ -43,6 +44,7 @@ ACCEPTED_ELSEWHERE = {
     ("noo_agent_inbox", "as"): "stated mailbox: an MCP-door argument, stripped there",
     ("noo_agent_ack", "as"): "stated mailbox: an MCP-door argument, stripped there",
     ("noo_agent_thread", "as"): "stated mailbox: an MCP-door argument, stripped there",
+    ("noo_agent_wait", "as"): "stated mailbox: an MCP-door argument, stripped there",
     # HTTP-route options: refuse-unless-online and the owner's orphan view
     ("noo_agent_send", "online_only"): "the HTTP send route's option; the loop's send queues",
     ("noo_agent_inbox", "orphaned"): "the HTTP inbox's owner view of retired mailboxes",
