@@ -1645,7 +1645,7 @@ mod tests {
 
 #[cfg(test)]
 mod body_field_tests {
-    use super::{body_payload, build_path, remaining_args, unknown_args, ToolSpec};
+    use super::{body_payload, build_path, remaining_args, unknown_args, with_sent_defaults, ToolSpec};
     use serde_json::{json, Map, Value};
     use std::collections::HashMap;
 
