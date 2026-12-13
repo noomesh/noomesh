@@ -4655,31 +4655,94 @@ pub(crate) fn poke_is_transient(err: &crate::http::TryFail) -> bool {
     }
 }
 
-pub(crate) fn poke_fetch(g: &Globals, node: &str) -> bool {
-    let body = poke_fetch_body(node);
-    let started = std::time::Instant::now();
+/// Set once a poke in this process has used its whole retry window and the
+/// gateway still had no Redis client. Later pokes of the same command (the
+/// second poke of one provision, every further node of `upgrade --all`, a
+/// multi-node push) then make one attempt instead of waiting the window out
+/// again; the first window is what covers a gateway that is reconnecting
+/// after a roll. A poke the gateway accepts clears it. Process-local by design.
+static POKE_REDIS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How one poke ended, before anything is printed.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PokeEnd {
+    /// The gateway queued the job (its id, or "queued").
+    Taken(String),
+    /// The gateway answered 200 with an `error` (its text).
+    Refused(String),
+    /// A verdict, or the retry window ran out (the failure line).
+    Failed(String),
+    /// Redis was already found missing earlier in this process and the single
+    /// attempt met the same answer (the failure line).
+    Skipped(String),
+}
+
+/// The retry decision, free of I/O: `attempt` submits once, `sleep` waits
+/// `secs`, `on_retry` reports a retry. `down` is the process-local memory.
+pub(crate) fn poke_run(
+    down: &std::sync::atomic::AtomicBool,
+    mut attempt: impl FnMut() -> Result<serde_json::Value, crate::http::TryFail>,
+    mut sleep: impl FnMut(u64),
+    mut on_retry: impl FnMut(&str),
+) -> PokeEnd {
+    use std::sync::atomic::Ordering::Relaxed;
+    let single = down.load(Relaxed);
+    let mut waited = 0u64;
     loop {
-        match crate::http::post_json_status_try(g, "/api/jobs/submit", &body, true, 10) {
+        match attempt() {
             Ok(v) if v.get("error").is_none() => {
-                nstep(&format!("poked {node} over the bus to fetch now (job {})",
-                    v.get("job_id").or_else(|| v.get("id")).and_then(|j| j.as_str()).unwrap_or("queued")));
-                return true;
+                down.store(false, Relaxed);
+                let id = v.get("job_id").or_else(|| v.get("id")).and_then(|j| j.as_str()).unwrap_or("queued");
+                return PokeEnd::Taken(id.to_string());
             }
             Ok(v) => {
-                warn_line(&format!(
-                    "poke not accepted ({}) — {node} will only fetch on its own timer, up to about 5 minutes",
-                    v.get("error").and_then(|e| e.as_str()).unwrap_or("unknown")));
-                return false;
+                return PokeEnd::Refused(v.get("error").and_then(|e| e.as_str()).unwrap_or("unknown").to_string());
             }
-            Err(e) if poke_is_transient(&e) && started.elapsed().as_secs() + POKE_RETRY_STEP_SECS <= POKE_RETRY_WINDOW_SECS => {
-                nstep(&format!("poke not taken yet ({}) — retrying in {POKE_RETRY_STEP_SECS}s", e.line));
-                std::thread::sleep(std::time::Duration::from_secs(POKE_RETRY_STEP_SECS));
+            Err(e) if poke_is_transient(&e) => {
+                if single {
+                    return PokeEnd::Skipped(e.line);
+                }
+                if waited + POKE_RETRY_STEP_SECS <= POKE_RETRY_WINDOW_SECS {
+                    on_retry(&e.line);
+                    sleep(POKE_RETRY_STEP_SECS);
+                    waited += POKE_RETRY_STEP_SECS;
+                } else {
+                    down.store(true, Relaxed);
+                    return PokeEnd::Failed(e.line);
+                }
             }
-            Err(e) => {
-                warn_line(&format!(
-                    "poke failed ({}) — {node} will only fetch on its own timer, up to about 5 minutes", e.line));
-                return false;
-            }
+            Err(e) => return PokeEnd::Failed(e.line),
+        }
+    }
+}
+
+pub(crate) fn poke_fetch(g: &Globals, node: &str) -> bool {
+    let body = poke_fetch_body(node);
+    let end = poke_run(
+        &POKE_REDIS_DOWN,
+        || crate::http::post_json_status_try(g, "/api/jobs/submit", &body, true, 10),
+        |s| std::thread::sleep(std::time::Duration::from_secs(s)),
+        |line| nstep(&format!("poke not taken yet ({line}) — retrying in {POKE_RETRY_STEP_SECS}s")),
+    );
+    match end {
+        PokeEnd::Taken(id) => {
+            nstep(&format!("poked {node} over the bus to fetch now (job {id})"));
+            true
+        }
+        PokeEnd::Refused(err) => {
+            warn_line(&format!(
+                "poke not accepted ({err}) — {node} will only fetch on its own timer, up to about 5 minutes"));
+            false
+        }
+        PokeEnd::Failed(line) => {
+            warn_line(&format!(
+                "poke failed ({line}) — {node} will only fetch on its own timer, up to about 5 minutes"));
+            false
+        }
+        PokeEnd::Skipped(_) => {
+            warn_line(&format!(
+                "poke skipped (the gateway's Redis client was not connected a moment ago) — {node} will fetch on its own schedule"));
+            false
         }
     }
 }
@@ -5539,8 +5602,9 @@ mod cli_asset_refill_tests {
 
 #[cfg(test)]
 mod poke_fetch_tests {
-    use super::{poke_fetch_body, poke_is_transient, POKE_EXPIRE_AFTER_SEC, POKE_RETRY_WINDOW_SECS, POKE_RETRY_STEP_SECS};
+    use super::{poke_fetch_body, poke_is_transient, poke_run, PokeEnd, POKE_EXPIRE_AFTER_SEC, POKE_RETRY_WINDOW_SECS, POKE_RETRY_STEP_SECS};
     use crate::http::TryFail;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     #[test]
     fn only_the_gateways_not_yet_is_retried() {
@@ -5554,6 +5618,70 @@ mod poke_fetch_tests {
         assert!(!poke_is_transient(&TryFail::from_status(401, r#"{"error":"operator key required"}"#)));
         assert!(!poke_is_transient(&TryFail::local("connection refused (gateway down?)")), "a transport failure is the gateway wait's job");
         const { assert!(POKE_RETRY_WINDOW_SECS >= POKE_RETRY_STEP_SECS && POKE_RETRY_WINDOW_SECS < 600) };
+    }
+
+    fn down_err() -> Result<serde_json::Value, TryFail> {
+        Err(TryFail::from_status(503, r#"{"error":"redis_reconnecting"}"#))
+    }
+
+    /// Runs one poke against a scripted gateway; returns the end, the sleeps taken and the attempts made.
+    fn run(down: &AtomicBool, mut script: Vec<Result<serde_json::Value, TryFail>>) -> (PokeEnd, Vec<u64>, usize) {
+        let mut sleeps = vec![];
+        let mut attempts = 0;
+        script.reverse();
+        let end = poke_run(down, || { attempts += 1; script.pop().unwrap_or_else(down_err) }, |s| sleeps.push(s), |_| {});
+        (end, sleeps, attempts)
+    }
+
+    #[test]
+    fn the_first_poke_waits_the_window_and_a_later_one_tries_once() {
+        let down = AtomicBool::new(false);
+        let (end, sleeps, attempts) = run(&down, vec![]);
+        assert!(matches!(end, PokeEnd::Failed(_)));
+        assert_eq!(sleeps.iter().sum::<u64>(), POKE_RETRY_WINDOW_SECS);
+        assert_eq!(attempts as u64, POKE_RETRY_WINDOW_SECS / POKE_RETRY_STEP_SECS + 1);
+        assert!(down.load(Relaxed), "the window is remembered");
+
+        let (end, sleeps, attempts) = run(&down, vec![]);
+        assert!(matches!(end, PokeEnd::Skipped(_)));
+        assert!(sleeps.is_empty());
+        assert_eq!(attempts, 1);
+        assert!(down.load(Relaxed), "still remembered after a skipped poke");
+    }
+
+    #[test]
+    fn a_poke_the_gateway_takes_clears_the_memory() {
+        let down = AtomicBool::new(true);
+        let (end, sleeps, _) = run(&down, vec![Ok(serde_json::json!({"job_id": "j1"}))]);
+        assert_eq!(end, PokeEnd::Taken("j1".into()));
+        assert!(sleeps.is_empty());
+        assert!(!down.load(Relaxed));
+        // Redis away again: the next poke gets a full window once more.
+        let (_, sleeps, _) = run(&down, vec![]);
+        assert_eq!(sleeps.iter().sum::<u64>(), POKE_RETRY_WINDOW_SECS);
+    }
+
+    #[test]
+    fn a_reconnect_inside_the_first_window_is_waited_for() {
+        let down = AtomicBool::new(false);
+        let (end, sleeps, attempts) = run(&down, vec![down_err(), down_err(), Ok(serde_json::json!({"id": "j2"}))]);
+        assert_eq!(end, PokeEnd::Taken("j2".into()));
+        assert_eq!((sleeps.len(), attempts), (2, 3));
+        assert!(!down.load(Relaxed));
+    }
+
+    #[test]
+    fn other_answers_are_unaffected_by_the_memory() {
+        for start in [false, true] {
+            let down = AtomicBool::new(start);
+            let (end, sleeps, attempts) = run(&down, vec![Err(TryFail::from_status(400, r#"{"error":"force_node unknown"}"#))]);
+            assert!(matches!(end, PokeEnd::Failed(_)));
+            assert_eq!((sleeps.len(), attempts), (0, 1));
+            assert_eq!(down.load(Relaxed), start, "a verdict neither sets nor clears the memory");
+            let (end, _, _) = run(&down, vec![Ok(serde_json::json!({"error": "nope"}))]);
+            assert_eq!(end, PokeEnd::Refused("nope".into()));
+            assert_eq!(down.load(Relaxed), start);
+        }
     }
 
     /// A verdict that names a host called "redis-box", or a 500 whose random
