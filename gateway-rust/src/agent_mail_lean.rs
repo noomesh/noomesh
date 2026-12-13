@@ -435,10 +435,16 @@ mod tests {
         assert_eq!(slots.open("alice"), 0, "a drained account leaves no entry");
     }
 
+    /// The door gives the tool's self-call `timeout_secs`; a wait must end
+    /// well inside it, or the caller is told the gateway did not answer.
     #[test]
-    fn the_wait_is_bounded_below_the_door_ceiling() {
-        assert!(WAIT_MAX_SECS < 30, "the door's self-call allows a tool 30 s");
-        assert!(WAIT_DEFAULT_SECS <= WAIT_MAX_SECS);
-        assert!(WAIT_POLL < Duration::from_secs(WAIT_MAX_SECS));
+    fn the_wait_ends_well_inside_the_door_timeout() {
+        for raw in [include_str!("../mcp-tools.json"), include_str!("../mcp-tools-local.json")] {
+            let manifest: Value = serde_json::from_str(raw).expect("manifest parses");
+            let tool = manifest["tools"].as_array().unwrap().iter().find(|t| t["name"] == "noo_agent_wait").expect("the wait tool is declared");
+            let door = tool["timeout_secs"].as_u64().unwrap();
+            assert!(door >= WAIT_MAX_SECS + 3, "door timeout {door} s, wait cap {WAIT_MAX_SECS} s");
+            assert_eq!(tool["input_schema"]["properties"]["timeout_s"]["default"], json!(WAIT_DEFAULT_SECS));
+        }
     }
 }
