@@ -94,7 +94,7 @@ type HostFacts struct {
 // PlatformPackagePattern selects the packages the host updates runbook
 // (docs/operating/runbooks/host-updates.md) holds. Keep the two identical:
 // tests/test_host_facts_pattern_parity.py compares them.
-var PlatformPackagePattern = regexp.MustCompile(`^(linux-(generic|image-generic|headers-generic|system76)|linux-image-rpi.*|raspberrypi-kernel|nvidia-(driver|dkms|utils|kernel-common|kernel-source)-[0-9]+|system76-driver-nvidia|nvidia-container-toolkit(-base)?|libnvidia-container(1|-tools)|docker-ce(-cli)?|docker-(compose|buildx)-plugin|containerd\.io|tailscale)$`)
+var PlatformPackagePattern = regexp.MustCompile(`^(linux-((image-|headers-)?(generic|lowlatency|virtual)(-hwe-[0-9.]+(-edge)?)?|(image-|headers-)?(oem-[0-9.]+[a-z]?|aws|azure|gcp|raspi)|system76)|linux-image-rpi.*|raspberrypi-kernel|linux-modules-nvidia-[0-9]+(-open|-server)?-(generic|lowlatency)(-hwe-[0-9.]+(-edge)?)?|nvidia-(driver|dkms|utils|kernel-common|kernel-source)-[0-9]+|system76-driver-nvidia|nvidia-container-toolkit(-base)?|libnvidia-container(1|-tools)|docker-ce(-cli)?|docker-(compose|buildx)-plugin|containerd\.io|tailscale)$`)
 
 var nvidiaDriverPkg = regexp.MustCompile(`^nvidia-driver-[0-9]+$`)
 
@@ -372,6 +372,17 @@ func bootTime(procStat string) string {
 		}
 	}
 	return ""
+}
+
+// HostBootedAt is when this host's kernel booted, read from /proc/stat. ok is
+// false where the file does not exist (macOS, Windows) or has no usable
+// btime: the boot time is unknown there.
+func HostBootedAt() (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, bootTime(readFile("/", "proc/stat")))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
 }
 
 func tailscaleState(ctx context.Context, r Runner) (string, *bool) {

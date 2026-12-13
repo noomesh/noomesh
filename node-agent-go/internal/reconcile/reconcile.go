@@ -36,6 +36,7 @@ import (
 	"github.com/noomesh/noomesh/node-agent-go/internal/diskreclaim"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"slices"
@@ -52,6 +53,7 @@ import (
 	"github.com/noomesh/noomesh/node-agent-go/internal/embedtarget"
 	"github.com/noomesh/noomesh/node-agent-go/internal/gpuyield"
 	"github.com/noomesh/noomesh/node-agent-go/internal/harnessprofile"
+	"github.com/noomesh/noomesh/node-agent-go/internal/hostd"
 	"github.com/noomesh/noomesh/node-agent-go/internal/hostsvc"
 	"github.com/noomesh/noomesh/node-agent-go/internal/mcpsrv"
 	"github.com/noomesh/noomesh/node-agent-go/internal/modelname"
@@ -262,6 +264,10 @@ type Reconciler struct {
 	// desired hash to change. Single-goroutine (ticker) access; no lock.
 	driftRecreated map[string]string
 
+	// firstPassGate: see SetFirstPassGate. onPass: a test seam for Once.
+	firstPassGate <-chan struct{}
+	onPass        func(context.Context)
+
 	// hashWaits counts, per backend, the quick retries spent on a start the
 	// controller could not vouch for yet because it was still hashing the
 	// image tar (docker.ImageHashingError). Tick goroutine only.
@@ -440,20 +446,95 @@ func (r *Reconciler) nativeDownError(backend string) *backendrt.NativeDownError 
 	return r.native.DownError(backend)
 }
 
-// Run blocks until ctx cancels. First pass after a short delay (so
-// registration/heartbeat win the race), then every interval.
+// The first pass runs once the controller has acknowledged this node's first
+// heartbeat (SetFirstPassGate), so it never meets a node the controller does
+// not yet route to; firstPassCeiling bounds that wait when no ack arrives
+// (controller away, or no gate installed), and firstPassSpread is a random
+// extra of up to that much so a fleet that restarts together does not fetch
+// desired state in the same instant. The interval after it is unchanged.
+//
+// Right after a host boot the early pass is not taken: Docker is still
+// restoring its restart-policy containers and a stack may still be coming
+// up, and a pass then would cut off a model load or record a refusal for a
+// backend that is about to answer. A host that booted less than
+// recentBootWindow ago, or whose boot time is unknown (macOS, Windows), waits
+// the full ceiling exactly as before. Docker restores its containers within
+// a few seconds of the daemon starting and the agent unit starts after it,
+// so two minutes covers the restore and the stack's own start with margin.
+var (
+	firstPassCeiling = 30 * time.Second
+	firstPassSpread  = 2 * time.Second
+	recentBootWindow = 120 * time.Second
+	// hostBootedAt is replaced in tests.
+	hostBootedAt = hostd.HostBootedAt
+)
+
+// recentlyBooted reports whether the first pass must wait the ceiling: the
+// host booted within recentBootWindow, or its boot time is unknown.
+func recentlyBooted(now time.Time) bool {
+	at, ok := hostBootedAt()
+	return !ok || now.Sub(at) < recentBootWindow
+}
+
+// SetFirstPassGate installs the channel whose close means the controller has
+// acknowledged this node's first heartbeat. Without one the first pass waits
+// out firstPassCeiling.
+func (r *Reconciler) SetFirstPassGate(ready <-chan struct{}) { r.firstPassGate = ready }
+
+// awaitFirstPass blocks until the first pass may run: the gate closed (plus
+// the spread) or the ceiling passed. false when ctx ended first.
+func (r *Reconciler) awaitFirstPass(ctx context.Context) bool {
+	ceiling := time.NewTimer(firstPassCeiling)
+	defer ceiling.Stop()
+	gate := r.firstPassGate
+	path := "ceiling: no ack"
+	if recentlyBooted(time.Now()) {
+		gate, path = nil, "ceiling: recent boot"
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-gate: // nil blocks: only the ceiling applies
+	case <-ceiling.C:
+		slog.Info("reconcile.first_pass", "path", path)
+		return true
+	}
+	slog.Info("reconcile.first_pass", "path", "early after ack")
+	if firstPassSpread <= 0 {
+		return true
+	}
+	spread := time.NewTimer(rand.N(firstPassSpread))
+	defer spread.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-spread.C:
+		return true
+	}
+}
+
+// Run blocks until ctx cancels. First pass once the controller has
+// acknowledged the first heartbeat (or after firstPassCeiling), then every
+// interval.
 func (r *Reconciler) Run(ctx context.Context) {
 	// The actuator routes answer from registration on, so the add-on
-	// workload declarations load now, not at the first tick 30 s away: a
+	// workload declarations load now, not at the first pass: a
 	// reserve right after an agent restart would meet 404 not_declared.
 	r.loadAddonWorkloads(ctx)
 	go r.watchLeaves(ctx, leafWatchInterval)
-	select {
-	case <-ctx.Done():
+	started := time.Now()
+	if !r.awaitFirstPass(ctx) {
 		return
-	case <-time.After(30 * time.Second):
 	}
-	r.Once(ctx)
+	r.pass(ctx)
+
+	// A pass that ran before the ceiling is followed by one at the ceiling:
+	// what a node still settling after a boot (Docker restoring containers,
+	// the controller's stack coming up, a GPU runtime registering) refused
+	// or skipped in the early pass is met again at the time the fixed wait
+	// used to bring the only first pass, not five minutes later.
+	settle, stopSettle := settleTimer(started, time.Now())
+	defer stopSettle()
 
 	t := time.NewTicker(defaultInterval)
 	defer t.Stop()
@@ -461,12 +542,35 @@ func (r *Reconciler) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-settle:
+			settle = nil
+			r.pass(ctx)
 		case <-t.C:
-			r.Once(ctx)
+			r.pass(ctx)
 		case <-r.nudgeCh():
-			r.Once(ctx)
+			r.pass(ctx)
 		}
 	}
+}
+
+// settleTimer fires once when firstPassCeiling has passed since started; nil
+// (never fires) when it already has.
+func settleTimer(started, now time.Time) (<-chan time.Time, func()) {
+	left := firstPassCeiling - now.Sub(started)
+	if left <= 0 {
+		return nil, func() {}
+	}
+	tm := time.NewTimer(left)
+	return tm.C, func() { tm.Stop() }
+}
+
+// pass is one reconcile pass; onPass replaces it in tests.
+func (r *Reconciler) pass(ctx context.Context) {
+	if r.onPass != nil {
+		r.onPass(ctx)
+		return
+	}
+	r.Once(ctx)
 }
 
 // Nudge asks for a reconcile pass now instead of at the next tick (the GPU

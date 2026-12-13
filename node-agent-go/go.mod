@@ -3,10 +3,11 @@ module github.com/noomesh/noomesh/node-agent-go
 go 1.26.0
 
 // The patch release the agent builds with: GO-2026-6617 (net/http HTTP/2
-// HPACK race) is fixed in 1.26.9, GO-2026-6809 (crypto/x509) in 1.26.10 and
+// HPACK race) is fixed in 1.26.9, GO-2026-6809 (crypto/x509) in 1.26.10,
 // GO-2026-6859 (net/http MaxBytesReader header race) in 1.26.11, and
-// govulncheck gates CI on them.
-toolchain go1.26.11
+// GO-2026-7037, GO-2026-7049, GO-2026-7051 and GO-2026-7052 (standard
+// library) in 1.26.12, and govulncheck gates CI on them.
+toolchain go1.26.12
 
 require (
 	github.com/gorilla/websocket v1.5.3

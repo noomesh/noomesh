@@ -196,6 +196,11 @@ type Reporter struct {
 	kick     chan struct{}
 	kickOnce sync.Once
 
+	// acked is closed by the first beat the controller answers 200 (Acked).
+	acked    chan struct{}
+	ackOnce  sync.Once
+	ackClose sync.Once
+
 	// Capabilities as reported at registration, echoed on EVERY heartbeat.
 	//
 	// These used to be sent once, at Register, and the controller kept them
@@ -804,7 +809,18 @@ func (r *Reporter) SendHeartbeat() {
 		r.noteOutcome(clk, fmt.Errorf("controller answered HTTP %d", status))
 	default:
 		r.noteOutcome(clk, nil)
+		r.ackedCh()
+		r.ackClose.Do(func() { close(r.acked) })
 	}
+}
+
+// Acked is closed once the controller has answered a heartbeat with 200: from
+// then it knows this node's lanes and can route to it. It stays closed.
+func (r *Reporter) Acked() <-chan struct{} { return r.ackedCh() }
+
+func (r *Reporter) ackedCh() chan struct{} {
+	r.ackOnce.Do(func() { r.acked = make(chan struct{}) })
+	return r.acked
 }
 
 // postBeat sends one marshalled beat, gzip-compressed when gz, and returns
