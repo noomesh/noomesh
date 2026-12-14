@@ -84,7 +84,8 @@ mod tests {
 
     /// (key, parse result). Kept textually parallel to `parseCases` in
     /// node-agent-go/internal/backendkey/backendkey_test.go and gateway-rust/src/backend_key.rs.
-    const PARSE_CASES: &[(&str, Result<(&str, Option<&str>), KeyError>)] = &[
+    type Case = (&'static str, Result<(&'static str, Option<&'static str>), KeyError>);
+    const PARSE_CASES: &[Case] = &[
         ("vllm", Ok(("vllm", None))),
         ("vllm-secondary", Ok(("vllm-secondary", None))),
         ("ollama", Ok(("ollama", None))),
