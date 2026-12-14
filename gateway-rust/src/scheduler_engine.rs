@@ -699,6 +699,8 @@ pub async fn terminalize(state: &AppState, job_id: &str, status: &str, result: &
     if ok != 1 {
         return false;
     }
+    // Terminal in Redis: wake the waits on a job (they re-read the hash).
+    crate::wait::job_finished().notify_waiters();
 
     // Durable copy. Redis history is capped at 1000 entries and does not
     // survive a flush; this row is what makes "what ran, when, did it

@@ -361,6 +361,9 @@ impl OpRow {
             "finished_at": self.finished_at,
             "expires_at": self.expires_at,
         });
+        if let Some(secs) = elapsed_secs(self.created_at, self.finished_at, self.is_terminal(), chrono::Utc::now()) {
+            v["elapsed_s"] = json!(secs);
+        }
         if include_result {
             v["result"] = self.result.clone().unwrap_or(Value::Null);
             v["result_status"] = json!(self.result_status);
@@ -378,6 +381,20 @@ impl OpRow {
         }
         v
     }
+}
+
+/// Whole seconds an operation has existed: creation to its end once it has
+/// one, to `now` while it is live. `None` when it cannot be computed (a
+/// finished row with no end time, or an end before the start).
+pub fn elapsed_secs(
+    created: chrono::DateTime<chrono::Utc>,
+    finished: Option<chrono::DateTime<chrono::Utc>>,
+    terminal: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<i64> {
+    let end = if terminal { finished? } else { now };
+    let secs = (end - created).num_seconds();
+    (secs >= 0).then_some(secs)
 }
 
 // ───────────────────────────── live task registry ─────────────────────────────
@@ -748,6 +765,7 @@ async fn finish_inner(
         // The row stays `running` and the sweeper will fail it as lost: say so.
         tracing::error!(op = %op_id, error = %e, "op_finish_write_failed");
     }
+    crate::wait::op_finished().notify_waiters();
 }
 
 // ───────────────────────────── read ─────────────────────────────
@@ -835,27 +853,20 @@ pub async fn list(
 }
 
 /// Wait up to `wait` for the op to reach a terminal status; the latest row
-/// either way. Polls the row: cheap (one tiny row), and it works across
-/// gateways, which an in-process notify would not.
+/// either way. Sleeps on [`crate::wait::op_finished`] (woken where an op
+/// finishes, is cancelled or is failed by the sweep on this instance) and
+/// re-reads the row on a short fallback tick, which is what finds a finish
+/// made by another gateway instance.
 pub async fn wait_terminal(db: &PgPool, op_id: Uuid, wait: Duration) -> Result<Option<OpRow>, sqlx::Error> {
     let wait = wait.min(Duration::from_secs(MAX_WAIT_SECS));
-    let deadline = tokio::time::Instant::now() + wait;
-    let mut step = Duration::from_millis(100);
-    loop {
-        let row = get_row(db, op_id).await?;
-        match &row {
-            Some(r) if r.is_terminal() => return Ok(row),
-            None => return Ok(None),
-            _ => {}
-        }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Ok(row);
-        }
-        tokio::time::sleep(step.min(deadline - now)).await;
-        step = (step * 2).min(Duration::from_millis(500));
-    }
+    let fetch = move || get_row(db, op_id);
+    // A row that is gone ends the wait too: there is nothing to wait for.
+    let (row, _, _) = crate::wait::wait_until(fetch, |r: &Option<OpRow>| r.as_ref().is_none_or(OpRow::is_terminal), wait, WAIT_FALLBACK, crate::wait::op_finished()).await?;
+    Ok(row)
 }
+
+/// How often a wait re-reads the row when no wake arrives.
+const WAIT_FALLBACK: Duration = Duration::from_millis(500);
 
 // ───────────────────────────── cancel ─────────────────────────────
 
@@ -906,6 +917,7 @@ pub async fn cancel(db: &PgPool, row: OpRow, note: &str, worker_hold: Duration) 
     .bind(may_run_until)
     .execute(db)
     .await?;
+    crate::wait::op_finished().notify_waiters();
     let now = get_row(db, row.op_id).await?.unwrap_or(row);
     if now.status == CANCELLED {
         Ok(CancelOutcome::Cancelled(now))
@@ -1011,6 +1023,9 @@ pub async fn sweep(db: &PgPool) -> Result<SweepReport, sqlx::Error> {
         .execute(db)
         .await?
         .rows_affected();
+    if lost > 0 || expired > 0 {
+        crate::wait::op_finished().notify_waiters();
+    }
     Ok(SweepReport { lost, expired, purged })
 }
 
@@ -1037,3 +1052,33 @@ pub fn spawn(state: std::sync::Arc<crate::state::AppState>) {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn an_operation_reports_the_seconds_it_has_existed() {
+        let created = at("2026-12-01T10:00:00Z");
+        let now = at("2026-12-01T10:02:00Z");
+        assert_eq!(elapsed_secs(created, None, false, now), Some(120), "live: to now");
+        assert_eq!(elapsed_secs(created, Some(at("2026-12-01T10:00:05Z")), true, now), Some(5), "finished: to its end");
+        assert_eq!(elapsed_secs(created, None, true, now), None, "finished with no end time");
+        assert_eq!(elapsed_secs(created, Some(at("2026-12-01T09:59:00Z")), true, now), None, "end before start");
+    }
+
+    #[test]
+    fn the_places_an_op_ends_wake_its_waiters() {
+        let code = crate::test_src::own_code(include_str!("ops.rs"));
+        for marker in ["async fn finish_inner(", "pub async fn cancel(", "pub async fn sweep("] {
+            let body = crate::test_src::fn_body(&code, marker);
+            assert!(body.contains("op_finished().notify_waiters()"), "{marker} wakes the waits");
+        }
+        let wait = crate::test_src::fn_body(&code, "pub async fn wait_terminal(");
+        assert!(wait.contains("wait_until(") && wait.contains("op_finished()"), "the op wait sleeps on the notify");
+    }
+}

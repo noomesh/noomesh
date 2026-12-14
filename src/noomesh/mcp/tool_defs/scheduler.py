@@ -65,15 +65,26 @@ class PaiJobSubmit(ToolDef):
 
 @register
 class PaiJobStatus(ToolDef):
-    """Get the status of a specific job by ID."""
+    """Get the status of a specific job by ID.
+
+    `wait` (seconds, 0-25, default 0 = answer at once) holds the call until the job is completed,
+    cancelled or dead, or the time is up, so you wait with one call instead of polling in a loop:
+    call again with `wait` while the status is still queued or running. `elapsed_s` is the seconds
+    the job has existed (to its end once it has one)."""
 
     name: ClassVar[str] = "noo_job_status"
     description: ClassVar[str] = __doc__
     method: ClassVar[HttpMethod] = HttpMethod.GET
     path: ClassVar[str] = "/api/jobs/{job_id}"
+    # The route holds the request up to `wait` (<= 25s); outlast it.
+    timeout_secs: ClassVar[int] = 40
     tags: ClassVar[List[str]] = ["scheduler", "jobs", "external"]
 
     job_id: str = Field(description="The job ID to look up")
+    wait: Optional[int] = Field(
+        default=None, ge=0, le=25,
+        description="Seconds to wait for the job to finish before answering (0-25, default 0)",
+    )
 
 
 @register

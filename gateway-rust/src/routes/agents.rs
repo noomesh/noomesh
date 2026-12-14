@@ -2819,7 +2819,7 @@ async fn messages_list(
         // One account holds a bounded number of waits; the slot is freed when
         // the wait ends or the client disconnects and this future is dropped.
         let key = who.account().unwrap_or_else(|| who.label.clone());
-        let _slot = crate::agent_mail_lean::SLOTS.acquire(&key).map_err(|msg| AppError::TooManyRequests { msg, retry_after_secs: 5 })?;
+        let _slot = crate::wait::SLOTS.acquire(&key, "end one, or read with noo_agent_inbox").map_err(|msg| AppError::TooManyRequests { msg, retry_after_secs: 5 })?;
         let mut out = crate::agent_mail_lean::wait_inbox(&state.db, &filter, compact, secs)
             .await
             .map_err(AppError::Internal)?;

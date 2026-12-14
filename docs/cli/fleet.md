@@ -557,7 +557,7 @@ See [weight-cache.md](../models/weight-cache.md).
 ```sh
 noo inference run "Summarise this in one line: …" -m qwen2.5:7b-instruct
 noo inference agent "Which nodes are idle and why?"
-noo jobs run "…" --priority 8            # queue it; polls every 2 s until terminal
+noo jobs run "…" --priority 8            # queue it; waits on the gateway until terminal
 noo jobs run "…" --async                 # print the id and return
 noo jobs status <job-id> --wait
 noo jobs list --watch
@@ -1143,7 +1143,7 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 |---|---|---|
 | `noo jobs list` | `[--limit <n>] [--status <s>] [--node <id>] [-w\|--watch [<secs>]]` | List queued and running jobs from the gateway job queue |
 | `noo jobs run` | `<prompt> [--async] [--priority <n>] [--backend <b>] [--node <id>] [-t <secs>] [--type <type>]` | Submit an inference job and poll until it finishes unless --async |
-| `noo jobs status` | `<job-id> [--wait]` | Show one job record, optionally polling until it reaches a terminal state |
+| `noo jobs status` | `<job-id> [--wait]` | Show one job record; --wait blocks until it reaches a terminal state, woken when it finishes |
 | `noo jobs submit` | `[--type <t>] [--priority <n>] [--backend <b>] [--payload <json>]` | Submit a job with a raw JSON payload and print its id (a prompt: jobs run --async) |
 | `noo jobs history` | `[--limit <n>]` | Show recently completed jobs with status and duration |
 | `noo jobs cancel` | `<job-id> [-y]` | Cancel a job; destructive, asks for confirmation (-y) |

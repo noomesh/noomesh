@@ -1829,7 +1829,7 @@ pub(crate) mod agent_messaging {
         };
         let thread = arg_str(args, THREAD_KEYS);
         let secs = args.get("timeout_s").and_then(|v| v.as_u64()).unwrap_or(crate::agent_mail_lean::WAIT_DEFAULT_SECS);
-        let _slot = match crate::agent_mail_lean::SLOTS.acquire(crate::auth::account_of(&me.user)) {
+        let _slot = match crate::wait::SLOTS.acquire(crate::auth::account_of(&me.user), "end one, or read with noo_agent_inbox") {
             Ok(s) => s,
             Err(e) => return err_result(call, e),
         };

@@ -21,9 +21,7 @@
 //! takes and returns a pooled connection), and it ends when its future is
 //! dropped, which is what a disconnected client does to a handler.
 
-use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -48,14 +46,6 @@ pub const WAIT_DEFAULT_SECS: u64 = WAIT_MAX_SECS;
 
 /// How often a wait re-reads the table when no wake arrives.
 pub const WAIT_POLL: Duration = Duration::from_secs(2);
-
-/// Waits one account may hold open at once. One conversation needs one; the
-/// account's other windows and labels each need their own, so the bound is
-/// per account rather than per mailbox name (a client cannot widen it by
-/// varying `as`). Each open wait is one parked handler and one cheap read
-/// every [`WAIT_POLL`], so eight caps an account's cost at four reads a
-/// second without limiting a person running several agents.
-pub const MAX_WAITS_PER_ACCOUNT: usize = 8;
 
 /// The text of a message body: its `text` when it has one, a bare string as
 /// it is, anything else as compact JSON.
@@ -166,32 +156,16 @@ pub async fn wait_inbox(db: &PgPool, f: &Filter<'_>, compact: bool, secs: u64) -
     Ok(out)
 }
 
-/// Call `fetch` until it returns rows or `max` passes. Between calls it
-/// sleeps until `wake` fires or `poll` elapses. `wake` is armed before each
-/// read, so a row stored between the read and the sleep still wakes it.
-/// Returns the last read and how long the wait took.
-pub async fn wait_for<F, Fut>(mut fetch: F, max: Duration, poll: Duration, wake: &Notify) -> Result<(Vec<Value>, Duration), String>
+/// Call `fetch` until it returns rows or `max` passes (the generic
+/// [`crate::wait::wait_until`] with "has a row" as done). Returns the last
+/// read and how long the wait took.
+pub async fn wait_for<F, Fut>(fetch: F, max: Duration, poll: Duration, wake: &Notify) -> Result<(Vec<Value>, Duration), String>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Vec<Value>, String>>,
 {
-    let started = tokio::time::Instant::now();
-    let deadline = started + max;
-    loop {
-        let notified = wake.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let rows = fetch().await?;
-        let now = tokio::time::Instant::now();
-        if !rows.is_empty() || now >= deadline {
-            return Ok((rows, now - started));
-        }
-        let nap = poll.min(deadline - now);
-        tokio::select! {
-            _ = &mut notified => {}
-            _ = tokio::time::sleep(nap) => {}
-        }
-    }
+    let (rows, waited, _) = crate::wait::wait_until(fetch, |rows: &Vec<Value>| !rows.is_empty(), max, poll, wake).await?;
+    Ok((rows, waited))
 }
 
 /// The instant just after a message, for "everything after this one": the
@@ -211,58 +185,6 @@ pub const AFTER_REFUSAL: &str = "after: no such message";
 pub fn anchor_time(rows: &[Value]) -> Result<chrono::DateTime<chrono::Utc>, &'static str> {
     rows.first().and_then(just_after).ok_or(AFTER_REFUSAL)
 }
-
-/// How many waits each account holds open, bounded.
-pub struct WaitSlots {
-    max: usize,
-    held: Mutex<HashMap<String, usize>>,
-}
-
-/// One open wait. Dropping it (the wait ended, or its request was cancelled)
-/// frees the slot.
-pub struct WaitSlot<'a> {
-    slots: &'a WaitSlots,
-    key: String,
-}
-
-impl WaitSlots {
-    pub fn new(max: usize) -> Self {
-        Self { max, held: Mutex::new(HashMap::new()) }
-    }
-
-    /// Take a slot for `key`, or refuse in words when it holds `max` already.
-    pub fn acquire(&self, key: &str) -> Result<WaitSlot<'_>, String> {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        let n = held.entry(key.to_string()).or_insert(0);
-        if *n >= self.max {
-            return Err(format!(
-                "{} waits are already open for this account; end one, or read with noo_agent_inbox",
-                self.max
-            ));
-        }
-        *n += 1;
-        Ok(WaitSlot { slots: self, key: key.to_string() })
-    }
-
-    fn open(&self, key: &str) -> usize {
-        self.held.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied().unwrap_or(0)
-    }
-}
-
-impl Drop for WaitSlot<'_> {
-    fn drop(&mut self) {
-        let mut held = self.slots.held.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = held.get_mut(&self.key) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                held.remove(&self.key);
-            }
-        }
-    }
-}
-
-/// The gateway's wait slots.
-pub static SLOTS: LazyLock<WaitSlots> = LazyLock::new(|| WaitSlots::new(MAX_WAITS_PER_ACCOUNT));
 
 #[cfg(test)]
 mod tests {
@@ -437,21 +359,6 @@ mod tests {
         let seen = calls.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(calls.load(Ordering::SeqCst), seen, "no read after the drop");
-    }
-
-    #[test]
-    fn an_account_holds_a_bounded_number_of_waits_and_a_dropped_one_frees_its_slot() {
-        let slots = WaitSlots::new(2);
-        let a = slots.acquire("alice").unwrap();
-        let b = slots.acquire("alice").unwrap();
-        let e = slots.acquire("alice").err().expect("the third is refused");
-        assert!(e.starts_with("2 waits are already open"), "{e}");
-        assert!(slots.acquire("bob").is_ok(), "another account has its own bound");
-        drop(a);
-        assert_eq!(slots.open("alice"), 1);
-        let c = slots.acquire("alice").unwrap();
-        drop((b, c));
-        assert_eq!(slots.open("alice"), 0, "a drained account leaves no entry");
     }
 
     /// The door gives the tool's self-call `timeout_secs`; a wait must end
