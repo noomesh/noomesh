@@ -201,6 +201,17 @@ pub fn just_after(row: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
     Some(ts.with_timezone(&chrono::Utc) + chrono::Duration::microseconds(1))
 }
 
+/// The one answer to an `after=` anchor the caller cannot use, whether the
+/// message does not exist or lies outside the caller's scope: the lookup is
+/// made inside that scope, so the two cannot be told apart.
+pub const AFTER_REFUSAL: &str = "after: no such message";
+
+/// The bound for "after this message" from the rows of an in-scope lookup of
+/// its id (empty when the id is unknown or not the caller's to read).
+pub fn anchor_time(rows: &[Value]) -> Result<chrono::DateTime<chrono::Utc>, &'static str> {
+    rows.first().and_then(just_after).ok_or(AFTER_REFUSAL)
+}
+
 /// How many waits each account holds open, bounded.
 pub struct WaitSlots {
     max: usize,
@@ -336,6 +347,14 @@ mod tests {
         let out = view_json(vec![], true, Some((b, all)));
         assert_eq!((out["total"].as_i64(), out["left_out"]["acknowledged"].as_i64()), (Some(50), Some(0)));
         assert!(view_json(vec![], true, None).get("total").is_none(), "a plain listing has no counts");
+    }
+
+    #[test]
+    fn an_anchor_outside_the_lookup_is_the_one_refusal() {
+        let mine = full_row("msg_mine", "alice/claude-a", json!("t"));
+        assert_eq!(anchor_time(&[mine]).unwrap().to_rfc3339(), "2026-12-01T10:00:00.000001+00:00");
+        // an unknown id and another account's id both come back as no rows
+        assert_eq!(anchor_time(&[]), Err(AFTER_REFUSAL));
     }
 
     #[test]

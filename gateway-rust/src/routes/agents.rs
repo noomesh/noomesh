@@ -1327,7 +1327,7 @@ mod tests {
     #[test]
     fn unread_and_ack_are_per_reader() {
         let repo = crate::test_src::own_code(include_str!("../repo/agent_messages.rs"));
-        let list = crate::test_src::fn_body(&repo, "pub async fn list(");
+        let list = crate::test_src::fn_body(&repo, "fn list_plan<'a>(");
         let acked = crate::test_src::fn_body(&repo, "fn acked_expr(");
         assert!(list.contains("acked_expr(") && acked.contains("noo_agent_message_reads") && acked.contains("x.reader ="),
             "unread must be computed from the per-reader reads table");
@@ -1490,6 +1490,20 @@ mod tests {
 
     /// The route refuses before it waits, takes its slot before it waits, and
     /// the wait answers through the shared view.
+    /// `after=` finds its anchor inside the caller's scope and has one
+    /// refusal, so an id that exists elsewhere cannot be told from one that does not.
+    #[test]
+    fn the_after_anchor_is_looked_up_in_scope_with_one_refusal() {
+        let own = crate::test_src::own_code(include_str!("agents.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn messages_list(");
+        let anchor = &body[body.find("q.after.as_deref()").expect("after")..];
+        let probe = anchor.find("id: Some(id)").expect("the id is a filter on the scoped lookup");
+        let scope = anchor[..probe].rfind("owner,").expect("the lookup carries the owner scope");
+        assert!(scope < probe);
+        assert!(anchor.contains("anchor_time(&rows)"), "one refusal for both cases");
+        assert!(!body.contains("repo::agent_messages::get("), "no unscoped fetch by id in the list route");
+    }
+
     #[test]
     fn the_list_route_checks_scope_then_takes_a_slot_then_waits() {
         let own = crate::test_src::own_code(include_str!("agents.rs"));
@@ -1518,6 +1532,7 @@ mod tests {
             reader: Some("owner/claude-x"),
             limit: 50,
             inbox: None,
+            id: None,
             orphans: crate::repo::agent_messages::OrphanView::Hide,
         };
         assert_eq!(super::applied_filter(&f), json!({"scope": "own: owner", "limit": 50}));
@@ -2755,11 +2770,22 @@ async fn messages_list(
         .transpose()
         .map_err(|e| AppError::BadRequest(format!("since: {e}")))?;
     if let Some(id) = q.after.as_deref() {
-        let after = crate::repo::agent_messages::get(&state.db, id)
+        // The anchor is looked up INSIDE the caller's scope (the one the
+        // listing below applies), so an id that is not there and an id the
+        // caller may not read are the same empty answer and the same refusal.
+        let probe = crate::repo::agent_messages::Filter {
+            agent,
+            owner,
+            node_prefix,
+            id: Some(id),
+            limit: 1,
+            orphans: crate::repo::agent_messages::OrphanView::Hide,
+            ..Default::default()
+        };
+        let rows = crate::repo::agent_messages::list(&state.db, &probe)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .and_then(|m| crate::agent_mail_lean::just_after(&m))
-            .ok_or_else(|| AppError::BadRequest("after: no such message".into()))?;
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let after = crate::agent_mail_lean::anchor_time(&rows).map_err(|m| AppError::BadRequest(m.into()))?;
         since = Some(since.map_or(after, |s| s.max(after)));
     }
     let waiting = q.timeout_s.is_some();
