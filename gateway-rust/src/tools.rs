@@ -1859,11 +1859,19 @@ pub(crate) mod agent_messaging {
         // `after=<message id>`: only what is newer than a message already read.
         let since = match arg_str(args, &["after"]) {
             None => None,
-            Some(id) => match crate::repo::agent_messages::get(&state.db, &id).await {
-                Ok(Some(m)) => crate::agent_mail_lean::just_after(&m),
-                Ok(None) => return err_result(call, "after: no such message".into()),
-                Err(e) => return err_result(call, format!("thread read failed: {e}")),
-            },
+            Some(id) => {
+                // Looked up inside the caller's scope: an unknown id and one
+                // it may not read are the same refusal.
+                let mut probe = mine(&me, None, None, None, false, 1);
+                probe.id = Some(&id);
+                match crate::repo::agent_messages::list(&state.db, &probe).await {
+                    Ok(rows) => match crate::agent_mail_lean::anchor_time(&rows) {
+                        Ok(t) => Some(t),
+                        Err(m) => return err_result(call, m.into()),
+                    },
+                    Err(e) => return err_result(call, format!("thread read failed: {e}")),
+                }
+            }
         };
         let filter = mine(&me, Some(&thread), None, since, false, limit);
         match crate::repo::agent_messages::list(&state.db, &filter).await {
