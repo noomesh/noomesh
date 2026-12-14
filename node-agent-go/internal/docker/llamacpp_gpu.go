@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
 	"github.com/noomesh/noomesh/node-agent-go/internal/nodewl"
 )
@@ -73,7 +74,7 @@ func LlamacppGPUUsable(f GPUFacts) bool {
 // gateway's fit (placement_fit::resolve_target) and noo-cli read it. So such
 // a row never fetches the CUDA image to offload nothing.
 func StartTarget(backend, target string, env map[string]string) string {
-	if backend == "llamacpp" && target == "" && strings.TrimSpace(env["N_GPU_LAYERS"]) == "0" {
+	if backendkey.IsKind(backend, "llamacpp") && target == "" && strings.TrimSpace(env["N_GPU_LAYERS"]) == "0" {
 		return "cpu"
 	}
 	return target

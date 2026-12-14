@@ -458,11 +458,11 @@ pub fn pool_for(node: &Value, target: &str) -> Option<Budget> {
 /// llama.cpp's layer split and Ollama's scheduler. `ollama` and `llamacpp`,
 /// whatever the role (chat, embed and rerank run on the same engines).
 pub fn splits_across_gpus(backend: &str) -> bool {
-    matches!(backend, "ollama" | "llamacpp")
+    crate::backend_key::is_kind(backend, "ollama") || crate::backend_key::is_kind(backend, "llamacpp")
 }
 
 fn is_vllm(backend: &str) -> bool {
-    matches!(backend, "vllm" | "vllm-secondary")
+    crate::backend_key::is_vllm(backend)
 }
 
 /// Each GPU's memory (`gpu_vram_gb`, top level else `capabilities`), when

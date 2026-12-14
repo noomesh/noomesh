@@ -3969,7 +3969,7 @@ pub(crate) fn backend_start_cooled_down(node_id: &str, backend: &str) -> bool {
 /// `:latest` from a 0.6.6 agent, 2026-10-20). It is skipped, logged, and the
 /// next candidate (or the node's own versioned default) is used.
 pub(crate) fn backend_image_ref(backend: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let (operator, locked) = match backend {
+    let (operator, locked) = match crate::backend_key::kind_of(backend) {
         "vllm" => ("VLLM_IMAGE", "NOO_BACKEND_IMAGE_VLLM"),
         "vllm-secondary" => ("VLLM2_IMAGE", "NOO_BACKEND_IMAGE_VLLM_SECONDARY"),
         "ollama" => ("OLLAMA_IMAGE", "NOO_BACKEND_IMAGE_OLLAMA"),
@@ -4112,14 +4112,14 @@ pub(crate) async fn start_backend_core(
     // what their local .env says. Empty/missing fields fall through to
     // the worker's env (backwards compat for hand-started backends).
     let mut start_body = json!({"backend": backend, "model": model});
-    if backend == "vllm" {
+    if crate::backend_key::is_kind(&backend, "vllm") {
         start_body["gpu_count"] = json!(1);
     }
     if let Some(image) = backend_image_ref(backend.as_str(), &|k: &str| std::env::var(k).ok()) {
         start_body["image"] = json!(image);
     }
     let env = std::env::var;
-    if backend == "vllm" {
+    if crate::backend_key::is_kind(&backend, "vllm") {
         for (key, json_field) in [
             ("VLLM_TOOL_PARSER", "tool_parser"),
             ("VLLM_REASONING_PARSER", "reasoning_parser"),
@@ -5205,7 +5205,7 @@ pub(crate) fn validate_target(backend: &str, target: Option<&str>, node: &Value)
     if backend == "harness" {
         return Err("the harness is a host service: it has no hardware target".into());
     }
-    if t == "cpu" && (backend == "vllm" || backend == "vllm-secondary") {
+    if t == "cpu" && crate::backend_key::is_vllm(backend) {
         return Err("vLLM runs on a GPU only: place a llamacpp or ollama model to run on cpu".into());
     }
     if t == "gpu" && crate::placement_fit::node_reports_memory(node) && !crate::placement_fit::node_has_gpu(node) {
@@ -5231,7 +5231,7 @@ pub(crate) const VLLM_MIN_COMPUTE_CAP: &str = "7.5";
 
 /// The backends that run the pinned vLLM image.
 pub(crate) fn is_vllm_backend(backend: &str) -> bool {
-    matches!(backend, "vllm" | "vllm-secondary")
+    crate::backend_key::is_vllm(backend)
 }
 
 /// What the pinned vLLM makes of a GPU of compute capability `cap` (the
@@ -5296,7 +5296,7 @@ pub(crate) fn validate_vllm_compute(node_id: &str, backend: &str, desired: &str,
 /// and says so). A node that reports no card count is not refused. Only the
 /// `vllm` backend carries the ask: the node agent reads it for no other.
 pub(crate) fn validate_vllm_gpus(node_id: &str, backend: &str, desired: &str, env: Option<&Value>, node: &Value, force: bool) -> Result<Option<String>, String> {
-    if desired != "running" || backend != "vllm" {
+    if desired != "running" || !crate::backend_key::is_kind(backend, "vllm") {
         return Ok(None);
     }
     let Some(env) = env.and_then(Value::as_object) else { return Ok(None) };

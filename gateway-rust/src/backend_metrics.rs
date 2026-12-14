@@ -279,7 +279,7 @@ async fn fetch(state: &AppState, node: &str, backend: &str) -> anyhow::Result<St
 pub fn targets(placements: &[(String, String, Option<String>, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = placements
         .iter()
-        .filter(|(_, b, _, _)| METRICS_BACKENDS.contains(&b.as_str()))
+        .filter(|(_, b, _, _)| METRICS_BACKENDS.contains(&crate::backend_key::kind_of(b)))
         .map(|(n, b, _, _)| (n.clone(), b.clone()))
         .collect();
     out.sort();

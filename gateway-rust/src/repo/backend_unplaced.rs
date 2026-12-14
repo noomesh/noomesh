@@ -68,8 +68,10 @@ pub struct Tombstone {
 /// this node's or a value that does not say when (never shipped).
 pub fn parse(node: &str, key: &str, value: &str) -> Option<Tombstone> {
     let rest = key.strip_prefix(PREFIX)?.strip_prefix(node)?.strip_prefix(':')?;
-    let (backend, role) = rest.split_once(':')?;
-    if backend.is_empty() || role.is_empty() || role.contains(':') {
+    // A role never holds a separator, a backend key may (`<kind>:<lane>`): the
+    // role is what follows the LAST one.
+    let (backend, role) = rest.rsplit_once(':')?;
+    if backend.is_empty() || role.is_empty() || crate::backend_key::parse(backend).is_err() {
         return None;
     }
     let v: Value = serde_json::from_str(value).ok()?;
@@ -265,6 +267,18 @@ mod tests {
         assert!(parse("node-a", &key("node-ab", "ollama", "chat"), &value(&at(NOW), "op")).is_none());
         assert!(parse("node-a", &key("node-a", "ollama", "chat"), "{\"by\":\"op\"}").is_none(), "no time, no tombstone");
         assert!(parse("node-a", &key("node-a", "ollama", "chat"), "not json").is_none());
+    }
+
+    /// A backend key with a lane (`<kind>:<lane>`) holds a separator; the role
+    /// is what follows the last one, and a malformed key is no tombstone.
+    #[test]
+    fn a_lane_key_survives_the_round_trip() {
+        let t = tomb("vllm:b", "chat", NOW);
+        assert_eq!((t.backend.as_str(), t.role.as_str()), ("vllm:b", "chat"));
+        let malformed = key("node-a", "vllm:B", "chat");
+        assert!(parse("node-a", &malformed, &value(&at(NOW), "op")).is_none());
+        let extra = key("node-a", "vllm:b:c", "chat");
+        assert!(parse("node-a", &extra, &value(&at(NOW), "op")).is_none());
     }
 
     /// The generic settings writes refuse the namespace.
