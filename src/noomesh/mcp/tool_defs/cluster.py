@@ -61,6 +61,9 @@ class PaiModelsCached(ToolDef):
     path: ClassVar[str] = "/api/models/cached"
     tags: ClassVar[List[str]] = ["cluster", "models"]
 
+    limit: Optional[int] = Field(default=None, ge=1, le=500, description="Max rows (default 100, max 500)")
+    offset: Optional[int] = Field(default=None, ge=0, description="Rows to skip, for the next page")
+
     def format_response(self, data: Any) -> str:
         if not isinstance(data, (dict, list)):
             return str(data)

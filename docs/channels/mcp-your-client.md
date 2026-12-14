@@ -56,6 +56,30 @@ gone). How long the gateway spent on the call is in the result's `_meta`
 object as `elapsed_ms` (whole milliseconds), on errors too, never inside the
 tool's own JSON.
 
+**Long lists.** Seven list tools answer with one page by default and take a
+`limit` (at least 1; a larger number is cut to the tool's maximum). Tools
+that can page also take `offset`.
+
+| Tool | Default | Max | Pages with |
+|---|---|---|---|
+| `noo_graph_search_entities` | 50 | 500 | `offset` |
+| `noo_graph_neighbors` | 50 | 500 | `offset` |
+| `noo_models_cached` (operator door) | 100 | 500 | `offset` |
+| `noo_prompt_skills_list` (operator door) | 50 | 500 | `offset` |
+| `noo_heartbeat_list_tasks` (operator door) | 50 | 500 | `offset` |
+| `noo_channel_list_recipients` (operator door) | 100 | 500 | `offset` |
+| `noo_job_list` | 50 | 200 | `limit` only (newest first) |
+
+An answer that fits is exactly what it always was. When rows were left out,
+the result says so in its `_meta` (`truncated: true`, `returned`, `total`
+when the gateway knows it, and `next`, the argument that fetches more, for
+example `{"offset": 50}`), and a second text block carries the same facts as
+one sentence. The tool's own JSON keeps its shape, a bare array included.
+Rows that are paged are ordered by a stable key, so a second page never
+repeats the first. A `limit` of 0 or less is refused. A call that needs
+every row loops: ask again with `offset` set to `next.offset` until the
+result has no `truncated`.
+
 Each session has its own agent name, `<account>/<type>-<session>`: the type
 is your client (`claude`, `codex`, `cursor`, `gemini`, else the name your
 client reports, else your key's label) and the session part is random, so a

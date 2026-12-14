@@ -97,6 +97,8 @@ class PaiJobList(ToolDef):
     path: ClassVar[str] = "/api/jobs"
     tags: ClassVar[List[str]] = ["scheduler", "jobs", "external"]
 
+    limit: Optional[int] = Field(default=None, ge=1, le=200, description="Max rows (default 50, max 200)")
+
     def format_response(self, data: Any) -> str:
         if not isinstance(data, (dict, list)):
             return str(data)

@@ -40,6 +40,8 @@ class PaiGraphSearchEntities(ToolDef):
         default=True,
         description="Enable semantic embedding fallback if text match is sparse (default: true)",
     )
+    limit: Optional[int] = Field(default=None, ge=1, le=500, description="Max rows (default 50, max 500)")
+    offset: Optional[int] = Field(default=None, ge=0, description="Rows to skip, for the next page")
 
     def format_response(self, data: Any) -> str:
         if isinstance(data, list):
@@ -93,6 +95,8 @@ class PaiGraphNeighbors(ToolDef):
         default=None,
         description="Comma-separated edge types to filter (e.g. 'CAUSES,DEPENDS_ON'). Omit for all types.",
     )
+    limit: Optional[int] = Field(default=None, ge=1, le=500, description="Max rows (default 50, max 500)")
+    offset: Optional[int] = Field(default=None, ge=0, description="Rows to skip, for the next page")
 
 
 @register

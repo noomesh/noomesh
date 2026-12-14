@@ -47,7 +47,7 @@ use axum::{
 use serde_json::{json, Map, Value};
 
 use crate::mcp_external::{
-    execute_spec, rpc_error, rpc_http_error, Manifest, ToolSpec, EXPECTED_MANIFEST_VERSION,
+    rpc_error, rpc_http_error, Manifest, ToolSpec, EXPECTED_MANIFEST_VERSION,
 };
 use crate::door_signin::NO_SIGN_IN;
 use crate::mcp_protocol::{self, Envelope};
@@ -505,17 +505,11 @@ async fn dispatch(
                 };
                 return env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
             }
-            match execute_spec(spec, args, auth).await.map(|v| crate::agent_mailbox::with_note(v, note)) {
-                Ok(v) => env.tool_result(started,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": mcp_protocol::compact(&v),
-                        }],
-                        "isError": false,
-                    }),
-                    SERVER_NAME,
-                ),
+            match crate::door_limits::execute_bounded(spec, args, auth)
+                .await
+                .map(|(v, cut)| (crate::agent_mailbox::with_note(v, note), cut))
+            {
+                Ok((v, cut)) => env.tool_result(started, crate::door_limits::content(&v, cut.as_ref()), SERVER_NAME),
                 Err(e) => env.tool_result(started,
                     json!({
                         "content": [{"type": "text", "text": e}],
@@ -561,7 +555,7 @@ mod tests {
             assert!(answer.contains(&format!("\"{n}\" =>")), "{n} is native but this door does not answer it");
         }
         let d = crate::test_src::fn_body(src, "async fn dispatch(");
-        let (intercept, call) = (d.find("if spec.native {").expect("native intercept"), d.find("execute_spec(spec").expect("self-call"));
+        let (intercept, call) = (d.find("if spec.native {").expect("native intercept"), d.find("execute_bounded(spec").expect("self-call"));
         assert!(intercept < call, "the native answer must come before the self-call");
     }
 
