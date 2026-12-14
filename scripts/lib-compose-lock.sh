@@ -51,24 +51,41 @@ _compose_lock_span() {
 # that cannot be written costs only the notice, never the lock.
 _compose_lock_write_holder() {
     local rec tmp name
-    rec="$(_compose_lock_record)"; tmp="$rec.$$.tmp"
+    rec="$(_compose_lock_record)"
     name="${0##*/}"; name="${name//[^[:print:]]/ }"
-    ( umask 077; printf 'pid=%s\nstart=%s\ncmd=%s\n' "$$" "$(date +%s)" "$name" > "$tmp" ) 2>/dev/null \
-        && mv -f "$tmp" "$rec" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+    # The lock lives in a shared directory: never write through a predictable
+    # name. A fresh file (mktemp, O_EXCL) in the same directory, 0600, then a
+    # rename over the record; a link already at the record path is replaced,
+    # never followed.
+    tmp="$(mktemp "$rec.XXXXXX" 2>/dev/null)" || return 0
+    chmod 600 "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    printf 'pid=%s\nstart=%s\ncmd=%s\n' "$$" "$(date +%s)" "$name" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    if [ -d "$rec" ] && [ ! -L "$rec" ]; then rm -f "$tmp"; return 0; fi
+    [ -L "$rec" ] && rm -f "$rec"
+    mv -fT "$tmp" "$rec" 2>/dev/null || mv -f "$tmp" "$rec" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
     return 0
 }
 
 # Print "<cmd> (pid N, running T)" for the recorded holder; status 1 (and no
 # output) when there is no readable record or its process is gone.
 _compose_lock_holder_line() {
-    local rec k v pid="" start="" cmd=""
+    local rec k v pid="" start="" cmd="" data
     rec="$(_compose_lock_record)"
-    [ -r "$rec" ] || return 1
+    # A regular file only (never a link or a device), and only its first bytes.
+    [ -f "$rec" ] && [ ! -L "$rec" ] || return 1
+    data="$(head -c 512 -- "$rec" 2>/dev/null)" || return 1
     while IFS='=' read -r k v; do
-        case "$k" in pid) pid="$v" ;; start) start="$v" ;; cmd) cmd="$v" ;; esac
-    done < "$rec"
+        v="${v//[^[:print:]]/}"
+        case "$k" in
+            pid) [ -n "$pid" ] || pid="$v" ;;
+            start) [ -n "$start" ] || start="$v" ;;
+            cmd) [ -n "$cmd" ] || cmd="${v:0:64}" ;;
+        esac
+    done <<< "$data"
     case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
+    [ "${#pid}" -le 10 ] || return 1
     case "$start" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#start}" -le 12 ] || return 1
     [ -n "$cmd" ] || return 1
     # Alive? ps answers for another user's process too (kill -0 would not).
     ps -p "$pid" >/dev/null 2>&1 || return 1

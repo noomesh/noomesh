@@ -991,7 +991,10 @@ drain_started, drained_at}`, plus `workload` for a reservation and
   a small record to a sidecar file beside the lock (pid, the `noo` subcommand
   words, start time; never arguments or values; mode 0600) and removes it on
   release; the store's is `secrets/.env.sops.holder`, which the verify row
-  `secrets not in env` accepts by name (the lock file itself stays empty). A
+  `secrets not in env` judges: it passes only as a regular, owner-only file of
+  at most 256 bytes holding exactly the three `pid=`, `start=`, `cmd=` lines
+  (`cmd` is `noo` and plain subcommand words); anything else under that name
+  fails the row and is named (the lock file itself stays empty). A
   waiter prints one line, `waiting for `noo security secrets rotate` (pid 4121,
   running 38 s)`, then waits as before, and the timeout text names the holder
   too. The flock stays the only authority: a record whose process is gone, or
@@ -999,7 +1002,10 @@ drain_started, drained_at}`, plus `workload` for a reservation and
   record the text is the plain one. The add-on pins lock and the model cache
   lock wait as they always did and print the same line after 2 s. The compose
   lock (`/tmp/noo-compose.lock`, shared by the launcher scripts and
-  `noo-hostd`) keeps its record in `<lock>.holder`, prints it when waiting
+  `noo-hostd`) keeps its record in `<lock>.holder` (written through a fresh
+  temporary file and a rename, so a link pre-placed in the shared directory is
+  replaced, never followed; read only from a regular file, a few hundred bytes,
+  control characters dropped), prints it when waiting
   and when giving up, and falls back to a `fuser`/`lsof` lookup only when no
   record is readable.
 - The bus users file is written by one process at a time. Every render takes

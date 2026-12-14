@@ -8,12 +8,14 @@ package hostd
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 // composeLockPath must match scripts/lib-compose-lock.sh EXACTLY. The whole
@@ -72,8 +74,29 @@ func (h composeHolder) render() string {
 	return fmt.Sprintf("pid=%d\nstart=%d\ncmd=%s\n", h.pid, h.start, cmd)
 }
 
+// composeHolderMaxBytes bounds how much of a record is read.
+const composeHolderMaxBytes = 512
+
+// cleanHolderText keeps printable characters only (no control characters, no
+// escape sequences' ESC byte) and at most limit runes: one short line.
+func cleanHolderText(v string, limit int) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range v {
+		if n >= limit {
+			break
+		}
+		if unicode.IsPrint(r) {
+			b.WriteRune(r)
+			n++
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func parseComposeHolder(text string) (composeHolder, bool) {
 	var h composeHolder
+	var seenCmd bool
 	for _, line := range strings.Split(text, "\n") {
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
@@ -82,25 +105,38 @@ func parseComposeHolder(text string) (composeHolder, bool) {
 		v = strings.TrimSpace(v)
 		switch k {
 		case "pid":
-			h.pid, _ = strconv.Atoi(v)
+			if h.pid == 0 {
+				h.pid, _ = strconv.Atoi(cleanHolderText(v, 10))
+			}
 		case "start":
-			h.start, _ = strconv.ParseInt(v, 10, 64)
+			if h.start == 0 {
+				h.start, _ = strconv.ParseInt(cleanHolderText(v, 12), 10, 64)
+			}
 		case "cmd":
-			h.cmd = v
+			if !seenCmd {
+				seenCmd = true
+				h.cmd = cleanHolderText(v, 64)
+			}
 		}
 	}
 	return h, h.pid > 0 && h.start > 0 && h.cmd != ""
 }
 
-// writeComposeHolder records this process as the holder: a temp file at 0600,
-// renamed over the record. The lock file itself is never written. Best effort.
+// writeComposeHolder records this process as the holder. The lock lives in a
+// shared directory, so the record is never written through a name another
+// user could have pre-placed: a new file (CreateTemp, O_EXCL) in the lock's
+// directory at 0600, renamed over the record. A link already at the record
+// path is replaced, not followed. The lock file itself is never written.
+// Best effort.
 func writeComposeHolder(path string, h composeHolder) {
-	tmp := fmt.Sprintf("%s.%d.tmp", path, h.pid)
-	if err := os.WriteFile(tmp, []byte(h.render()), 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return
 	}
-	_ = os.Chmod(tmp, 0o600)
-	if err := os.Rename(tmp, path); err != nil {
+	tmp := f.Name()
+	_, werr := f.WriteString(h.render())
+	cerr := f.Close()
+	if werr != nil || cerr != nil || os.Chmod(tmp, 0o600) != nil || os.Rename(tmp, path) != nil {
 		_ = os.Remove(tmp)
 	}
 }
@@ -112,7 +148,17 @@ func composePidAlive(pid int) bool {
 
 // readComposeHolder returns the record at path when its pid is still running.
 func readComposeHolder(path string) (composeHolder, bool) {
-	b, err := os.ReadFile(path)
+	// A regular file only (a link or a device is not a record), and only its
+	// first bytes.
+	if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {
+		return composeHolder{}, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return composeHolder{}, false
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, composeHolderMaxBytes))
 	if err != nil {
 		return composeHolder{}, false
 	}
