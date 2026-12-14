@@ -167,6 +167,10 @@ fn allowed_in_secrets_dir(rel: &str) -> bool {
     name == "env.sops"
         || name.starts_with("env.sops.bak_")
         || CLI_WRITTEN_UNDER_SECRETS.contains(&name)
+        // Who holds the store lock (pid, `noo` subcommand words, start time):
+        // value-free, present while a writer runs, and left behind by one that
+        // died. The next take replaces it.
+        || name == super::secrets::STORE_HOLDER_NAME
         // The store's re-encrypted copy mid-rotation (`.env.sops.rotating.<pid>`):
         // ciphertext, and gone when the rotation finishes. The `.plain.` and
         // `.verify.` siblings are plaintext and stay residue.
@@ -203,7 +207,7 @@ fn residue_remedy(env_failed: bool, leftovers: &[&String], rm_lock: Option<&str>
     if !leftovers.is_empty() {
         parts.push(format!(
             "shred -u {} — only files that hold a plaintext secret (a passphrase, a `.plain.` file); \
-             the store, its `.bak_*` copies, `rotations.json`, `reveal-audit.log` and the EMPTY owner-only `.env.sops.lock` belong there",
+             the store, its `.bak_*` copies, `rotations.json`, `reveal-audit.log`, the `.env.sops.holder` record and the EMPTY owner-only `.env.sops.lock` belong there",
             leftovers.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
         ));
     }
@@ -1620,6 +1624,7 @@ mod tests {
             "secrets/reveal-audit.log",
             "secrets/rotations.json",
             "secrets/.env.sops.rotating.4242",
+            "secrets/.env.sops.holder",
         ] {
             assert!(allowed_in_secrets_dir(ok), "{ok} must be allowed");
         }
@@ -1629,6 +1634,8 @@ mod tests {
             "secrets/backup_passphrase.txt",
             "secrets/age_backup_passphrase.txt",
             "secrets/.runtime/pgpass",
+            "secrets/.env.sops.holder.old",
+            "secrets/env.sops.holder",
             "rotations.json",
         ] {
             assert!(!allowed_in_secrets_dir(bad), "{bad} must be residue");
@@ -2267,6 +2274,25 @@ mod docker_refused_tests {
         assert_eq!(scan(&root).verdict, Verdict::Ok);
         let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&lock).unwrap().permissions());
         assert_eq!(mode & 0o177, 0, "the lock is owner-only: {mode:o}");
+    }
+
+    /// The holder record is written while a writer runs and the lock stays
+    /// empty beside it: the row is clean with the record present, and a record
+    /// a crashed writer left behind is not residue either.
+    #[test]
+    fn the_holder_record_beside_an_empty_lock_is_not_residue() {
+        let root = install("holder");
+        write_through_the_product_path(&root);
+        let holder = root.join("secrets").join(super::super::secrets::STORE_HOLDER_NAME);
+        assert!(!holder.exists(), "a finished write removes its record");
+        std::fs::write(&holder, "pid=2000000000\nstart=1\ncmd=noo security secrets rotate\n").unwrap();
+        assert_eq!(std::fs::metadata(root.join("secrets/.env.sops.lock")).unwrap().len(), 0, "the lock stays empty");
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        // The next take replaces it and the finished write removes it.
+        write_through_the_product_path(&root);
+        assert!(!holder.exists());
+        assert_eq!(scan(&root).verdict, Verdict::Ok);
     }
 
     #[test]

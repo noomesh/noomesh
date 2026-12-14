@@ -3440,7 +3440,7 @@ pub(crate) const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::fro
 /// users lock (`nats_users::UsersLock`), that one is OUTER and this one
 /// INNER; nothing here ever takes the bus lock.
 #[derive(Debug)]
-pub(crate) struct StoreLock(std::fs::File);
+pub(crate) struct StoreLock(std::fs::File, crate::lock_holder::Holding);
 
 thread_local! {
     /// Set while this thread holds the store lock: a second take on the same
@@ -3453,6 +3453,13 @@ thread_local! {
 /// empty owner-only regular file, and nothing else under `secrets/` that is
 /// not the store.
 pub(crate) const STORE_LOCK_NAME: &str = ".env.sops.lock";
+
+/// File name of the holder record beside the lock: who holds it and since
+/// when (pid, `noo` subcommand words, start time; never arguments or values).
+/// It is a sidecar so the lock itself stays empty; it sits in the same
+/// directory, and the verify row `secrets not in env` accepts exactly this
+/// name (a record a crashed holder left behind is not residue).
+pub(crate) const STORE_HOLDER_NAME: &str = ".env.sops.holder";
 
 /// Take the lock for the store at `target`, waiting up to `wait`.
 pub(crate) fn take_store_lock(target: &Path, wait: std::time::Duration) -> Result<StoreLock, String> {
@@ -3496,18 +3503,22 @@ pub(crate) fn take_store_lock(target: &Path, wait: std::time::Duration) -> Resul
             }
         }
     }
+    let holder = path.with_file_name(STORE_HOLDER_NAME);
+    let mut notice = crate::lock_holder::Notice::new(&holder);
     let deadline = std::time::Instant::now() + wait;
     loop {
         // SAFETY: flock on a descriptor this value owns.
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             STORE_LOCK_HELD.with(|h| h.set(true));
-            return Ok(StoreLock(f));
+            // The record is written only once the lock is held, to its own file.
+            return Ok(StoreLock(f, crate::lock_holder::publish(&holder)));
         }
+        notice.on_wait();
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "another `noo` process has held the secrets store lock ({}) for longer than {}s — \
+                "{} has held the secrets store lock ({}) for longer than {}s — \
                  nothing was written; re-run once it finishes",
-                path.display(), wait.as_secs()));
+                crate::lock_holder::who(&holder), path.display(), wait.as_secs()));
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
@@ -3517,6 +3528,9 @@ impl Drop for StoreLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd as _;
         STORE_LOCK_HELD.with(|h| h.set(false));
+        // The record goes before the lock does, so a taker never meets a
+        // record of a holder that has already let go.
+        self.1.release();
         // SAFETY: unlocking our own descriptor.
         unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
@@ -9428,6 +9442,49 @@ mod store_lock_tests {
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         rmw_store(&target, WAIT, &backend, |m| { m.insert("K".into(), "v".into()); Ok(()) }).unwrap();
+    }
+
+    /// A writer refused by the lock says who holds it, the lock file stays
+    /// empty, the record is owner-only and sits beside it, and a record whose
+    /// lock is free is replaced by the next take.
+    #[test]
+    fn a_refused_writer_names_the_holder_and_the_lock_stays_empty() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let target = scratch("who");
+        let lock = target.with_file_name(STORE_LOCK_NAME);
+        let record = target.with_file_name(STORE_HOLDER_NAME);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let t = target.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = take_store_lock(&t, Duration::from_secs(1)).unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        assert_eq!(std::fs::metadata(&lock).unwrap().len(), 0, "the lock file stays empty");
+        assert_eq!(std::fs::metadata(&record).unwrap().permissions().mode() & 0o777, 0o600);
+        let err = take_store_lock(&target, Duration::from_millis(150)).unwrap_err();
+        assert!(
+            err.starts_with(&format!("`noo` (pid {}, running", std::process::id())) && err.contains("has held the secrets store lock"),
+            "{err}"
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(!record.exists(), "the record goes with the lock");
+        assert_eq!(std::fs::metadata(&lock).unwrap().len(), 0);
+        // A record beside a FREE lock is ignored and replaced.
+        std::fs::write(&record, format!("pid={}\nstart=1\ncmd=noo stale\n", std::process::id())).unwrap();
+        let again = take_store_lock(&target, Duration::from_secs(1)).unwrap();
+        assert!(!std::fs::read_to_string(&record).unwrap().contains("noo stale"));
+        drop(again);
+        // With no record, the text is the old one.
+        let a = take_store_lock(&target, Duration::from_secs(1)).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        let t2 = target.clone();
+        let err = std::thread::spawn(move || take_store_lock(&t2, Duration::from_millis(100)).unwrap_err()).join().unwrap();
+        assert!(err.starts_with("another `noo` process has held the secrets store lock"), "{err}");
+        drop(a);
     }
 
     /// The lock is its own file, not the store: replacing the store by rename

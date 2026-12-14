@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -45,7 +47,110 @@ func composeLockWait() time.Duration {
 // matching bash. That is the lesser evil: refusing every recreate because
 // /tmp is odd would make the guard itself the outage.
 func acquireComposeLock(ctx context.Context) (func(), error) {
+	return acquireComposeLockWithin(ctx, composeLockWait())
+}
+
+// composeHolder is the record a holder leaves beside the lock (never in it):
+// who holds it and since when. The flock stays the only authority; a record
+// whose pid is gone, or that sits beside a free lock, is ignored and replaced.
+// The format is shared with scripts/lib-compose-lock.sh (key=value lines).
+type composeHolder struct {
+	pid   int
+	start int64
+	cmd   string
+}
+
+func composeHolderPath(lock string) string { return lock + ".holder" }
+
+func (h composeHolder) render() string {
+	cmd := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, h.cmd)
+	return fmt.Sprintf("pid=%d\nstart=%d\ncmd=%s\n", h.pid, h.start, cmd)
+}
+
+func parseComposeHolder(text string) (composeHolder, bool) {
+	var h composeHolder
+	for _, line := range strings.Split(text, "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "pid":
+			h.pid, _ = strconv.Atoi(v)
+		case "start":
+			h.start, _ = strconv.ParseInt(v, 10, 64)
+		case "cmd":
+			h.cmd = v
+		}
+	}
+	return h, h.pid > 0 && h.start > 0 && h.cmd != ""
+}
+
+// writeComposeHolder records this process as the holder: a temp file at 0600,
+// renamed over the record. The lock file itself is never written. Best effort.
+func writeComposeHolder(path string, h composeHolder) {
+	tmp := fmt.Sprintf("%s.%d.tmp", path, h.pid)
+	if err := os.WriteFile(tmp, []byte(h.render()), 0o600); err != nil {
+		return
+	}
+	_ = os.Chmod(tmp, 0o600)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func composePidAlive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || err == syscall.EPERM
+}
+
+// readComposeHolder returns the record at path when its pid is still running.
+func readComposeHolder(path string) (composeHolder, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return composeHolder{}, false
+	}
+	h, ok := parseComposeHolder(string(b))
+	if !ok || !composePidAlive(h.pid) {
+		return composeHolder{}, false
+	}
+	return h, true
+}
+
+// fmtSpan renders a length of time in plain units: 14 s, 3 min 20 s, 1 h 5 min.
+func fmtSpan(secs int64) string {
+	if secs < 0 {
+		secs = 0
+	}
+	switch {
+	case secs >= 3600:
+		if m := (secs % 3600) / 60; m != 0 {
+			return fmt.Sprintf("%d h %d min", secs/3600, m)
+		}
+		return fmt.Sprintf("%d h", secs/3600)
+	case secs >= 60:
+		if s := secs % 60; s != 0 {
+			return fmt.Sprintf("%d min %d s", secs/60, s)
+		}
+		return fmt.Sprintf("%d min", secs/60)
+	}
+	return fmt.Sprintf("%d s", secs)
+}
+
+// describe: "noo-hostd (pid 4121, running 38 s)".
+func (h composeHolder) describe(now time.Time) string {
+	return fmt.Sprintf("%s (pid %d, running %s)", h.cmd, h.pid, fmtSpan(now.Unix()-h.start))
+}
+
+func acquireComposeLockWithin(ctx context.Context, wait time.Duration) (func(), error) {
 	path := composeLockPath()
+	record := composeHolderPath(path)
 	// Read-only (flock needs no write access), created if absent: a file
 	// another user created 0644 (root's after-boot run vs the owner's, rc.1
 	// rehearsal) is still lockable, where a write-open was refused and the
@@ -58,18 +163,34 @@ func acquireComposeLock(ctx context.Context) (func(), error) {
 		return func() {}, nil
 	}
 
-	deadline := time.Now().Add(composeLockWait())
+	deadline := time.Now().Add(wait)
+	told := false
 	for {
 		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
+			me := composeHolder{pid: os.Getpid(), start: time.Now().Unix(), cmd: filepath.Base(os.Args[0])}
+			writeComposeHolder(record, me)
 			return func() {
+				// The record goes before the lock does, and only while it is ours.
+				if h, ok := readComposeHolder(record); ok && h.pid == me.pid {
+					_ = os.Remove(record)
+				}
 				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 				_ = f.Close()
 			}, nil
 		}
+		if !told {
+			if h, ok := readComposeHolder(record); ok {
+				told = true
+				fmt.Fprintf(os.Stderr, "waiting for the compose lock held by %s\n", h.describe(time.Now()))
+			}
+		}
 		if time.Now().After(deadline) {
 			_ = f.Close()
-			return nil, fmt.Errorf("gave up waiting for the compose lock after %s", composeLockWait())
+			if h, ok := readComposeHolder(record); ok {
+				return nil, fmt.Errorf("gave up waiting for the compose lock after %s; held by %s", wait, h.describe(time.Now()))
+			}
+			return nil, fmt.Errorf("gave up waiting for the compose lock after %s", wait)
 		}
 		if !sleepCtx(ctx, 500*time.Millisecond) {
 			_ = f.Close()

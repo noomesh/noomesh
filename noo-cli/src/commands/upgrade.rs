@@ -5899,7 +5899,7 @@ fn wait_for_gateway(g: &Globals, secs: u64) -> Result<(), (String, &'static str)
         if last == GatewayGate::Ready {
             if !g.json {
                 match poll.take() {
-                    Some(p) => p.done(&format!("gateway healthy after {}s", start.elapsed().as_secs())),
+                    Some(p) => p.done("gateway healthy"),
                     None => ui::done("gateway healthy"),
                 }
             }
