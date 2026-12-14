@@ -110,7 +110,7 @@ func TestComposeHolderRecordAndSpans(t *testing.T) {
 	if _, ok := parseComposeHolder("pid=1\nstart=1\n"); ok {
 		t.Fatal("a record without a command was believed")
 	}
-	if g := h.describe(time.Unix(138, 0)); g != "noo-hostd extra (pid 4121, running 38 s)" {
+	if g := got.describe(time.Unix(138, 0)); g != "noo-hostd extra (pid 4121, running 38 s)" {
 		t.Fatalf("describe: %q", g)
 	}
 	for secs, want := range map[int64]string{14: "14 s", 60: "1 min", 200: "3 min 20 s", 3900: "1 h 5 min", 3600: "1 h"} {
