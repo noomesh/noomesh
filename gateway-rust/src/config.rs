@@ -317,9 +317,13 @@ pub struct McpConfig {
     pub port: Option<u16>,             // retired: no listener to bind
 }
 
-/// Inference token-budget knobs shared by the Rust agent loop.
+/// Inference token budgets and interactive chat admission.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct InferenceConfig {
+    #[serde(default)]
+    pub chat_slots: u16,                 // per gateway; zero disables admission
+    #[serde(default)]
+    pub chat_weights: HashMap<String, u8>, // authenticated kind/subject -> 1..=8
     #[serde(default)]
     pub vllm_max_model_len: Option<u32>,  // env VLLM_MAX_MODEL_LEN
     #[serde(default)]

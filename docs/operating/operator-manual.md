@@ -377,6 +377,39 @@ Run the drill monthly:
 The script ships in the standalone deploy slice under `~/.noo`; from a
 checkout, run `scripts/restore-drill.sh` there instead.
 
+## Sharing interactive chat capacity
+
+Set `inference.chat_slots` in `noomesh.yaml` to the number of concurrent
+interactive chats **per gateway process**. Omit it or set it to zero to
+disable admission control (the default). Size it for the combined concurrency
+your backends sustain. Each gateway reads its settings at startup.
+
+```yaml
+inference:
+  chat_slots: 4
+  chat_weights:
+    "user/example": 3
+```
+
+A single caller can use every free slot. When callers queue together, the
+gateway grants slots in weighted round robin order, oldest request first
+within each caller. In this example, with two continuously queued callers,
+`user/example` receives three starts for each start by an unlisted caller.
+Shares count requests, so long generations can use more GPU time. Existing
+answers keep running, including streams until they finish or disconnect.
+
+Use the authenticated actor kind and subject from request traces joined by
+`/`. Machine keys bound to one user share that user's queue. Give workloads
+distinct principals to schedule them independently. Weights default to one
+and are clamped to 1–8. Requests without a recorded principal share one
+default queue. Request labels cannot select a weight.
+
+The limit covers interactive external, v1 and API chat through the shared
+gateway failover path, including pinned requests. It excludes background
+turns and other inference paths. Each caller can queue 16 requests, up to
+128 total. Overflow or a wait of 15 seconds returns HTTP 429 with
+`Retry-After: 1`. Backend availability checks still apply after admission.
+
 ## Routine checks
 
 ```sh

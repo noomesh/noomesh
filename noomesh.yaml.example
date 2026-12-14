@@ -173,6 +173,11 @@ worker:
 
 # Rust agent-loop token budget (config-graduation phase 2)
 inference:
+  # Optional per-gateway concurrency cap for interactive chat. Zero disables it.
+  chat_slots: 0
+  # Shares under contention, keyed by authenticated kind/subject (1..8).
+  # chat_weights:
+  #   "user/example": 2
   vllm_max_model_len: 16384   # env VLLM_MAX_MODEL_LEN
   vllm_max_tokens: 4096       # env VLLM_MAX_TOKENS — output reserve; keep ≥256 for thinking models
 
