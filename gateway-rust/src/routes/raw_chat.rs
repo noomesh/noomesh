@@ -336,6 +336,8 @@ pub enum Outcome {
 /// pool counts the request as open for exactly that long.
 #[derive(Clone, Debug)]
 pub struct RetryGuard {
+    // Held across failover by the caller, then by the winning stream.
+    _admission: Option<Arc<super::chat_admission::Permit>>,
     streamed: Arc<AtomicBool>,
     max_attempts: usize,
     ticket: Arc<std::sync::Mutex<Option<classes::InFlight>>>,
@@ -343,7 +345,7 @@ pub struct RetryGuard {
 
 impl RetryGuard {
     pub fn new(max_attempts: usize) -> Self {
-        Self { streamed: Arc::new(AtomicBool::new(false)), max_attempts, ticket: Arc::default() }
+        Self { _admission: None, streamed: Arc::new(AtomicBool::new(false)), max_attempts, ticket: Arc::default() }
     }
     /// Keep `ticket` open for as long as this guard (or a clone) lives.
     pub fn hold(&self, ticket: classes::InFlight) {
@@ -998,6 +1000,18 @@ where
     } else {
         candidates
     };
+    // Admit once per chat, including strict pins. Re-evaluate expected
+    // wait after a slot opens, before trying any backend.
+    let admission = if expected_wait::interactive(source) {
+        super::chat_admission::acquire().await.map_err(|_| {
+            let mut e = RawChatError::new(StatusCode::TOO_MANY_REQUESTS, "backend_busy", "interactive chat admission full or timed out");
+            e.public = Some("Chat capacity is busy. Retry shortly.".into());
+            e.retry_after = Some(1);
+            e
+        })?
+    } else {
+        None
+    };
     let planned: Vec<Candidate>;
     let mut original: Vec<usize> = base.clone();
     let (candidates, retry_first) = if !strict && expected_wait::interactive(source) {
@@ -1048,7 +1062,7 @@ where
     };
     let deadline = Instant::now() + OVERALL_DEADLINE;
     let client = crate::tls::failover_client();
-    let ok = failover_core(&client, class, candidates, stream, Timeouts::PRODUCTION, deadline, retry_first, build, move |url, detail| {
+    let mut ok = failover_core(&client, class, candidates, stream, Timeouts::PRODUCTION, deadline, retry_first, build, move |url, detail| {
         Box::pin(async move {
             crate::operator_alert::send_operator_alert_detached_with(
                 state,
@@ -1060,6 +1074,7 @@ where
     })
     .await?;
 
+    ok.guard._admission = admission;
     let cand = &candidates[ok.index];
     // An Ollama with a decided context is watched for a cut; vLLM refuses an
     // over-long prompt itself and is never watched.

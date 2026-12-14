@@ -32,6 +32,7 @@ pub mod delegation;
 pub(crate) mod external;
 pub(crate) mod inference;
 pub(crate) mod chat_aggregate;
+mod chat_admission;
 pub(crate) mod raw_chat;
 pub(crate) mod responses_shim;
 mod intelligence;
