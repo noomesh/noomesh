@@ -13,7 +13,8 @@
 //!
 //! Flow (identical to the proven script; every deviation is a bug):
 //!   1. --wait: poll the bootstrap-token API until the node's name-bound token
-//!      shows used_at, then settle 20s (prep runs after redemption).
+//!      shows used_at, then settle 20s (prep runs after redemption and reports nothing the
+//!      controller can read, so the settle stays a pause).
 //!   2. Inventory: if the node has no line, resolve ip+user from the redemption
 //!      record and derive the tier from the facts the node REPORTED at
 //!      enrollment (SBC→4, GPU→2, arm→4, else 3 — tier 1 never auto), then
@@ -578,25 +579,68 @@ fn wait_for_enrollment(g: &Globals, a: &ProvisionArgs, site: &ProvSite) {
         // reads as a hang AND lets idle SSH/NAT paths drop the session).
         let mut poll = ui::Poll::start_under(&format!("waiting up to {secs}s for {node}'s enrollment to land"));
         let started = std::time::Instant::now();
-        let deadline = started + std::time::Duration::from_secs(secs);
-        loop {
-            if redemption_record(g, &node).is_some() {
-                poll.done(&format!("{node} enrolled"));
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                drop(poll);
-                fail_guided(g, ExitCode::Generic, "enroll_timeout",
-                    &format!("no redemption for {node} within {secs}s"),
-                    "did the paste run on the node? check `noo cluster bootstrap-token list`",
-                    &[("noo cluster bootstrap-token list", "shows whether the one-liner was redeemed on the node"),
-                      (&format!("noo cluster provision {node} --wait"), "re-run once the paste has run")]);
-            }
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            poll.tick(started.elapsed().as_secs());
+        let seen = poll_event(
+            std::time::Duration::from_secs(secs), STATUS_POLL,
+            &mut || started.elapsed(), &mut |d| std::thread::sleep(d),
+            &mut |elapsed| {
+                if redemption_record(g, &node).is_some() {
+                    return Some(());
+                }
+                poll.tick(elapsed);
+                None
+            });
+        if seen.is_some() {
+            poll.done(&format!("{node} enrolled"));
+        } else {
+            drop(poll);
+            fail_guided(g, ExitCode::Generic, "enroll_timeout",
+                &format!("no redemption for {node} within {secs}s"),
+                "did the paste run on the node? check `noo cluster bootstrap-token list`",
+                &[("noo cluster bootstrap-token list", "shows whether the one-liner was redeemed on the node"),
+                  (&format!("noo cluster provision {node} --wait"), "re-run once the paste has run")]);
         }
         // Prep runs AFTER redemption; the gate must exist before we probe it.
-        std::thread::sleep(std::time::Duration::from_secs(20));
+        // Nothing the controller can read says "prep finished": the node
+        // reports no prep marker, and its first heartbeat only follows an
+        // agent that a `--skip-prep` enrollment never starts. So the settle
+        // stays a pause, not a wait on an event.
+        std::thread::sleep(PREP_SETTLE);
+    }
+}
+
+/// How often the cheap status reads of a provision ask again (the redemption
+/// list, the bundle's status row). Each is a read the gateway answers from a
+/// row it already holds; the narration a person sees is by elapsed minute
+/// (`Poll::tick`), so a faster ask prints no more lines.
+pub(crate) const STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The pause after a redemption lands, before the node is probed: its host
+/// prep runs AFTER the token is redeemed and reports nothing the controller
+/// can read, so this is a settle, not a wait on an event.
+const PREP_SETTLE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long the apply wait waits for the node to pull, apply and report.
+pub(crate) const APPLY_WAIT_SECS: u64 = 600;
+
+/// Ask `probe` (given the elapsed whole seconds) every `step` until it yields
+/// a value or `budget` of elapsed time is spent. The probe runs first, so a
+/// result already there is not slept on; the clock and the sleeper are
+/// injected so a test spends no wall time.
+pub(crate) fn poll_event<T>(
+    budget: std::time::Duration,
+    step: std::time::Duration,
+    clock: &mut dyn FnMut() -> std::time::Duration,
+    sleep: &mut dyn FnMut(std::time::Duration),
+    probe: &mut dyn FnMut(u64) -> Option<T>,
+) -> Option<T> {
+    loop {
+        if let Some(v) = probe(clock().as_secs()) {
+            return Some(v);
+        }
+        if clock() >= budget {
+            return None;
+        }
+        sleep(step);
     }
 }
 
@@ -1982,31 +2026,30 @@ fn await_apply(g: &Globals, a: &ProvisionArgs, m: &ProvMachine, staged: &ProvSta
         format!("staged — waiting for {node} to pull, apply and report (up to 10 min; an idle node polls about every 5)")
     });
     let started = std::time::Instant::now();
-    let deadline = started + std::time::Duration::from_secs(600);
     let mut seen_fetch = false;
-    let mut outcome: Option<(i64, String, Option<String>)> = None;
-    while std::time::Instant::now() < deadline {
-        poll.tick(started.elapsed().as_secs());
-        if let Some(st) = crate::http::get_json_opt(
-            g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
-        {
-            match judge_bundle_status(&st, &staged_sha) {
-                BundleVerdict::Applied { rc, msg, refusal } => {
-                    outcome = Some((rc, msg, refusal));
-                    break;
+    let ended = poll_event(
+        std::time::Duration::from_secs(APPLY_WAIT_SECS), STATUS_POLL,
+        &mut || started.elapsed(), &mut |d| std::thread::sleep(d),
+        &mut |elapsed| {
+            poll.tick(elapsed);
+            if let Some(st) = crate::http::get_json_opt(
+                g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
+            {
+                match judge_bundle_status(&st, &staged_sha) {
+                    BundleVerdict::Applied { rc, msg, refusal } => return Some(Some((rc, msg, refusal))),
+                    BundleVerdict::Fetched if !seen_fetch => {
+                        seen_fetch = true;
+                        poll = ui::Poll::start_under(&format!("{node} fetched the bundle — waiting for decrypt + apply"));
+                    }
+                    BundleVerdict::Fetched | BundleVerdict::Nothing => {}
                 }
-                BundleVerdict::Fetched if !seen_fetch => {
-                    seen_fetch = true;
-                    poll = ui::Poll::start_under(&format!("{node} fetched the bundle — waiting for decrypt + apply"));
-                }
-                BundleVerdict::Fetched | BundleVerdict::Nothing => {}
             }
-        }
-        if legacy_fallback_due(legacy, seen_fetch, started.elapsed().as_secs()) && node_is_online(g, &node) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(10));
-    }
+            if legacy_fallback_due(legacy, seen_fetch, elapsed) && node_is_online(g, &node) {
+                return Some(None);
+            }
+            None
+        });
+    let outcome: Option<(i64, String, Option<String>)> = ended.flatten();
     drop(poll);
     let reprovision = format!("noo cluster provision {node}");
     match outcome {
@@ -5340,17 +5383,23 @@ fn after_applied(g: &Globals, node: &str, msg: &str, self_steps: bool) {
 fn wait_bundle_fetched(g: &Globals, node: &str, secs: u64) -> bool {
     let start = std::time::Instant::now();
     let mut poll = ui::Poll::start_under(&format!("staged — waiting for {node} to fetch (up to {}m)", secs / 60));
-    while start.elapsed().as_secs() < secs {
-        if let Some(st) = crate::http::get_json_opt(
-            g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
-        {
-            if st.get("fetched_at").and_then(|v| v.as_str()).is_some() {
-                poll.done(&format!("{node} fetched the bundle"));
-                return true;
+    let seen = poll_event(
+        std::time::Duration::from_secs(secs), STATUS_POLL,
+        &mut || start.elapsed(), &mut |d| std::thread::sleep(d),
+        &mut |elapsed| {
+            if let Some(st) = crate::http::get_json_opt(
+                g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
+            {
+                if st.get("fetched_at").and_then(|v| v.as_str()).is_some() {
+                    return Some(());
+                }
             }
-        }
-        poll.tick(start.elapsed().as_secs());
-        std::thread::sleep(std::time::Duration::from_secs(10));
+            poll.tick(elapsed);
+            None
+        });
+    if seen.is_some() {
+        poll.done(&format!("{node} fetched the bundle"));
+        return true;
     }
     false
 }
@@ -8380,5 +8429,113 @@ mod leaf_carry_tests {
         assert!(body.contains("ca.issue_node_cert(name, host, days, &[\"node-agent\".to_string()], &ts_ip, &role)"),
             "push-nodes mints exactly the host and the tailnet IP");
         assert!(!body.contains("carry_for"), "push-nodes never carries the old set");
+    }
+    /// A simulated clock for the wait loops: the sleeper advances it, so no
+    /// test spends wall time. Returns `(elapsed at return, probes, still waiting lines)`.
+    fn simulate(budget_secs: u64, event_at: Option<u64>) -> (Option<u64>, std::time::Duration, u32, u32) {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let now = Cell::new(Duration::ZERO);
+        let (mut probes, mut lines, mut last_minute) = (0u32, 0u32, 0u64);
+        let got = super::poll_event(
+            Duration::from_secs(budget_secs), super::STATUS_POLL,
+            &mut || now.get(), &mut |d| now.set(now.get() + d),
+            &mut |elapsed| {
+                probes += 1;
+                if event_at.is_some_and(|t| now.get() >= Duration::from_secs(t)) {
+                    return Some(elapsed);
+                }
+                if let Some(m) = crate::progress::minute_line_due(last_minute, elapsed) {
+                    last_minute = m;
+                    lines += 1;
+                }
+                None
+            });
+        (got, now.get(), probes, lines)
+    }
+
+    /// Guards `poll_event` and every `STATUS_POLL` ask (enrollment, apply,
+    /// fetch, cert proof): the wait ends within one short poll of the event.
+    #[test]
+    fn a_status_wait_ends_within_one_poll_of_the_event() {
+        for at in [0u64, 1, 2, 3, 47, 301, 599] {
+            let (got, end, _, _) = simulate(super::APPLY_WAIT_SECS, Some(at));
+            assert!(got.is_some(), "event at {at}s was missed");
+            let end = end.as_secs_f64();
+            assert!(end >= at as f64 && end < at as f64 + super::STATUS_POLL.as_secs_f64(),
+                "event at {at}s, ended at {end}s");
+        }
+        assert!(super::STATUS_POLL.as_secs() <= 3, "a short poll");
+    }
+
+    /// Guards the unchanged caps: the apply wait is 10 minutes, the loop gives
+    /// up when its budget is spent (never early, never a poll late), and an
+    /// event that never comes returns `None` (the caller's own message).
+    #[test]
+    fn a_status_wait_keeps_its_cap_exactly() {
+        assert_eq!(super::APPLY_WAIT_SECS, 600);
+        for budget in [super::APPLY_WAIT_SECS, 60, 5, 0] {
+            let (got, end, _, _) = simulate(budget, None);
+            assert!(got.is_none());
+            assert!(end.as_secs() >= budget && end.as_secs() < budget + super::STATUS_POLL.as_secs().max(1),
+                "budget {budget}s ended at {end:?}");
+        }
+        // A cap of 0 still asks once (`--wait 0` judges the record that is there).
+        assert_eq!(simulate(0, None).2, 1);
+    }
+
+    /// Guards `Poll::tick`'s narration: the `still waiting (Nm)` line comes
+    /// once per elapsed minute, so asking every 3 s prints the lines asking
+    /// every 10 s printed (10 for the 10-minute apply wait).
+    #[test]
+    fn a_faster_poll_prints_no_more_waiting_lines() {
+        let (_, _, probes_fast, lines_fast) = simulate(super::APPLY_WAIT_SECS, None);
+        assert!(probes_fast > 150, "asks about every 3 s: {probes_fast}");
+        let mut lines_old = 0u32;
+        let mut last = 0u64;
+        for t in (0..=super::APPLY_WAIT_SECS).step_by(10) {
+            if let Some(m) = crate::progress::minute_line_due(last, t) {
+                last = m;
+                lines_old += 1;
+            }
+        }
+        assert_eq!(lines_fast, lines_old, "same simulated duration, same lines");
+        assert_eq!(lines_fast, 10);
+    }
+
+    /// Guards `wait_for_enrollment`: the 20 s settle after a redemption is
+    /// STILL a fixed pause, because nothing the controller can read says the
+    /// node's prep finished (no marker, no status row; a first heartbeat
+    /// would never come from a `--skip-prep` enrollment). Only the 10 s
+    /// redemption poll became `STATUS_POLL`. This pins the pause AND the
+    /// comment saying why, so the next change finds the reason first.
+    #[test]
+    fn the_prep_settle_stays_a_pause_and_says_why() {
+        assert_eq!(super::PREP_SETTLE, std::time::Duration::from_secs(20));
+        let raw = include_str!("provision.rs");
+        assert!(raw.contains("reports nothing the controller can read"), "the reason is kept beside the pause");
+        let own = crate::test_src::own_code(raw);
+        let body = crate::test_src::fn_body(&own, "fn wait_for_enrollment(");
+        assert!(body.contains("std::thread::sleep(PREP_SETTLE)"), "{body}");
+        let tail = &body[body.find("fail_guided(").expect("the give-up")..];
+        assert!(tail.contains("sleep(PREP_SETTLE)"), "the settle follows the wait, never replaces it");
+        assert!(body.contains("STATUS_POLL") && !body.contains("from_secs(10)"), "the redemption poll is the short poll");
+    }
+
+    /// Guards the three provision waits and the cert-proof wait: each asks at
+    /// `STATUS_POLL` through `poll_event` and keeps its cap constant.
+    #[test]
+    fn the_status_waits_use_the_short_poll_and_their_caps() {
+        let own = crate::test_src::own_code(include_str!("provision.rs"));
+        for f in ["fn wait_for_enrollment(", "fn await_apply(", "fn wait_bundle_fetched("] {
+            let body = crate::test_src::fn_body(&own, f);
+            assert!(body.contains("poll_event(") && body.contains("STATUS_POLL"), "{f}: {body}");
+            assert!(!body.contains("from_secs(10)"), "{f} polls at a fixed 10 s again: {body}");
+        }
+        let apply = crate::test_src::fn_body(&own, "fn await_apply(");
+        assert!(apply.contains("APPLY_WAIT_SECS") && !apply.contains("from_secs(600)"), "{apply}");
+        let sec = crate::test_src::own_code(include_str!("security_local.rs"));
+        let deliver = crate::test_src::fn_body(&sec, "pub(crate) fn deliver_signed_bundle(");
+        assert!(deliver.contains("CERT_PROOF_WAIT_SECS") && deliver.contains("POLL_STEP") && !deliver.contains("from_secs(10)"), "{deliver}");
     }
 }

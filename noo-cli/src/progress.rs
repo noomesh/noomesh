@@ -139,8 +139,7 @@ impl Poll {
             self.frame += 1;
             rewrite_line(&wait_frame(self.indent, f, &self.msg, elapsed_secs, self.limit, &self.reason));
         } else if !self.live_only {
-            let minute = elapsed_secs / 60;
-            if minute > self.last_minute {
+            if let Some(minute) = minute_line_due(self.last_minute, elapsed_secs) {
                 self.last_minute = minute;
                 println!("{}  {}", self.indent, muted(&format!("still waiting ({minute}m)")));
             }
@@ -186,6 +185,14 @@ impl Drop for Poll {
     }
 }
 
+
+/// The off-terminal `still waiting (Nm)` line: due once per elapsed minute,
+/// whatever the caller's poll interval is. `Some(minute)` when `elapsed_secs`
+/// has crossed into a minute past `last_minute`.
+pub(crate) fn minute_line_due(last_minute: u64, elapsed_secs: u64) -> Option<u64> {
+    let minute = elapsed_secs / 60;
+    (minute > last_minute).then_some(minute)
+}
 
 /// The live line of a wait, in whatever style the process has.
 pub(crate) fn wait_frame(indent: &str, spinner: &str, msg: &str, elapsed: u64, limit: Option<u64>, reason: &str) -> String {
