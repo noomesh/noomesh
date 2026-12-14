@@ -371,21 +371,20 @@ fn tls_for_with(trust: &Trust, client: Option<ureq::tls::ClientCert>) -> ureq::t
 /// reporting. There is deliberately no "and if that fails, don't verify" arm.
 pub fn agent_for(base_url: &str, timeout_secs: u64) -> Result<Agent, String> {
     let trust = resolve_trust(base_url)?;
-    Ok(Agent::config_builder()
-        .tls_config(tls_for(&trust))
-        .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .http_status_as_error(false)
-        .build()
-        .into())
+    Ok(build_agent(&trust, timeout_secs, false))
 }
 
-/// Build the request agent. `pub(crate)` because `auth::refresh_locked`
-/// needs the same TLS treatment for its `POST /api/auth/refresh` round-trip.
-///
-/// Exits (code 3, `tls_untrusted`) rather than downgrading when no anchor
-/// can be resolved — see the module header.
-pub(crate) fn agent(g: &Globals, base_url: &str, default_timeout: u64) -> Agent {
-    let trust = match resolve_trust(base_url) {
+/// [`agent_for`] for read-only (GET) callers: requests that resolve to the
+/// same trust and timeout share one agent, so one connection pool and one
+/// TLS session for the life of the process. See [`SharedAgents`].
+pub(crate) fn agent_for_shared(base_url: &str, timeout_secs: u64) -> Result<Agent, String> {
+    let trust = resolve_trust(base_url)?;
+    Ok(shared_agents().get(&trust, timeout_secs, false))
+}
+
+/// Resolve the trust anchor or exit (code 3, `tls_untrusted`).
+fn trust_or_fail(g: &Globals, base_url: &str) -> Trust {
+    match resolve_trust(base_url) {
         Ok(t) => t,
         Err(msg) => fail(
             g.json,
@@ -397,15 +396,100 @@ pub(crate) fn agent(g: &Globals, base_url: &str, default_timeout: u64) -> Agent 
                  trust anchor the CLI resolved",
             ),
         ),
+    }
+}
+
+/// The one place an agent is built from a resolved trust. `bound_connect`
+/// adds the connect-phase bound [`agent`] has always carried.
+fn build_agent(trust: &Trust, timeout: u64, bound_connect: bool) -> Agent {
+    let b = Agent::config_builder()
+        .tls_config(tls_for(trust))
+        .timeout_global(Some(Duration::from_secs(timeout)));
+    let b = if bound_connect { b.timeout_connect(Some(Duration::from_secs(timeout.min(15)))) } else { b };
+    b.http_status_as_error(false).build().into()
+}
+
+/// Build the request agent. `pub(crate)` because `auth::refresh_locked`
+/// needs the same TLS treatment for its `POST /api/auth/refresh` round-trip.
+///
+/// Exits (code 3, `tls_untrusted`) rather than downgrading when no anchor
+/// can be resolved — see the module header.
+///
+/// Always a fresh agent (its own pool): writes use this one, because ureq 3
+/// does not replay a request whose pooled connection the server closed in
+/// the instant between its liveness probe and the send.
+pub(crate) fn agent(g: &Globals, base_url: &str, default_timeout: u64) -> Agent {
+    let trust = trust_or_fail(g, base_url);
+    build_agent(&trust, g.timeout_secs.unwrap_or(default_timeout), true)
+}
+
+/// [`agent`] for read-only (GET) requests: the agent is shared by every call
+/// with the same trust anchor (path AND content of its CA file), timeout and
+/// proxy environment, so repeated requests reuse one pooled TLS connection.
+pub(crate) fn agent_shared(g: &Globals, base_url: &str, default_timeout: u64) -> Agent {
+    let trust = trust_or_fail(g, base_url);
+    shared_agents().get(&trust, g.timeout_secs.unwrap_or(default_timeout), true)
+}
+
+/// Everything that changes how a built agent behaves. The CA file's BYTES are
+/// part of the key (not only its path), so a command that replaces the CA
+/// mid-process (enroll, `security pki` rotation) gets a new agent with the
+/// new anchor on its next request: [`resolve_trust`] runs on every call and
+/// the file is re-read here (cheap; the handshake is what costs).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AgentKey {
+    trust: String,
+    ca_pem: Option<Vec<u8>>,
+    global_secs: u64,
+    connect_bound: bool,
+    proxy_env: Vec<Option<String>>,
+}
+
+const PROXY_VARS: [&str; 8] =
+    ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"];
+
+fn agent_key(trust: &Trust, global_secs: u64, connect_bound: bool) -> AgentKey {
+    let ca_pem = match trust {
+        Trust::EnvCa(p) | Trust::ClusterCa(p) | Trust::EnrolledCa(p) => std::fs::read(p).ok(),
+        Trust::Enrolled | Trust::Platform => None,
     };
-    let timeout = g.timeout_secs.unwrap_or(default_timeout);
-    Agent::config_builder()
-        .tls_config(tls_for(&trust))
-        .timeout_global(Some(Duration::from_secs(timeout)))
-        .timeout_connect(Some(Duration::from_secs(timeout.min(15))))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    AgentKey {
+        trust: format!("{trust:?}"),
+        ca_pem,
+        global_secs,
+        connect_bound,
+        proxy_env: PROXY_VARS.iter().map(|k| std::env::var(k).ok()).collect(),
+    }
+}
+
+/// Process-wide agents by [`AgentKey`]. The lock covers only the map lookup
+/// and, on a miss, building the agent (no network I/O); it is never held
+/// across a request, so threads (`par_map`) share agents without queueing.
+#[derive(Default)]
+struct SharedAgents {
+    map: std::sync::Mutex<std::collections::HashMap<AgentKey, Agent>>,
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+impl SharedAgents {
+    fn get_or_build(&self, key: AgentKey, build: impl FnOnce() -> Agent) -> Agent {
+        let mut m = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        m.entry(key)
+            .or_insert_with(|| {
+                self.builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                build()
+            })
+            .clone()
+    }
+
+    fn get(&self, trust: &Trust, timeout: u64, bound_connect: bool) -> Agent {
+        self.get_or_build(agent_key(trust, timeout, bound_connect), || build_agent(trust, timeout, bound_connect))
+    }
+}
+
+fn shared_agents() -> &'static SharedAgents {
+    static SHARED: std::sync::OnceLock<SharedAgents> = std::sync::OnceLock::new();
+    SHARED.get_or_init(SharedAgents::default)
 }
 
 /// Which phase a failed round trip died in. A connect, DNS
@@ -636,7 +720,7 @@ pub fn get_json_opt(
     if g.verbose {
         eprintln!("GET {url} (best-effort)");
     }
-    let agent = agent(g, &base, default_timeout);
+    let agent = agent_shared(g, &base, default_timeout);
     let mut resp = send_with_retry(g, with_auth, |b| {
         let mut req = agent.get(&url);
         if let Some(b) = b {
@@ -667,7 +751,7 @@ pub fn get_raw_opt(
     if g.verbose {
         eprintln!("GET {url} (best-effort, {})", if with_auth { "credential" } else { "anonymous" });
     }
-    let agent = agent(g, &base, default_timeout);
+    let agent = agent_shared(g, &base, default_timeout);
     let mut resp = send_with_retry(g, with_auth, |b| {
         let mut req = agent.get(&url);
         if let Some(b) = b {
@@ -749,7 +833,7 @@ pub fn get_json_poll(
     if g.verbose {
         eprintln!("GET {url} (poll)");
     }
-    let agent = agent(g, &base, default_timeout);
+    let agent = agent_shared(g, &base, default_timeout);
     let sent = send_with_retry(g, with_auth, |b| {
         let mut req = agent.get(&url);
         if let Some(b) = b {
@@ -794,7 +878,7 @@ pub fn get_json_try(
     if g.verbose {
         eprintln!("GET {url} (tolerant)");
     }
-    let agent = agent(g, &base, default_timeout);
+    let agent = agent_shared(g, &base, default_timeout);
     let mut resp = send_with_retry(g, with_auth, |b| {
         let mut req = agent.get(&url);
         if let Some(b) = b {
@@ -884,7 +968,7 @@ pub fn get_json_probe(
 ) -> Result<serde_json::Value, ProbeFail> {
     let base = crate::envfile::gateway_url(&g.gateway_override);
     let url = format!("{base}{path}");
-    let agent = agent(g, &base, default_timeout);
+    let agent = agent_shared(g, &base, default_timeout);
     // A second send only happens after the first one got an HTTP 401, so
     // a transport failure on the retry still follows an answer.
     let mut sends = 0u32;
@@ -1395,7 +1479,7 @@ pub fn request_status(
     if g.verbose {
         eprintln!("{method} {url}");
     }
-    let agent = agent(g, &base, default_timeout);
+    let agent = if method == "GET" { agent_shared(g, &base, default_timeout) } else { agent(g, &base, default_timeout) };
 
     let result = send_with_retry(g, with_auth, |bearer| match body {
         None => {
@@ -1458,7 +1542,7 @@ pub fn request_try(
         eprintln!("{method} {url} (tolerant)");
     }
     let secs = effective_timeout(g, default_timeout);
-    let agent = agent_for(&base, secs)?;
+    let agent = if body.is_none() { agent_for_shared(&base, secs)? } else { agent_for(&base, secs)? };
     let mut resp = send_with_retry(g, with_auth, |bearer| match body {
         None => {
             let mut req = agent.get(&url);
@@ -2144,6 +2228,115 @@ mod trust_tests {
 
         // A remote cleartext gateway is refused; #99 allowed it as `Plain`.
         assert!(rt("http://noo-controller.example.ts.net:8080").is_err());
+    }
+}
+
+#[cfg(test)]
+mod shared_agent_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    fn builds(s: &SharedAgents) -> usize {
+        s.builds.load(SeqCst)
+    }
+
+    /// A CA file on disk with `extra` appended after the certificate.
+    fn ca_file(tag: &str, extra: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("noo-agents-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("ca.crt");
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["test-ca".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let pem = params.self_signed(&kp).unwrap().pem();
+        std::fs::write(&p, format!("{pem}{extra}")).unwrap();
+        p
+    }
+
+    #[test]
+    fn the_same_key_returns_the_one_agent() {
+        let s = SharedAgents::default();
+        let t = Trust::Platform;
+        let _a = s.get(&t, 15, true);
+        let _b = s.get(&t, 15, true);
+        let _c = s.get(&Trust::Platform, 15, true);
+        assert_eq!(builds(&s), 1, "equal keys share one agent");
+    }
+
+    #[test]
+    fn different_timeouts_or_modes_get_different_agents() {
+        let s = SharedAgents::default();
+        let t = Trust::Platform;
+        s.get(&t, 15, true);
+        s.get(&t, 30, true);
+        s.get(&t, 15, false);
+        assert_eq!(builds(&s), 3);
+        s.get(&t, 30, true);
+        assert_eq!(builds(&s), 3, "a repeat of an earlier key builds nothing");
+    }
+
+    #[test]
+    fn a_different_trust_gets_a_different_agent() {
+        let s = SharedAgents::default();
+        s.get(&Trust::Platform, 15, true);
+        s.get(&Trust::Enrolled, 15, true);
+        assert_eq!(builds(&s), 2);
+    }
+
+    #[test]
+    fn a_replaced_ca_file_gets_a_new_agent_and_an_unchanged_one_does_not() {
+        let s = SharedAgents::default();
+        let p = ca_file("replace", "");
+        let t = Trust::ClusterCa(p.clone());
+        s.get(&t, 15, true);
+        s.get(&t, 15, true);
+        assert_eq!(builds(&s), 1);
+        // Same path, new content: the cluster CA was rotated under us.
+        ca_file("replace", "\n# rotated\n");
+        s.get(&t, 15, true);
+        assert_eq!(builds(&s), 2, "new CA bytes at the same path must not reuse the old trust");
+        s.get(&t, 15, true);
+        assert_eq!(builds(&s), 2);
+    }
+
+    #[test]
+    fn a_proxy_setting_is_part_of_the_key() {
+        let _l = crate::test_support::env_lock();
+        let s = SharedAgents::default();
+        let t = Trust::Platform;
+        std::env::remove_var("HTTPS_PROXY");
+        s.get(&t, 15, true);
+        std::env::set_var("HTTPS_PROXY", "http://100.64.0.9:3128");
+        s.get(&t, 15, true);
+        std::env::remove_var("HTTPS_PROXY");
+        assert_eq!(builds(&s), 2);
+    }
+
+    #[test]
+    fn concurrent_first_use_builds_once() {
+        let s = std::sync::Arc::new(SharedAgents::default());
+        let hs: Vec<_> = (0..8)
+            .map(|_| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    s.get(&Trust::Platform, 7, true);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(builds(&s), 1);
+    }
+
+    /// Writes keep their own pool: only the GET callers take the shared agent.
+    #[test]
+    fn only_read_callers_use_the_shared_agent() {
+        let src = include_str!("http.rs");
+        for f in ["pub fn post_json_try(", "pub fn put_json_try(", "pub fn delete_json_try(", "pub fn post_bytes("] {
+            let body = crate::test_src::fn_body(src, f);
+            assert!(!body.contains("agent_shared("), "{f} must not share a pool: {body}");
+        }
     }
 }
 
