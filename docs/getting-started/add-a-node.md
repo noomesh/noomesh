@@ -65,6 +65,12 @@ The tailnet is the default path: every machine keeps a name that does not change
   It stages the node's signed bundle, waits for the node's first heartbeat, then
   waits until it has applied its bundle (up to 1800 s by default). Run it in the
   background, pass a smaller number, or poll `noo --json cluster verify <node>`.
+  Each wait asks the controller every 3 seconds (the enrollment, the node's
+  fetch, its apply report) and ends on the first answer, within its own limit
+  (the apply wait is 10 minutes). After the enrollment lands it pauses a fixed
+  20 seconds for the node's host prep, which reports nothing the controller can
+  read; a person watching a terminal sees one live line, and a log sees one
+  "still waiting" line a minute.
 - **Check (the one "done" test):** `noo --json cluster verify <node> --wait`.
   Exit 0 means done; exit 1 means run each failing row's remedy.
   - Any `"verdict": "fail"` row is a blocker; its `remedy` is the command to run.
