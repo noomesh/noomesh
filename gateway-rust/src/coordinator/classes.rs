@@ -2782,7 +2782,7 @@ mod tests {
         assert!(ids(&t).iter().any(|i| i == MIXED), "{:?}", ids(&t));
         let t = build_table(&[], &[], &decl_of(&lower, false, vec![dc("a", None)]));
         assert_eq!(t.class(MIXED).unwrap().name, lower);
-        assert!(ids(&t).iter().any(|i| *i == lower), "{:?}", ids(&t));
+        assert!(ids(&t).contains(&lower), "{:?}", ids(&t));
     }
 
     /// A name that is no model id keeps its stored spelling; an alias works
