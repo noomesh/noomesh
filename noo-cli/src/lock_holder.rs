@@ -55,6 +55,7 @@ pub fn sidecar_for(lock: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+#[cfg(test)]
 pub fn unix_secs() -> u64 {
     unix_now()
 }
