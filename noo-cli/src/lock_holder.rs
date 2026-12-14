@@ -519,7 +519,7 @@ mod tests {
         let r = read_live(&side).unwrap();
         assert!(r.cmd.len() <= RECORD_MAX_BYTES, "{}", r.cmd.len());
         // Control characters never reach the line.
-        std::fs::write(&side, format!("pid={}\nstart=1\ncmd=noo \x1b[31mred\x07\n", std::process::id())).unwrap();
+        std::fs::write(&side, format!("pid={}\nstart=1\ncmd=noo {}[31mred{}\n", std::process::id(), char::from(0x1b), char::from(7))).unwrap();
         assert_eq!(read_live(&side).unwrap().cmd, "noo");
     }
 
