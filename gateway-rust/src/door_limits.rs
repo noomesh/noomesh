@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn sorting_is_stable_across_types_and_missing_keys() {
-        let mut v = vec![
+        let mut v = [
             json!({ "depth": 2, "edge_id": "b" }),
             json!({ "depth": 1, "edge_id": "z" }),
             json!({ "edge_id": "a" }),
