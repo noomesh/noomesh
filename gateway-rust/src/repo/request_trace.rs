@@ -109,6 +109,41 @@ pub async fn recent(db: &sqlx::PgPool, f: &Filter<'_>) -> Result<Vec<sqlx::postg
     .await
 }
 
+/// Comparable work on a concrete replica. No caller or request text.
+pub(crate) struct ReplicaSample {
+    pub node: String,
+    pub backend: String,
+    pub model: String,
+    pub ms: i64,
+    pub prompt: i64,
+    pub completion: i64,
+}
+
+/// Bound both the lookback and cache size. A dropped stream without usage
+/// cannot teach the router that a backend finishes unusually quickly.
+pub(crate) async fn replica_samples(db: &sqlx::PgPool) -> Result<Vec<ReplicaSample>, sqlx::Error> {
+    type Row = (String, String, String, i64, i64, i64);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT node_id, backend, lower(model),
+                percentile_disc(0.5) WITHIN GROUP (ORDER BY duration_ms)::bigint,
+                percentile_disc(0.5) WITHIN GROUP (ORDER BY prompt_tokens)::bigint,
+                percentile_disc(0.5) WITHIN GROUP (ORDER BY completion_tokens)::bigint
+           FROM noo_request_trace
+          WHERE at > now() - interval '10 minutes'
+            AND route IN ('/v1/chat/completions', '/api/external/chat/completions', '/api/inference')
+            AND status = 200 AND duration_ms > 0 AND prompt_tokens > 0 AND completion_tokens > 0
+            AND node_id IS NOT NULL AND backend IS NOT NULL AND model <> ''
+          GROUP BY 1, 2, 3
+         HAVING count(*) >= 8 AND max(at) > now() - interval '2 minutes'
+          ORDER BY max(at) DESC LIMIT 512",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|(node, backend, model, ms, prompt, completion)| {
+        ReplicaSample { node, backend, model, ms, prompt, completion }
+    }).collect())
+}
+
 /// The chat routes' recent p50 duration per (node, backend), for the
 /// interactive expected-wait rule (coordinator::expected_wait): successful
 /// answers in the last `minutes`, with at least `min_samples` each.
@@ -184,6 +219,29 @@ pub async fn grouped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replica_history_needs_fresh_successful_completions_for_the_same_model() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("pool_history").await else { return };
+        sqlx::query(
+            "INSERT INTO noo_request_trace
+             (trace_id, method, route, status, duration_ms, backend, node_id, model, at, prompt_tokens, completion_tokens)
+             SELECT i::text, 'POST', '/v1/chat/completions',
+                    CASE WHEN i = 9 THEN 503 ELSE 200 END, i * 100, 'engine', 'node-a',
+                    CASE WHEN i = 8 THEN 'another' ELSE 'Main' END,
+                    now() - CASE WHEN i = 10 THEN interval '11 minutes' ELSE interval '0' END,
+                    500, CASE WHEN i = 11 THEN 0 ELSE 40 END
+               FROM generate_series(1, 11) AS i",
+        ).execute(&db).await.unwrap();
+        assert!(replica_samples(&db).await.unwrap().is_empty());
+        sqlx::query("UPDATE noo_request_trace SET model = 'main' WHERE model = 'another'").execute(&db).await.unwrap();
+        let samples = replica_samples(&db).await.unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!((samples[0].ms, samples[0].prompt, samples[0].completion), (400, 500, 40));
+        sqlx::query("UPDATE noo_request_trace SET at = now() - interval '4 minutes'").execute(&db).await.unwrap();
+        assert!(replica_samples(&db).await.unwrap().is_empty());
+    }
 
     // Test-only readers and the erase runner: inside the test module, so the
     // gateway binary carries no helper that executes a caller's SQL string.

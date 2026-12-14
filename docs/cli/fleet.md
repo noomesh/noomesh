@@ -367,14 +367,17 @@ names the callers, and `noo upgrade --nodes` fixes them. `noo cluster
 verify --controller` has a `model classes` row for candidates that are neither
 running nor pulled where they are declared.
 
-`--pool` turns the list into peers instead of a failover order: each
-request goes to the healthy candidate with the fewest requests the
-gateway has open to it, then the lowest load, so one class spreads across
-several nodes instead of queueing on the first. Pool members may serve
-different models, because declaring the pool says they are
-interchangeable. Failover and `--degraded` still apply. A consumer that
-names a concrete model (`google/gemma-4-12B-…`) still reaches only the
-nodes serving it, so pinning stays available.
+`--pool` spreads work across healthy peers. It normally uses the fewest
+open requests, then the lowest load. Among otherwise equivalent replicas
+of one model on the same engine, an idle peer still beats a busy one.
+Within each group the gateway favors shorter median response times,
+weighted by open requests plus the new one. It caps the advantage at 2×.
+
+Each replica needs eight successful answers with token counts in ten
+minutes, including one in the last two minutes. The medians must differ
+by at least 20% with comparable input and output sizes (within 2×).
+The gateway refreshes this evidence every minute. Without fresh evidence
+it uses the usual ordering. Pins, failover and `--degraded` still apply.
 
 Once the agent has started it, every turn whose model resolves to gpu-2
 runs there: the loop calls the model next door and reaches the cluster
