@@ -3417,8 +3417,9 @@ pub(crate) fn host_checks_with(id: &str, host: &Value, hostd_alive: bool, onboar
         if unheld.is_empty() {
             out.push(ok("holds", holds_ok_detail(platform.len(), onboard)));
         } else {
+            let nvidia_held = platform.keys().any(|p| p.starts_with("nvidia-") && held.contains(&p.as_str()));
             out.push(warn("holds",
-                holds_detail_with(&unheld, onboard),
+                format!("{}{}", holds_detail_with(&unheld, onboard), kernel_unheld_note(&unheld, nvidia_held)),
                 Some(remedy_line(RunOn::Node, id, &format!("sudo apt-mark hold {}", unheld.join(" "))))));
         }
     }
@@ -3481,6 +3482,25 @@ pub(crate) fn holds_detail(unheld: &[&str]) -> String {
     }
     let also = if other.is_empty() { String::new() } else { format!(" (also not pinned: {})", other.join(", ")) };
     format!("Docker isn't pinned ({}): a routine `apt upgrade` can restart every container. Hold it when you want control.{also}", docker.join(", "))
+}
+
+/// What an unheld kernel meta-package costs while the NVIDIA driver is held:
+/// the kernel keeps moving, and a new kernel can arrive whose NVIDIA module
+/// needs a newer driver than the held one, so the module cannot install and
+/// the next boot has no GPU driver. Empty unless both halves are true. The
+/// names are the platform set's (`PlatformPackagePattern` in noo-hostd), so
+/// every `linux-` meta in it (generic, HWE, lowlatency, raspi, the prebuilt
+/// module meta) counts, as does the Raspberry Pi OS `raspberrypi-kernel`. Pure.
+pub(crate) fn kernel_unheld_note(unheld: &[&str], nvidia_held: bool) -> String {
+    if !nvidia_held {
+        return String::new();
+    }
+    let kernel: Vec<&str> = unheld.iter().copied().filter(|p| p.starts_with("linux-") || *p == "raspberrypi-kernel").collect();
+    if kernel.is_empty() {
+        return String::new();
+    }
+    format!(" The kernel ({}) is not held while the NVIDIA driver is: a new kernel can need a newer driver than the held one, and the next boot then has no GPU driver (see the `next boot` and `gpu driver` rows). Hold the kernel and the driver together (Host updates, \"Hold the platform packages\").",
+        kernel.join(", "))
 }
 
 /// The `holds` row when every platform package is held, saying which holds
@@ -20677,6 +20697,53 @@ mod remedy_command_tests {
         assert!(other.detail.ends_with(" Onboard holds containerd.io (it installed them); it did not install these."), "{}", other.detail);
         // Only Docker is onboard's business: an unheld tailscale alone reads as before.
         assert_eq!(row(&host(&docker), Some(rec.as_slice())).detail, super::holds_detail(&["tailscale"]));
+    }
+
+    /// A host whose NVIDIA driver is held but whose kernel meta-package is not
+    /// says so: the row names exactly the unheld packages, gives the hold
+    /// command, and adds the kernel/driver pairing only when it applies.
+    #[test]
+    fn the_holds_row_names_an_unheld_kernel_meta_package() {
+        let row = |platform: &[&str], held: &[&str]| {
+            let p: serde_json::Map<String, Value> = platform.iter().map(|k| (k.to_string(), json!("1"))).collect();
+            let h = json!({
+                "os": "linux", "running_kernel": "7.0.0-43-generic", "default_kernel": "7.0.0-43-generic",
+                "platform": p, "held": held,
+                "tailscale_state": "Running", "tailscale_online": true,
+            });
+            host_checks("node_a", &h, true).into_iter().find(|c| c.name == "holds").expect("a holds row")
+        };
+        // An HWE host with two release metas, the driver held, the kernel not.
+        let hwe = ["linux-generic-hwe-24.04", "linux-generic-hwe-26.04", "linux-image-generic-hwe-26.04", "linux-headers-generic-hwe-26.04",
+            "linux-modules-nvidia-580-generic-hwe-26.04", "nvidia-kernel-common-580", "nvidia-driver-580"];
+        let c = row(&hwe, &["nvidia-kernel-common-580", "nvidia-driver-580", "linux-modules-nvidia-580-generic-hwe-26.04"]);
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.starts_with("linux-generic-hwe-24.04, linux-generic-hwe-26.04, linux-headers-generic-hwe-26.04, linux-image-generic-hwe-26.04 not pinned:"), "{}", c.detail);
+        assert!(c.detail.contains("the next boot then has no GPU driver"), "{}", c.detail);
+        assert!(!c.detail.contains("nvidia-driver-580,") && !c.detail.contains("linux-modules-nvidia"), "held packages are not named: {}", c.detail);
+        assert_eq!(c.remedy.as_deref(),
+            Some("on node_a: sudo apt-mark hold linux-generic-hwe-24.04 linux-generic-hwe-26.04 linux-headers-generic-hwe-26.04 linux-image-generic-hwe-26.04"));
+        // All held: healthy.
+        assert_eq!(row(&hwe, &hwe).verdict, Verdict::Ok);
+        // A raspi host (no NVIDIA): the packages are named, with no driver sentence.
+        let pi = ["linux-raspi", "linux-image-raspi", "linux-headers-raspi"];
+        let c = row(&pi, &["linux-raspi"]);
+        assert_eq!(c.detail, "linux-headers-raspi, linux-image-raspi not pinned: a routine `apt upgrade` can move them. Hold them when you want control.");
+        assert_eq!(c.remedy.as_deref(), Some("on node_a: sudo apt-mark hold linux-headers-raspi linux-image-raspi"));
+        // A generic host with the driver held and the kernel not.
+        let c = row(&["linux-generic", "linux-image-generic", "nvidia-driver-580"], &["nvidia-driver-580"]);
+        assert!(c.detail.starts_with("linux-generic, linux-image-generic not pinned:") && c.detail.contains("Hold the kernel and the driver together"), "{}", c.detail);
+        // A Pop!_OS host: linux-system76 unheld, driver held.
+        let c = row(&["linux-system76", "system76-driver-nvidia", "nvidia-driver-580"], &["nvidia-driver-580", "system76-driver-nvidia"]);
+        assert!(c.detail.starts_with("linux-system76 not pinned:") && c.detail.contains("(linux-system76) is not held while the NVIDIA driver is"), "{}", c.detail);
+        assert_eq!(c.remedy.as_deref(), Some("on node_a: sudo apt-mark hold linux-system76"));
+        // Nothing NVIDIA: only the names, as before.
+        let c = row(&["linux-generic", "tailscale"], &["tailscale"]);
+        assert_eq!(c.detail, "linux-generic not pinned: a routine `apt upgrade` can move them. Hold them when you want control.");
+        // Docker unheld with the driver held and the kernel held: no kernel sentence.
+        let c = row(&["docker-ce", "linux-generic", "nvidia-driver-580"], &["linux-generic", "nvidia-driver-580"]);
+        assert!(!c.detail.contains("Hold the kernel"), "{}", c.detail);
+        assert_eq!(super::kernel_unheld_note(&["tailscale"], true), "");
     }
 
     /// The record reaches the row for the self node only: with_harness_wanted

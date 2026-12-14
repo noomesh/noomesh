@@ -130,3 +130,25 @@ func TestKickedBeatWaitsForTheFloorAfterThePreviousBeat(t *testing.T) {
 		t.Fatalf("second beat missing or too early: beats=%d after %v", beats(), time.Since(first))
 	}
 }
+
+// Acked closes on the first beat the controller answers 200, and not before.
+func TestAckedClosesOnTheFirstAnsweredBeat(t *testing.T) {
+	srv, _ := captureServer(t)
+	cfg := &config.Config{NodeID: "n1", Tier: 2, ControllerURL: srv.URL, HeartbeatInterval: 3600}
+	r := NewReporter(cfg, &http.Client{Timeout: 5 * time.Second}, metrics.NewCollector(hardware.NewGPUDetector()),
+		&scriptedGPU{}, func() (map[string]string, error) { return map[string]string{}, nil }, func() int { return 0 })
+	select {
+	case <-r.Acked():
+		t.Fatal("Acked closed before any beat")
+	default:
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+	r.Kick()
+	select {
+	case <-r.Acked():
+	case <-time.After(10 * time.Second):
+		t.Fatal("Acked not closed after an answered beat")
+	}
+}

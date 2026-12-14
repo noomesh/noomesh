@@ -863,7 +863,7 @@ pub(crate) const ROWS: &[Row] = &[
         name: "holds",
         scope: Scope::Node,
         verdicts: &[Verdict::Warn],
-        meaning: "Whether the platform packages (kernel, NVIDIA driver, Docker and similar) are held so an ordinary apt upgrade cannot move them. On the machine `noo onboard` ran on, it also says which Docker packages onboard held: onboard holds the Docker it installs itself, never one that was already there.",
+        meaning: "Whether the platform packages (every installed kernel meta-package, the prebuilt NVIDIA module meta-package, the NVIDIA driver, Docker and similar) are held so an ordinary apt upgrade cannot move them. It names each one that is not held; when a kernel meta-package is unheld while the NVIDIA driver is held, it says the pair must be held together. On the machine `noo onboard` ran on, it also says which Docker packages onboard held: onboard holds the Docker it installs itself, never one that was already there.",
         clears: "Run the printed `sudo apt-mark hold` command on the node. To take a Docker update, unhold, upgrade, verify and hold again (Host updates, \"Taking a Docker security update\").",
         findings: &[],
         shown_as: None,
