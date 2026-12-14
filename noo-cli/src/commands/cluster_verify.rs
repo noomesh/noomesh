@@ -3146,15 +3146,82 @@ fn uptime_from_metrics(metrics: Option<&str>, now: i64) -> Option<i64> {
 /// The bundle status of one node for the `bundle fetch` row: its stamps, or
 /// `unreadable` when the controller did not answer (a timeout is a WARN row,
 /// not silence). `None` when no bundle is staged (404).
-fn read_bundle_status(g: &Globals, id: &str) -> Option<Value> {
+fn read_bundle_status(pass: &PassFetch, id: &str) -> Option<Value> {
     let unreadable = || Some(serde_json::json!({"unreadable": true}));
-    match crate::http::get_raw_opt(g, &format!("/api/cluster/provision-bundle/{}/status", crate::commands::urlencode(id)), true, 10) {
+    match pass.bundle_status(id) {
         Some((404, _)) => None,
         Some((status, text)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&text) {
             Ok(st) if st.is_object() => Some(serde_json::json!({"staged_at": st["staged_at"], "fetched_at": st["fetched_at"]})),
             _ => unreadable(),
         },
         _ => unreadable(),
+    }
+}
+
+/// What ONE verify pass has already asked the gateway. A resource several
+/// rows judge (the node list, the feature flags, a node's bundle status) is
+/// fetched the first time a row needs it and answered from here after, so a
+/// pass asks once. It is built at the start of a pass and dropped at its end:
+/// a `--wait` that runs another pass builds another, so no pass reads an
+/// earlier pass's answer. Only an answer is kept; a fetch that got none (or a
+/// 5xx) is asked again by the next row, as before. The lock covers the map
+/// only, never a fetch.
+pub(crate) struct PassFetch<'a> {
+    fetch: Box<dyn Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a>,
+    seen: std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>,
+}
+
+impl<'a> PassFetch<'a> {
+    /// The live gateway, with the CLI's credential.
+    pub(crate) fn live(g: &'a Globals) -> Self {
+        Self::with(move |path, secs| crate::http::get_raw_opt(g, path, true, secs))
+    }
+
+    /// Any fetcher: the seam the tests count through.
+    pub(crate) fn with(fetch: impl Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a) -> Self {
+        PassFetch { fetch: Box::new(fetch), seen: Default::default() }
+    }
+
+    fn raw(&self, path: &str, secs: u64) -> Option<(u16, String)> {
+        if let Some(hit) = self.seen.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
+            return Some(hit.clone());
+        }
+        let got = (self.fetch)(path, secs)?;
+        if got.0 < 500 {
+            self.seen.lock().unwrap_or_else(|p| p.into_inner()).entry(path.to_string()).or_insert_with(|| got.clone());
+        }
+        Some(got)
+    }
+
+    /// The `get_json_opt` reading of an answer: a 2xx JSON body, else `None`.
+    fn json(&self, path: &str, secs: u64) -> Option<Value> {
+        self.raw(path, secs)
+            .filter(|(status, _)| (200..300).contains(status))
+            .and_then(|(_, text)| serde_json::from_str(&text).ok())
+    }
+
+    /// `/api/cluster/nodes`.
+    pub(crate) fn nodes(&self) -> Option<Value> {
+        self.json("/api/cluster/nodes", 10)
+    }
+
+    /// `/api/settings/flags`.
+    pub(crate) fn flags(&self) -> Option<Value> {
+        self.json("/api/settings/flags", 10)
+    }
+
+    fn bundle_path(id: &str) -> String {
+        format!("/api/cluster/provision-bundle/{}/status", crate::commands::urlencode(id))
+    }
+
+    /// `/api/cluster/provision-bundle/<id>/status`, status and text.
+    fn bundle_status(&self, id: &str) -> Option<(u16, String)> {
+        self.raw(&Self::bundle_path(id), 10)
+    }
+
+    /// The same answer as a 2xx JSON body.
+    fn bundle_json(&self, id: &str) -> Option<Value> {
+        self.json(&Self::bundle_path(id), 10)
     }
 }
 
@@ -3167,7 +3234,7 @@ fn read_gateway_metrics(g: &Globals) -> Option<String> {
 
 /// The node record plus the gateway's answer on the harness (and the
 /// declared data root), for node_checks.
-fn with_harness_wanted(g: &Globals, n: &Value, gateway_uptime: Option<i64>) -> Value {
+fn with_harness_wanted(g: &Globals, pass: &PassFetch, n: &Value, gateway_uptime: Option<i64>) -> Value {
     let mut n = n.clone();
     let id = n["id"].as_str().unwrap_or_default().to_string();
     let desired = get_json_opt(g, &format!("/api/cluster/nodes/{}/desired-config", crate::commands::urlencode(&id)), true, 10);
@@ -3176,7 +3243,7 @@ fn with_harness_wanted(g: &Globals, n: &Value, gateway_uptime: Option<i64>) -> V
     // Read only for a node the row judges (never the controller's own node or
     // one that is offline): on a cold gateway the status route hashes the
     // staged blob once per node.
-    let bundle = if bundle_row_applies(&n, now_unix()) { read_bundle_status(g, &id) } else { None };
+    let bundle = if bundle_row_applies(&n, now_unix()) { read_bundle_status(pass, &id) } else { None };
     let declared = desired.as_ref()
         .and_then(|d| d["node"]["data_root"].as_str())
         .filter(|s| s.starts_with('/') && s.len() > 1)
@@ -9152,7 +9219,7 @@ mod gateway_bus_tests {
         // The key is joined at run time so this test's own text never
         // matches it (a test module sits above the code in this file).
         let src = include_str!("cluster_verify.rs");
-        let key = ["let Some(body) = get_json_opt(g, ", "\"/api/cluster/nodes\", true, 10) else {"].concat();
+        let key = ["let Some(body) = pass.nodes()", " else {"].concat();
         assert_eq!(src.matches(key.as_str()).count(), 1, "one node-list read");
         let branch = src.split(key.as_str()).nth(1).unwrap();
         let branch = &branch[..branch.find("return Ok(1);").expect("its early return")];
@@ -10050,6 +10117,8 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let mut tally = Tally { brief: brief && !g.verbose && !g.json, ..Tally::default() };
     let started = Instant::now();
     let mut laps: Vec<(String, Duration)> = Vec::new();
+    // What this pass has asked the gateway; the next pass starts empty.
+    let pass = PassFetch::live(g);
     // The fleet as the gateway listed it, when the node half read it: which
     // machine is the controller is decided from it.
     let mut fleet_seen: Option<Value> = None;
@@ -10069,7 +10138,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         if wait && waited_for_gateway.is_none() {
             warmup::wait_for_node_warmup(g, &nodes);
         }
-        let Some(body) = get_json_opt(g, "/api/cluster/nodes", true, 10) else {
+        let Some(body) = pass.nodes() else {
             // A gateway whose bus is down still answers /health at once: say
             // so with the `gateway bus` row rather than only "nothing can be
             // verified" (0.6.16-rc.3: an older gateway's node list waited on
@@ -10138,7 +10207,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // tunnel probes) are independent of every other node's: run them
         // side by side, then judge and print in the listed order.
         let reads_from = Instant::now();
-        let enriched = par_map(&selected, |n| with_harness_wanted(g, n, gateway_uptime));
+        let enriched = par_map(&selected, |n| with_harness_wanted(g, &pass, n, gateway_uptime));
         laps.push((format!("node reads ({} node(s), side by side)", selected.len()), reads_from.elapsed()));
         let mut sections: Vec<(String, Vec<Check>)> = Vec::new();
         for (n, wanted) in selected.iter().zip(&enriched) {
@@ -10221,7 +10290,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // On any other machine they are false rows with remedies that would edit
     // the wrong box: skipped (bare verify) or refused (`--controller`).
     if controller {
-        let body = fleet_seen.clone().or_else(|| get_json_opt(g, "/api/cluster/nodes", true, 10));
+        let body = fleet_seen.clone().or_else(|| pass.nodes());
         if let Some(line) = not_the_controller_line(&vantage_here(body.as_ref())) {
             if asked_for_controller {
                 crate::output::fail(g.json, ExitCode::Generic, "not_the_controller", &line,
@@ -10398,7 +10467,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         let leaf_present = DATA_PLANE_LEAVES
             .iter()
             .all(|s| crate::pki::pki_dir().join("services").join(s).join("service.crt").is_file());
-        let fleet: Vec<Value> = get_json_opt(g, "/api/cluster/nodes", true, 10)
+        let fleet: Vec<Value> = pass.nodes()
             .and_then(|b| b["nodes"].as_array().cloned())
             .unwrap_or_default();
         checks.push(model_cache_check(
@@ -10506,7 +10575,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             };
             // Only ask the gateway when a key makes the answer matter.
             let flag = if keys.is_empty() { None } else {
-                get_json_opt(g, "/api/settings/flags", true, 10).and_then(|b| {
+                pass.flags().and_then(|b| {
                     b["flags"].as_array()?.iter()
                         .find(|f| f["key"] == "CLOUD_PROVIDERS_ENABLED")?["value"].as_bool()
                 })
@@ -10514,7 +10583,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             checks.push(cloud_gate_check(&keys, store_ok, flag));
         }
         checks.push(kiosk_labels_check(
-            get_json_opt(g, "/api/settings/flags", true, 10)
+            pass.flags()
                 .as_ref()
                 .and_then(crate::commands::kiosk::labels_from_flags)
                 .as_ref(),
@@ -10655,7 +10724,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // What this machine can do (TPM) and what the person decided
         // (`noo security at-rest opt-out`): the rows below read both.
         let tpm_facts = crate::commands::at_rest::TpmFacts::probe(std::path::Path::new("/"));
-        let at_rest_flags = get_json_opt(g, "/api/settings/flags", true, 10);
+        let at_rest_flags = pass.flags();
         let at_rest_decision = at_rest_flags.as_ref().and_then(crate::commands::at_rest::state_from_flags);
         checks.push(at_rest_tpm_check(&tpm_facts));
         for row in at_rest_dirs(&|k| std::env::var(k).ok()) {
@@ -10782,7 +10851,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // One read per node, side by side (serially ~0.7 s each on node-a).
         let bundle_ids: Vec<&str> = fleet.iter().filter_map(|n| n["id"].as_str()).collect();
         let apply_reports: Vec<(String, Option<i64>, String)> = par_map(&bundle_ids, |id| {
-            let st = get_json_opt(g, &format!("/api/cluster/provision-bundle/{id}/status"), true, 10)?;
+            let st = pass.bundle_json(id)?;
             Some((id.to_string(), st["apply_rc"].as_i64(), st["apply_msg"].as_str().unwrap_or("").to_string()))
         })
         .into_iter()
@@ -11687,7 +11756,7 @@ pub(crate) fn verify_node_after_apply(g: &Globals, node: &str, post: &PostApply)
         ui::say(&ui::status_line(Glyph::Warn, &format!(
             "{node}: no heartbeat from the new build within {POST_APPLY_WAIT_SECS}s — judging the last record it sent; `noo cluster verify {node}` re-checks")));
     }
-    let checks = node_checks(&with_harness_wanted(g, &n, uptime_from_metrics(read_gateway_metrics(g).as_deref(), now_unix())), &controller_stack_tag(), env!("CARGO_PKG_VERSION"), now_unix(), signing_adopted_for(node));
+    let checks = node_checks(&with_harness_wanted(g, &PassFetch::live(g), &n, uptime_from_metrics(read_gateway_metrics(g).as_deref(), now_unix())), &controller_stack_tag(), env!("CARGO_PKG_VERSION"), now_unix(), signing_adopted_for(node));
     // A `starting` row is not a pass: the caller's note
     // says the invariant does not hold YET, and `cluster verify` re-checks.
     // Under --quiet/--json the table stays off stdout (the caller's JSON
@@ -18615,7 +18684,7 @@ mod speed_tests {
     fn independent_reads_stay_side_by_side() {
         let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
         let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
-        assert!(run.contains("par_map(&selected, |n| with_harness_wanted(g, n, gateway_uptime))"), "node reads run side by side");
+        assert!(run.contains("par_map(&selected, |n| with_harness_wanted(g, &pass, n, gateway_uptime))"), "node reads run side by side");
         assert!(run.contains("par_map(&reads, |w| self_json(g, w))"), "the security/doctor verbs run side by side");
         assert!(run.contains("par_map(&fit_ids,"), "the per-node fit reads run side by side");
         assert!(run.contains("par_map(&bundle_ids,"), "the per-node apply reports run side by side");
@@ -21335,7 +21404,7 @@ mod bundle_fetch_and_refusal_rows_tests {
         assert!(!bundle_row_applies(&quiet, NOW));
         let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
         let inject = crate::test_src::fn_body(&own, "fn with_harness_wanted(");
-        assert!(inject.contains("if bundle_row_applies(&n, now_unix()) { read_bundle_status(g, &id) }"));
+        assert!(inject.contains("if bundle_row_applies(&n, now_unix()) { read_bundle_status(pass, &id) }"));
     }
 
     #[test]
@@ -21557,8 +21626,8 @@ mod bundle_fetch_and_refusal_rows_tests {
     fn the_fleet_run_injects_the_uptime_and_the_bundle_status() {
         let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
         let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
-        assert!(run.contains("par_map(&selected, |n| with_harness_wanted(g, n, gateway_uptime))"));
-        assert!(own.contains("with_harness_wanted(g, &n, uptime_from_metrics(read_gateway_metrics(g).as_deref(), now_unix()))"), "the single-node path injects the uptime too");
+        assert!(run.contains("par_map(&selected, |n| with_harness_wanted(g, &pass, n, gateway_uptime))"));
+        assert!(own.contains("with_harness_wanted(g, &PassFetch::live(g), &n, uptime_from_metrics(read_gateway_metrics(g).as_deref(), now_unix()))"), "the single-node path injects the uptime too");
         let metrics = run.find("read_gateway_metrics(g)").expect("the metrics read");
         let node_loop = run.find("for (n, wanted) in selected.iter().zip(&enriched)").expect("the node loop");
         assert!(metrics < node_loop, "the gateway start time must be read before the node loop");
@@ -21604,5 +21673,99 @@ mod remedy_where_tests {
                 panic!("line {}: a Node remedy line carries a controller command: {}", i + 1, line.trim());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pass_fetch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// A fetcher that counts its calls per path and answers from a fixed table.
+    fn counting(counts: &std::sync::Mutex<Vec<String>>, path: &str) -> Option<(u16, String)> {
+        counts.lock().unwrap().push(path.to_string());
+        match path {
+            "/api/cluster/nodes" => Some((200, r#"{"nodes":[{"id":"node_a"},{"id":"node_b"}]}"#.into())),
+            "/api/settings/flags" => Some((200, r#"{"flags":[]}"#.into())),
+            p if p.ends_with("/node_a/status") => Some((200, r#"{"staged_at":1,"fetched_at":2,"apply_rc":0}"#.into())),
+            p if p.ends_with("/node_b/status") => Some((404, String::new())),
+            _ => None,
+        }
+    }
+
+    fn asked(counts: &std::sync::Mutex<Vec<String>>, path: &str) -> usize {
+        counts.lock().unwrap().iter().filter(|p| p.as_str() == path).count()
+    }
+
+    /// One pass reading each resource the way the rows do asks once each.
+    fn one_pass(pass: &PassFetch) {
+        for _ in 0..3 {
+            assert!(pass.nodes().is_some());
+        }
+        for _ in 0..3 {
+            assert!(pass.flags().is_some());
+        }
+        for id in ["node_a", "node_b"] {
+            let _ = read_bundle_status(pass, id);
+            let _ = pass.bundle_json(id);
+        }
+    }
+
+    #[test]
+    fn a_pass_asks_each_resource_once_and_a_new_pass_asks_again() {
+        let counts = std::sync::Mutex::new(Vec::new());
+        for round in 1..=2 {
+            let pass = PassFetch::with(|p, _| counting(&counts, p));
+            one_pass(&pass);
+            for path in [
+                "/api/cluster/nodes",
+                "/api/settings/flags",
+                "/api/cluster/provision-bundle/node_a/status",
+                "/api/cluster/provision-bundle/node_b/status",
+            ] {
+                assert_eq!(asked(&counts, path), round, "{path}: once per pass, fresh in the next");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cached_answers_read_as_the_fetches_did() {
+        let counts = std::sync::Mutex::new(Vec::new());
+        let pass = PassFetch::with(|p, _| counting(&counts, p));
+        assert_eq!(pass.nodes().unwrap()["nodes"].as_array().unwrap().len(), 2);
+        let a = read_bundle_status(&pass, "node_a").unwrap();
+        assert_eq!(a["fetched_at"], 2);
+        assert!(read_bundle_status(&pass, "node_b").is_none(), "404 is no bundle");
+        assert_eq!(pass.bundle_json("node_a").unwrap()["apply_rc"], 0);
+        assert!(pass.bundle_json("node_b").is_none());
+    }
+
+    #[test]
+    fn an_unanswered_or_failing_fetch_is_asked_again() {
+        let n = AtomicUsize::new(0);
+        let pass = PassFetch::with(|_, _| {
+            n.fetch_add(1, SeqCst);
+            None
+        });
+        assert!(pass.nodes().is_none());
+        assert!(pass.nodes().is_none());
+        assert_eq!(n.load(SeqCst), 2, "no answer is not cached");
+        let m = AtomicUsize::new(0);
+        let pass = PassFetch::with(|_, _| {
+            m.fetch_add(1, SeqCst);
+            Some((503, String::new()))
+        });
+        assert!(pass.flags().is_none());
+        assert!(pass.flags().is_none());
+        assert_eq!(m.load(SeqCst), 2, "a 5xx is not cached");
+    }
+
+    #[test]
+    fn the_run_reads_the_node_list_and_flags_through_the_pass() {
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
+        assert!(!run.contains("get_json_opt(g, \"/api/cluster/nodes\""), "the node list comes from the pass");
+        assert!(!run.contains("get_json_opt(g, \"/api/settings/flags\""), "the flags come from the pass");
+        assert!(!run.contains("provision-bundle"), "the bundle status comes from the pass");
     }
 }
