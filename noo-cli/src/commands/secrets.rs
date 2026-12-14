@@ -3457,8 +3457,10 @@ pub(crate) const STORE_LOCK_NAME: &str = ".env.sops.lock";
 /// File name of the holder record beside the lock: who holds it and since
 /// when (pid, `noo` subcommand words, start time; never arguments or values).
 /// It is a sidecar so the lock itself stays empty; it sits in the same
-/// directory, and the verify row `secrets not in env` accepts exactly this
-/// name (a record a crashed holder left behind is not residue).
+/// directory, and the verify row `secrets not in env` JUDGES it: it passes only
+/// as a small owner-only regular file holding exactly the record's three lines
+/// (`secrets_delivery::holder_verdict`); a record a crashed holder left behind
+/// still passes, and anything else under the name fails the row.
 pub(crate) const STORE_HOLDER_NAME: &str = ".env.sops.holder";
 
 /// Take the lock for the store at `target`, waiting up to `wait`.

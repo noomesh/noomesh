@@ -9,6 +9,7 @@ whose process is gone, or that sits beside a free lock, is ignored.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -102,3 +103,58 @@ def test_the_holder_record_is_written_beside_the_lock_in_the_helper() -> None:
     assert "_compose_lock_write_holder" in sh and ".holder" in sh
     go = (ROOT / "node-agent-go/internal/hostd/lock_unix.go").read_text()
     assert 'lock + ".holder"' in go, "hostd and the scripts must name the same sidecar"
+
+
+def _line(lock: Path) -> subprocess.CompletedProcess:
+    script = f'COMPOSE_LOCK_FILE="{lock}"\n. "{LIB}"\n_compose_lock_holder_line\necho\n'
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+
+def test_a_record_with_control_characters_prints_one_clean_line(tmp_path: Path) -> None:
+    lock = tmp_path / "noo-compose.lock"
+    rec = Path(f"{lock}.holder")
+    start = int(time.time()) - 38
+    rec.write_bytes(f"pid={os.getpid()}\nstart={start}\ncmd=evil\x1b[31mred\x07\ncmd=second\n".encode())
+    r = _line(lock)
+    assert r.returncode == 0, r.stderr
+    out = r.stdout.rstrip("\n")
+    assert "\n" not in out and "\x1b" not in out and "\x07" not in out, repr(out)
+    assert re.fullmatch(rf"evil\[31mred \(pid {os.getpid()}, running (38|39) s\)", out), repr(out)
+
+
+def test_an_oversized_record_prints_one_short_line(tmp_path: Path) -> None:
+    lock = tmp_path / "noo-compose.lock"
+    rec = Path(f"{lock}.holder")
+    start = int(time.time()) - 38
+    rec.write_text(f"pid={os.getpid()}\nstart={start}\ncmd={'a' * 100000}\n")
+    out = _line(lock).stdout.rstrip("\n")
+    assert re.fullmatch(rf"{'a' * 64} \(pid {os.getpid()}, running (38|39) s\)", out), repr(out)
+
+
+def test_a_link_or_a_record_that_does_not_parse_is_ignored(tmp_path: Path) -> None:
+    lock = tmp_path / "noo-compose.lock"
+    rec = Path(f"{lock}.holder")
+    real = tmp_path / "real"
+    real.write_text(f"pid={os.getpid()}\nstart={int(time.time())}\ncmd=x\n")
+    rec.symlink_to(real)
+    assert _line(lock).stdout == "\n", "a link was read as a record"
+    rec.unlink()
+    for body in ["", "hunter2\n", "pid=abc\nstart=1\ncmd=x\n", f"pid={os.getpid()}\nstart=1\n"]:
+        rec.write_text(body)
+        assert _line(lock).stdout == "\n", repr(body)
+
+
+def test_a_preplaced_link_at_the_record_is_replaced_not_followed(tmp_path: Path) -> None:
+    lock = tmp_path / "noo-compose.lock"
+    rec = Path(f"{lock}.holder")
+    decoy = tmp_path / "decoy"
+    decoy.write_text("untouched")
+    rec.symlink_to(decoy)
+    # The predictable temporary names a naive writer would use are links too.
+    Path(f"{rec}.{os.getpid()}.tmp").symlink_to(decoy)
+    r = _waiter(lock)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert decoy.read_text() == "untouched"
+    assert rec.is_file() and not rec.is_symlink()
+    assert rec.stat().st_mode & 0o777 == 0o600
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("noo-compose.lock.holder.") and p.name.endswith(".tmp") and not p.is_symlink()]

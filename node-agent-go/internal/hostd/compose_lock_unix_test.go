@@ -119,3 +119,65 @@ func TestComposeHolderRecordAndSpans(t *testing.T) {
 		}
 	}
 }
+
+// A link pre-placed at the record path (a shared temp directory) is replaced,
+// never written through: the decoy it points at is untouched.
+func TestComposeLockReplacesAPreplacedLinkAtTheRecord(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "noo-compose.lock")
+	t.Setenv("COMPOSE_LOCK_FILE", p)
+	decoy := filepath.Join(dir, "decoy")
+	if err := os.WriteFile(decoy, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := composeHolderPath(p)
+	if err := os.Symlink(decoy, rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readComposeHolder(rec); ok {
+		t.Fatal("a link was read as a record")
+	}
+	release, err := acquireComposeLock(context.Background())
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer release()
+	if b, _ := os.ReadFile(decoy); string(b) != "untouched" {
+		t.Fatalf("the decoy was written through: %q", b)
+	}
+	fi, err := os.Lstat(rec)
+	if err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("the record is not a regular file now: %v %v", fi, err)
+	}
+	if _, ok := readComposeHolder(rec); !ok {
+		t.Fatal("the replaced record was not readable")
+	}
+}
+
+// A record with control characters or a huge body prints one short, clean line.
+func TestComposeHolderLineIsCleanAndShort(t *testing.T) {
+	rec := filepath.Join(t.TempDir(), "x.holder")
+	pid := os.Getpid()
+	body := fmt.Sprintf("pid=%d\nstart=100\ncmd=evil\x1b[31mred\x07\ncmd=second\n", pid)
+	if err := os.WriteFile(rec, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, ok := readComposeHolder(rec)
+	if !ok {
+		t.Fatal("not read")
+	}
+	if g, want := h.describe(time.Unix(138, 0)), fmt.Sprintf("evil[31mred (pid %d, running 38 s)", pid); g != want {
+		t.Fatalf("line = %q, want %q", g, want)
+	}
+	big := fmt.Sprintf("pid=%d\nstart=100\ncmd=%s\n", pid, strings.Repeat("a", 100000))
+	if err := os.WriteFile(rec, []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, ok = readComposeHolder(rec)
+	if !ok {
+		t.Fatal("an oversized record with a readable head was not read")
+	}
+	if g, want := h.describe(time.Unix(138, 0)), fmt.Sprintf("%s (pid %d, running 38 s)", strings.Repeat("a", 64), pid); g != want {
+		t.Fatalf("line = %q, want %q", g, want)
+	}
+}

@@ -72,24 +72,73 @@ pub struct Record {
     pub since: u64,
 }
 
+/// The longest holder record the CLI reads or accepts, in bytes.
+pub const RECORD_MAX_BYTES: usize = 256;
+/// The longest command text a record carries.
+const CMD_MAX: usize = 120;
+
+/// `noo` plus the subcommand words, each made only of lowercase letters,
+/// digits and `-`, single-space separated. Anything else is dropped, so a
+/// path, a `--flag` or a `key=value` never survives into a record.
+pub fn sanitize_cmd(raw: &str) -> String {
+    let mut out = String::from("noo");
+    for w in raw.split_whitespace().skip_while(|w| *w == "noo") {
+        if !w.is_empty()
+            && !w.starts_with('-')
+            && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && out.len() + 1 + w.len() <= CMD_MAX
+        {
+            out.push(' ');
+            out.push_str(w);
+        }
+    }
+    out
+}
+
+/// Is `text` exactly the shape the writer produces: the three lines
+/// `pid=<digits>`, `start=<digits>`, `cmd=<noo words>`, each ended by a
+/// newline, nothing else, at most [`RECORD_MAX_BYTES`]? `Err` names what
+/// is wrong. The `secrets not in env` row judges the store's record by this.
+pub fn strict_shape(text: &str) -> Result<(), String> {
+    if text.len() > RECORD_MAX_BYTES {
+        return Err(format!("is {} bytes, more than the {RECORD_MAX_BYTES} a holder record has", text.len()));
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.len() != 3 || !lines.iter().all(|l| l.ends_with('\n')) {
+        return Err("is not the three lines pid, start, cmd".into());
+    }
+    let digits = |l: &str, key: &str| -> bool {
+        l.strip_prefix(key).map(|v| v.trim_end_matches('\n')).is_some_and(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !digits(lines[0], "pid=") || !digits(lines[1], "start=") {
+        return Err("has a pid or start that is not a number".into());
+    }
+    let Some(cmd) = lines[2].strip_prefix("cmd=").map(|v| v.trim_end_matches('\n')) else {
+        return Err("has no cmd line".into());
+    };
+    if cmd.is_empty() || sanitize_cmd(cmd) != cmd || !(cmd == "noo" || cmd.starts_with("noo ")) {
+        return Err("has a cmd that is not `noo` and its subcommand words".into());
+    }
+    Ok(())
+}
+
 impl Record {
     fn render(&self) -> String {
-        let cmd: String = self.cmd.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-        format!("pid={}\nstart={}\ncmd={}\n", self.pid, self.since, cmd)
+        format!("pid={}\nstart={}\ncmd={}\n", self.pid, self.since, sanitize_cmd(&self.cmd))
     }
 
     fn parse(text: &str) -> Option<Record> {
         let (mut pid, mut since, mut cmd) = (None, None, None);
         for line in text.lines() {
             if let Some(v) = line.strip_prefix("pid=") {
-                pid = v.trim().parse::<u32>().ok();
+                pid = pid.or(v.trim().parse::<u32>().ok());
             } else if let Some(v) = line.strip_prefix("start=") {
-                since = v.trim().parse::<u64>().ok();
+                since = since.or(v.trim().parse::<u64>().ok());
             } else if let Some(v) = line.strip_prefix("cmd=") {
-                cmd = Some(v.trim().to_string());
+                cmd = cmd.or(Some(sanitize_cmd(v)));
             }
         }
-        Some(Record { pid: pid.filter(|p| *p > 0)?, since: since?, cmd: cmd.filter(|c| !c.is_empty())? })
+        Some(Record { pid: pid.filter(|p| *p > 0)?, since: since?, cmd: cmd? })
     }
 
     /// `` `noo security secrets rotate` (pid 4121, running 38 s) ``
@@ -107,11 +156,24 @@ fn pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// At most [`RECORD_MAX_BYTES`] of a regular file (never a link or a device).
+fn read_bounded(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(RECORD_MAX_BYTES as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// The record at `sidecar`, when it names a process that is still running.
 /// Call it only after a take FAILED: a record beside a free lock is not
 /// read at all, and the next take replaces it.
 pub fn read_live(sidecar: &Path) -> Option<Record> {
-    let rec = Record::parse(&std::fs::read_to_string(sidecar).ok()?)?;
+    let rec = Record::parse(&read_bounded(sidecar)?)?;
     pid_alive(rec.pid).then_some(rec)
 }
 
@@ -139,12 +201,26 @@ pub(crate) fn publish_as(sidecar: &Path, cmd: &str, now: u64) -> Holding {
     let mut tmp = sidecar.as_os_str().to_owned();
     tmp.push(format!(".{pid}.tmp"));
     let tmp = PathBuf::from(tmp);
-    let wrote = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)
+    // A new file only (O_EXCL, never through a link): one already at the
+    // temporary name is removed (a link goes, not its target) and the create
+    // tried once more.
+    let create = || {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+    };
+    let opened = create().or_else(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_file(&tmp);
+            create()
+        } else {
+            Err(e)
+        }
+    });
+    let wrote = opened
         .and_then(|mut f| {
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             f.write_all(rec.render().as_bytes())
@@ -162,7 +238,7 @@ impl Holding {
             return;
         }
         self.released = true;
-        let ours = std::fs::read_to_string(&self.path).ok().and_then(|t| Record::parse(&t)).is_some_and(|r| r.pid == self.pid);
+        let ours = read_bounded(&self.path).and_then(|t| Record::parse(&t)).is_some_and(|r| r.pid == self.pid);
         if ours {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -370,6 +446,81 @@ mod tests {
         flock_waiting(&b, &side).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(100), "did not wait");
         t.join().unwrap();
+    }
+
+    /// Only `noo` and lowercase subcommand words survive into a record.
+    #[test]
+    fn the_command_text_is_noo_and_plain_words_only() {
+        assert_eq!(sanitize_cmd("noo security secrets rotate"), "noo security secrets rotate");
+        assert_eq!(sanitize_cmd("noo jobs list --token abc"), "noo jobs list abc", "a flag word goes; a bare word is a word");
+        for (raw, want) in [
+            ("noo a=b c", "noo c"),
+            ("noo /etc/passwd x", "noo x"),
+            ("noo --flag", "noo"),
+            ("secrets rotate", "noo secrets rotate"),
+            ("noo Upper x", "noo x"),
+            ("", "noo"),
+        ] {
+            assert_eq!(sanitize_cmd(raw), want, "{raw:?}");
+        }
+        assert!(sanitize_cmd(&"a ".repeat(500)).len() <= 120);
+    }
+
+    /// What the writer renders is exactly what `strict_shape` accepts; anything else is refused.
+    #[test]
+    fn the_strict_shape_is_what_the_writer_renders() {
+        let ok = Record { pid: 4121, cmd: "noo security secrets rotate".into(), since: 1_797_156_000 }.render();
+        assert_eq!(strict_shape(&ok), Ok(()));
+        for (text, why) in [
+            (format!("{ok}extra=1\n"), "an extra line"),
+            ("pid=1\nstart=2\ncmd=noo a".to_string(), "no final newline"),
+            ("pid=x\nstart=2\ncmd=noo a\n".to_string(), "a pid that is not a number"),
+            ("start=2\npid=1\ncmd=noo a\n".to_string(), "lines out of order"),
+            ("pid=1\nstart=2\ncmd=noo a=b\n".to_string(), "an = in the command"),
+            ("pid=1\nstart=2\ncmd=noo /bin/x\n".to_string(), "a path"),
+            ("pid=1\nstart=2\ncmd=noo --flag\n".to_string(), "a flag"),
+            ("pid=1\nstart=2\ncmd=ls a\n".to_string(), "not noo"),
+            ("pid=1\nstart=2\ncmd=\n".to_string(), "an empty command"),
+            (format!("pid=1\nstart=2\ncmd=noo {}\n", "a".repeat(300)), "too long"),
+            ("hunter2\n".to_string(), "arbitrary text"),
+        ] {
+            assert!(strict_shape(&text).is_err(), "{why}: {text:?}");
+        }
+    }
+
+    /// A link at the record path or at the temporary name is never written through.
+    #[test]
+    fn a_pre_placed_link_is_replaced_not_followed() {
+        use std::os::unix::fs::symlink;
+        let d = dir("link");
+        let decoy = d.join("decoy");
+        std::fs::write(&decoy, "untouched").unwrap();
+        let side = d.join("x.lock.holder");
+        symlink(&decoy, &side).unwrap();
+        symlink(&decoy, d.join(format!("x.lock.holder.{}.tmp", std::process::id()))).unwrap();
+        let _held = publish_as(&side, "noo a b", unix_now());
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "untouched");
+        assert!(std::fs::symlink_metadata(&side).unwrap().file_type().is_file(), "the record is a file now");
+        assert!(read_live(&side).is_some());
+    }
+
+    /// A link, an oversized file or one with control characters is no record or a harmless one.
+    #[test]
+    fn a_link_or_an_oversized_record_is_not_read() {
+        let d = dir("bounded");
+        let real = d.join("real");
+        std::fs::write(&real, format!("pid={}\nstart=1\ncmd=noo a\n", std::process::id())).unwrap();
+        let side = d.join("x.lock.holder");
+        std::os::unix::fs::symlink(&real, &side).unwrap();
+        assert_eq!(read_live(&side), None, "a link is not read");
+        std::fs::remove_file(&side).unwrap();
+        // The cmd line is cut at the byte bound; what is read is still one short line.
+        std::fs::write(&side, format!("pid={}\nstart=1\ncmd=noo {}\n", std::process::id(), "a".repeat(10_000))).unwrap();
+        let r = read_live(&side).unwrap();
+        assert!(r.cmd.len() <= RECORD_MAX_BYTES, "{}", r.cmd.len());
+        // Control characters never reach the line.
+        std::fs::write(&side, format!("pid={}\nstart=1\ncmd=noo \x1b[31mred\x07\n", std::process::id())).unwrap();
+        assert_eq!(read_live(&side).unwrap().cmd, "noo");
     }
 
     #[test]
