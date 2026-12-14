@@ -55,33 +55,35 @@ pub(crate) struct Bound {
     pub(crate) max: usize,
     pub(crate) rows: Rows,
     pub(crate) paging: Paging,
-    /// Fields that order the rows before a window is cut from them, so two
-    /// pages never overlap. Empty: the route's own order is already stable.
+    /// Fields that order the rows before a window is cut from them. Empty
+    /// (the rule): the route's own order is meaningful and deterministic
+    /// (SQL ORDER BY, a sorted list) and the window is cut from it as
+    /// returned. Set only where the route's order is nondeterministic
+    /// (HashMap iteration), so two pages never overlap.
     pub(crate) order: &'static [&'static str],
     /// A count field in the answer that is kept equal to the rows shown.
     pub(crate) count_key: Option<&'static str>,
 }
 
+/// Order each route returns, and what the door does with it:
+/// - `noo_graph_neighbors`: `ORDER BY depth, edge_id::text` (`repo/graph.rs`), kept.
+/// - `noo_prompt_skills_list`: sorted by name in `scan_all_skills`, kept.
+/// - `noo_heartbeat_list_tasks`: `ORDER BY name` (`routes/intelligence.rs`), kept.
+/// - `noo_job_list`: `created_at` descending, kept (the route windows it).
+/// - `noo_models_cached`: HashMap iteration, so the door orders by `name`.
+/// - `noo_channel_list_recipients`: HashMap iteration, so the door orders by `user_id`.
+///
 /// Every bounded tool. The manifests declare `limit` (and `offset` for
 /// `Paging::Offset`) with these maxima and say the default in the
 /// description; a test holds the three together.
 pub(crate) const BOUNDS: &[Bound] = &[
-    Bound {
-        tool: "noo_graph_search_entities",
-        default: 50,
-        max: 500,
-        rows: Rows::Bare,
-        paging: Paging::Offset,
-        order: &["canonical_name", "entity_id"],
-        count_key: None,
-    },
     Bound {
         tool: "noo_graph_neighbors",
         default: 50,
         max: 500,
         rows: Rows::Bare,
         paging: Paging::Offset,
-        order: &["depth", "edge_id"],
+        order: &[],
         count_key: None,
     },
     Bound {
@@ -99,7 +101,7 @@ pub(crate) const BOUNDS: &[Bound] = &[
         max: 500,
         rows: Rows::Key("skills"),
         paging: Paging::Offset,
-        order: &["name"],
+        order: &[],
         count_key: None,
     },
     Bound {
@@ -108,7 +110,7 @@ pub(crate) const BOUNDS: &[Bound] = &[
         max: 500,
         rows: Rows::Key("tasks"),
         paging: Paging::Offset,
-        order: &["name", "id"],
+        order: &[],
         count_key: None,
     },
     Bound {
@@ -405,13 +407,23 @@ mod tests {
                 m.insert((*k).into(), json!(format!("id{i:05}")));
             }
         }
+        if b.order.is_empty() {
+            // Route-ordered tool: names run against the row order, so a
+            // door that re-sorted by name would be seen.
+            m.insert("name".into(), json!(format!("z{:05}", 99_999 - i)));
+        }
         m.insert("i".into(), json!(i));
         Value::Object(m)
     }
 
     fn fixture(b: &Bound, n: usize) -> Value {
-        // Reverse order, so only a sort puts them right.
-        shaped(b, (0..n).rev().map(|i| row(b, i)).collect())
+        // A tool the door orders gets rows in reverse, so only the sort puts
+        // them right; a route-ordered tool gets them as its route returns them.
+        if b.order.is_empty() {
+            shaped(b, (0..n).map(|i| row(b, i)).collect())
+        } else {
+            shaped(b, (0..n).rev().map(|i| row(b, i)).collect())
+        }
     }
 
     fn offset_bounds() -> impl Iterator<Item = &'static Bound> {
@@ -620,6 +632,44 @@ mod tests {
         let c = crate::mcp_protocol::with_elapsed(c, 5);
         assert_eq!(c["_meta"]["elapsed_ms"], 5);
         assert_eq!(c["_meta"]["truncated"], true);
+    }
+
+    #[test]
+    fn a_route_ordered_tool_is_windowed_over_the_routes_order_not_resorted() {
+        for b in offset_bounds().filter(|b| b.order.is_empty()) {
+            // Names descend alphabetically while rows ascend by `i`.
+            let mut seen = Vec::new();
+            let mut offset = 0;
+            loop {
+                let w = window(b, &args(json!({ "limit": 4, "offset": offset }))).unwrap();
+                let (out, t) = cut(b, &w, fixture(b, 10));
+                seen.extend(shown(b, &out).iter().map(|r| r["i"].as_i64().unwrap()));
+                match t {
+                    Some(t) => offset += t.returned,
+                    None => break,
+                }
+            }
+            assert_eq!(seen, (0..10).collect::<Vec<i64>>(), "{}: the route's first rows first", b.tool);
+        }
+    }
+
+    #[test]
+    fn hashmap_backed_tools_are_deterministic_across_shuffled_input() {
+        let tools: Vec<&Bound> = offset_bounds().filter(|b| !b.order.is_empty()).collect();
+        let names: Vec<&str> = tools.iter().map(|b| b.tool).collect();
+        assert_eq!(names, vec!["noo_models_cached", "noo_channel_list_recipients"]);
+        for b in tools {
+            let ascending = |n: usize| -> Vec<Value> { (0..n).map(|i| row(b, i)).collect() };
+            let mut shuffled = ascending(9);
+            shuffled.reverse();
+            shuffled.rotate_left(4);
+            for offset in [0usize, 4, 8] {
+                let w = window(b, &args(json!({ "limit": 4, "offset": offset }))).unwrap();
+                let (a, _) = cut(b, &w, shaped(b, ascending(9)));
+                let (c, _) = cut(b, &w, shaped(b, shuffled.clone()));
+                assert_eq!(a, c, "{} offset {offset}", b.tool);
+            }
+        }
     }
 
     #[test]

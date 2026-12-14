@@ -1206,35 +1206,6 @@
         "additionalProperties": false,
         "description": "Search the knowledge graph for named entities (people, organizations, concepts,\ntechnologies, locations, events, products, standards, regulations).\nUses text matching with automatic semantic embedding fallback for broader coverage.\nReturns entity IDs, names, and types. Use the IDs with noo_graph_entity_detail,\nnoo_graph_neighbors, or noo_graph_traverse_with_intent for deeper exploration.",
         "properties": {
-          "limit": {
-            "anyOf": [
-              {
-                "maximum": 500,
-                "minimum": 1,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Max rows (default 50, max 500)",
-            "title": "Limit"
-          },
-          "offset": {
-            "anyOf": [
-              {
-                "minimum": 0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Rows to skip, for the next page",
-            "title": "Offset"
-          },
           "query": {
             "description": "Entity name or partial name to search for (e.g. 'Python', 'NVIDIA')",
             "title": "Query",
