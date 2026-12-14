@@ -2812,6 +2812,7 @@ async fn messages_list(
         reader: reader.as_deref(),
         limit: q.limit.unwrap_or(if compact || view.is_some() { crate::agent_mail_lean::DEFAULT_LIMIT } else { 50 }),
         inbox: view,
+        id: None,
         orphans: crate::repo::agent_messages::OrphanView::Hide,
     };
     if let Some(secs) = q.timeout_s {
