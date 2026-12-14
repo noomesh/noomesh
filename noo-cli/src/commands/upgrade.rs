@@ -9101,7 +9101,8 @@ mod roll_settle_tests {
         let wait = crate::test_src::fn_body(&prov, "fn wait_applied_timed_via(");
         assert!(wait.contains("st.get(\"applied_at\")") && wait.contains("post_apply_since("), "{wait}");
         assert!(wait.find("post_apply_since(").unwrap() < wait.find("ends[i] = Some(ApplyEnd::Applied { rc, msg, refusal, at })").unwrap());
-        let settle = crate::test_src::fn_body(&up_src(), "fn settle_end(");
+        let up = up_src();
+        let settle = crate::test_src::fn_body(&up, "fn settle_end(");
         assert!(settle.contains("since: at.unwrap_or_else(super::cluster_verify::now_unix)"), "{settle}");
         assert!(settle.contains("after_remote_applied_at(g, n, &msg, &post)") && settle.contains("after_self_applied_at(g, n, &msg, &post)"), "{settle}");
         let cv = crate::test_src::own_code(include_str!("cluster_verify.rs"));
