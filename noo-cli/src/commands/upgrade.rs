@@ -3674,7 +3674,7 @@ fn wait_and_settle_nodes(g: &Globals, pending: &[super::provision::PendingApply]
     // waited for is accepted at once. The controller's own node keeps its
     // place: its steps (hostd restart) run in the print loop below, and its
     // record is read after them.
-    let mut seen = prefetch_post_apply_records(&settled, pending, self_node, |node, since| super::cluster_verify::await_node_record(g, node, since));
+    let mut seen = prefetch_post_apply_records(&settled, pending, self_node, &|node, since| super::cluster_verify::await_node_record(g, node, since));
     let mut applied = 0usize;
     let mut unconfirmed = 0usize;
     let mut json_rows: Vec<serde_json::Value> = Vec::new();
@@ -3717,15 +3717,12 @@ fn wait_and_settle_nodes(g: &Globals, pending: &[super::provision::PendingApply]
 /// them together, [`super::cluster_verify::par_map`]-bounded, nothing
 /// printed. One slot per `pending` node, in `pending` order; `None` where no
 /// early wait applies.
-fn prefetch_post_apply_records<C>(
+fn prefetch_post_apply_records(
     settled: &[Option<(super::provision::ApplyEnd, u64)>],
     pending: &[super::provision::PendingApply],
     self_node: Option<&str>,
-    check: C,
-) -> Vec<Option<super::cluster_verify::RecordSeen>>
-where
-    C: Fn(&str, i64) -> super::cluster_verify::RecordSeen + Sync,
-{
+    check: &(dyn Fn(&str, i64) -> super::cluster_verify::RecordSeen + Sync),
+) -> Vec<Option<super::cluster_verify::RecordSeen>> {
     let mut out: Vec<Option<super::cluster_verify::RecordSeen>> = pending.iter().map(|_| None).collect();
     let work: Vec<(usize, &str, i64)> = settled.iter().enumerate().filter_map(|(i, s)| match s {
         Some((super::provision::ApplyEnd::Applied { rc: 0, at, .. }, _)) if self_node != Some(pending[i].node.as_str()) =>
@@ -9036,7 +9033,7 @@ mod roll_settle_tests {
         let settled: Vec<_> = (0..6).map(|i| applied(0, Some(1000 + i as i64))).collect();
         let (in_flight, peak, all_in) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
         let simulated_secs = AtomicUsize::new(0);
-        let out = prefetch_post_apply_records(&settled, &pending, None, |node, since| {
+        let out = prefetch_post_apply_records(&settled, &pending, None, &|node, since| {
             let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(now, Ordering::SeqCst);
             if now == 6 { all_in.store(true, Ordering::SeqCst); }
@@ -9064,7 +9061,7 @@ mod roll_settle_tests {
     fn only_applied_non_self_nodes_are_checked_early() {
         let pending: Vec<PendingApply> = ["a", "me", "refused", "unreported", "b"].iter().map(|n| pend(n)).collect();
         let settled = vec![applied(0, Some(10)), applied(0, Some(11)), applied(2, Some(12)), None, applied(0, None)];
-        let out = prefetch_post_apply_records(&settled, &pending, Some("me"), |node, _| RecordSeen { record: Some(serde_json::json!({"id": node})), heard: true });
+        let out = prefetch_post_apply_records(&settled, &pending, Some("me"), &|node, _| RecordSeen { record: Some(serde_json::json!({"id": node})), heard: true });
         let got: Vec<bool> = out.iter().map(|o| o.is_some()).collect();
         assert_eq!(got, [true, false, false, false, true]);
     }
