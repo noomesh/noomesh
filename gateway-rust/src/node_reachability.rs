@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(INTERVAL_SECS, 120);
         assert_eq!(STARTUP_GRACE_SECS, 90);
         assert_eq!(PROBE_TIMEOUT_SECS, 8);
-        assert!(TRIGGER_SPACING_SECS < INTERVAL_SECS);
+        assert!(Duration::from_secs(TRIGGER_SPACING_SECS) < Duration::from_secs(INTERVAL_SECS));
         let code = crate::test_src::own_code(include_str!("node_reachability.rs"));
         assert!(code.contains("ManagedLoop::new(\"node_reachability\", INTERVAL_SECS)"), "the sweep keeps its interval");
     }
