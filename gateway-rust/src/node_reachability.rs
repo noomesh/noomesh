@@ -28,7 +28,10 @@
 //! a handshake the gateway rejects is then an
 //! authentication failure, and the node will still be heartbeating.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -41,6 +44,11 @@ const STARTUP_GRACE_SECS: u64 = 90;
 /// One dial should be fast; a node that cannot answer in this window is
 /// not serving work either.
 const PROBE_TIMEOUT_SECS: u64 = 8;
+
+/// The least time between two registration-triggered probes of one node,
+/// counted from the start of the first. A node that registers in a loop is
+/// probed at most this often; the sweep above stays the backstop.
+const TRIGGER_SPACING_SECS: u64 = 10;
 
 /// What one probe found.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +110,106 @@ fn own_agent_link(
         return None;
     }
     self_agent().ok()
+}
+
+/// Dial one node, as a sweep does, and record the verdict where every reader
+/// looks. The sweep and a registration-triggered probe both go through here,
+/// so one probe outcome is written one way.
+async fn probe_and_record(state: &AppState, node_id: &str) -> Reach {
+    let reach = probe_node(state, node_id).await;
+    record(state, node_id, &reach).await;
+    reach
+}
+
+/// Which nodes are being probed on a registration, or were probed lately.
+/// An entry exists while its probe is in flight and for the spacing after it
+/// started; admitting a node needs no entry.
+#[derive(Default)]
+pub(crate) struct ProbeGate {
+    nodes: Mutex<HashMap<String, GateEntry>>,
+}
+
+struct GateEntry {
+    started: Instant,
+    in_flight: bool,
+}
+
+impl ProbeGate {
+    /// Take the node's one probe slot at `now`, or refuse: a probe is in
+    /// flight, or one started less than `spacing` ago. Entries past both are
+    /// dropped here, so the map holds only nodes probed within the spacing.
+    fn admit(&self, node: &str, now: Instant, spacing: Duration) -> bool {
+        let mut m = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, e| e.in_flight || now.saturating_duration_since(e.started) < spacing);
+        if m.contains_key(node) {
+            return false;
+        }
+        m.insert(node.to_string(), GateEntry { started: now, in_flight: true });
+        true
+    }
+
+    fn finish(&self, node: &str) {
+        if let Some(e) = self.nodes.lock().unwrap_or_else(|e| e.into_inner()).get_mut(node) {
+            e.in_flight = false;
+        }
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.nodes.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|e| e.in_flight).count()
+    }
+}
+
+/// Frees a node's in-flight mark when the probe task ends, however it ends.
+struct FinishOnDrop {
+    gate: Arc<ProbeGate>,
+    node: String,
+}
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.gate.finish(&self.node);
+    }
+}
+
+/// Start `probe` for `node` in the background when the gate admits it.
+/// Returns at once whatever the probe does; `false` = not admitted.
+fn schedule_probe<F, Fut>(gate: &Arc<ProbeGate>, node: &str, now: Instant, spacing: Duration, probe: F) -> bool
+where
+    F: FnOnce(String) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    if !gate.admit(node, now, spacing) {
+        return false;
+    }
+    let guard = FinishOnDrop { gate: gate.clone(), node: node.to_string() };
+    let node = node.to_string();
+    tokio::spawn(async move {
+        let _guard = guard;
+        probe(node).await;
+    });
+    true
+}
+
+static REGISTRATION_GATE: LazyLock<Arc<ProbeGate>> = LazyLock::new(|| Arc::new(ProbeGate::default()));
+
+/// A node has just registered: probe THAT node now instead of at the next
+/// sweep. Called by `node_register_body` after the caller was authenticated
+/// as the node (or as the stack itself) and the record was written. Never
+/// waits for the probe, probes at most once at a time per node and at most
+/// once per [`TRIGGER_SPACING_SECS`], with the sweep's dial, timeout and
+/// recording. It raises no alert: that stays the sweep's.
+pub fn probe_on_registration(state: &Arc<AppState>, node_id: &str) {
+    let state = state.clone();
+    schedule_probe(
+        &REGISTRATION_GATE,
+        node_id,
+        Instant::now(),
+        Duration::from_secs(TRIGGER_SPACING_SECS),
+        move |node| async move {
+            probe_and_record(&state, &node).await;
+        },
+    );
 }
 
 /// A short, operator-facing reason. `reqwest`'s Display is a chain that
@@ -248,8 +356,7 @@ async fn known_nodes(state: &AppState) -> Vec<(String, String)> {
 /// hides — heartbeating (so it looks fine) but not accepting work.
 pub async fn tick(state: &Arc<AppState>) {
     for (node, claimed) in known_nodes(state).await {
-        let reach = probe_node(state, &node).await;
-        record(state, &node, &reach).await;
+        let reach = probe_and_record(state, &node).await;
         let failing_while_up = match &reach {
             Reach::Failed(why) => {
                 let claims_up = matches!(claimed.as_str(), "online" | "busy");
@@ -448,6 +555,145 @@ mod tests {
             for f in INBOUND_FIELDS {
                 assert!(rec.get(f).is_none(), "{f} survived {stored:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_sweep_interval_and_its_probe_bounds_are_unchanged() {
+        assert_eq!(INTERVAL_SECS, 120);
+        assert_eq!(STARTUP_GRACE_SECS, 90);
+        assert_eq!(PROBE_TIMEOUT_SECS, 8);
+        assert!(TRIGGER_SPACING_SECS < INTERVAL_SECS);
+        let code = crate::test_src::own_code(include_str!("node_reachability.rs"));
+        assert!(code.contains("ManagedLoop::new(\"node_reachability\", INTERVAL_SECS)"), "the sweep keeps its interval");
+    }
+
+    #[test]
+    fn the_sweep_and_the_registration_probe_record_through_one_function() {
+        let code = crate::test_src::own_code(include_str!("node_reachability.rs"));
+        assert!(code.contains("let reach = probe_and_record(state, &node).await;"), "the sweep");
+        assert!(code.contains("probe_and_record(&state, &node).await;"), "the registration probe");
+        let body = code.split("async fn probe_and_record(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(body.contains("probe_node(state, node_id).await") && body.contains("record(state, node_id, &reach).await"));
+    }
+
+    #[test]
+    fn the_register_handler_spawns_the_probe_after_the_record_is_written() {
+        let src = include_str!("routes/cluster.rs");
+        let call = "crate::node_reachability::probe_on_registration(&state, node_id);";
+        assert!(src.contains(call));
+        assert!(!src.contains(&format!("{call}.await")), "the handler never waits for the probe");
+        let put = src.find("if kv.put(node_id, payload.into()).await.is_ok()").unwrap();
+        assert!(src.find(call).unwrap() > put, "the probe follows the write it dials from");
+    }
+
+    fn spacing() -> Duration {
+        Duration::from_secs(TRIGGER_SPACING_SECS)
+    }
+
+    /// A probe that reports its node on `tx`.
+    fn reporting(tx: tokio::sync::mpsc::UnboundedSender<String>) -> impl FnOnce(String) -> std::future::Ready<()> + Send + 'static {
+        move |n| {
+            let _ = tx.send(n);
+            std::future::ready(())
+        }
+    }
+
+    async fn settle(gate: &ProbeGate) {
+        for _ in 0..200 {
+            if gate.in_flight() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("a probe never finished");
+    }
+
+    #[tokio::test]
+    async fn a_registration_probes_that_node_once_and_no_other() {
+        let gate = Arc::new(ProbeGate::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(schedule_probe(&gate, "x", Instant::now(), spacing(), reporting(tx)));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().as_deref(), Some("x"));
+        settle(&gate).await;
+        assert!(rx.try_recv().is_err(), "no second probe, and none of another node");
+    }
+
+    #[tokio::test]
+    async fn two_events_inside_the_spacing_probe_once_and_a_later_one_probes_again() {
+        let gate = Arc::new(ProbeGate::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let t0 = Instant::now();
+        assert!(schedule_probe(&gate, "x", t0, spacing(), reporting(tx.clone())));
+        settle(&gate).await;
+        assert!(!schedule_probe(&gate, "x", t0 + Duration::from_secs(9), spacing(), reporting(tx.clone())));
+        // Another node is not held back by x.
+        assert!(schedule_probe(&gate, "y", t0 + Duration::from_secs(9), spacing(), reporting(tx.clone())));
+        settle(&gate).await;
+        assert!(schedule_probe(&gate, "x", t0 + Duration::from_secs(10), spacing(), reporting(tx)));
+        settle(&gate).await;
+        let mut seen = Vec::new();
+        while let Ok(n) = rx.try_recv() {
+            seen.push(n);
+        }
+        assert_eq!(seen, ["x", "y", "x"]);
+    }
+
+    #[tokio::test]
+    async fn an_event_while_a_probe_is_in_flight_does_not_start_another_and_the_caller_does_not_wait() {
+        let gate = Arc::new(ProbeGate::default());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let t0 = Instant::now();
+        let blocked = {
+            let (release, tx) = (release.clone(), tx.clone());
+            move |n: String| async move {
+                let _ = tx.send(n);
+                release.notified().await;
+            }
+        };
+        // Returns while the probe is parked on the notify: the caller never waits.
+        assert!(schedule_probe(&gate, "x", t0, spacing(), blocked));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().as_deref(), Some("x"));
+        // Long past the spacing, still in flight: refused.
+        assert!(!schedule_probe(&gate, "x", t0 + Duration::from_secs(300), spacing(), reporting(tx.clone())));
+        release.notify_one();
+        settle(&gate).await;
+        assert!(schedule_probe(&gate, "x", t0 + Duration::from_secs(300), spacing(), reporting(tx)));
+        settle(&gate).await;
+        assert_eq!(rx.recv().await.as_deref(), Some("x"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_panics_frees_the_nodes_slot() {
+        let gate = Arc::new(ProbeGate::default());
+        let t0 = Instant::now();
+        assert!(schedule_probe(&gate, "x", t0, spacing(), |_| async { panic!("probe died") }));
+        settle(&gate).await;
+        assert!(schedule_probe(&gate, "x", t0 + Duration::from_secs(10), spacing(), |_| async {}));
+    }
+
+    #[test]
+    fn the_gate_forgets_nodes_past_the_spacing() {
+        let gate = ProbeGate::default();
+        let t0 = Instant::now();
+        for n in ["a", "b", "c"] {
+            assert!(gate.admit(n, t0, spacing()));
+            gate.finish(n);
+        }
+        assert!(gate.admit("d", t0 + Duration::from_secs(11), spacing()));
+        assert_eq!(gate.nodes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_verdict_a_probe_outcome_is_recorded_as_does_not_depend_on_who_asked() {
+        // Both callers record through probe_and_record -> record -> inbound_write.
+        for (r, word) in [(Reach::Ok, "ok"), (Reach::Failed("timed out".into()), "failed")] {
+            let (key, body) = inbound_write("x", &r, at());
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(key, "noo:node_inbound:x");
+            assert_eq!(v["inbound"], word);
         }
     }
 }

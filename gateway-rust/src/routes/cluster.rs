@@ -1707,7 +1707,13 @@ async fn node_register_body(
             }
         }
         let payload = serde_json::to_vec(&data).unwrap_or_default();
-        let _ = kv.put(node_id, payload.into()).await;
+        if kv.put(node_id, payload.into()).await.is_ok() && node_id != "unknown" {
+            // An agent registers on every start, and an applied bundle
+            // restarts it: dial this node now, in the background, rather
+            // than leaving "reachable again" to the next sweep. Authenticated
+            // above as this node (or the stack); one node cannot name another.
+            crate::node_reachability::probe_on_registration(&state, node_id);
+        }
     }
 
     tracing::info!(node_id = %node_id, kept_from_stored = ?kept, "node registered");
