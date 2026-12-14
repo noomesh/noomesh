@@ -75,14 +75,6 @@ _compose_lock_holder_line() {
     printf '%s (pid %s, running %s)' "$cmd" "$pid" "$(_compose_lock_span $(( $(date +%s) - start )))"
 }
 
-# Remove this process's record (the lock itself dies with the process).
-release_compose_lock() {
-    local rec
-    rec="$(_compose_lock_record)"
-    if [ -r "$rec" ] && grep -qx "pid=$$" "$rec" 2>/dev/null; then rm -f "$rec" 2>/dev/null || true; fi
-    return 0
-}
-
 # Name whoever holds the lock (finding #100: a stray compose child that
 # survived a Ctrl+C held it invisibly, and "if you are CERTAIN nothing is
 # running" is unanswerable when the holder is anonymous). Best-effort —
