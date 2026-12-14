@@ -6649,10 +6649,12 @@ mod tests {
         assert_eq!(CERT_PROOF_WAIT_SECS, 150);
         assert_eq!(POLL_STEP, crate::commands::provision::STATUS_POLL);
         assert!(POLL_STEP <= Duration::from_secs(3));
-        let mut slept = Duration::ZERO;
+        let slept = std::cell::Cell::new(Duration::ZERO);
         let appears = Duration::from_secs(100);
-        let got = poll_until(FETCH_WAIT, POLL_STEP, &mut |d| slept += d, &mut || (slept >= appears).then_some(()));
+        let got = poll_until(FETCH_WAIT, POLL_STEP, &mut |d| slept.set(slept.get() + d),
+            &mut || (slept.get() >= appears).then_some(()));
         assert!(got.is_some());
+        let slept = slept.get();
         assert!(slept >= appears && slept < appears + POLL_STEP, "{slept:?}");
     }
 
