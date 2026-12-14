@@ -6573,24 +6573,6 @@ pub(crate) struct ModelClassBody {
     pub candidates: Vec<ModelClassCandidateBody>,
     #[serde(default)]
     pub aliases: Vec<String>,
-    /// The name an operator types is what is stored (`org/Model-12B-it` stays
-    /// as typed; lookups compare normalised, the advertised spelling comes
-    /// from the nodes). Only the reserved `chat-default` is folded.
-    #[test]
-    fn a_class_name_is_stored_as_typed_except_the_reserved_one() {
-        let body = ModelClassBody { candidates: vec![cand("host3", "vllm", Some("org/Model-12B-it"), false)], aliases: vec![], pool: true };
-        let d = validate_model_class("  org/Model-12B-it ", &body, &[], &[], NONE).expect("valid");
-        assert_eq!(d.name, "org/Model-12B-it");
-        let d = validate_model_class("org/model-12b-it", &body, &[], &[], NONE).expect("valid");
-        assert_eq!(d.name, "org/model-12b-it");
-        let d = validate_model_class("Fast", &body, &[], &[], NONE).expect("valid");
-        assert_eq!(d.name, "Fast", "a non-model name keeps its spelling");
-        // A served model named in another case is accepted when the first
-        // candidate serves it.
-        let live = vec!["org/Model-12B-it".to_string()];
-        assert!(validate_model_class("org/model-12b-it", &body, &live, &[], NONE).is_ok());
-    }
-
     /// Peers sharing the load instead of a failover order
     /// (`noo cluster class set … --pool`).
     #[serde(default)]
@@ -9496,6 +9478,24 @@ mod model_class_tests {
         }
     }
     const NONE: &dyn Fn(&str, &str) -> Option<String> = &|_, _| None;
+
+    /// The name an operator types is what is stored (`org/Model-12B-it` stays
+    /// as typed; lookups compare normalised, the advertised spelling comes
+    /// from the nodes). Only the reserved `chat-default` is folded.
+    #[test]
+    fn a_class_name_is_stored_as_typed_except_the_reserved_one() {
+        let body = ModelClassBody { candidates: vec![cand("host3", "vllm", Some("org/Model-12B-it"), false)], aliases: vec![], pool: true };
+        let d = validate_model_class("  org/Model-12B-it ", &body, &[], &[], NONE).expect("valid");
+        assert_eq!(d.name, "org/Model-12B-it");
+        let d = validate_model_class("org/model-12b-it", &body, &[], &[], NONE).expect("valid");
+        assert_eq!(d.name, "org/model-12b-it");
+        let d = validate_model_class("Fast", &body, &[], &[], NONE).expect("valid");
+        assert_eq!(d.name, "Fast", "a non-model name keeps its spelling");
+        // A served model named in another case is accepted when the first
+        // candidate serves it.
+        let live = vec!["org/Model-12B-it".to_string()];
+        assert!(validate_model_class("org/model-12b-it", &body, &live, &[], NONE).is_ok());
+    }
 
     /// The operator's intended declaration round-trips: order kept, NULL model
     /// kept NULL (the placement's), degraded kept, aliases accepted.

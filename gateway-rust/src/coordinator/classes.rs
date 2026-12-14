@@ -2275,7 +2275,7 @@ pub fn alias_refusal(table: &ClassTable, alias: &str, class: &str) -> Option<Str
 /// a consumer may send, owned by `noomesh`, with the class's candidate and
 /// healthy counts. Never a node id, address or URL.
 pub fn catalogue(table: &ClassTable) -> Vec<Value> {
-    let mut out = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
     for c in &table.classes {
         // One entry per normalised id, under the advertised spelling.
         if out.iter().any(|v| v["id"].as_str().is_some_and(|id| same_model(id, &c.name))) {
@@ -2716,7 +2716,7 @@ mod tests {
         DeclaredCandidate { node_id: node.into(), backend: "vllm".into(), model: model.map(str::to_string), degraded: false }
     }
 
-    fn declared(name: &str, pool: bool, cands: Vec<DeclaredCandidate>) -> Declarations {
+    fn decl_of(name: &str, pool: bool, cands: Vec<DeclaredCandidate>) -> Declarations {
         Declarations { classes: vec![DeclaredClass { name: name.into(), pool, candidates: cands }], aliases: vec![] }
     }
 
@@ -2733,7 +2733,7 @@ mod tests {
             node("a", "10.0.0.1", &[("vllm", MIXED)], &[], true, 1, 0.1),
             node("b", "10.0.0.2", &[("vllm", MIXED)], &[], true, 1, 0.1),
         ];
-        let decl = declared(&MIXED.to_ascii_lowercase(), true, vec![dc("a", Some(&MIXED.to_ascii_lowercase())), dc("b", Some(&MIXED.to_ascii_lowercase()))]);
+        let decl = decl_of(&MIXED.to_ascii_lowercase(), true, vec![dc("a", Some(&MIXED.to_ascii_lowercase())), dc("b", Some(&MIXED.to_ascii_lowercase()))]);
         let t = build_table(&nodes, &[], &decl);
         let listed = ids(&t);
         assert_eq!(listed.iter().filter(|i| same_model(i, MIXED)).count(), 1, "{listed:?}");
@@ -2760,16 +2760,16 @@ mod tests {
             node("a", "10.0.0.1", &[("vllm", upper)], &[], true, 1, 0.1),
             node("b", "10.0.0.2", &[("vllm", lower)], &[], true, 1, 0.1),
         ];
-        let ab = build_table(&nodes, &[], &declared(lower, false, vec![dc("a", Some(lower)), dc("b", Some(lower))]));
+        let ab = build_table(&nodes, &[], &decl_of(lower, false, vec![dc("a", Some(lower)), dc("b", Some(lower))]));
         assert_eq!(ab.class(lower).unwrap().name, upper);
-        let ba = build_table(&nodes, &[], &declared(lower, false, vec![dc("b", Some(lower)), dc("a", Some(lower))]));
+        let ba = build_table(&nodes, &[], &decl_of(lower, false, vec![dc("b", Some(lower)), dc("a", Some(lower))]));
         assert_eq!(ba.class(upper).unwrap().name, lower);
         // The first candidate is not reporting: the next one that is decides.
         let only_a = vec![node("a", "10.0.0.1", &[("vllm", upper)], &[], true, 1, 0.1)];
-        let t = build_table(&only_a, &[], &declared(lower, false, vec![dc("zz", Some(lower)), dc("a", Some(lower))]));
+        let t = build_table(&only_a, &[], &decl_of(lower, false, vec![dc("zz", Some(lower)), dc("a", Some(lower))]));
         assert_eq!(t.class(lower).unwrap().name, upper);
         // The same input twice gives the same answer.
-        assert_eq!(ids(&ab), ids(&build_table(&nodes, &[], &declared(lower, false, vec![dc("a", Some(lower)), dc("b", Some(lower))]))));
+        assert_eq!(ids(&ab), ids(&build_table(&nodes, &[], &decl_of(lower, false, vec![dc("a", Some(lower)), dc("b", Some(lower))]))));
     }
 
     /// Nothing reports: the declared `=<model>` text, else the stored name;
@@ -2777,10 +2777,10 @@ mod tests {
     #[test]
     fn a_class_with_no_live_candidate_falls_back_to_the_declared_text_then_the_stored_name() {
         let lower = MIXED.to_ascii_lowercase();
-        let t = build_table(&[], &[], &declared(&lower, false, vec![dc("a", Some(MIXED))]));
+        let t = build_table(&[], &[], &decl_of(&lower, false, vec![dc("a", Some(MIXED))]));
         assert_eq!(t.class(&lower).unwrap().name, MIXED);
         assert!(ids(&t).iter().any(|i| i == MIXED), "{:?}", ids(&t));
-        let t = build_table(&[], &[], &declared(&lower, false, vec![dc("a", None)]));
+        let t = build_table(&[], &[], &decl_of(&lower, false, vec![dc("a", None)]));
         assert_eq!(t.class(MIXED).unwrap().name, lower);
         assert!(ids(&t).iter().any(|i| *i == lower), "{:?}", ids(&t));
     }
@@ -2790,7 +2790,7 @@ mod tests {
     #[test]
     fn a_non_model_name_is_untouched_and_an_alias_works_in_any_case() {
         let nodes = vec![node("a", "10.0.0.1", &[("vllm", MIXED)], &[], true, 1, 0.1)];
-        let mut decl = declared("Fast", false, vec![dc("a", Some(MIXED))]);
+        let mut decl = decl_of("Fast", false, vec![dc("a", Some(MIXED))]);
         decl.classes.push(DeclaredClass { name: MIXED.to_ascii_lowercase(), pool: false, candidates: vec![dc("a", Some(MIXED))] });
         decl.aliases = vec![("quick".into(), MIXED.to_ascii_lowercase())];
         let t = build_table(&nodes, &[], &decl);
