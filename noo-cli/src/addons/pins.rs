@@ -215,14 +215,15 @@ impl FileLock {
             .open(&p)
             .map_err(|e| format!("{}: {e}", p.display()))?;
         #[cfg(unix)]
-        {
+        let holder = {
             // Waits as long as it takes; names the holder after a short grace.
             let record = crate::lock_holder::sidecar_for(&p);
             crate::lock_holder::flock_waiting(&f, &record).map_err(|e| format!("{}: {e}", p.display()))?;
-            return Ok(FileLock(f, Some(crate::lock_holder::publish(&record))));
-        }
+            Some(crate::lock_holder::publish(&record))
+        };
         #[cfg(not(unix))]
-        Ok(FileLock(f, None))
+        let holder = None;
+        Ok(FileLock(f, holder))
     }
 }
 
