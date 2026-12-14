@@ -374,12 +374,15 @@ pub fn agent_for(base_url: &str, timeout_secs: u64) -> Result<Agent, String> {
     Ok(build_agent(&trust, timeout_secs, false))
 }
 
-/// [`agent_for`] for read-only (GET) callers: requests that resolve to the
-/// same trust and timeout share one agent, so one connection pool and one
-/// TLS session for the life of the process. See [`SharedAgents`].
-pub(crate) fn agent_for_shared(base_url: &str, timeout_secs: u64) -> Result<Agent, String> {
+/// [`agent_for`] for read-only (GET) callers, as a [`Pooled`]: requests that
+/// resolve to the same trust and timeout share one agent, so one connection
+/// pool and one TLS session for the life of the process. See [`SharedAgents`].
+pub(crate) fn pooled_for(base_url: &str, timeout_secs: u64) -> Result<Pooled<'static>, String> {
     let trust = resolve_trust(base_url)?;
-    Ok(shared_agents().get(&trust, timeout_secs, false))
+    let shared = shared_agents().get(&trust, timeout_secs, false);
+    let base = base_url.to_string();
+    let fallback = shared.clone();
+    Ok(Pooled { shared, fresh: Box::new(move || agent_for(&base, timeout_secs).unwrap_or_else(|_| fallback.clone())) })
 }
 
 /// Resolve the trust anchor or exit (code 3, `tls_untrusted`).
@@ -423,12 +426,71 @@ pub(crate) fn agent(g: &Globals, base_url: &str, default_timeout: u64) -> Agent 
     build_agent(&trust, g.timeout_secs.unwrap_or(default_timeout), true)
 }
 
-/// [`agent`] for read-only (GET) requests: the agent is shared by every call
-/// with the same trust anchor (path AND content of its CA file), timeout and
-/// proxy environment, so repeated requests reuse one pooled TLS connection.
-pub(crate) fn agent_shared(g: &Globals, base_url: &str, default_timeout: u64) -> Agent {
+/// [`agent`] for read-only (GET) requests, as a [`Pooled`]: the agent is
+/// shared by every call with the same trust anchor (path AND content of its
+/// CA file), timeout and proxy environment, so repeated requests reuse one
+/// pooled TLS connection.
+pub(crate) fn pooled<'a>(g: &'a Globals, base_url: &'a str, default_timeout: u64) -> Pooled<'a> {
     let trust = trust_or_fail(g, base_url);
-    shared_agents().get(&trust, g.timeout_secs.unwrap_or(default_timeout), true)
+    let timeout = g.timeout_secs.unwrap_or(default_timeout);
+    let shared = shared_agents().get(&trust, timeout, true);
+    Pooled { shared, fresh: Box::new(move || agent(g, base_url, default_timeout)) }
+}
+
+/// A shared agent plus the way to build a fresh one. Every GET sent on a
+/// shared agent goes through [`Pooled::send`], so no call site can forget the
+/// stale-connection retry.
+pub(crate) struct Pooled<'a> {
+    shared: Agent,
+    fresh: Box<dyn Fn() -> Agent + 'a>,
+}
+
+static POOL_RETRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Pooled<'_> {
+    /// Send on the shared agent; when that fails the way a connection the
+    /// server closed while it sat in the pool fails, send the same GET once
+    /// more on a freshly built agent and return THAT result. ureq 3 does not
+    /// replay a request itself. Each call to `attempt` is one wire request,
+    /// so the auth refresh in [`send_with_retry`] (which calls this once per
+    /// bearer) is not doubled.
+    pub(crate) fn send(&self, attempt: impl FnMut(&Agent) -> Sent) -> Sent {
+        send_pooled(&self.shared, &*self.fresh, attempt, &POOL_RETRIES)
+    }
+}
+
+/// The transport errors that mean "the pooled connection was dead", and only
+/// those: the peer closed or reset it (`ConnectionReset`, `ConnectionAborted`,
+/// `BrokenPipe`) or ended the stream before a response (`UnexpectedEof`, which
+/// ureq raises for "peer disconnected"). Not retried: every `Timeout` (the
+/// server may be slow, and a second wait doubles the budget), TLS and
+/// certificate errors (`Io(InvalidData)` wrapping rustls, `Rustls`, `Tls`,
+/// `Pem`), `HostNotFound` and `ConnectionFailed` (a fresh connect fails the
+/// same way), `Protocol`, and any HTTP status (an answer is not a stale
+/// connection; `http_status_as_error` is off, so a status is `Ok`).
+pub(crate) fn is_stale_pool_error(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind as K;
+    match e {
+        ureq::Error::Io(io) => {
+            matches!(io.kind(), K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof)
+        }
+        _ => false,
+    }
+}
+
+fn send_pooled(
+    shared: &Agent,
+    fresh: &dyn Fn() -> Agent,
+    mut attempt: impl FnMut(&Agent) -> Sent,
+    retries: &std::sync::atomic::AtomicUsize,
+) -> Sent {
+    match attempt(shared) {
+        Err(e) if is_stale_pool_error(&e) => {
+            retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            attempt(&fresh())
+        }
+        other => other,
+    }
 }
 
 /// Everything that changes how a built agent behaves. The CA file's BYTES are
@@ -720,13 +782,15 @@ pub fn get_json_opt(
     if g.verbose {
         eprintln!("GET {url} (best-effort)");
     }
-    let agent = agent_shared(g, &base, default_timeout);
+    let agent = pooled(g, &base, default_timeout);
     let mut resp = send_with_retry(g, with_auth, |b| {
-        let mut req = agent.get(&url);
-        if let Some(b) = b {
-            req = req.header("Authorization", b);
-        }
-        req.call()
+        agent.send(|a| {
+            let mut req = a.get(&url);
+            if let Some(b) = b {
+                req = req.header("Authorization", b);
+            }
+            req.call()
+        })
     })
     .ok()?;
     if !(200..=299).contains(&resp.status().as_u16()) {
@@ -751,13 +815,15 @@ pub fn get_raw_opt(
     if g.verbose {
         eprintln!("GET {url} (best-effort, {})", if with_auth { "credential" } else { "anonymous" });
     }
-    let agent = agent_shared(g, &base, default_timeout);
+    let agent = pooled(g, &base, default_timeout);
     let mut resp = send_with_retry(g, with_auth, |b| {
-        let mut req = agent.get(&url);
-        if let Some(b) = b {
-            req = req.header("Authorization", b);
-        }
-        req.call()
+        agent.send(|a| {
+            let mut req = a.get(&url);
+            if let Some(b) = b {
+                req = req.header("Authorization", b);
+            }
+            req.call()
+        })
     })
     .ok()?;
     let status = resp.status().as_u16();
@@ -833,13 +899,15 @@ pub fn get_json_poll(
     if g.verbose {
         eprintln!("GET {url} (poll)");
     }
-    let agent = agent_shared(g, &base, default_timeout);
+    let agent = pooled(g, &base, default_timeout);
     let sent = send_with_retry(g, with_auth, |b| {
-        let mut req = agent.get(&url);
-        if let Some(b) = b {
-            req = req.header("Authorization", b);
-        }
-        req.call()
+        agent.send(|a| {
+            let mut req = a.get(&url);
+            if let Some(b) = b {
+                req = req.header("Authorization", b);
+            }
+            req.call()
+        })
     });
     let mut resp = match sent {
         Ok(r) => r,
@@ -878,13 +946,15 @@ pub fn get_json_try(
     if g.verbose {
         eprintln!("GET {url} (tolerant)");
     }
-    let agent = agent_shared(g, &base, default_timeout);
+    let agent = pooled(g, &base, default_timeout);
     let mut resp = send_with_retry(g, with_auth, |b| {
-        let mut req = agent.get(&url);
-        if let Some(b) = b {
-            req = req.header("Authorization", b);
-        }
-        req.call()
+        agent.send(|a| {
+            let mut req = a.get(&url);
+            if let Some(b) = b {
+                req = req.header("Authorization", b);
+            }
+            req.call()
+        })
     })
     .map_err(|e| describe_send_error(&base, &e, effective_timeout(g, default_timeout)))?;
     let status = resp.status().as_u16();
@@ -968,17 +1038,19 @@ pub fn get_json_probe(
 ) -> Result<serde_json::Value, ProbeFail> {
     let base = crate::envfile::gateway_url(&g.gateway_override);
     let url = format!("{base}{path}");
-    let agent = agent_shared(g, &base, default_timeout);
+    let agent = pooled(g, &base, default_timeout);
     // A second send only happens after the first one got an HTTP 401, so
     // a transport failure on the retry still follows an answer.
     let mut sends = 0u32;
     let mut resp = send_with_retry(g, with_auth, |b| {
         sends += 1;
-        let mut req = agent.get(&url);
-        if let Some(b) = b {
-            req = req.header("Authorization", b);
-        }
-        req.call()
+        agent.send(|a| {
+            let mut req = a.get(&url);
+            if let Some(b) = b {
+                req = req.header("Authorization", b);
+            }
+            req.call()
+        })
     })
     .map_err(|e| {
         let line = describe_send_error(&base, &e, effective_timeout(g, default_timeout));
@@ -1479,17 +1551,28 @@ pub fn request_status(
     if g.verbose {
         eprintln!("{method} {url}");
     }
-    let agent = if method == "GET" { agent_shared(g, &base, default_timeout) } else { agent(g, &base, default_timeout) };
+    // A body-less GET shares the process's pool; every other request keeps
+    // an agent of its own.
+    let pool = (method == "GET" && body.is_none()).then(|| pooled(g, &base, default_timeout));
+    let plain = if pool.is_none() { Some(agent(g, &base, default_timeout)) } else { None };
 
     let result = send_with_retry(g, with_auth, |bearer| match body {
         None => {
-            let mut req = if method == "DELETE" { agent.delete(&url) } else { agent.get(&url) };
-            if let Some(b) = bearer {
-                req = req.header("Authorization", b);
+            let build = |a: &Agent| {
+                let mut req = if method == "DELETE" { a.delete(&url) } else { a.get(&url) };
+                if let Some(b) = bearer {
+                    req = req.header("Authorization", b);
+                }
+                req.call()
+            };
+            match (&pool, &plain) {
+                (Some(p), _) => p.send(build),
+                (None, Some(a)) => build(a),
+                (None, None) => unreachable!("one of the two agents is always built"),
             }
-            req.call()
         }
         Some(json_body) => {
+            let agent = plain.as_ref().expect("a request with a body takes the plain agent");
             let mut req = if method == "PUT" { agent.put(&url) } else { agent.post(&url) };
             if let Some(b) = bearer {
                 req = req.header("Authorization", b);
@@ -1542,16 +1625,19 @@ pub fn request_try(
         eprintln!("{method} {url} (tolerant)");
     }
     let secs = effective_timeout(g, default_timeout);
-    let agent = if body.is_none() { agent_for_shared(&base, secs)? } else { agent_for(&base, secs)? };
-    let mut resp = send_with_retry(g, with_auth, |bearer| match body {
-        None => {
-            let mut req = agent.get(&url);
+    let pool = if body.is_none() { Some(pooled_for(&base, secs)?) } else { None };
+    let plain = if pool.is_none() { Some(agent_for(&base, secs)?) } else { None };
+    let mut resp = send_with_retry(g, with_auth, |bearer| match (body, &pool) {
+        (None, Some(p)) => p.send(|a| {
+            let mut req = a.get(&url);
             if let Some(b) = bearer {
                 req = req.header("Authorization", b);
             }
             req.call()
-        }
-        Some(json_body) => {
+        }),
+        (None, None) => unreachable!("a body-less request takes the pool"),
+        (Some(json_body), _) => {
+            let agent = plain.as_ref().expect("a request with a body takes the plain agent");
             let mut req = agent.post(&url);
             if let Some(b) = bearer {
                 req = req.header("Authorization", b);
@@ -2329,13 +2415,117 @@ mod shared_agent_tests {
         assert_eq!(builds(&s), 1);
     }
 
+
+    fn plain_agent(ms: u64) -> Agent {
+        Agent::config_builder()
+            .timeout_global(Some(Duration::from_millis(ms)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    }
+
+    /// Read one request head off `c`.
+    fn read_head(c: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut got = Vec::new();
+        let mut b = [0u8; 1];
+        while !got.ends_with(b"\r\n\r\n") {
+            if c.read(&mut b).unwrap_or(0) == 0 {
+                return;
+            }
+            got.push(b[0]);
+        }
+    }
+
+    const OK_KEEP_ALIVE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+
+    /// A pooled connection the server closes on the next request is replaced
+    /// by one fresh-agent attempt, and that attempt's answer is returned.
+    #[test]
+    fn a_connection_the_server_closed_is_retried_once_on_a_fresh_agent() {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/x", l.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (mut c1, _) = l.accept().unwrap();
+            read_head(&mut c1);
+            c1.write_all(OK_KEEP_ALIVE).unwrap();
+            read_head(&mut c1); // the second request arrives on the same connection...
+            drop(c1); // ...and is answered with a close
+            let (mut c2, _) = l.accept().unwrap();
+            read_head(&mut c2);
+            c2.write_all(OK_KEEP_ALIVE).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let shared = plain_agent(5000);
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let retries = std::sync::atomic::AtomicUsize::new(0);
+        let fresh = || {
+            builds.fetch_add(1, SeqCst);
+            plain_agent(5000)
+        };
+        for _ in 0..2 {
+            let mut r = send_pooled(&shared, &fresh, |a| a.get(&url).call(), &retries).expect("the GET succeeds");
+            assert_eq!(r.body_mut().read_to_string().unwrap(), "ok");
+        }
+        assert_eq!(retries.load(SeqCst), 1, "one retry");
+        assert_eq!(builds.load(SeqCst), 1, "on one fresh agent");
+        server.join().unwrap();
+    }
+
+    /// A timeout is not a dead connection, and an HTTP 500 is an answer.
+    #[test]
+    fn a_timeout_or_a_500_is_not_retried() {
+        use std::io::Write;
+        let retries = std::sync::atomic::AtomicUsize::new(0);
+        let fresh = || -> Agent { panic!("no fresh agent for this failure") };
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/x", l.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            read_head(&mut c);
+            std::thread::sleep(Duration::from_millis(1200));
+        });
+        let e = send_pooled(&plain_agent(300), &fresh, |a| a.get(&url).call(), &retries).expect_err("it times out");
+        assert!(matches!(e, ureq::Error::Timeout(_)), "{e:?}");
+        assert!(!is_stale_pool_error(&e));
+        server.join().unwrap();
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/x", l.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            read_head(&mut c);
+            c.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let r = send_pooled(&plain_agent(5000), &fresh, |a| a.get(&url).call(), &retries).expect("a 500 is an answer");
+        assert_eq!(r.status().as_u16(), 500);
+        server.join().unwrap();
+        assert_eq!(retries.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn only_a_closed_or_reset_connection_counts_as_stale() {
+        use std::io::{Error as E, ErrorKind as K};
+        for k in [K::ConnectionReset, K::ConnectionAborted, K::BrokenPipe, K::UnexpectedEof] {
+            assert!(is_stale_pool_error(&ureq::Error::Io(E::new(k, "x"))), "{k:?}");
+        }
+        for k in [K::TimedOut, K::InvalidData, K::ConnectionRefused] {
+            assert!(!is_stale_pool_error(&ureq::Error::Io(E::new(k, "x"))), "{k:?}");
+        }
+        assert!(!is_stale_pool_error(&ureq::Error::Timeout(ureq::Timeout::Global)));
+        assert!(!is_stale_pool_error(&ureq::Error::HostNotFound));
+        assert!(!is_stale_pool_error(&ureq::Error::ConnectionFailed));
+    }
+
     /// Writes keep their own pool: only the GET callers take the shared agent.
     #[test]
     fn only_read_callers_use_the_shared_agent() {
         let src = include_str!("http.rs");
         for f in ["pub fn post_json_try(", "pub fn put_json_try(", "pub fn delete_json_try(", "pub fn post_bytes("] {
             let body = crate::test_src::fn_body(src, f);
-            assert!(!body.contains("agent_shared("), "{f} must not share a pool: {body}");
+            assert!(!body.contains("pooled(") && !body.contains("pooled_for("), "{f} must not share a pool: {body}");
         }
     }
 }

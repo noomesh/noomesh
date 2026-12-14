@@ -3164,43 +3164,65 @@ fn read_bundle_status(pass: &PassFetch, id: &str) -> Option<Value> {
 /// pass asks once. It is built at the start of a pass and dropped at its end:
 /// a `--wait` that runs another pass builds another, so no pass reads an
 /// earlier pass's answer. Only an answer is kept; a fetch that got none (or a
-/// 5xx) is asked again by the next row, as before. The lock covers the map
-/// only, never a fetch.
+/// 5xx) is asked again by the next row, as before. The first fetch of each
+/// resource is made by the same call the row always made, so `--verbose`
+/// prints the same line. The locks cover the maps only, never a fetch.
 pub(crate) struct PassFetch<'a> {
-    fetch: Box<PassFetcher<'a>>,
-    seen: std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>,
+    json_fetch: Box<PassJson<'a>>,
+    raw_fetch: Box<PassRaw<'a>>,
+    seen_json: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    seen_raw: std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>,
 }
 
-/// One GET of `(path, timeout secs)`: the status and text of any answer.
-type PassFetcher<'a> = dyn Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a;
+/// One tolerant GET of `(path, timeout secs)` read as a 2xx JSON body.
+type PassJson<'a> = dyn Fn(&str, u64) -> Option<Value> + Sync + 'a;
+/// One tolerant GET of `(path, timeout secs)`: the status and text of any answer.
+type PassRaw<'a> = dyn Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a;
 
 impl<'a> PassFetch<'a> {
-    /// The live gateway, with the CLI's credential.
+    /// The live gateway, with the CLI's credential: `get_json_opt` for a row
+    /// that reads a JSON body, `get_raw_opt` for one that reads the status.
     pub(crate) fn live(g: &'a Globals) -> Self {
-        Self::with(move |path, secs| crate::http::get_raw_opt(g, path, true, secs))
+        Self::with(
+            move |path, secs| get_json_opt(g, path, true, secs),
+            move |path, secs| crate::http::get_raw_opt(g, path, true, secs),
+        )
     }
 
-    /// Any fetcher: the seam the tests count through.
-    pub(crate) fn with(fetch: impl Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a) -> Self {
-        PassFetch { fetch: Box::new(fetch), seen: Default::default() }
+    /// Any fetchers: the seam the tests count through.
+    pub(crate) fn with(
+        json: impl Fn(&str, u64) -> Option<Value> + Sync + 'a,
+        raw: impl Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a,
+    ) -> Self {
+        PassFetch { json_fetch: Box::new(json), raw_fetch: Box::new(raw), seen_json: Default::default(), seen_raw: Default::default() }
     }
 
-    fn raw(&self, path: &str, secs: u64) -> Option<(u16, String)> {
-        if let Some(hit) = self.seen.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
+    fn json(&self, path: &str, secs: u64) -> Option<Value> {
+        if let Some(hit) = self.seen_json.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
             return Some(hit.clone());
         }
-        let got = (self.fetch)(path, secs)?;
-        if got.0 < 500 {
-            self.seen.lock().unwrap_or_else(|p| p.into_inner()).entry(path.to_string()).or_insert_with(|| got.clone());
+        // A status-and-text answer already in hand reads as the JSON fetch would.
+        if let Some((status, text)) = self.seen_raw.lock().unwrap_or_else(|p| p.into_inner()).get(path).cloned() {
+            return if (200..300).contains(&status) { serde_json::from_str(&text).ok() } else { None };
         }
+        let got = (self.json_fetch)(path, secs)?;
+        self.seen_json.lock().unwrap_or_else(|p| p.into_inner()).entry(path.to_string()).or_insert_with(|| got.clone());
         Some(got)
     }
 
-    /// The `get_json_opt` reading of an answer: a 2xx JSON body, else `None`.
-    fn json(&self, path: &str, secs: u64) -> Option<Value> {
-        self.raw(path, secs)
-            .filter(|(status, _)| (200..300).contains(status))
-            .and_then(|(_, text)| serde_json::from_str(&text).ok())
+    fn raw(&self, path: &str, secs: u64) -> Option<(u16, String)> {
+        if let Some(hit) = self.seen_raw.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
+            return Some(hit.clone());
+        }
+        // A JSON body already in hand was a 2xx whose text parsed.
+        if let Some(v) = self.seen_json.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
+            return Some((200, v.to_string()));
+        }
+        let got = (self.raw_fetch)(path, secs)?;
+        if got.0 < 500 {
+            self.seen_raw.lock().unwrap_or_else(|p| p.into_inner()).entry(path.to_string()).or_insert_with(|| got.clone());
+        }
+        Some(got)
     }
 
     /// `/api/cluster/nodes`.
@@ -3217,12 +3239,13 @@ impl<'a> PassFetch<'a> {
         format!("/api/cluster/provision-bundle/{}/status", crate::commands::urlencode(id))
     }
 
-    /// `/api/cluster/provision-bundle/<id>/status`, status and text.
+    /// `/api/cluster/provision-bundle/<id>/status`, status and text (the
+    /// per-node `bundle fetch` row's read).
     fn bundle_status(&self, id: &str) -> Option<(u16, String)> {
         self.raw(&Self::bundle_path(id), 10)
     }
 
-    /// The same answer as a 2xx JSON body.
+    /// The same answer as a 2xx JSON body (the apply-report read).
     fn bundle_json(&self, id: &str) -> Option<Value> {
         self.json(&Self::bundle_path(id), 10)
     }
@@ -21696,6 +21719,15 @@ mod pass_fetch_tests {
         }
     }
 
+    /// The JSON reading of [`counting`], as `get_json_opt` reads an answer.
+    fn counting_json(counts: &std::sync::Mutex<Vec<String>>, path: &str) -> Option<Value> {
+        counting(counts, path).filter(|(s, _)| (200..300).contains(s)).and_then(|(_, t)| serde_json::from_str(&t).ok())
+    }
+
+    fn fake(counts: &std::sync::Mutex<Vec<String>>) -> PassFetch<'_> {
+        PassFetch::with(|p, _| counting_json(counts, p), |p, _| counting(counts, p))
+    }
+
     fn asked(counts: &std::sync::Mutex<Vec<String>>, path: &str) -> usize {
         counts.lock().unwrap().iter().filter(|p| p.as_str() == path).count()
     }
@@ -21718,7 +21750,7 @@ mod pass_fetch_tests {
     fn a_pass_asks_each_resource_once_and_a_new_pass_asks_again() {
         let counts = std::sync::Mutex::new(Vec::new());
         for round in 1..=2 {
-            let pass = PassFetch::with(|p, _| counting(&counts, p));
+            let pass = fake(&counts);
             one_pass(&pass);
             for path in [
                 "/api/cluster/nodes",
@@ -21734,7 +21766,7 @@ mod pass_fetch_tests {
     #[test]
     fn the_cached_answers_read_as_the_fetches_did() {
         let counts = std::sync::Mutex::new(Vec::new());
-        let pass = PassFetch::with(|p, _| counting(&counts, p));
+        let pass = fake(&counts);
         assert_eq!(pass.nodes().unwrap()["nodes"].as_array().unwrap().len(), 2);
         let a = read_bundle_status(&pass, "node_a").unwrap();
         assert_eq!(a["fetched_at"], 2);
@@ -21746,20 +21778,23 @@ mod pass_fetch_tests {
     #[test]
     fn an_unanswered_or_failing_fetch_is_asked_again() {
         let n = AtomicUsize::new(0);
-        let pass = PassFetch::with(|_, _| {
-            n.fetch_add(1, SeqCst);
-            None
-        });
+        let pass = PassFetch::with(
+            |_, _| {
+                n.fetch_add(1, SeqCst);
+                None
+            },
+            |_, _| None,
+        );
         assert!(pass.nodes().is_none());
         assert!(pass.nodes().is_none());
         assert_eq!(n.load(SeqCst), 2, "no answer is not cached");
         let m = AtomicUsize::new(0);
-        let pass = PassFetch::with(|_, _| {
+        let pass = PassFetch::with(|_, _| None, |_, _| {
             m.fetch_add(1, SeqCst);
             Some((503, String::new()))
         });
-        assert!(pass.flags().is_none());
-        assert!(pass.flags().is_none());
+        assert!(pass.bundle_status("node_a").is_some());
+        assert!(pass.bundle_status("node_a").is_some());
         assert_eq!(m.load(SeqCst), 2, "a 5xx is not cached");
     }
 
