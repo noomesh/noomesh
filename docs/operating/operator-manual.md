@@ -204,6 +204,15 @@ than leave a class with nothing serving, names the node, and
 `noo upgrade --nodes` resumes; `--allow-unserved` rolls on without waiting
 ([details](../cli/setup-and-host.md)).
 
+Once the nodes have reported their applies, each is checked against its
+invariants from the moment its own apply was reported: a heartbeat (or
+registration) from the new build that arrived before the check got to the
+node counts at once, and the record it had before the restart is never
+judged. The nodes' checks run together, and print in node order; a node with
+no heartbeat after its apply within 75 s is judged on its last record, with a
+warning. Enrolled kiosk seats are staged before the first node, so they apply
+while the nodes roll, and are reported after them.
+
 After any of the above rolls a node or the stack, `noo cluster verify` is
 the post-upgrade health view: it checks every node and the controller
 against their invariants (version paired with the release, certificate

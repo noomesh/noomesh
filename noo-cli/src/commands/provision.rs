@@ -5195,7 +5195,11 @@ impl ApplyRefusal {
 /// How one pending node ended.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ApplyEnd {
-    Applied { rc: i64, msg: String, refusal: Option<String> },
+    /// `at` is the instant the post-apply heartbeat is judged from
+    /// ([`crate::commands::cluster_verify::post_apply_since`]): the report's
+    /// own stamp when the status row has one, else the moment this CLI first
+    /// saw the apply reported. `None` where no wait produced it.
+    Applied { rc: i64, msg: String, refusal: Option<String>, at: Option<i64> },
     /// Legacy fetcher: fetched, cannot report, agent online. Not a failure,
     /// and not confirmed either.
     LegacyUnconfirmed,
@@ -5283,12 +5287,14 @@ fn wait_applied_timed_via(
             if let Some(st) = &st {
                 match judge_bundle_status(st, &p.sha) {
                     BundleVerdict::Applied { rc, msg, refusal } => {
+                        let at = Some(crate::commands::cluster_verify::post_apply_since(
+                            st.get("applied_at").and_then(|v| v.as_str()), crate::commands::cluster_verify::now_unix()));
                         say(if rc == 0 {
                             ui::status_line(Glyph::Ok, &format!("{}: applied (exit 0)", p.node))
                         } else {
                             ui::status_line(Glyph::Err, &format!("{}: the applier refused the bundle (exit {rc})", p.node))
                         });
-                        ends[i] = Some(ApplyEnd::Applied { rc, msg, refusal });
+                        ends[i] = Some(ApplyEnd::Applied { rc, msg, refusal, at });
                         took[i] = started.elapsed().as_secs();
                         if live { steps.borrow_mut().advance(); }
                         continue;
@@ -5333,7 +5339,13 @@ fn wait_applied_timed_via(
 /// signing-key adoption marker, and the invariant check. Called by the single
 /// node verb and by the combined wait of `noo upgrade --nodes`.
 pub(crate) fn after_remote_applied(g: &Globals, node: &str, msg: &str) {
-    after_applied(g, node, msg, false);
+    after_applied(g, node, msg, false, &crate::commands::cluster_verify::PostApply::from_now());
+}
+
+/// [`after_remote_applied`] judged from the instant the node's apply was
+/// reported (`post`), not from now.
+pub(crate) fn after_remote_applied_at(g: &Globals, node: &str, msg: &str, post: &crate::commands::cluster_verify::PostApply) {
+    after_applied(g, node, msg, false, post);
 }
 
 /// `after_remote_applied` plus the steps only the controller's own node has:
@@ -5341,10 +5353,16 @@ pub(crate) fn after_remote_applied(g: &Globals, node: &str, msg: &str) {
 /// place those run, whether the node was staged by `cluster provision <me>`
 /// or by the combined wait of `noo upgrade --nodes`.
 pub(crate) fn after_self_applied(g: &Globals, node: &str, msg: &str) {
-    after_applied(g, node, msg, true);
+    after_applied(g, node, msg, true, &crate::commands::cluster_verify::PostApply::from_now());
 }
 
-fn after_applied(g: &Globals, node: &str, msg: &str, self_steps: bool) {
+/// [`after_self_applied`] judged from the instant the node's apply was
+/// reported (`post`), not from now. Its steps run in the same order.
+pub(crate) fn after_self_applied_at(g: &Globals, node: &str, msg: &str, post: &crate::commands::cluster_verify::PostApply) {
+    after_applied(g, node, msg, true, post);
+}
+
+fn after_applied(g: &Globals, node: &str, msg: &str, self_steps: bool, post: &crate::commands::cluster_verify::PostApply) {
     // The POSITIVE check for the bundle-verification lane, read off the
     // APPLIER's own account of what it did rather than off a config file's
     // contents. "I edited the file" was exactly the evidence that failed
@@ -5375,7 +5393,7 @@ fn after_applied(g: &Globals, node: &str, msg: &str, self_steps: bool) {
     // Applied is not done: the node must now satisfy every invariant.
     // Printed, not fatal — the bundle is on the node; what is left is named
     // beside each row.
-    if !crate::commands::cluster_verify::verify_node_after_apply(g, node) {
+    if !crate::commands::cluster_verify::verify_node_after_apply(g, node, post) {
         nnote(&format!("{node}: applied, and an invariant does not hold yet — `noo cluster verify {node}` re-checks"));
     }
 }
@@ -7713,7 +7731,7 @@ mod upgrade_stages_every_node_before_waiting_tests {
         let verb = super::phase_src::body("await_apply");
         assert!(verb.contains("after_self_applied(g, &node, msg)"), "the single-node verb");
         let settle = crate::test_src::fn_body(&up, "fn settle_end(");
-        assert!(settle.contains("after_self_applied(g, n, &msg)"), "the combined wait");
+        assert!(settle.contains("after_self_applied_at(g, n, &msg, &post)"), "the combined wait");
         for (name, body) in [("provision.rs", prov), ("upgrade.rs", up)] {
             assert_eq!(body.matches("refresh_controller_hostd(").count(), if name == "provision.rs" { 2 } else { 0 },
                 "{name}: the hostd restart is called once (plus its definition), inside after_applied");

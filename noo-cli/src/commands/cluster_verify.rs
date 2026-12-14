@@ -10881,7 +10881,7 @@ const PARALLEL_READS: usize = 8;
 /// `f` over `items`, [`PARALLEL_READS`] at a time, the answers in the order
 /// of `items`. A panic in one read is the caller's panic, as it was when the
 /// reads ran one after another.
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let f = &f;
     let mut out = Vec::with_capacity(items.len());
     for chunk in items.chunks(PARALLEL_READS) {
@@ -11580,34 +11580,110 @@ fn with_warmup_json(checks: &mut Value, name: &str, seen: Option<&warmup::Warmup
     }
 }
 
+/// What a node's record said while the post-apply check waited for a
+/// heartbeat from the new build: the last record read (if the node was
+/// listed at all) and whether it had heard a heartbeat at or after the
+/// instant the wait was judged from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RecordSeen {
+    pub record: Option<Value>,
+    pub heard: bool,
+}
+
+/// How a node's post-apply check is judged: against the instant `since`
+/// (see [`post_apply_since`]), either by waiting now (`seen: None`) or from a
+/// wait that already ran, silently, together with the other nodes' waits.
+#[derive(Debug, Clone)]
+pub(crate) struct PostApply {
+    pub since: i64,
+    pub seen: Option<RecordSeen>,
+}
+
+impl PostApply {
+    /// Judge from this moment: the record the node had before now is never
+    /// taken for the new build's.
+    pub(crate) fn from_now() -> Self {
+        PostApply { since: now_unix(), seen: None }
+    }
+}
+
+/// The instant a node's post-apply heartbeat is judged from: the moment the
+/// node's apply was reported, not the moment the CLI's turn came to look.
+/// `applied_at` is the gateway's own stamp on the apply report, the same
+/// clock that stamps `last_heartbeat`, so the two compare without a margin
+/// for skew; it is rounded UP to the next whole second because both are read
+/// to the second, and a heartbeat inside the report's own second may be the
+/// one the previous process sent. With no readable `applied_at` the instant
+/// is `seen_now`, the moment the CLI first saw the report as applied, never
+/// an earlier one.
+pub(crate) fn post_apply_since(applied_at: Option<&str>, seen_now: i64) -> i64 {
+    applied_at.and_then(parse_rfc3339_unix).map(|t| t + 1).unwrap_or(seen_now)
+}
+
+/// Poll `fetch` for the node's record until it has heard a heartbeat at or
+/// after `since`, or `cap_secs` have gone by on `elapsed`; `sleep` waits
+/// between reads. Prints nothing, so several of these can run together. A
+/// record that was already heard from after `since` is returned on the first
+/// read, with no wait at all.
+pub(crate) fn await_record_since(
+    fetch: &mut dyn FnMut() -> Option<Value>,
+    since: i64,
+    cap_secs: u64,
+    sleep: &mut dyn FnMut(u64),
+    elapsed: &dyn Fn() -> u64,
+) -> RecordSeen {
+    let mut last: Option<Value> = None;
+    loop {
+        if let Some(n) = fetch() {
+            last = Some(n);
+        }
+        if last.as_ref().is_some_and(|n| heard_since(n, since)) || elapsed() >= cap_secs {
+            break;
+        }
+        sleep(POST_APPLY_POLL_SECS);
+    }
+    let heard = last.as_ref().is_some_and(|n| heard_since(n, since));
+    RecordSeen { record: last, heard }
+}
+
+/// [`await_record_since`] on the live gateway for one node.
+pub(crate) fn await_node_record(g: &Globals, node: &str, since: i64) -> RecordSeen {
+    let start = std::time::Instant::now();
+    await_record_since(
+        &mut || {
+            let body = get_json_opt(g, "/api/cluster/nodes", true, 10)?;
+            let empty = Vec::new();
+            body["nodes"].as_array().unwrap_or(&empty).iter().find(|n| n["id"].as_str() == Some(node)).cloned()
+        },
+        since,
+        POST_APPLY_WAIT_SECS,
+        &mut |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+        &|| start.elapsed().as_secs(),
+    )
+}
+
 /// After `provision --wait` reports applied: an enrollment is not done until
 /// the node verifies. Prints the table; the caller decides the exit code.
-pub(crate) fn verify_node_after_apply(g: &Globals, node: &str) -> bool {
+pub(crate) fn verify_node_after_apply(g: &Globals, node: &str, post: &PostApply) -> bool {
     // "Applied" means the agent RESTARTED on the new build a moment ago; its
     // record still holds nothing the new process has said. Judging that
     // record printed ✗ bus / "older agent" on three healthy nodes and told
     // the operator to re-provision them (2026-09-28, then `noo upgrade --nodes`). So
-    // wait for one heartbeat sent after this point — the agent beats every
-    // 30s — and judge that.
-    let since = now_unix();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(POST_APPLY_WAIT_SECS);
-    let mut last: Option<Value> = None;
-    loop {
-        if let Some(body) = get_json_opt(g, "/api/cluster/nodes", true, 10) {
-            let empty = Vec::new();
-            last = body["nodes"].as_array().unwrap_or(&empty).iter()
-                .find(|n| n["id"].as_str() == Some(node)).cloned();
+    // wait for one heartbeat sent after the apply was reported — the agent
+    // beats every 30s and sends one at registration — and judge that.
+    let own;
+    let seen = match &post.seen {
+        Some(s) => s,
+        None => {
+            own = await_node_record(g, node, post.since);
+            &own
         }
-        if last.as_ref().is_some_and(|n| heard_since(n, since)) || std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(3));
-    }
-    let Some(n) = last else {
+    };
+    let Some(n) = seen.record.clone() else {
         ui::say(&ui::status_line(Glyph::Warn, &format!("{node}: not in /api/cluster/nodes yet — verify with `noo cluster verify {node}` once it heartbeats")));
         return true;
     };
-    if !heard_since(&n, since) {
+    if !seen.heard {
         ui::say(&ui::status_line(Glyph::Warn, &format!(
             "{node}: no heartbeat from the new build within {POST_APPLY_WAIT_SECS}s — judging the last record it sent; `noo cluster verify {node}` re-checks")));
     }
@@ -11623,6 +11699,9 @@ pub(crate) fn verify_node_after_apply(g: &Globals, node: &str) -> bool {
     };
     passed && !checks.iter().any(|c| c.verdict == Verdict::Starting)
 }
+
+/// Seconds between reads of the node's record while waiting for its heartbeat.
+const POST_APPLY_POLL_SECS: u64 = 3;
 
 /// Two and a half heartbeat intervals: one missed beat is not a verdict.
 const POST_APPLY_WAIT_SECS: u64 = 75;
@@ -11892,6 +11971,84 @@ mod tests {
         // The new build's first beat.
         assert!(heard_since(&serde_json::json!({"last_heartbeat": stamp(t0 + 4)}), t0));
         assert!(heard_since(&serde_json::json!({"last_heartbeat": stamp(t0)}), t0));
+    }
+
+    /// Run `await_record_since` over canned reads and a simulated clock;
+    /// returns the answer and how many times it slept.
+    fn await_with(records: &[Value], since: i64) -> (RecordSeen, usize) {
+        use std::cell::Cell;
+        let (clock, naps, reads) = (Cell::new(0u64), Cell::new(0usize), Cell::new(0usize));
+        let seen = await_record_since(
+            &mut || {
+                let i = reads.get().min(records.len() - 1);
+                reads.set(reads.get() + 1);
+                Some(records[i].clone())
+            },
+            since,
+            POST_APPLY_WAIT_SECS,
+            &mut |secs| { naps.set(naps.get() + 1); clock.set(clock.get() + secs); },
+            &|| clock.get(),
+        );
+        (seen, naps.get())
+    }
+
+    /// Guards `await_record_since`'s `heard_since(n, since)` test on the FIRST
+    /// read: a heartbeat sent after the apply was reported but before the
+    /// settle loop reached the node is accepted with zero polls. Reverting
+    /// the loop to check only after a sleep, or `since` to "now", fails it.
+    #[test]
+    fn a_heartbeat_after_the_apply_report_passes_with_no_poll() {
+        let applied = 1_800_000_000;
+        let since = post_apply_since(Some(&stamp(applied)), 0);
+        // The node heard from the new build 12 s after its apply; the settle
+        // loop reaches it 4 minutes later.
+        let (seen, naps) = await_with(&[serde_json::json!({"id": "n", "last_heartbeat": stamp(applied + 12)})], since);
+        assert!(seen.heard, "{seen:?}");
+        assert_eq!(naps, 0, "no poll for a record already heard from");
+    }
+
+    /// Guards the same loop's `sleep(POST_APPLY_POLL_SECS)` and its cap: a
+    /// record from before the apply waits, and one that turns up while
+    /// waiting is then accepted.
+    #[test]
+    fn a_record_from_before_the_apply_waits_for_the_next_heartbeat() {
+        let applied = 1_800_000_000;
+        let since = post_apply_since(Some(&stamp(applied)), 0);
+        let old = serde_json::json!({"id": "n", "last_heartbeat": stamp(applied - 20)});
+        let new = serde_json::json!({"id": "n", "last_heartbeat": stamp(applied + 20)});
+        let (seen, naps) = await_with(&[old.clone(), old.clone(), new.clone()], since);
+        assert!(seen.heard && seen.record == Some(new));
+        assert_eq!(naps, 2, "two reads of the old record, then the new one");
+    }
+
+    /// Guards the protected case: the PRE-restart record is never accepted,
+    /// however late the settle loop reaches the node (the instant is the
+    /// apply's, fixed, not moved forward by the wait), and the wait ends at
+    /// the 75 s cap. Moving `since` to the node's turn, or dropping the cap,
+    /// fails it.
+    #[test]
+    fn the_pre_restart_record_is_never_accepted_and_the_wait_ends_at_the_cap() {
+        let applied = 1_800_000_000;
+        let since = post_apply_since(Some(&stamp(applied)), 0);
+        let old = serde_json::json!({"id": "n", "last_heartbeat": stamp(applied - 1)});
+        let (seen, naps) = await_with(std::slice::from_ref(&old), since);
+        assert!(!seen.heard, "the old process's beat is not the new build's");
+        assert_eq!(seen.record, Some(old), "it is still the record judged, with the warning");
+        assert_eq!(naps as u64 * POST_APPLY_POLL_SECS, POST_APPLY_WAIT_SECS, "waits exactly to the cap");
+    }
+
+    /// Guards `post_apply_since`: the report's own second is not trusted (a
+    /// beat inside it may be the old process's), the next one is; with no
+    /// readable stamp the CLI-observed instant is used.
+    #[test]
+    fn the_instant_is_the_apply_reports_next_second_else_when_the_cli_saw_it() {
+        let t = 1_800_000_000;
+        let since = post_apply_since(Some(&stamp(t)), 5);
+        assert_eq!(since, t + 1);
+        assert!(!heard_since(&serde_json::json!({"last_heartbeat": stamp(t)}), since), "same second as the report");
+        assert!(heard_since(&serde_json::json!({"last_heartbeat": stamp(t + 1)}), since));
+        assert_eq!(post_apply_since(None, 77), 77);
+        assert_eq!(post_apply_since(Some("not a time"), 77), 77);
     }
 
     #[test]
