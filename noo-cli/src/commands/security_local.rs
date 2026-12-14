@@ -6640,6 +6640,22 @@ mod tests {
         assert!(FETCH_WAIT >= Duration::from_secs(2 * 3 * 70), "two idle cadences at ~70 s/tick");
     }
 
+    /// Guards `POLL_STEP`/`FETCH_WAIT`/`CERT_PROOF_WAIT_SECS`: the delivery
+    /// waits keep their windows (7 min to fetch, 150 s to prove) and ask at
+    /// the short poll; a report arriving mid-wait is seen within one poll.
+    #[test]
+    fn delivery_waits_keep_their_windows_and_see_a_report_within_one_poll() {
+        assert_eq!(FETCH_WAIT, Duration::from_secs(420));
+        assert_eq!(CERT_PROOF_WAIT_SECS, 150);
+        assert_eq!(POLL_STEP, crate::commands::provision::STATUS_POLL);
+        assert!(POLL_STEP <= Duration::from_secs(3));
+        let mut slept = Duration::ZERO;
+        let appears = Duration::from_secs(100);
+        let got = poll_until(FETCH_WAIT, POLL_STEP, &mut |d| slept += d, &mut || (slept >= appears).then_some(()));
+        assert!(got.is_some());
+        assert!(slept >= appears && slept < appears + POLL_STEP, "{slept:?}");
+    }
+
     #[test]
     fn a_wait_that_truly_times_out_spends_the_whole_window_and_says_not_confirmed() {
         let mut slept = Duration::ZERO;
@@ -8893,20 +8909,5 @@ mod rotate_gate_tests {
         assert_eq!(docker_state_of(Some((true, "true unhealthy"))), DockerState::Unhealthy);
         assert_eq!(docker_state_of(Some((true, "true "))), DockerState::NoCheck);
         assert_eq!(docker_state_of(Some((true, "true"))), DockerState::NoCheck);
-    }
-    /// Guards `POLL_STEP`/`FETCH_WAIT`/`CERT_PROOF_WAIT_SECS`: the delivery
-    /// waits keep their windows (7 min to fetch, 150 s to prove) and ask at
-    /// the short poll; a report arriving mid-wait is seen within one poll.
-    #[test]
-    fn delivery_waits_keep_their_windows_and_see_a_report_within_one_poll() {
-        assert_eq!(FETCH_WAIT, Duration::from_secs(420));
-        assert_eq!(CERT_PROOF_WAIT_SECS, 150);
-        assert_eq!(POLL_STEP, crate::commands::provision::STATUS_POLL);
-        assert!(POLL_STEP <= Duration::from_secs(3));
-        let mut slept = Duration::ZERO;
-        let appears = Duration::from_secs(100);
-        let got = poll_until(FETCH_WAIT, POLL_STEP, &mut |d| slept += d, &mut || (slept >= appears).then_some(()));
-        assert!(got.is_some());
-        assert!(slept >= appears && slept < appears + POLL_STEP, "{slept:?}");
     }
 }
