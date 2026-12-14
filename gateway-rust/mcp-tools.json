@@ -1506,16 +1506,31 @@
       "aliases": {},
       "auth": "cluster",
       "body_field": "",
-      "description": "Get the status of a specific job by ID.",
+      "description": "Get the status of a specific job by ID.\n\n`wait` (seconds, 0-25, default 0 = answer at once) holds the call until the job is completed,\ncancelled or dead, or the time is up, so you wait with one call instead of polling in a loop:\ncall again with `wait` while the status is still queued or running. `elapsed_s` is the seconds\nthe job has existed (to its end once it has one).",
       "had_custom_format": false,
       "input_schema": {
         "additionalProperties": false,
-        "description": "Get the status of a specific job by ID.",
+        "description": "Get the status of a specific job by ID.\n\n`wait` (seconds, 0-25, default 0 = answer at once) holds the call until the job is completed,\ncancelled or dead, or the time is up, so you wait with one call instead of polling in a loop:\ncall again with `wait` while the status is still queued or running. `elapsed_s` is the seconds\nthe job has existed (to its end once it has one).",
         "properties": {
           "job_id": {
             "description": "The job ID to look up",
             "title": "Job Id",
             "type": "string"
+          },
+          "wait": {
+            "anyOf": [
+              {
+                "maximum": 25,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Seconds to wait for the job to finish before answering (0-25, default 0)",
+            "title": "Wait"
           }
         },
         "required": [
@@ -1533,7 +1548,7 @@
         "jobs",
         "external"
       ],
-      "timeout_secs": 30
+      "timeout_secs": 40
     },
     {
       "aliases": {},
@@ -1820,11 +1835,11 @@
       "aliases": {},
       "auth": "cluster",
       "body_field": "",
-      "description": "Status, progress and (once finished) the result or error of an operation.\n\n`wait` (seconds, at most 25) holds the call until the operation finishes or the time is up, so\nyou can wait without polling in a loop. status is queued, running, succeeded, failed, cancelled\nor expired; a finished operation carries `result` (or `error`). Only the account that started an\noperation can read it: any other id is \"not found\".",
+      "description": "Status, progress and (once finished) the result or error of an operation.\n\n`wait` (seconds, at most 25) holds the call until the operation finishes or the time is up, so\nyou can wait without polling in a loop (a wake on completion, not a poll). `elapsed_s` is the\nseconds since the operation was created (to its end once finished). status is queued, running, succeeded, failed, cancelled\nor expired; a finished operation carries `result` (or `error`). Only the account that started an\noperation can read it: any other id is \"not found\".",
       "had_custom_format": false,
       "input_schema": {
         "additionalProperties": false,
-        "description": "Status, progress and (once finished) the result or error of an operation.\n\n`wait` (seconds, at most 25) holds the call until the operation finishes or the time is up, so\nyou can wait without polling in a loop. status is queued, running, succeeded, failed, cancelled\nor expired; a finished operation carries `result` (or `error`). Only the account that started an\noperation can read it: any other id is \"not found\".",
+        "description": "Status, progress and (once finished) the result or error of an operation.\n\n`wait` (seconds, at most 25) holds the call until the operation finishes or the time is up, so\nyou can wait without polling in a loop (a wake on completion, not a poll). `elapsed_s` is the\nseconds since the operation was created (to its end once finished). status is queued, running, succeeded, failed, cancelled\nor expired; a finished operation carries `result` (or `error`). Only the account that started an\noperation can read it: any other id is \"not found\".",
         "properties": {
           "op_id": {
             "description": "The operation id from the handle a long tool or noo_op_start returned",

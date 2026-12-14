@@ -48,7 +48,7 @@ use uuid::Uuid;
 
 use super::delegation::StatusJson;
 use super::{knowledge, snapshots};
-use crate::auth::RequesterCtx;
+use crate::auth::{account_of, RequesterCtx};
 use crate::ops::{self, CancelOutcome, OpCtx, OpRow, OpSpec, Outcome, RunFuture, StartError, Started, MAX_WAIT_SECS};
 use crate::state::AppState;
 
@@ -520,6 +520,14 @@ fn refuse(status: StatusCode, msg: impl Into<String>) -> StatusJson {
     (status, Json(json!({"error": msg.into()})))
 }
 
+/// What to do instead of waiting, for the refusal of a wait past the account's bound.
+const WAIT_INSTEAD: &str = "end one, or read the operation without wait";
+
+/// The account a wait is counted against (cluster callers share one key).
+fn slot_key(requester: Option<&RequesterCtx>) -> String {
+    requester.map(|r| account_of(&r.sub).to_string()).unwrap_or_else(|| "cluster".to_string())
+}
+
 /// The handle a start answers with.
 fn handle(row: &OpRow, spec: &OpSpec, joined: bool) -> Value {
     let mut v = json!({
@@ -715,7 +723,10 @@ pub(crate) async fn serve(
         Err(refusal) => return refusal,
     };
     let secs = wait.unwrap_or_else(|| spec.default_wait()).min(MAX_WAIT_SECS);
-    if secs > 0 {
+    // The op is already running, so a caller at its bound on open waits gets
+    // the handle at once instead of a refusal.
+    let slot = if secs > 0 { crate::wait::SLOTS.acquire(&slot_key(ctx.as_ref().map(|axum::Extension(r)| r)), WAIT_INSTEAD).ok() } else { None };
+    if secs > 0 && slot.is_some() {
         match ops::wait_terminal(db, row.op_id, Duration::from_secs(secs)).await {
             Ok(Some(r)) if r.is_terminal() => return compat_reply(&r),
             Ok(Some(r)) => row = r,
@@ -823,7 +834,12 @@ pub(crate) async fn read_op(
     };
     let secs = wait.unwrap_or(0).min(MAX_WAIT_SECS);
     let row = if secs > 0 && !row.is_terminal() {
-        // Visibility was decided above; waiting re-reads by id only.
+        // Visibility was decided above; waiting re-reads by id only. The
+        // wait takes one of the account's open-wait slots.
+        let _slot = match crate::wait::SLOTS.acquire(&slot_key(requester), WAIT_INSTEAD) {
+            Ok(s) => s,
+            Err(msg) => return refuse(StatusCode::TOO_MANY_REQUESTS, msg),
+        };
         match ops::wait_terminal(db, op_id, Duration::from_secs(secs)).await {
             Ok(Some(r)) => r,
             _ => row,

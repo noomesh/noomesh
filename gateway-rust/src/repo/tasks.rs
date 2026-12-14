@@ -24,6 +24,14 @@ use uuid::Uuid;
 /// (Spelled out in each statement below, not interpolated.)
 pub const LIVE_STATES: [&str; 3] = ["open", "running", "checkpointed"];
 
+/// A task's state moved: wake the waits on a task (`mcp_user_tasks`' wait
+/// re-reads the task itself, so this carries no data). Called after the
+/// statement returns; a statement inside a transaction wakes its waiters
+/// before the commit, and the wait's fallback tick covers that gap.
+fn changed() {
+    crate::wait::task_changed().notify_waiters();
+}
+
 /// Everything `create` writes. `owner` is a username, resolved to its
 /// `user_uuid` inside the statement (`None` = no owner).
 pub struct NewTaskRow<'a> {
@@ -162,6 +170,7 @@ where
         .bind(node)
         .execute(db)
         .await?;
+    changed();
     Ok(())
 }
 
@@ -214,6 +223,7 @@ where
     .execute(db)
     .await?
     .rows_affected();
+    changed();
     Ok(n)
 }
 
@@ -222,11 +232,13 @@ pub async fn stop_live<'e, E>(db: E, id: Uuid) -> Result<u64, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
-    Ok(sqlx::query("UPDATE noo_tasks SET state = 'stopped', updated_at = now() WHERE id = $1 AND state IN ('open','running','checkpointed')")
+    let n = sqlx::query("UPDATE noo_tasks SET state = 'stopped', updated_at = now() WHERE id = $1 AND state IN ('open','running','checkpointed')")
         .bind(id)
         .execute(db)
         .await?
-        .rows_affected())
+        .rows_affected();
+    changed();
+    Ok(n)
 }
 
 /// A loop starts on an unparked task between loops: `checkpointed` ->
@@ -236,14 +248,16 @@ pub async fn start_loop<'e, E>(db: E, id: Uuid) -> Result<u64, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
-    Ok(sqlx::query(
+    let n = sqlx::query(
         "UPDATE noo_tasks SET state = 'running', updated_at = now() \
          WHERE id = $1 AND state = 'checkpointed' AND budget_state IS NULL",
     )
     .bind(id)
     .execute(db)
     .await?
-    .rows_affected())
+    .rows_affected();
+    changed();
+    Ok(n)
 }
 
 /// Record a checkpoint: loops so far, the note (kept when `None`), and
@@ -261,6 +275,7 @@ where
     .bind(note)
     .execute(db)
     .await?;
+    changed();
     Ok(())
 }
 
@@ -439,5 +454,15 @@ mod tests {
         let src = include_str!("tasks.rs");
         let body = &src[src.find("pub async fn set_question<").unwrap()..src.find("pub async fn set_answer<").unwrap()];
         assert!(!body.contains("budget_state = $"), "set_question must not park the task");
+    }
+
+    /// Every statement that moves a task's state wakes the waits on tasks.
+    #[test]
+    fn a_state_change_wakes_the_task_waits() {
+        let code = crate::test_src::own_code(include_str!("tasks.rs"));
+        for marker in ["pub async fn set_state<", "pub async fn finish<", "pub async fn stop_live<", "pub async fn start_loop<", "pub async fn checkpoint<"] {
+            assert!(crate::test_src::fn_body(&code, marker).contains("changed();"), "{marker} wakes the waits");
+        }
+        assert!(crate::test_src::fn_body(&code, "fn changed(").contains("task_changed().notify_waiters()"));
     }
 }
