@@ -3167,9 +3167,12 @@ fn read_bundle_status(pass: &PassFetch, id: &str) -> Option<Value> {
 /// 5xx) is asked again by the next row, as before. The lock covers the map
 /// only, never a fetch.
 pub(crate) struct PassFetch<'a> {
-    fetch: Box<dyn Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a>,
+    fetch: Box<PassFetcher<'a>>,
     seen: std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>,
 }
+
+/// One GET of `(path, timeout secs)`: the status and text of any answer.
+type PassFetcher<'a> = dyn Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a;
 
 impl<'a> PassFetch<'a> {
     /// The live gateway, with the CLI's credential.
