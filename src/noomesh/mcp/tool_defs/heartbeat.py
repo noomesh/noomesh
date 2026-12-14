@@ -32,6 +32,9 @@ class PaiHeartbeatListTasks(ToolDef):
     path: ClassVar[str] = "/api/heartbeat/tasks"
     tags: ClassVar[List[str]] = ["heartbeat", "scheduler"]
 
+    limit: Optional[int] = Field(default=None, ge=1, le=500, description="Max rows (default 50, max 500)")
+    offset: Optional[int] = Field(default=None, ge=0, description="Rows to skip, for the next page")
+
 
 @register
 class PaiScheduleTask(ToolDef):

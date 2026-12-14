@@ -612,7 +612,7 @@ async fn call_tool(
     session: Option<&str>,
     name: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<crate::door_limits::Truncation>), String> {
     let spec = tool(name).ok_or_else(|| format!("unknown tool: {name}"))?;
 
     let token = mint_caller_jwt(&caller.user, caller.user_role, &caller.user_scopes, &caller.consumer, session).ok_or_else(|| {
@@ -623,7 +623,7 @@ async fn call_tool(
         "cannot mint caller credential (NOO_JWT_SECRET unset?)".to_string()
     })?;
 
-    execute_spec(spec, args, ("Authorization".into(), format!("Bearer {token}"))).await
+    crate::door_limits::execute_bounded(spec, args, ("Authorization".into(), format!("Bearer {token}"))).await
 }
 
 /// The error for a failed self-call. Always names the method and the path
@@ -1005,24 +1005,16 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
             .await;
 
             let outcome = if task_tool {
-                crate::mcp_user_tasks::call(state, &caller.user, name, args).await
+                crate::mcp_user_tasks::call(state, &caller.user, name, args).await.map(|v| (v, None))
             } else {
                 call_tool(&caller, mailbox.as_deref(), name, args).await
             };
-            let outcome = outcome.map(|v| crate::agent_mailbox::with_note(v, note));
+            let outcome = outcome.map(|(v, cut)| (crate::agent_mailbox::with_note(v, note), cut));
             match outcome {
                 // Content is the raw gateway JSON, serialised, with no prose
-                // formatting layered on top.
-                Ok(v) => env.tool_result(started,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": mcp_protocol::compact(&v),
-                        }],
-                        "isError": false,
-                    }),
-                    SERVER_NAME,
-                ),
+                // formatting layered on top. A list tool that cut its rows
+                // says so in `_meta` and in a second text block.
+                Ok((v, cut)) => env.tool_result(started, crate::door_limits::content(&v, cut.as_ref()), SERVER_NAME),
                 Err(e) => env.tool_result(started,
                     json!({
                         "content": [{"type": "text", "text": e}],
