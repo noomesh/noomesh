@@ -230,6 +230,9 @@ type Reporter struct {
 	// gpuProbeErr is the last GPU-probe error that was logged, so a probe
 	// that keeps failing the same way warns once per change, not every beat.
 	gpuProbeErr string
+
+	// gpuCards holds the card list the beat reports (gpu_cards_cache.go).
+	gpuCards gpuCardsCache
 }
 
 // NewReporter creates a heartbeat reporter.
@@ -760,7 +763,7 @@ func (r *Reporter) SendHeartbeat() {
 		// gpus: each card's index, uuid, name and vram_gb. Omitted when the
 		// list is absent (no nvidia-smi, a line that did not parse, an older
 		// agent); the gateway then shows no cards.
-		if cards := hardware.ProbeGPUCards(r.gpu); len(cards) > 0 {
+		if cards := r.gpuCards.get(r.gpu); len(cards) > 0 {
 			payload["gpus"] = cards
 		}
 	}

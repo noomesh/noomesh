@@ -109,18 +109,23 @@ type GPUCardsProbe interface {
 	DetectGPUCards() ([]GPUCard, error)
 }
 
-// ProbeGPUCards is DetectGPUCards when gpu offers it, else nil. An error is
-// the same as no list: the identity list is informational and never makes
-// the GPU probe incomplete.
-func ProbeGPUCards(gpu GPUProbe) []GPUCard {
+// ProbeGPUCardsErr is DetectGPUCards when gpu offers it, else (nil, nil).
+// An error means the answer is unknown (timeout, non-zero exit); (nil, nil)
+// is a definite "no list".
+func ProbeGPUCardsErr(gpu GPUProbe) ([]GPUCard, error) {
 	if p, ok := gpu.(GPUCardsProbe); ok {
-		cards, err := p.DetectGPUCards()
-		if err != nil {
-			return nil
-		}
-		return cards
+		return p.DetectGPUCards()
 	}
-	return nil
+	return nil, nil
+}
+
+// ProbeGPUCards is ProbeGPUCardsErr with an error read as no list.
+func ProbeGPUCards(gpu GPUProbe) []GPUCard {
+	cards, err := ProbeGPUCardsErr(gpu)
+	if err != nil {
+		return nil
+	}
+	return cards
 }
 
 // ProbeVRAMCards is DetectVRAMCards when gpu offers it, else DetectVRAM with
