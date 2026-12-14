@@ -1143,7 +1143,7 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 |---|---|---|
 | `noo jobs list` | `[--limit <n>] [--status <s>] [--node <id>] [-w\|--watch [<secs>]]` | List queued and running jobs from the gateway job queue |
 | `noo jobs run` | `<prompt> [--async] [--priority <n>] [--backend <b>] [--node <id>] [-t <secs>] [--type <type>]` | Submit an inference job and poll until it finishes unless --async |
-| `noo jobs status` | `<job-id> [--wait]` | Show one job record; --wait blocks until it reaches a terminal state, woken when it finishes |
+| `noo jobs status` | `<job-id> [--wait]` | Show one job record; --wait blocks until it finishes |
 | `noo jobs submit` | `[--type <t>] [--priority <n>] [--backend <b>] [--payload <json>]` | Submit a job with a raw JSON payload and print its id (a prompt: jobs run --async) |
 | `noo jobs history` | `[--limit <n>]` | Show recently completed jobs with status and duration |
 | `noo jobs cancel` | `<job-id> [-y]` | Cancel a job; destructive, asks for confirmation (-y) |

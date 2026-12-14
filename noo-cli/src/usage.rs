@@ -222,7 +222,7 @@ pub const USAGE: &[(&[&str], &str, &str)] = &[
     (&["stack", "monitoring", "off"], "", "Stop and remove Grafana, Loki and Tempo; their data is kept; recreates gateway and worker"),
     (&["stack", "clean"], "[--volumes] [--images] [--all] [--deep] [--cache] [--hf-cache] [-y]", "Remove Docker resources; asks for confirmation, -y answers every prompt too"),
     (&["jobs", "run"], "<prompt> [--async] [--priority <n>] [--backend <b>] [--node <id>] [-t <secs>] [--type <type>]", "Submit an inference job and poll until it finishes unless --async"),
-    (&["jobs", "status"], "<job-id> [--wait]", "Show one job record; --wait blocks until it reaches a terminal state, woken when it finishes"),
+    (&["jobs", "status"], "<job-id> [--wait]", "Show one job record; --wait blocks until it finishes"),
     (&["jobs", "submit"], "[--type <t>] [--priority <n>] [--backend <b>] [--payload <json>]", "Submit a job with a raw JSON payload and print its id (a prompt: jobs run --async)"),
     (&["jobs", "history"], "[--limit <n>]", "Show recently completed jobs with status and duration"),
     (&["jobs", "cancel"], "<job-id> [-y]", "Cancel a job; destructive, asks for confirmation (-y)"),
