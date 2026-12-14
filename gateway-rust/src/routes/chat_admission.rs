@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 PersonifAI LLC
+
 //! Optional per-gateway admission for interactive chats. Shares apply only
 //! to queued work. Running generations keep their slots until completion.
 use std::{
@@ -165,12 +168,7 @@ pub(super) async fn acquire() -> Result<Option<Arc<Permit>>, Busy> {
 
     // Authentication stamps the principal. Client-provided attribution,
     // model hints and request fields must never select a share.
-    let caller = crate::request_trace::current()
-        .filter(|r| r.is_authenticated())
-        .and_then(|r| {
-            let s = r.summary();
-            Some(format!("{}/{}", s.actor_kind?, s.actor?))
-        });
+    let caller = crate::request_trace::authenticated_actor();
     gate.acquire(caller, MAX_WAIT).await.map(Some)
 }
 
