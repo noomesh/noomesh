@@ -80,6 +80,7 @@ mod release_gate;
 mod envfile;
 #[cfg(test)]
 mod hint_lint;
+mod lock_holder;
 mod host_access;
 mod host_exec;
 mod password_policy;
@@ -1715,6 +1716,9 @@ fn main() {
                     prefix.join(" ")
                 );
             }
+            // The registry words only, never the arguments: what a lock's
+            // holder record says this process is running.
+            lock_holder::set_command(prefix);
             envfile::ensure_repo_env();
             // Role gate: a controller-only verb on a node-only box says where
             // it runs instead of stumbling through missing secrets (role.rs).

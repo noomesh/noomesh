@@ -813,7 +813,10 @@ with `--operation`, else a fresh UUID) and is given the node's next
 `generation`; the output prints both and the exact `release` line. A
 release quotes them (compare-and-set): a release with the wrong pair, a
 stale retry, or a release of a node held by another operation is refused
-(`held_by_other`, naming the current lease) and changes nothing. A hold on
+(`held_by_other`, naming the current lease) and changes nothing; the
+refusal says since when the lease has been held and, when it has one, until
+when (`held for 12 min (since 2026-12-13T10:00:00Z); expires in 53 min (...)`,
+or `no expiry`). A hold on
 a node another operation holds is refused the same way. `--force` on either
 takes over or ends any hold and is audited as a force; a bare
 `noo cluster gpu release <node>` is a force too (the operator's hand). One
@@ -983,6 +986,22 @@ drain_started, drained_at}`, plus `workload` for a reservation and
   for <node> is missing from the store: re-provision it`; the roll and add-on
   re-renders print it too. The absorb script (`noo-secrets-absorb-files.sh`)
   takes the same lock.
+- A caller made to wait on a lock is told who holds it. The holder of the
+  secrets store lock, the bus users lock or the credential refresh lock writes
+  a small record to a sidecar file beside the lock (pid, the `noo` subcommand
+  words, start time; never arguments or values; mode 0600) and removes it on
+  release; the store's is `secrets/.env.sops.holder`, which the verify row
+  `secrets not in env` accepts by name (the lock file itself stays empty). A
+  waiter prints one line, `waiting for `noo security secrets rotate` (pid 4121,
+  running 38 s)`, then waits as before, and the timeout text names the holder
+  too. The flock stays the only authority: a record whose process is gone, or
+  that sits beside a free lock, is ignored and replaced; with no readable
+  record the text is the plain one. The add-on pins lock and the model cache
+  lock wait as they always did and print the same line after 2 s. The compose
+  lock (`/tmp/noo-compose.lock`, shared by the launcher scripts and
+  `noo-hostd`) keeps its record in `<lock>.holder`, prints it when waiting
+  and when giving up, and falls back to a `fuser`/`lsof` lookup only when no
+  record is readable.
 - The bus users file is written by one process at a time. Every render takes
   the install's bus lock (`monitoring/nats/.users.lock`), reads the registry
   and the issued-credential ledger (`monitoring/nats/issued-nodes`) under it,

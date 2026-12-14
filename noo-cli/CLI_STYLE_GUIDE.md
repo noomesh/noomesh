@@ -336,6 +336,13 @@ own line.
 ✗ Restart failed: ssh: connection refused
 ```
 
+**Time taken.** A step that took 2 s or longer ends its closing line (`✓`,
+`!`, `✗`; `ui::Step` and `ui::Poll` both) with the time in plain units:
+`✓ Staged bundle for node-b (14 s)`, `(3 min 20 s)`, `(1 h 5 min)`
+(`ui::fmt_span`). A faster step prints its line unchanged, so the common
+case stays quiet. A caller that already states a duration in its own text
+does not add a second one. `--json` output is unchanged.
+
 ### Rhythm
 
 Spacing is part of the vocabulary. Tight is fine inside a unit of work;
@@ -354,6 +361,12 @@ between units the reader needs air.
   unit.
 - **Details hang under their line.** At most three muted notes under a
   `✓`; more becomes a key-value block.
+- **A wait on a lock names the holder.** When a lock is held by another
+  `noo` process the waiter prints one line, then waits: `→ Waiting for
+  `noo security secrets rotate` (pid 4121, running 38 s)`, and the timeout
+  text names the same holder. The record comes from a sidecar the holder
+  writes (`lock_holder.rs`: pid, subcommand words, start; never arguments).
+  No record, no line: the old text stays.
 - **Waiting is one line.** A poll shows one live line on a TTY with the
   elapsed time (`ui::Poll`, the module's WAIT state), and off a TTY prints one line per minute,
   never every few seconds.

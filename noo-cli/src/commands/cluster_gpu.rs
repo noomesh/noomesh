@@ -174,7 +174,68 @@ fn hold_refused(g: &Globals, node: &str, op: &str, status: u16, text: &str) -> !
         fail(g.json, ExitCode::RemoteError, "remote_error", &format!("gateway returned {status} for the GPU {op} on {node}: {msg}"), None);
     }
     let (kind, hint) = refusal_hint(node, op, &msg);
+    let msg = format!("{msg}{}", lease_note(text, unix_secs()).map(|n| format!(" — {n}")).unwrap_or_default());
     fail(g.json, ExitCode::RemoteError, kind, &format!("{node}: GPU {op} refused — {msg}"), Some(&hint))
+}
+
+pub(crate) fn unix_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Seconds since the epoch for an RFC 3339 time (`2026-12-13T10:00:00Z`,
+/// fractions and `+hh:mm` offsets accepted); None for anything else.
+pub(crate) fn parse_rfc3339_secs(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b't' || b[10] == b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |a: usize, z: usize| s.get(a..z)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, sec) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(r) = rest.strip_prefix('.') {
+        rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        _ if rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) && rest.as_bytes()[3] == b':' => {
+            let oh = rest.get(1..3)?.parse::<i64>().ok()?;
+            let om = rest.get(4..6)?.parse::<i64>().ok()?;
+            (oh * 3600 + om * 60) * if rest.starts_with('-') { -1 } else { 1 }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (proleptic Gregorian), 1970-01-01 = 0.
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + sec - offset)
+}
+
+/// Since when, and until when, of the lease a 409 names in its `current`:
+/// `held for 12 min (since 2026-12-13T10:00:00Z); expires in 1 h 5 min (2026-12-13T11:17:00Z)`,
+/// or `; no expiry` for a hold with none. None when the body carries no
+/// lease with a readable `since`.
+pub(crate) fn lease_note(body: &str, now: i64) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let cur = v.get("current").filter(|c| c.is_object())?;
+    let since_text = cur["since"].as_str()?;
+    let since = parse_rfc3339_secs(since_text)?;
+    let held = ui::fmt_span((now - since).max(0) as u64);
+    let until = match cur["expires_at"].as_str().filter(|e| !e.is_empty()) {
+        None => "no expiry".to_string(),
+        Some(e) => match parse_rfc3339_secs(e) {
+            Some(at) if at > now => format!("expires in {} ({e})", ui::fmt_span((at - now) as u64)),
+            Some(at) => format!("expiry passed {} ago ({e})", ui::fmt_span((now - at) as u64)),
+            None => format!("expires {e}"),
+        },
+    };
+    Some(format!("held for {held} (since {since_text}); {until}"))
 }
 
 /// The exit kind and the remedy for a 409's machine-readable code.
@@ -239,6 +300,40 @@ mod tests {
 
     fn a(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    const BODY: &str = r#"{"error":"held_by_other","current":{"owner":"alice","operation_id":"op-1","generation":2,
+        "since":"2026-12-13T10:00:00Z","expires_at":"2026-12-13T11:05:00.5Z"}}"#;
+
+    /// 2026-12-13T10:00:00Z is 1_797_156_000 (checked against the date command's epoch).
+    #[test]
+    fn rfc3339_times_read_to_the_second() {
+        assert_eq!(parse_rfc3339_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_secs("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(parse_rfc3339_secs("2000-03-01T01:00:00+01:00"), Some(951_868_800));
+        assert_eq!(parse_rfc3339_secs("2000-03-01T00:00:00.123456789Z"), Some(951_868_800));
+        assert_eq!(parse_rfc3339_secs("2026-12-13T10:00:00Z"), Some(1_797_156_000));
+        for bad in ["", "yesterday", "2026-13-01T00:00:00Z", "2026-12-13T10:00:00", "2026-12-13T10:00:00+0100"] {
+            assert_eq!(parse_rfc3339_secs(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_refused_hold_says_since_when_and_until_when() {
+        let now = 1_797_156_000 + 12 * 60;
+        assert_eq!(
+            lease_note(BODY, now).unwrap(),
+            "held for 12 min (since 2026-12-13T10:00:00Z); expires in 53 min (2026-12-13T11:05:00.5Z)"
+        );
+        // Past its expiry, and with none.
+        let late = 1_797_156_000 + 3600 + 600 + 5;
+        assert!(lease_note(BODY, late).unwrap().ends_with("expiry passed 5 min 5 s ago (2026-12-13T11:05:00.5Z)"), "{:?}", lease_note(BODY, late));
+        let open = r#"{"error":"held_by_other","current":{"since":"2026-12-13T10:00:00Z"}}"#;
+        assert_eq!(lease_note(open, now).unwrap(), "held for 12 min (since 2026-12-13T10:00:00Z); no expiry");
+        // No lease, or no readable since: nothing to add.
+        assert_eq!(lease_note(r#"{"error":"held_by_other"}"#, now), None);
+        assert_eq!(lease_note(r#"{"current":{"since":"soon"}}"#, now), None);
+        assert_eq!(lease_note("not json", now), None);
     }
 
     #[test]

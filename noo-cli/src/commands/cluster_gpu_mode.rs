@@ -530,6 +530,7 @@ fn gateway_refusal(node: &str, op: &str, status: u16, text: &str) -> Refusal {
     } else {
         hint
     };
+    let msg = format!("{msg}{}", super::cluster_gpu::lease_note(text, super::cluster_gpu::unix_secs()).map(|n| format!(" — {n}")).unwrap_or_default());
     Refusal { kind, msg: format!("{node}: GPU {op} refused — {msg}"), hint: Some(hint), remote: true }
 }
 
@@ -1266,6 +1267,18 @@ mod tests {
         let out = run(&mut f, &a, Want::Mesh).unwrap();
         assert_eq!(f.calls, vec!["release".to_string()]);
         assert_eq!(out.warm, Some(true));
+    }
+
+    /// A refused mode change names since when the lease has been held, from the 409's `current`.
+    #[test]
+    fn a_held_by_other_refusal_carries_the_lease_times() {
+        let body = json!({"error": "held_by_other: held by a (operation op-1, generation 2)",
+            "current": {"owner": "a", "since": "2026-12-13T10:00:00Z", "expires_at": "2099-01-01T00:00:00Z"}}).to_string();
+        let r = gateway_refusal("node-a", "hold", 409, &body);
+        assert_eq!(r.kind, "gpu_held_by_other");
+        assert!(r.msg.contains("(since 2026-12-13T10:00:00Z); expires in "), "{}", r.msg);
+        let bare = gateway_refusal("node-a", "hold", 409, &json!({"error": "held_by_other: held by a"}).to_string());
+        assert!(!bare.msg.contains("since"), "{}", bare.msg);
     }
 
     #[test]
