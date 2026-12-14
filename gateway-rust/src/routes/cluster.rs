@@ -545,6 +545,42 @@ pub(crate) fn carry_load(data: &mut Value, body: &Value) {
     }
 }
 
+/// One reported card, or None when its shape is wrong: `index` a small
+/// non-negative integer, `uuid` `GPU-` plus 8 to 64 hex digits or dashes,
+/// `name` a string of at most 128 characters, `vram_gb` a finite
+/// non-negative number. Only these four keys are kept.
+fn valid_gpu_card(c: &Value) -> Option<Value> {
+    let index = c.get("index")?.as_u64().filter(|i| *i <= 255)?;
+    let uuid = c.get("uuid")?.as_str()?;
+    let tail = uuid.strip_prefix("GPU-")?;
+    if !(8..=64).contains(&tail.len()) || !tail.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return None;
+    }
+    let name = c.get("name")?.as_str().filter(|n| n.chars().count() <= 128)?;
+    let vram = c.get("vram_gb")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+    Some(json!({"index": index, "uuid": uuid, "name": name, "vram_gb": vram}))
+}
+
+/// The node's cards (`gpus`): the beat's list when every entry has the right
+/// shape (at most 16 entries), else none. A beat without `gpus`, with `null`,
+/// or with a malformed list clears the record's copy: the list is only ever
+/// what the latest beat reported, never a stale or half-valid one.
+pub(crate) fn carry_gpus(data: &mut Value, body: &Value) {
+    let cards: Option<Vec<Value>> = body
+        .get("gpus")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() <= 16)
+        .and_then(|a| a.iter().map(valid_gpu_card).collect());
+    match cards.filter(|c| !c.is_empty()) {
+        Some(c) => data["gpus"] = Value::Array(c),
+        None => {
+            if let Some(o) = data.as_object_mut() {
+                o.remove("gpus");
+            }
+        }
+    }
+}
+
 pub(crate) fn carry_lanes(data: &mut Value, body: &Value) {
     match body.get("lanes").filter(|v| v.is_array()) {
         Some(v) => data["lanes"] = v.clone(),
@@ -948,6 +984,9 @@ async fn node_heartbeat(
     // (placement_fit::gpu_pool_spanning). Omitted = keep the stored value.
     if let Some(v) = body.get("vram_total_gb") { if !v.is_null() { data["vram_total_gb"] = v.clone(); } }
     if let Some(v) = body.get("gpu_vram_gb") { if !v.is_null() { data["gpu_vram_gb"] = v.clone(); } }
+    // Each card's identity (index, uuid, name, vram_gb): exactly the latest
+    // beat's valid list, cleared by a beat without one.
+    carry_gpus(&mut data, &body);
     // Node-broadcast network identity: geographic/site label and the interface
     // the node published its control API on (surfaced for the eval report +
     // dashboard; see NODE_LOCATION and the H-N5 bind_addr broadcast).
@@ -8541,6 +8580,95 @@ async fn cluster_propose(
 #[cfg(test)]
 mod heartbeat_carry_tests {
     use super::*;
+
+    const GPU_A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+    const GPU_B: &str = "GPU-00000000-0000-0000-0000-00000000000b";
+
+    fn card(index: i64, uuid: &str) -> Value {
+        json!({"index": index, "uuid": uuid, "name": "Tesla P40", "vram_gb": 24.0})
+    }
+
+    /// A valid `gpus` list is stored as reported and replaced by the next one;
+    /// the node's other GPU fields are not touched.
+    #[test]
+    fn gpus_are_stored_as_reported_and_leave_the_other_gpu_fields_alone() {
+        let mut data = json!({"id": "n1", "gpu_model": "Tesla P40", "vram_gb": 24.0, "gpu_vram_gb": [24.0, 24.0]});
+        let beat = json!({"gpus": [card(0, GPU_A), card(1, GPU_B)]});
+        carry_gpus(&mut data, &beat);
+        assert_eq!(data["gpus"], beat["gpus"]);
+        assert_eq!(data["gpu_model"], "Tesla P40");
+        assert_eq!(data["vram_gb"], 24.0);
+        assert_eq!(data["gpu_vram_gb"], json!([24.0, 24.0]));
+        carry_gpus(&mut data, &json!({"gpus": [card(0, GPU_B)]}));
+        assert_eq!(data["gpus"], json!([card(0, GPU_B)]));
+    }
+
+    /// A malformed list is dropped whole, never stored as given.
+    #[test]
+    fn a_malformed_gpus_list_is_dropped() {
+        let long_name = "x".repeat(129);
+        let too_many: Vec<Value> = (0..17).map(|i| card(i, GPU_A)).collect();
+        let bad: Vec<Value> = vec![
+            json!([card(0, "not-a-uuid")]),
+            json!([card(0, "GPU-xyz12345")]),
+            json!([card(0, "GPU-abc")]),
+            json!([card(0, "")]),
+            json!([card(0, "[N/A]")]),
+            json!(too_many),
+            json!([card(-1, GPU_A)]),
+            json!([card(1000, GPU_A)]),
+            json!([{"index": 0.5, "uuid": GPU_A, "name": "n", "vram_gb": 1.0}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": "n", "vram_gb": f64::NAN}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": "n", "vram_gb": "NaN"}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": "n", "vram_gb": -1.0}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": long_name, "vram_gb": 1.0}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": 7, "vram_gb": 1.0}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": "n"}]),
+            json!([card(0, GPU_A), "oops"]),
+            json!([card(0, GPU_A), card(1, "bad")]),
+            json!("a string"),
+            json!({"0": card(0, GPU_A)}),
+            json!(7),
+            json!([]),
+        ];
+        for gpus in bad {
+            let mut data = json!({"id": "n1", "vram_gb": 24.0, "gpus": [card(0, GPU_B)]});
+            carry_gpus(&mut data, &json!({"gpus": gpus.clone()}));
+            assert!(data.get("gpus").is_none(), "{gpus} must drop the list");
+            assert_eq!(data["vram_gb"], 24.0);
+        }
+        // Sixteen entries and a 128-character name are the limits, allowed.
+        let max: Vec<Value> = (0..16).map(|i| card(i, GPU_A)).collect();
+        let mut data = json!({"id": "n1"});
+        carry_gpus(&mut data, &json!({"gpus": max}));
+        assert_eq!(data["gpus"].as_array().unwrap().len(), 16);
+        let mut c = card(0, GPU_A);
+        c["name"] = json!("x".repeat(128));
+        carry_gpus(&mut data, &json!({"gpus": [c]}));
+        assert_eq!(data["gpus"].as_array().unwrap().len(), 1);
+    }
+
+    /// A beat without `gpus` (an agent downgrade, an absent list) or with
+    /// null clears a stored list.
+    #[test]
+    fn a_beat_without_gpus_clears_the_stored_list() {
+        for beat in [json!({"load": 0.1}), json!({"gpus": null})] {
+            let mut data = json!({"id": "n1", "gpu_model": "Tesla P40", "gpus": [card(0, GPU_A)]});
+            carry_gpus(&mut data, &beat);
+            assert!(data.get("gpus").is_none(), "{beat}");
+            assert_eq!(data["gpu_model"], "Tesla P40");
+        }
+    }
+
+    /// The handler must call it, or the tests above pin a function no beat
+    /// reaches (a source pin: the handler needs an AppState).
+    #[test]
+    fn the_heartbeat_handler_carries_gpus() {
+        let src = include_str!("cluster.rs");
+        let handler = src.split("async fn node_heartbeat(").nth(1).expect("the handler")
+            .split("\nasync fn ").next().unwrap();
+        assert!(handler.contains("carry_gpus(&mut data, &body)"), "node_heartbeat does not carry gpus");
+    }
 
     /// The shipper's account rides the record (fleet logging phase 6): a
     /// beat that carries `log_ship` replaces the record's copy; one that

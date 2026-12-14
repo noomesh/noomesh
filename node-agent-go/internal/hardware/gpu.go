@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -138,6 +139,71 @@ func parseVRAMCards(out string) []float64 {
 		}
 		cards = append(cards, round(mb/1024, 1))
 	}
+	return cards
+}
+
+// GPUCard is one card's identity as nvidia-smi names it. UUID is what a later
+// placement can name a card by; Index is only its position on this host.
+type GPUCard struct {
+	Index  int     `json:"index"`
+	UUID   string  `json:"uuid"`
+	Name   string  `json:"name"`
+	VRAMGB float64 `json:"vram_gb"` // memory.total MiB/1024, one decimal (the unit of gpu_vram_gb)
+}
+
+// gpuUUID is the form nvidia-smi prints for a card: GPU-<hex and dashes>.
+var gpuUUID = regexp.MustCompile(`^GPU-[0-9a-fA-F-]+$`)
+
+// DetectGPUCards reads index, uuid, name and memory.total for every card in
+// one nvidia-smi query, sorted by index. (nil, nil) means there is no list:
+// no nvidia-smi, no card, or output that does not parse. A probe that fails
+// (timeout, non-zero exit) returns its error like the other probes; the
+// caller treats the list as unknown and omits it. The list is all or nothing.
+func (g *GPUDetector) DetectGPUCards() ([]GPUCard, error) {
+	out, absent, err := smiQuery("--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits")
+	if err != nil || absent {
+		return nil, err
+	}
+	return parseGPUCards(out), nil
+}
+
+// parseGPUCards reads one card per non-blank line: index, uuid, name,
+// memory.total (MiB). nil when any line does not parse or carries a UUID that
+// is empty, [N/A] or not GPU-<hex and dashes>, or when an index repeats: a
+// partial or guessed list could be validated against, so there is none.
+func parseGPUCards(out string) []GPUCard {
+	var cards []GPUCard
+	seen := map[int]bool{}
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		f := strings.Split(l, ",")
+		if len(f) < 4 {
+			return nil
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(f[0]))
+		if err != nil || idx < 0 || seen[idx] {
+			return nil
+		}
+		uuid := strings.TrimSpace(f[1])
+		if !gpuUUID.MatchString(uuid) {
+			return nil
+		}
+		mb, err := strconv.ParseFloat(strings.TrimSpace(f[len(f)-1]), 64)
+		if err != nil || mb <= 0 {
+			return nil
+		}
+		seen[idx] = true
+		cards = append(cards, GPUCard{
+			Index:  idx,
+			UUID:   uuid,
+			Name:   strings.TrimSpace(strings.Join(f[2:len(f)-1], ",")),
+			VRAMGB: round(mb/1024, 1),
+		})
+	}
+	sort.Slice(cards, func(i, j int) bool { return cards[i].Index < cards[j].Index })
 	return cards
 }
 

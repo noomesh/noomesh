@@ -396,6 +396,41 @@ fn archive_node_pki(node: &str) -> Option<std::path::PathBuf> {
     std::fs::rename(&dir, &dest).ok().map(|()| dest)
 }
 
+/// A GPU UUID for a table cell: the full value when short, else its start and
+/// end (`--json` carries the whole of it).
+fn short_gpu_uuid(uuid: &str) -> String {
+    let chars: Vec<char> = uuid.chars().collect();
+    if chars.len() <= 20 {
+        return uuid.to_string();
+    }
+    let head: String = chars[..12].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// The "GPUs" section of `cluster show`: one row per reported card (index,
+/// name, memory, shortened uuid). None when the record has no `gpus` list,
+/// so a node whose agent does not report cards prints nothing new.
+fn gpu_cards_section(n: &serde_json::Value) -> Option<String> {
+    let cards = n["gpus"].as_array().filter(|c| !c.is_empty())?;
+    let rows: Vec<Vec<String>> = cards
+        .iter()
+        .map(|c| {
+            vec![
+                c["index"].as_u64().map(|i| i.to_string()).unwrap_or_default(),
+                c["name"].as_str().unwrap_or_default().to_string(),
+                c["vram_gb"].as_f64().map(|v| format!("{v:.1} GB")).unwrap_or_default(),
+                c["uuid"].as_str().map(short_gpu_uuid).unwrap_or_default(),
+            ]
+        })
+        .collect();
+    Some(format!(
+        "{}\n{}",
+        ui::section("GPUs"),
+        ui::table(&[Col::right("index"), Col::left("name"), Col::right("memory"), Col::left("uuid")], &rows)
+    ))
+}
+
 /// `noo cluster show <node>` — everything known about ONE node, in one place.
 ///
 /// `cluster status` is the fleet at a glance and cannot carry per-node depth;
@@ -516,6 +551,11 @@ pub fn cluster_show(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             None => ui::muted("not reported (agent predates this release)").to_string(),
         }),
     ]));
+
+    // The cards the node reports (`gpus`): nothing at all when it reports none.
+    if let Some(cards) = gpu_cards_section(n) {
+        print!("{cards}");
+    }
 
     // ── bus ─────────────────────────────────────────────────────────────
     // The principal matters as much as the state: a node deliberately on the
@@ -4658,5 +4698,51 @@ mod unplace_note_tests {
         assert_eq!(unplace_note("gpu-2", "reranker", 0, Some(&reaps)), None, "nothing removed, nothing to say");
         assert_eq!(unplace_note("gpu-2", "harness", 1, Some(&reaps)), None, "the harness is stopped as before");
         assert!(!unplace_note("gpu-2", "reranker", 1, Some(&reaps)).unwrap().contains('\n'), "one line");
+    }
+}
+
+#[cfg(test)]
+mod gpu_cards_tests {
+    use super::*;
+    use serde_json::json;
+
+    const A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+    const B: &str = "GPU-00000000-0000-0000-0000-00000000000b";
+
+    #[test]
+    fn cluster_show_lists_the_reported_cards_with_a_short_uuid() {
+        let n = json!({"id": "n1", "gpus": [
+            {"index": 0, "uuid": A, "name": "Tesla P40", "vram_gb": 24.0},
+            {"index": 1, "uuid": B, "name": "Tesla P40", "vram_gb": 24.0},
+        ]});
+        let out = crate::ui::plain(&gpu_cards_section(&n).expect("cards render"));
+        assert!(out.contains("GPUs") && out.contains("Tesla P40") && out.contains("24.0 GB"), "{out}");
+        assert!(out.contains("GPU-00000000…00000a") && out.contains("GPU-00000000…00000b"), "{out}");
+        assert!(!out.contains(A), "text mode shortens the uuid: {out}");
+        assert_eq!(out.lines().filter(|l| l.contains("Tesla P40")).count(), 2, "{out}");
+    }
+
+    #[test]
+    fn cluster_show_prints_nothing_without_cards() {
+        for n in [json!({"id": "n1"}), json!({"id": "n1", "gpus": []}), json!({"id": "n1", "gpus": null})] {
+            assert!(gpu_cards_section(&n).is_none(), "{n}");
+        }
+    }
+
+    #[test]
+    fn short_uuids_stay_whole_and_long_ones_keep_both_ends() {
+        assert_eq!(short_gpu_uuid("GPU-abcd"), "GPU-abcd");
+        assert_eq!(short_gpu_uuid(A), "GPU-00000000…00000a");
+    }
+
+    /// `--json` prints the node record as the gateway sent it, so the full
+    /// uuid is there; a source pin because the verb needs a live gateway.
+    #[test]
+    fn json_mode_prints_the_record_whole() {
+        let src = include_str!("cluster.rs");
+        let body = src.split("pub fn cluster_show(").nth(1).expect("cluster_show");
+        let json_arm = body.split("// Additive: the node row as before").nth(1).expect("json arm").split("return Ok(0);").next().unwrap();
+        assert!(json_arm.contains("let mut out = n.clone();"), "the --json record is the node row, gpus included");
+        assert!(body.contains("gpu_cards_section(n)"), "text mode renders the cards");
     }
 }

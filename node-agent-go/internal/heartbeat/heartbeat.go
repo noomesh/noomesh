@@ -757,6 +757,12 @@ func (r *Reporter) SendHeartbeat() {
 			payload["gpu_vram_gb"] = gpuCards
 			payload["vram_total_gb"] = hardware.SumVRAM(gpuCards)
 		}
+		// gpus: each card's index, uuid, name and vram_gb. Omitted when the
+		// list is absent (no nvidia-smi, a line that did not parse, an older
+		// agent); the gateway then shows no cards.
+		if cards := hardware.ProbeGPUCards(r.gpu); len(cards) > 0 {
+			payload["gpus"] = cards
+		}
 	}
 	addLoad(payload, m)
 	if m.MemUsedGB == nil {
