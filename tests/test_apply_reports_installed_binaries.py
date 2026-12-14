@@ -74,6 +74,9 @@ install() {{ eval "s=\\${{$(($#-1))}} d=\\${{$#}}"; cp "$s" "$d"; chmod 755 "$d"
 getent() {{ [ "$1" = passwd ] && [ "$2" = alice ] && echo "alice:x:1000:1000::{home}:/bin/bash"; }}
 runuser() {{ [ "$1" = -u ] && [ "$2" = alice ] && [ "$3" = -- ] || {{ echo "runuser called wrong: $*" >&2; return 1; }}; shift 3; "$@"; }}
 {lifted("binary_unchanged")}
+{lifted("vendor_install")}
+VENDOR_ROOT="{tmp}/opt/noo/vendor"; VENDOR_BIN="{tmp}/vbin"; VENDOR_OWN=0
+mkdir -p "$VENDOR_BIN"
 {body}
 [ -z "$binary_shas" ] || echo "binary-sha:$binary_shas"
 """
@@ -130,6 +133,8 @@ def test_the_report_line_stays_inside_the_fetchers_tail() -> None:
     m = re.search(r'^VENDOR_SLOTS="([^"]*)"', APPLIER, re.M)
     slots = m.group(1).split() if m else []
     kinds = ["agent-binary", "hostd-binary", "cli-binary", "harness-binary", *slots]
+    # Each vendor CLI is also stated by its own name (at most 64 characters).
+    kinds += [f"vendor/{'n' * 64}" for _ in slots]
     line = "binary-sha:" + "".join(f" {k}={'0' * 64}" for k in kinds)
     assert len(line) + 1 < 1500, f"{len(line)} bytes, {len(kinds)} kinds"
     fetch = (REPO / "scripts" / "noo-fetch.sh").read_text()
