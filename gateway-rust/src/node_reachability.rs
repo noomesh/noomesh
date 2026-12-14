@@ -573,7 +573,7 @@ mod tests {
         let code = crate::test_src::own_code(include_str!("node_reachability.rs"));
         assert!(code.contains("let reach = probe_and_record(state, &node).await;"), "the sweep");
         assert!(code.contains("probe_and_record(&state, &node).await;"), "the registration probe");
-        let body = code.split("async fn probe_and_record(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let body = crate::test_src::fn_body(&code, "async fn probe_and_record(");
         assert!(body.contains("probe_node(state, node_id).await") && body.contains("record(state, node_id, &reach).await"));
     }
 
