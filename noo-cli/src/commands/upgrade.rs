@@ -9064,6 +9064,69 @@ mod roll_settle_tests {
         let out = prefetch_post_apply_records(&settled, &pending, Some("me"), &|node, _| RecordSeen { record: Some(serde_json::json!({"id": node})), heard: true });
         let got: Vec<bool> = out.iter().map(|o| o.is_some()).collect();
         assert_eq!(got, [true, false, false, false, true]);
+        // An outcome with no apply report (legacy fetcher, nothing reported) has
+        // no apply instant to judge from: it is never checked early.
+        let pending: Vec<PendingApply> = ["legacy", "silent"].iter().map(|n| pend(n)).collect();
+        let settled = vec![Some((ApplyEnd::LegacyUnconfirmed, 3)), Some((ApplyEnd::NotReported { fetched: true }, 3))];
+        let out = prefetch_post_apply_records(&settled, &pending, None, &|node, _| RecordSeen { record: Some(serde_json::json!({"id": node})), heard: true });
+        assert!(out.iter().all(|o| o.is_none()), "no report, no early check");
+    }
+
+    /// Guards the premise `applied_at` is a safe instant: on every applier path
+    /// the apply report is posted AFTER the agent was restarted, so a heartbeat
+    /// stamped after the report cannot come from the old process. Linux: the
+    /// applier restarts the agent synchronously and the fetcher reports after
+    /// the applier returns. macOS: the apply boots out, bootstraps and
+    /// kickstarts the agent before it returns, and the report follows it; the
+    /// only detached helper there removes the FETCH daemon. Where the agent is
+    /// not restarted at all there is one process, old and new alike. If any
+    /// of these orders is reversed, the early check must not use `applied_at`.
+    #[test]
+    fn the_apply_report_follows_the_agent_restart_on_every_applier_path() {
+        if let Some(p) = crate::test_support::repo_file_or_skip("scripts/noo-apply.sh") {
+            let apply = std::fs::read_to_string(p).expect("noo-apply.sh");
+            let restart = apply.find("elif [ \"$need_restart\" = 1 ]; then\n    systemctl restart noo-node-agent\n").expect("the agent restart");
+            assert!(apply[restart..].contains("systemctl is-active noo-node-agent"), "and it waits for the agent");
+            for deferred in ["restart noo-node-agent &\n", "restart --no-block", "systemctl --no-block restart noo-node-agent"] {
+                assert!(!apply.contains(deferred), "the restart is synchronous: {deferred}");
+            }
+        }
+        if let Some(p) = crate::test_support::repo_file_or_skip("scripts/noo-fetch.sh") {
+            let fetch = std::fs::read_to_string(p).expect("noo-fetch.sh");
+            let run = fetch.find("if /usr/local/bin/noo-apply \"$TMP/bundle.tar\" > \"$TMP/apply.log\" 2>&1; then rc=0").expect("the apply");
+            let ok = run + fetch[run..].find("    report 0\n").expect("the success report");
+            assert!(run < ok, "the success report follows the applier's return");
+            assert!(!fetch[..run].contains("report 0"), "no success report before the apply");
+        }
+        let nf = crate::test_src::own_code(include_str!("node_fetch.rs"));
+        let fetch = crate::test_src::fn_body(&nf, "pub fn node_fetch(");
+        let apply_at = fetch.find("match darwin_apply(&blob, &base, &user, &node, as_root) {").expect("the Mac apply");
+        let report_at = fetch.find("report(0, &format!(\"{msg}{}\", release_check_note(&base, as_root)));").expect("the Mac success report");
+        assert!(apply_at < report_at, "the Mac report follows the apply");
+        let da = crate::test_src::fn_body(&nf, "pub(crate) fn darwin_apply(");
+        let out = da.find("launchctl(&[\"bootout\", &target])").expect("bootout");
+        let boot = da.find("launchctl(&[\"bootstrap\", \"system\", &daemon_plist])").expect("bootstrap");
+        let kick = da.find("launchctl(&[\"kickstart\", \"-k\", &target])").expect("kickstart");
+        assert!(out < boot && boot < kick, "the agent is restarted inside the apply");
+        assert!(!da.contains(".spawn("), "no detached restart of the agent inside the Mac apply");
+        assert!(fetch.contains("/bin/sleep 3; {LAUNCHCTL} bootout system/{FETCH_LABEL}"), "the detached helper boots out the fetch daemon");
+        assert!(!fetch.contains("bootout system/{AGENT_LABEL}"), "never the agent");
+    }
+
+    /// Guards where the early waits sit: inside the combined apply wait, and
+    /// before the Mac leaves wait, which runs after the nodes table (its own
+    /// restage is a separate apply, judged from its own report).
+    #[test]
+    fn the_early_waits_sit_before_the_mac_leaves_wait() {
+        let up = up_src();
+        let n = crate::test_src::fn_body(&up, "fn upgrade_nodes(");
+        let settle = n.find("wait_and_settle_nodes(g, &pending, me.as_deref(), &mut failed)").expect("the combined wait");
+        let leaves = n.find("mac_leaves_pass(g, &waiting, leaf_budget)").expect("the leaves wait");
+        assert!(settle < leaves, "the nodes settle, then the Mac leaves wait");
+        let w = crate::test_src::fn_body(&up, "fn wait_and_settle_nodes(");
+        assert!(!w.contains("mac_leaves_pass("), "the early waits do not reach into the leaves pass");
+        let m = crate::test_src::fn_body(&up, "fn mac_leaves_pass(");
+        assert!(!m.contains("prefetch_post_apply_records("), "the leaves restage is judged by its own report, one node at a time");
     }
 
     /// Guards the call order in `wait_and_settle_nodes`: every wait runs
