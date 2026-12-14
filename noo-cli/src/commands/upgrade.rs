@@ -1051,15 +1051,16 @@ fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_over
             // the gateway this roll replaced. Wait for the digests BEFORE the
             // node phase, so a node's first pinned start gets a 200 (i1167a).
             warm_release_digests(g);
+            let mut early_seats = None;
             if nodes {
-                rc = upgrade_nodes(g, allow_unserved)?;
+                rc = upgrade_nodes(g, allow_unserved, if seats { Some(&mut early_seats) } else { None })?;
                 if rc != 0 { failed_stage = "nodes"; }
             }
             // Kiosk seats AFTER the nodes (i77), whatever the nodes did: a
             // node that failed to apply is no reason to leave a display on
             // the old CLI. With no seat enrolled this stages nothing.
             if seats {
-                let seats_rc = crate::commands::kiosk_seat::upgrade_seats(g);
+                let seats_rc = crate::commands::kiosk_seat::upgrade_seats(g, early_seats);
                 if seats_rc != 0 && rc == 0 {
                     rc = seats_rc;
                     failed_stage = "seats";
@@ -3212,7 +3213,7 @@ fn rail_names(mut names: Vec<String>, is_self: impl Fn(&str) -> bool, on_control
 /// own noo-fetch timer — no SSH, no waiting here. The controller's own node
 /// rides the same rail, last (i67): no sudo, and a refusal with the remedy
 /// when its pull units are missing.
-fn upgrade_nodes(g: &Globals, allow_unserved: bool) -> Result<i32, Unhandled> {
+fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Option<crate::commands::kiosk_seat::EarlySeats>>) -> Result<i32, Unhandled> {
     // A node agent's stop during THIS roll is reported (drain_bound_hits).
     let roll_started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     // The gateway wait is the caller's Gateway phase (run_fleet_stages).
@@ -3245,6 +3246,14 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool) -> Result<i32, Unhandled> {
     // no-nodes check below, not after it.
     if !g.json { println!("{}", ui::phase("CLI Assets")); }
     upload_cli_assets(g, toks);
+    // The seats are staged here, after the stack stage and the assets upload
+    // (a seat's bundle carries the CLI from the cache and is judged against
+    // the new console build) and before any node is staged: a seat fetches
+    // on its own 60 s timer, so it applies while the nodes roll. Nothing is
+    // printed; the Seats stage reports each seat after the nodes.
+    if let Some(slot) = early_seats {
+        *slot = crate::commands::kiosk_seat::stage_seats_early(g);
+    }
 
     if names.is_empty() {
         let platforms = asset_platforms(toks, std::env::consts::OS, std::env::consts::ARCH);
@@ -3659,6 +3668,13 @@ fn wait_and_settle_nodes(g: &Globals, pending: &[super::provision::PendingApply]
             settled[i] = Some((end, before + took));
         }
     }
+    // The heartbeat waits of every node that applied run together, silently,
+    // before any of them is printed: each is judged from the instant ITS
+    // apply was reported, so one that heartbeated while the others were being
+    // waited for is accepted at once. The controller's own node keeps its
+    // place: its steps (hostd restart) run in the print loop below, and its
+    // record is read after them.
+    let mut seen = prefetch_post_apply_records(&settled, pending, self_node, |node, since| super::cluster_verify::await_node_record(g, node, since));
     let mut applied = 0usize;
     let mut unconfirmed = 0usize;
     let mut json_rows: Vec<serde_json::Value> = Vec::new();
@@ -3674,7 +3690,7 @@ fn wait_and_settle_nodes(g: &Globals, pending: &[super::provision::PendingApply]
             continue;
         };
         let (outcome, why) = outcome_of(&end);
-        let (row, s) = settle_end(g, &n, end, is_self);
+        let (row, s) = settle_end(g, &n, end, is_self, seen[i].take());
         json_rows.push(row);
         match s {
             Settled::Applied => applied += 1,
@@ -3691,6 +3707,34 @@ fn wait_and_settle_nodes(g: &Globals, pending: &[super::provision::PendingApply]
             "{} of {} staged node(s) applied{}",
             applied, pending.len(),
             if unconfirmed > 0 { format!(", {unconfirmed} unconfirmed (legacy fetcher)") } else { String::new() })));
+    }
+    out
+}
+
+/// For every node whose apply was reported with exit 0 (not the controller's
+/// own node, whose steps run in order), its record from a heartbeat sent at or
+/// after the instant its apply was reported: `check(node, since)` for all of
+/// them together, [`super::cluster_verify::par_map`]-bounded, nothing
+/// printed. One slot per `pending` node, in `pending` order; `None` where no
+/// early wait applies.
+fn prefetch_post_apply_records<C>(
+    settled: &[Option<(super::provision::ApplyEnd, u64)>],
+    pending: &[super::provision::PendingApply],
+    self_node: Option<&str>,
+    check: C,
+) -> Vec<Option<super::cluster_verify::RecordSeen>>
+where
+    C: Fn(&str, i64) -> super::cluster_verify::RecordSeen + Sync,
+{
+    let mut out: Vec<Option<super::cluster_verify::RecordSeen>> = pending.iter().map(|_| None).collect();
+    let work: Vec<(usize, &str, i64)> = settled.iter().enumerate().filter_map(|(i, s)| match s {
+        Some((super::provision::ApplyEnd::Applied { rc: 0, at, .. }, _)) if self_node != Some(pending[i].node.as_str()) =>
+            Some((i, pending[i].node.as_str(), at.unwrap_or_else(super::cluster_verify::now_unix))),
+        _ => None,
+    }).collect();
+    let results = super::cluster_verify::par_map(&work, |(_, node, since)| check(node, *since));
+    for ((i, _, _), r) in work.iter().zip(results) {
+        out[*i] = Some(r);
     }
     out
 }
@@ -3797,20 +3841,24 @@ enum Settled {
 /// Print one node's end of the combined wait (and run its post-apply steps
 /// when it applied). Shared by the nodes stage and the Mac leaves pass so a
 /// verdict reads the same in both. Returns the JSON row and how it settled.
-fn settle_end(g: &Globals, n: &str, end: super::provision::ApplyEnd, is_self: bool) -> (serde_json::Value, Settled) {
+///
+/// `seen` is the node's record when its heartbeat wait already ran (see
+/// `wait_and_settle_nodes`); `None` waits here, judged from the same instant.
+fn settle_end(g: &Globals, n: &str, end: super::provision::ApplyEnd, is_self: bool, seen: Option<super::cluster_verify::RecordSeen>) -> (serde_json::Value, Settled) {
     use super::provision::ApplyEnd;
     match end {
-        ApplyEnd::Applied { rc: 0, msg, .. } => {
+        ApplyEnd::Applied { rc: 0, msg, at, .. } => {
             ui::blank();
             ui::say(&ui::item(n));
+            let post = super::cluster_verify::PostApply { since: at.unwrap_or_else(super::cluster_verify::now_unix), seen };
             if is_self {
-                super::provision::after_self_applied(g, n, &msg);
+                super::provision::after_self_applied_at(g, n, &msg, &post);
             } else {
-                super::provision::after_remote_applied(g, n, &msg);
+                super::provision::after_remote_applied_at(g, n, &msg, &post);
             }
             (serde_json::json!({"node": n, "outcome": "applied", "rc": 0}), Settled::Applied)
         }
-        ApplyEnd::Applied { rc, msg, refusal } => {
+        ApplyEnd::Applied { rc, msg, refusal, .. } => {
             let tail: String = msg.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
             ui::blank();
             ui::say(&ui::item(n));
@@ -4119,7 +4167,7 @@ fn mac_leaves_pass(g: &Globals, nodes: &[String], budget: u64) -> Vec<(String, M
         ui::blank();
         for (n, end) in super::provision::wait_nodes_applied(g, &pending, NODES_APPLY_BUDGET_SECS, NODES_APPLY_POLL_SECS) {
             let outcome = mac_leaves_outcome(&end);
-            settle_end(g, &n, end, false);
+            settle_end(g, &n, end, false, None);
             out.push((n, outcome));
         }
     }
@@ -6379,9 +6427,9 @@ mod tests {
     fn a_restaged_macs_end_maps_onto_the_existing_outcomes() {
         use super::super::provision::ApplyEnd;
         use super::{mac_leaves_outcome, MacLeaves};
-        assert_eq!(mac_leaves_outcome(&ApplyEnd::Applied { rc: 0, msg: "applied: svc-x".into(), refusal: None }), MacLeaves::Restaged);
+        assert_eq!(mac_leaves_outcome(&ApplyEnd::Applied { rc: 0, msg: "applied: svc-x".into(), refusal: None, at: None }), MacLeaves::Restaged);
         assert_eq!(mac_leaves_outcome(&ApplyEnd::LegacyUnconfirmed), MacLeaves::Restaged);
-        assert_eq!(mac_leaves_outcome(&ApplyEnd::Applied { rc: 76, msg: String::new(), refusal: None }), MacLeaves::RestageFailed);
+        assert_eq!(mac_leaves_outcome(&ApplyEnd::Applied { rc: 76, msg: String::new(), refusal: None, at: None }), MacLeaves::RestageFailed);
         assert_eq!(mac_leaves_outcome(&ApplyEnd::NotReported { fetched: true }), MacLeaves::RestageFailed);
         assert_eq!(mac_leaves_outcome(&ApplyEnd::NotReported { fetched: false }), MacLeaves::RestageFailed);
     }
@@ -8318,10 +8366,10 @@ mod json_stdout_tests {
         for end in [
             ApplyEnd::NotReported { fetched: false },
             ApplyEnd::NotReported { fetched: true },
-            ApplyEnd::Applied { rc: 2, msg: "applier: refused the bundle".to_string(), refusal: None },
+            ApplyEnd::Applied { rc: 2, msg: "applier: refused the bundle".to_string(), refusal: None, at: None },
             ApplyEnd::LegacyUnconfirmed,
         ] {
-            rows.push(super::settle_end(&g, "rh-node", end, false).0);
+            rows.push(super::settle_end(&g, "rh-node", end, false, None).0);
         }
         if json {
             // what wait_and_settle_nodes prints under --json
@@ -8383,7 +8431,7 @@ mod json_stdout_tests {
         let up = crate::test_src::own_code(include_str!("upgrade.rs"));
         let files: [(&str, &str, &[&str]); 3] = [
             ("upgrade.rs", up.as_str(),
-             &["upgrade_nodes", "wait_and_settle_nodes", "settle_end", "mac_leaves_pass", "upgrade_self_node", "upload_cli_assets"]),
+             &["upgrade_nodes", "wait_and_settle_nodes", "prefetch_post_apply_records", "settle_end", "mac_leaves_pass", "upgrade_self_node", "upload_cli_assets"]),
             ("kiosk_seat.rs", include_str!("kiosk_seat.rs"), &["upgrade_seats"]),
             ("cluster_verify.rs", include_str!("cluster_verify.rs"), &["verify_node_after_apply"]),
         ];
@@ -8482,7 +8530,7 @@ mod warm_digests_tests {
         let f = crate::test_src::fn_body(&src, "fn run_fleet_stages(");
         let wait = f.find("let budget = if stack { 180 } else { 60 };").expect("the gateway wait");
         let warm = wait + f[wait..].find("warm_release_digests(g);").expect("the nodes path warms");
-        let nodes = f.find("rc = upgrade_nodes(g, allow_unserved)?;").expect("the node phase");
+        let nodes = f.find("rc = upgrade_nodes(g, allow_unserved, if seats {").expect("the node phase");
         assert!(wait < warm && warm < nodes, "warm after the gateway wait, before upgrade_nodes");
         // The stack-only path warms too: nodes reconcile on their own.
         assert_eq!(f.matches("warm_release_digests(g);").count(), 2, "stack-only and nodes paths");
@@ -8627,8 +8675,8 @@ mod nodes_stage_nonblocking_tests {
     #[test]
     fn the_full_bundle_follows_the_applier_unless_the_node_never_fetched() {
         for end in [
-            ApplyEnd::Applied { rc: 0, msg: String::new(), refusal: None },
-            ApplyEnd::Applied { rc: 2, msg: String::new(), refusal: None },
+            ApplyEnd::Applied { rc: 0, msg: String::new(), refusal: None, at: None },
+            ApplyEnd::Applied { rc: 2, msg: String::new(), refusal: None, at: None },
             ApplyEnd::LegacyUnconfirmed,
             ApplyEnd::NotReported { fetched: true },
         ] {
@@ -8639,16 +8687,16 @@ mod nodes_stage_nonblocking_tests {
 
     #[test]
     fn every_end_has_an_outcome_and_a_reason() {
-        assert_eq!(outcome_of(&ApplyEnd::Applied { rc: 0, msg: "ok".into(), refusal: None }).0, Outcome::Applied);
-        let (o, why) = outcome_of(&ApplyEnd::Applied { rc: 3, msg: String::new(), refusal: None });
+        assert_eq!(outcome_of(&ApplyEnd::Applied { rc: 0, msg: "ok".into(), refusal: None, at: None }).0, Outcome::Applied);
+        let (o, why) = outcome_of(&ApplyEnd::Applied { rc: 3, msg: String::new(), refusal: None, at: None });
         assert_eq!(o, Outcome::Refused);
         assert!(why.contains("exit 3"), "{why}");
         // A named refusal gives that refusal's reason; a name of another code does not.
-        let (_, why) = outcome_of(&ApplyEnd::Applied { rc: 76, msg: String::new(), refusal: Some("payload_for_other_node".into()) });
+        let (_, why) = outcome_of(&ApplyEnd::Applied { rc: 76, msg: String::new(), refusal: Some("payload_for_other_node".into()), at: None });
         assert_eq!(why, format!("the applier refused the bundle (exit 76): {}",
             crate::commands::provision::apply_refusal_for(76, Some("payload_for_other_node")).why));
         assert!(why.contains("names another node"), "{why}");
-        let (_, why) = outcome_of(&ApplyEnd::Applied { rc: 76, msg: String::new(), refusal: Some("bundle_shape".into()) });
+        let (_, why) = outcome_of(&ApplyEnd::Applied { rc: 76, msg: String::new(), refusal: Some("bundle_shape".into()), at: None });
         assert!(why.ends_with(crate::commands::provision::apply_refusal(76).why), "{why}");
         assert_eq!(outcome_of(&ApplyEnd::LegacyUnconfirmed).0, Outcome::Unconfirmed);
         assert_eq!(outcome_of(&ApplyEnd::NotReported { fetched: true }).0, Outcome::NotReported);
@@ -8957,5 +9005,142 @@ mod drain_report_tests {
         let report = body.find("print_drain_bound_hits(g, &order, roll_started);").expect("the drain report");
         assert!(table < report, "after the table");
         assert!(body.find("let roll_started").expect("the roll's start") < table);
+    }
+}
+
+/// The roll's tail: post-apply checks judged from the apply report and run
+/// together, and the seats staged before the node phase.
+#[cfg(test)]
+mod roll_settle_tests {
+    use super::*;
+    use crate::commands::cluster_verify::RecordSeen;
+    use crate::commands::provision::{ApplyEnd, PendingApply};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn pend(n: &str) -> PendingApply {
+        PendingApply { node: n.to_string(), sha: "s".into(), legacy: false, applier_first: false }
+    }
+
+    fn applied(rc: i64, at: Option<i64>) -> Option<(ApplyEnd, u64)> {
+        Some((ApplyEnd::Applied { rc, msg: String::new(), refusal: None, at }, 3))
+    }
+
+    /// Guards `prefetch_post_apply_records`' `par_map(&work, ...)`: six nodes'
+    /// checks (each a simulated 15 s) are in flight together, so the tail is
+    /// about one node's time, not six. A serial loop peaks at 1 in flight and
+    /// fails; the answers sit at their input indices whatever finishes first.
+    #[test]
+    fn six_nodes_post_apply_checks_run_together_and_come_back_in_order() {
+        let names = ["n1", "n2", "n3", "n4", "n5", "n6"];
+        let pending: Vec<PendingApply> = names.iter().map(|n| pend(n)).collect();
+        let settled: Vec<_> = (0..6).map(|i| applied(0, Some(1000 + i as i64))).collect();
+        let (in_flight, peak, all_in) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+        let simulated_secs = AtomicUsize::new(0);
+        let out = prefetch_post_apply_records(&settled, &pending, None, |node, since| {
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            if now == 6 { all_in.store(true, Ordering::SeqCst); }
+            // Hold this check "open" until every check has started (a serial
+            // run never gets there; the bound keeps a failure from hanging).
+            let mut spins = 0u64;
+            while !all_in.load(Ordering::SeqCst) && spins < 50_000_000 { std::thread::yield_now(); spins += 1; }
+            simulated_secs.fetch_add(15, Ordering::SeqCst);
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            RecordSeen { record: Some(serde_json::json!({"id": node, "since": since})), heard: true }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 6, "all six waits overlap: 6 x 15 s of waiting costs one 15 s");
+        assert_eq!(simulated_secs.load(Ordering::SeqCst), 90);
+        for (i, n) in names.iter().enumerate() {
+            let rec = out[i].as_ref().expect("an applied node is checked").record.clone().unwrap();
+            assert_eq!(rec["id"], *n, "answers sit at their node's index");
+            assert_eq!(rec["since"], 1000 + i as i64, "each judged from ITS apply instant");
+        }
+    }
+
+    /// Guards the filter in `prefetch_post_apply_records`: only exit-0 applies
+    /// are waited for early, and never the controller's own node (its hostd
+    /// restart runs in order, and its record is read after it).
+    #[test]
+    fn only_applied_non_self_nodes_are_checked_early() {
+        let pending: Vec<PendingApply> = ["a", "me", "refused", "unreported", "b"].iter().map(|n| pend(n)).collect();
+        let settled = vec![applied(0, Some(10)), applied(0, Some(11)), applied(2, Some(12)), None, applied(0, None)];
+        let out = prefetch_post_apply_records(&settled, &pending, Some("me"), |node, _| RecordSeen { record: Some(serde_json::json!({"id": node})), heard: true });
+        let got: Vec<bool> = out.iter().map(|o| o.is_some()).collect();
+        assert_eq!(got, [true, false, false, false, true]);
+    }
+
+    /// Guards the call order in `wait_and_settle_nodes`: every wait runs
+    /// before the print loop starts, the loop still walks `pending` in order
+    /// and settles one node at a time, and the waits print nothing, so one
+    /// node's lines are never interleaved with another's.
+    #[test]
+    fn the_waits_run_before_the_print_loop_which_keeps_node_order() {
+        let up = crate::test_src::own_code(include_str!("upgrade.rs"));
+        let w = crate::test_src::fn_body(&up, "fn wait_and_settle_nodes(");
+        let pre = w.find("prefetch_post_apply_records(").expect("the early waits");
+        let loop_at = w.find("for (i, p) in pending.iter().enumerate() {\n        let n = p.node.clone();").expect("the print loop walks pending in order");
+        let settle = w.find("settle_end(g, &n, end, is_self, seen[i].take())").expect("one settle per node, in the loop");
+        assert!(pre < loop_at && loop_at < settle, "{w}");
+        assert!(w.find("wait_nodes_applied_timed(g, &second").unwrap() < pre, "after the second round too");
+        let pf = crate::test_src::fn_body(&up, "fn prefetch_post_apply_records(");
+        assert!(pf.contains("par_map(&work,"), "bounded, together: {pf}");
+        for printer in ["ui::", "println!", "print!(", "say("] {
+            assert!(!pf.contains(printer), "the early waits print nothing ({printer})");
+        }
+        let cv = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let aw = crate::test_src::fn_body(&cv, "pub(crate) fn await_record_since(");
+        assert!(!aw.contains("ui::") && !aw.contains("println!"), "nor does the wait itself");
+    }
+
+    /// Guards where the instant comes from: the report's stamp is read where
+    /// the wait first sees `applied`, and the post-apply wait judges from it,
+    /// not from the time its turn came (`PostApply::from_now`).
+    #[test]
+    fn the_post_apply_wait_is_judged_from_the_apply_report() {
+        let prov = crate::test_src::own_code(include_str!("provision.rs"));
+        let wait = crate::test_src::fn_body(&prov, "fn wait_applied_timed_via(");
+        assert!(wait.contains("st.get(\"applied_at\")") && wait.contains("post_apply_since("), "{wait}");
+        assert!(wait.find("post_apply_since(").unwrap() < wait.find("ends[i] = Some(ApplyEnd::Applied { rc, msg, refusal, at })").unwrap());
+        let settle = crate::test_src::fn_body(&up_src(), "fn settle_end(");
+        assert!(settle.contains("since: at.unwrap_or_else(super::cluster_verify::now_unix)"), "{settle}");
+        assert!(settle.contains("after_remote_applied_at(g, n, &msg, &post)") && settle.contains("after_self_applied_at(g, n, &msg, &post)"), "{settle}");
+        let cv = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let v = crate::test_src::fn_body(&cv, "pub(crate) fn verify_node_after_apply(");
+        assert!(!v.contains("let since = now_unix()"), "the turn's own clock is not the instant");
+        assert!(v.contains("await_node_record(g, node, post.since)"), "{v}");
+    }
+
+    fn up_src() -> String {
+        crate::test_src::own_code(include_str!("upgrade.rs"))
+    }
+
+    /// Guards the seat order: staged after the CLI assets upload (and so
+    /// after the stack stage that precedes `upgrade_nodes`), before the
+    /// nodes loop stages anything; reported where the Seats stage always was
+    /// (after the nodes); and `--no-seats` stages nothing early and waits for
+    /// nothing later.
+    #[test]
+    fn seats_are_staged_after_the_assets_and_before_the_nodes_and_reported_after() {
+        let up = up_src();
+        let n = crate::test_src::fn_body(&up, "fn upgrade_nodes(");
+        let assets = n.find("upload_cli_assets(g, toks);").expect("assets upload");
+        let early = n.find("crate::commands::kiosk_seat::stage_seats_early(g)").expect("early seat staging");
+        let first_node = n.find("provision_one(g, n, &[\"--stage-only\"])").expect("the nodes loop");
+        assert!(assets < early && early < first_node, "{n}");
+        assert!(n.contains("if let Some(slot) = early_seats {"), "no slot, no early staging");
+        let f = crate::test_src::fn_body(&up, "fn run_fleet_stages(");
+        let stack = f.find("upgrade_stack(g,").expect("stack stage");
+        let nodes = f.find("rc = upgrade_nodes(g, allow_unserved, if seats { Some(&mut early_seats) } else { None })?;").expect("--no-seats passes no slot");
+        let report = f.find("crate::commands::kiosk_seat::upgrade_seats(g, early_seats)").expect("the Seats stage");
+        assert!(stack < nodes && nodes < report, "{f}");
+        assert!(f[nodes..report].contains("if seats {\n"), "the later stage is gated by the same flag");
+        // `--no-seats` clears `seats` for an `--all`/`--nodes` run.
+        assert!(up.contains("let seats = seats_only || (nodes && !no_seats);"));
+        let ks = crate::test_src::own_code(include_str!("kiosk_seat.rs"));
+        let st = crate::test_src::fn_body(&ks, "pub(crate) fn stage_seats_early(");
+        assert!(st.contains("stage_seat(g, s)") && !st.contains("println!") && !st.contains("ui::"), "staging early prints nothing: {st}");
+        let late = crate::test_src::fn_body(&ks, "pub(crate) fn upgrade_seats(");
+        assert!(late.find("early_staged.as_mut().and_then(|it| it.next())").unwrap() < late.find("None => stage_seat(g, s)").unwrap(), "{late}");
+        assert!(late.find("wait_applied_via(").unwrap() > late.find("ui::phase(\"Seats\")").unwrap(), "the wait and verdict stay under the Seats heading");
     }
 }
