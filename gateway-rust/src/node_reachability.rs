@@ -49,6 +49,10 @@ const PROBE_TIMEOUT_SECS: u64 = 8;
 /// counted from the start of the first. A node that registers in a loop is
 /// probed at most this often; the sweep above stays the backstop.
 const TRIGGER_SPACING_SECS: u64 = 10;
+/// How long a triggered probe waits before its one retry when the first
+/// dial is not Ok. A restarting agent, or a blip, must not write a node
+/// unreachable that the next dial reaches.
+const TRIGGER_RETRY_DELAY_SECS: u64 = 5;
 
 /// What one probe found.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,12 +197,34 @@ where
 
 static REGISTRATION_GATE: LazyLock<Arc<ProbeGate>> = LazyLock::new(|| Arc::new(ProbeGate::default()));
 
+/// One triggered probe: dial; when that is not Ok, wait `delay` and dial
+/// once more; record what the LAST dial found. So Ok is written on the first
+/// success, and Failed or Unknown only after two consecutive non-Ok dials.
+/// `probe` and `record` are the dial and the write (the sweep's own).
+async fn probe_with_retry<P, PFut, R, RFut>(delay: Duration, mut probe: P, record: R)
+where
+    P: FnMut() -> PFut,
+    PFut: Future<Output = Reach>,
+    R: FnOnce(Reach) -> RFut,
+    RFut: Future<Output = ()>,
+{
+    let mut reach = probe().await;
+    if reach != Reach::Ok {
+        tokio::time::sleep(delay).await;
+        reach = probe().await;
+    }
+    record(reach).await;
+}
+
 /// A node has just registered: probe THAT node now instead of at the next
 /// sweep. Called by `node_register_body` after the caller was authenticated
 /// as the node (or as the stack itself) and the record was written. Never
 /// waits for the probe, probes at most once at a time per node and at most
-/// once per [`TRIGGER_SPACING_SECS`], with the sweep's dial, timeout and
-/// recording. It raises no alert: that stays the sweep's.
+/// once per [`TRIGGER_SPACING_SECS`] (counted from the first dial), with the
+/// sweep's dial, timeout and recording. A first dial that is not Ok is
+/// retried once after [`TRIGGER_RETRY_DELAY_SECS`] before anything is
+/// written, holding the node's slot throughout (at most 8 + 5 + 8 s). It
+/// raises no alert: that stays the sweep's.
 pub fn probe_on_registration(state: &Arc<AppState>, node_id: &str) {
     let state = state.clone();
     schedule_probe(
@@ -207,7 +233,16 @@ pub fn probe_on_registration(state: &Arc<AppState>, node_id: &str) {
         Instant::now(),
         Duration::from_secs(TRIGGER_SPACING_SECS),
         move |node| async move {
-            probe_and_record(&state, &node).await;
+            let (dial_state, dial_node) = (state.clone(), node.clone());
+            probe_with_retry(
+                Duration::from_secs(TRIGGER_RETRY_DELAY_SECS),
+                move || {
+                    let (s, n) = (dial_state.clone(), dial_node.clone());
+                    async move { probe_node(&s, &n).await }
+                },
+                |reach| async move { record(&state, &node, &reach).await },
+            )
+            .await;
         },
     );
 }
@@ -572,7 +607,9 @@ mod tests {
     fn the_sweep_and_the_registration_probe_record_through_one_function() {
         let code = crate::test_src::own_code(include_str!("node_reachability.rs"));
         assert!(code.contains("let reach = probe_and_record(state, &node).await;"), "the sweep");
-        assert!(code.contains("probe_and_record(&state, &node).await;"), "the registration probe");
+        assert!(code.contains("record(&state, &node, &reach).await"), "the registration probe writes through record");
+        assert!(code.contains("async move { probe_node(&s, &n).await }"), "and dials with the sweep's probe_node");
+        assert_eq!(TRIGGER_RETRY_DELAY_SECS, 5);
         let body = crate::test_src::fn_body(&code, "async fn probe_and_record(");
         assert!(body.contains("probe_node(state, node_id).await") && body.contains("record(state, node_id, &reach).await"));
     }
@@ -695,5 +732,81 @@ mod tests {
             assert_eq!(key, "noo:node_inbound:x");
             assert_eq!(v["inbound"], word);
         }
+    }
+
+    /// A probe that answers with `outcomes` in turn, counting its dials.
+    fn scripted(outcomes: Vec<Reach>, dials: &Arc<std::sync::atomic::AtomicUsize>) -> impl FnMut() -> std::future::Ready<Reach> {
+        let (mut left, dials) = (outcomes.into_iter(), dials.clone());
+        move || {
+            dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(left.next().expect("no more dials than scripted"))
+        }
+    }
+
+    async fn run_retry(outcomes: Vec<Reach>) -> (usize, Vec<Reach>) {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let w = writes.clone();
+        probe_with_retry(Duration::from_millis(1), scripted(outcomes, &dials), move |r| async move {
+            w.lock().unwrap().push(r);
+        })
+        .await;
+        let n = dials.load(std::sync::atomic::Ordering::SeqCst);
+        let written = writes.lock().unwrap().clone();
+        (n, written)
+    }
+
+    #[tokio::test]
+    async fn a_first_ok_is_one_dial_and_one_write() {
+        assert_eq!(run_retry(vec![Reach::Ok]).await, (1, vec![Reach::Ok]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_then_ok_writes_ok_only() {
+        assert_eq!(run_retry(vec![Reach::Failed("connection refused".into()), Reach::Ok]).await, (2, vec![Reach::Ok]));
+        assert_eq!(run_retry(vec![Reach::Unknown, Reach::Ok]).await, (2, vec![Reach::Ok]));
+    }
+
+    #[tokio::test]
+    async fn two_non_ok_dials_write_the_second_once() {
+        let f1 = Reach::Failed("timed out".into());
+        let f2 = Reach::Failed("connection refused".into());
+        assert_eq!(run_retry(vec![f1, f2.clone()]).await, (2, vec![f2]));
+        assert_eq!(run_retry(vec![Reach::Failed("x".into()), Reach::Unknown]).await, (2, vec![Reach::Unknown]));
+    }
+
+    #[tokio::test]
+    async fn an_event_during_the_retry_delay_starts_no_second_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = Arc::new(ProbeGate::default());
+        let dials = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let t0 = Instant::now();
+        let probe = {
+            let (dials, writes) = (dials.clone(), writes.clone());
+            move |_node: String| async move {
+                probe_with_retry(
+                    Duration::from_millis(300),
+                    scripted(vec![Reach::Failed("x".into()), Reach::Ok], &dials),
+                    move |r| async move { writes.lock().unwrap().push(r) },
+                )
+                .await
+            }
+        };
+        assert!(schedule_probe(&gate, "x", t0, spacing(), probe));
+        for _ in 0..200 {
+            if dials.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(dials.load(Ordering::SeqCst), 1, "the first dial is made, the retry is waiting");
+        // Inside the retry delay, and long past the spacing: the slot is held.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(!schedule_probe(&gate, "x", t0 + Duration::from_secs(300), spacing(), reporting(tx)));
+        settle(&gate).await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        assert_eq!(*writes.lock().unwrap(), vec![Reach::Ok]);
     }
 }
