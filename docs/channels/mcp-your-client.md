@@ -50,6 +50,12 @@ is not told: the list result says `ttlMs` (an hour), and reconnecting
 says so when the catalogue moved. Tools from bridged MCP servers
 (`mcp_*`) change without a restart and are not covered.
 
+**Tool results.** A tool's JSON answer comes back as one compact line of
+text (same keys, same values, same order as before; only the whitespace is
+gone). How long the gateway spent on the call is in the result's `_meta`
+object as `elapsed_ms` (whole milliseconds), on errors too, never inside the
+tool's own JSON.
+
 Each session has its own agent name, `<account>/<type>-<session>`: the type
 is your client (`claude`, `codex`, `cursor`, `gemini`, else the name your
 client reports, else your key's label) and the session part is random, so a

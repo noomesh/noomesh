@@ -415,6 +415,7 @@ async fn dispatch(
         "tools/list" => env.tools_list(operator_catalog(state).await, SERVER_NAME),
 
         "tools/call" => {
+            let started = std::time::Instant::now();
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or_default();
             let empty = Map::new();
             let args = req
@@ -427,14 +428,14 @@ async fn dispatch(
             if name.starts_with(crate::mcp_bridge::PREFIX) {
                 let ids = match crate::mcp_bridge::server_ids(state).await {
                     Ok(ids) => ids,
-                    Err(e) => return env.result(json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                    Err(e) => return env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                 };
                 if let Some((server, tool_name)) = crate::mcp_bridge::split_name(name, &ids) {
                     let user = Some(caller.user.as_str());
                     let argv = Value::Object(args.clone());
                     return match crate::mcp_bridge::call(state, user, &server, &tool_name, &argv).await {
-                        Ok(text) => env.result(json!({ "content": [{"type": "text", "text": text}], "isError": false }), SERVER_NAME),
-                        Err(e) => env.result(json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                        Ok(text) => env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": false }), SERVER_NAME),
+                        Err(e) => env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                     };
                 }
             }
@@ -452,10 +453,10 @@ async fn dispatch(
                 crate::agent_mailbox::DoorStep::Run { args, label, note } => (args, label, note),
                 crate::agent_mailbox::DoorStep::Done(r) => {
                     let (text, is_error) = match r {
-                        Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()), false),
+                        Ok(v) => (mcp_protocol::compact(&v), false),
                         Err(e) => (e, true),
                     };
-                    return env.result(json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
+                    return env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
                 }
             };
             let args = &args;
@@ -477,7 +478,7 @@ async fn dispatch(
             ) {
                 Some(t) => ("Authorization".to_string(), format!("Bearer {t}")),
                 None => {
-                    return env.result(
+                    return env.tool_result(started,
                         json!({
                             "content": [{"type": "text", "text":
                                 "cannot mint caller credential (NOO_JWT_SECRET unset?)"}],
@@ -502,20 +503,20 @@ async fn dispatch(
                     Ok(t) => (t, false),
                     Err(e) => (e, true),
                 };
-                return env.result(json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
+                return env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
             }
             match execute_spec(spec, args, auth).await.map(|v| crate::agent_mailbox::with_note(v, note)) {
-                Ok(v) => env.result(
+                Ok(v) => env.tool_result(started,
                     json!({
                         "content": [{
                             "type": "text",
-                            "text": serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+                            "text": mcp_protocol::compact(&v),
                         }],
                         "isError": false,
                     }),
                     SERVER_NAME,
                 ),
-                Err(e) => env.result(
+                Err(e) => env.tool_result(started,
                     json!({
                         "content": [{"type": "text", "text": e}],
                         "isError": true,

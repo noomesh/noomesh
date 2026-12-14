@@ -942,6 +942,7 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
         }
 
         "tools/call" => {
+            let started = std::time::Instant::now();
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or_default();
             let empty = Map::new();
             let args = req
@@ -955,13 +956,13 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
             if name.starts_with(crate::mcp_bridge::PREFIX) {
                 let ids = match crate::mcp_bridge::server_ids(state).await {
                     Ok(ids) => ids,
-                    Err(e) => return env.result(json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                    Err(e) => return env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                 };
                 if let Some((server, tool_name)) = crate::mcp_bridge::split_name(name, &ids) {
                     let argv = Value::Object(args.clone());
                     return match crate::mcp_bridge::call(state, Some(&caller.user), &server, &tool_name, &argv).await {
-                        Ok(text) => env.result(json!({ "content": [{"type": "text", "text": text}], "isError": false }), SERVER_NAME),
-                        Err(e) => env.result(json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                        Ok(text) => env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": false }), SERVER_NAME),
+                        Err(e) => env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                     };
                 }
             }
@@ -980,10 +981,10 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
                 crate::agent_mailbox::DoorStep::Run { args, label, note } => (args, label, note),
                 crate::agent_mailbox::DoorStep::Done(r) => {
                     let (text, is_error) = match r {
-                        Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()), false),
+                        Ok(v) => (mcp_protocol::compact(&v), false),
                         Err(e) => (e, true),
                     };
-                    return env.result(json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
+                    return env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
                 }
             };
             let args = &args;
@@ -1012,17 +1013,17 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
             match outcome {
                 // Content is the raw gateway JSON, serialised, with no prose
                 // formatting layered on top.
-                Ok(v) => env.result(
+                Ok(v) => env.tool_result(started,
                     json!({
                         "content": [{
                             "type": "text",
-                            "text": serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+                            "text": mcp_protocol::compact(&v),
                         }],
                         "isError": false,
                     }),
                     SERVER_NAME,
                 ),
-                Err(e) => env.result(
+                Err(e) => env.tool_result(started,
                     json!({
                         "content": [{"type": "text", "text": e}],
                         "isError": true,
