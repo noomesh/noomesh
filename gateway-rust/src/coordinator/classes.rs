@@ -73,7 +73,9 @@
 //! A declared class may be a **pool** (`noo cluster class set … --pool`):
 //! its non-degraded candidates are peers, not a failover order. Each
 //! request goes to the healthy one with the fewest requests this gateway
-//! has in flight to it, then the lowest heartbeat load, then position —
+//! has in flight to it, then the lowest heartbeat load, then position.
+//! Comparable replicas use recent completion times within idle or busy
+//! groups (see `pool_speed`) —
 //! so one class spreads across nodes instead of queueing on the first.
 //! Peers may serve different models (the operator declared them
 //! interchangeable); failover and `--degraded` work as in any class. A
@@ -1151,7 +1153,7 @@ pub fn rank<'a>(
         if class.dynamic {
             eligible.sort_by_key(|c| rank_key(c, busy(c), stalled(c)));
         } else {
-            eligible.sort_by_key(|c| pool_key(c, busy(c), stalled(c)));
+            super::pool_speed::order(&mut eligible, busy, stalled);
         }
         out.order = eligible;
     } else {
