@@ -152,7 +152,8 @@ mod tests {
             let body = fn_body(&code, marker);
             assert!(body.contains("crate::backend_key::"), "{marker} asks the helper");
             for engine in ["vllm", "vllm-secondary", "llamacpp", "ollama"] {
-                for pat in [format!("== \"{engine}\""), format!("!= \"{engine}\"")] {
+                for op in ["==", "!="] {
+                    let pat = format!("{op} \"{engine}\"");
                     assert!(!body.contains(&pat), "{marker} compares a backend with {engine}");
                 }
             }
