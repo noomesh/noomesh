@@ -1337,7 +1337,7 @@ pub(crate) async fn resolve_backend_and_node(state: &AppState, requested_model: 
                             // either.
                             {
                                 for (bt, m) in &facts.running {
-                                    if !inference_types.contains(&bt.as_str()) { continue; }
+                                    if !inference_types.contains(&crate::backend_key::kind_of(bt)) { continue; }
                                     let m = m.as_str();
                                     if !m.is_empty() {
                                         let node_id = data.get("id")

@@ -111,7 +111,7 @@ impl Hardware {
 }
 
 fn is_vllm(backend: &str) -> bool {
-    backend == "vllm" || backend == "vllm-secondary"
+    crate::backend_key::is_vllm(backend)
 }
 
 fn env_str(env: &Value, key: &str) -> Option<String> {
@@ -169,7 +169,7 @@ pub fn llamacpp_gpu_usable(node: &Value) -> bool {
 /// `backend` on `target` would run on the CPU whatever the target says:
 /// llamacpp on `gpu` on a node that cannot use the CUDA image.
 pub fn runs_on_cpu_regardless(backend: &str, target: &str, node: &Value) -> bool {
-    backend == "llamacpp" && target == "gpu" && !llamacpp_gpu_usable(node)
+    crate::backend_key::is_kind(backend, "llamacpp") && target == "gpu" && !llamacpp_gpu_usable(node)
 }
 
 /// `<backend> <model>` of every placement in a desired-config `placements`
@@ -222,7 +222,7 @@ pub fn resolve_target(
 /// The env changes a target implies for a backend (see the module docs).
 /// `current` is the env the placement would otherwise carry.
 pub fn target_env(backend: &str, target: &str, current: &Value) -> Vec<(String, Option<String>)> {
-    if backend != "llamacpp" {
+    if !crate::backend_key::is_kind(backend, "llamacpp") {
         return Vec::new();
     }
     match target {

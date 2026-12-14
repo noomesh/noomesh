@@ -43,11 +43,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	"github.com/noomesh/noomesh/node-agent-go/internal/occupancy"
 )
 
 // servedBackends are the engines whose serving is reported.
 var servedBackends = map[string]bool{"vllm": true, "vllm-secondary": true, "llamacpp": true}
+
+// servedKind: whether the backend key (any lane) is one of those engines.
+func servedKind(key string) bool { return servedBackends[backendkey.KindOf(key)] }
 
 const (
 	// probeIdleEvery: an engine that answered nothing for this long, with
@@ -109,7 +113,7 @@ func (b *backendServing) entry(backend string) *servingState {
 
 // ok records an answer from the engine.
 func (b *backendServing) ok(backend string) {
-	if b == nil || !servedBackends[backend] {
+	if b == nil || !servedKind(backend) {
 		return
 	}
 	b.mu.Lock()
@@ -120,7 +124,7 @@ func (b *backendServing) ok(backend string) {
 
 // fail records a failure; decisive (a probe) marks at once.
 func (b *backendServing) fail(backend, reason string, decisive bool) {
-	if b == nil || !servedBackends[backend] {
+	if b == nil || !servedKind(backend) {
 		return
 	}
 	b.mu.Lock()
@@ -142,7 +146,7 @@ func (b *backendServing) fail(backend, reason string, decisive bool) {
 // the probes (the agent's life).
 func (b *backendServing) gate(ctx context.Context, m map[string]any) {
 	for key, v := range m {
-		if !servedBackends[key] {
+		if !servedKind(key) {
 			continue
 		}
 		life, ok := v.(map[string]any)
@@ -239,7 +243,7 @@ func (f *firstByteBody) Read(p []byte) (int, error) {
 // observe is the proxy's evidence: a 5xx is a failure, anything else is a
 // success at its first body byte.
 func (b *backendServing) observe(backend string, resp *http.Response) {
-	if b == nil || !servedBackends[backend] || resp == nil {
+	if b == nil || !servedKind(backend) || resp == nil {
 		return
 	}
 	if resp.StatusCode >= 500 {

@@ -56,6 +56,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	"github.com/noomesh/noomesh/node-agent-go/internal/docker"
 )
 
@@ -426,10 +427,10 @@ func placedOnGPU(p Placed) bool {
 	// llamacpp holds the GPU exactly when the agent starts it on the GPU:
 	// the CUDA image on a node that can use it (gpu or no target), else the
 	// CPU image with no GPU device (docker.LlamacppGPUUsable).
-	if p.Backend == "llamacpp" {
+	if backendkey.IsKind(p.Backend, "llamacpp") {
 		return llamacppOnGPUHere()
 	}
-	return p.Backend == "vllm" || p.Target == "gpu"
+	return backendkey.IsKind(p.Backend, "vllm") || p.Target == "gpu"
 }
 
 // Report is the heartbeat value.
@@ -969,7 +970,7 @@ func (c *Controller) needForLocked(backend string, totalMB int) int {
 		if p.Backend != backend {
 			continue
 		}
-		if backend == "vllm" {
+		if backendkey.IsKind(backend, "vllm") {
 			util := 0.9
 			if v, err := strconv.ParseFloat(strings.TrimSpace(p.Env["GPU_MEMORY_UTILIZATION"]), 64); err == nil && v > 0 && v <= 1 {
 				util = v
@@ -980,7 +981,7 @@ func (c *Controller) needForLocked(backend string, totalMB int) int {
 			return int(p.MemoryLimitBytes / (1 << 20))
 		}
 	}
-	if backend == "vllm" {
+	if backendkey.IsKind(backend, "vllm") {
 		return int(0.9 * float64(totalMB))
 	}
 	return 0

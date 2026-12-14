@@ -571,7 +571,7 @@ pub fn max_input_for(ctx: u64) -> u64 {
 
 /// Whether [`window_for`] reads an engine window for this backend type.
 pub fn reads_window(backend_type: &str) -> bool {
-    matches!(backend_type, "vllm" | "vllm-secondary" | "llamacpp")
+    crate::backend_key::is_vllm(backend_type) || crate::backend_key::is_kind(backend_type, "llamacpp")
 }
 
 type WindowMap = std::collections::HashMap<(String, String, String), (Option<u64>, std::time::Instant)>;

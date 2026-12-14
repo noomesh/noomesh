@@ -24,6 +24,7 @@ import (
 	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/client"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	nodeconfig "github.com/noomesh/noomesh/node-agent-go/internal/config"
 	"github.com/noomesh/noomesh/node-agent-go/internal/refusals"
 )
@@ -295,7 +296,7 @@ func (c *Client) readDeclaredTLS(ctx context.Context) *declaredTLS {
 		if SidecarFor(key) != "" {
 			engines[key] = ctr
 		}
-		if key != "vllm" && key != "vllm-secondary" {
+		if !backendkey.IsVLLM(key) {
 			continue
 		}
 		res, err := c.docker.ContainerInspect(ctx, ctr.ID, client.ContainerInspectOptions{})

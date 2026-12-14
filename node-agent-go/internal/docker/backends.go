@@ -29,6 +29,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/auth"
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	nodeconfig "github.com/noomesh/noomesh/node-agent-go/internal/config"
 	"github.com/noomesh/noomesh/node-agent-go/internal/ctrlenv"
 	"github.com/noomesh/noomesh/node-agent-go/internal/dataroots"
@@ -799,7 +800,7 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 	// A vLLM placement that asks for GPUs (GPU_COUNT in its env) gets that
 	// many cards in the device request and the same tensor-parallel size;
 	// fewer cards on the node refuses the start (vllm_gpus.go).
-	if backend == "vllm" {
+	if backendkey.IsKind(backend, "vllm") {
 		r, err := applyVLLMGPUAsk(overrides.ExtraEnv, envOverrides, gpuReserve)
 		if err != nil {
 			return fmt.Errorf("backend %s: %w", backend, err)
