@@ -547,7 +547,7 @@ impl ClassTable {
     pub fn ids(&self) -> Vec<String> {
         let mut out: Vec<String> = self.classes.iter().map(|c| c.name.clone()).collect();
         for (a, _) in &self.aliases {
-            if !out.iter().any(|x| x == a) {
+            if !out.iter().any(|x| same_model(x, a)) {
                 out.push(a.clone());
             }
         }
@@ -864,6 +864,30 @@ fn candidate(n: &NodeFacts, backend: &str, model: &str, position: usize, degrade
     }
 }
 
+/// The spelling a declared class is advertised under (`/v1/models`,
+/// `noo cluster class list`, routing logs).
+///
+/// One canonical id per model: a class whose `stored` name equals, ignoring
+/// ASCII case and a `:latest` tag ([`norm_model`]), the model its candidates
+/// serve takes the SERVED spelling. Which served spelling wins when the
+/// candidates disagree in case, deterministically:
+///   1. the first candidate, in declared order, that is placed and reports a
+///      model string matching the name (`reported`);
+///   2. else the first candidate's declared or placed model text matching the
+///      name (`texts`, the `=<model>` the operator typed);
+///   3. else the stored name.
+/// A name that is no model id (`chat-default`, `fast`) matches nothing and
+/// keeps its stored spelling exactly.
+pub fn advertised_name(stored: &str, reported: &[Option<String>], texts: &[String]) -> String {
+    reported
+        .iter()
+        .flatten()
+        .find(|m| same_model(m, stored))
+        .or_else(|| texts.iter().find(|m| !m.is_empty() && same_model(m, stored)))
+        .cloned()
+        .unwrap_or_else(|| stored.to_string())
+}
+
 /// Build the class table from facts.
 ///
 /// No configured default model takes part: an undeclared `chat-default` is
@@ -923,6 +947,10 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
     // Declared classes override a derived class of the same name.
     for d in &decl.classes {
         let mut cands = Vec::with_capacity(d.candidates.len());
+        // Per candidate, in declared order: the model string its node
+        // reports right now (None when it is not placed), for
+        // [`advertised_name`].
+        let mut reported: Vec<Option<String>> = Vec::with_capacity(d.candidates.len());
         for (i, dc) in d.candidates.iter().enumerate() {
             let placed_model = placements
                 .iter()
@@ -976,11 +1004,15 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
                 c.status = CandidateStatus::Unplaced;
                 c.health = lane_why(l);
             }
+            reported.push(if c.status == CandidateStatus::Placed { running_model.clone() } else { None });
             cands.push(c);
         }
-        let class = Class { name: d.name.clone(), declared: true, candidates: cands, pool: d.pool, dynamic: false };
-        // Declared names are stored lowercase; a derived class keeps the
-        // heartbeat's spelling (`google/gemma-4-12B-…`). Same model, one
+        let texts: Vec<String> = cands.iter().map(|c| c.model.clone()).collect();
+        let name = advertised_name(&d.name, &reported, &texts);
+        let class = Class { name, declared: true, candidates: cands, pool: d.pool, dynamic: false };
+        // A declared name may be stored in any case; a class named after its
+        // model is advertised under the spelling the nodes serve
+        // (`google/gemma-4-12B-…`, see [`advertised_name`]). Same model, one
         // class — the declaration replaces the derived one.
         if let Some(existing) = classes.iter_mut().find(|c| same_model(&c.name, &d.name)) {
             *existing = class;
@@ -1003,7 +1035,9 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
     let mut aliases: Vec<(String, String)> = BUILTIN_ALIASES.iter().map(|a| (a.to_string(), CHAT_DEFAULT.to_string())).collect();
     for (a, c) in &decl.aliases {
         if !aliases.iter().any(|(x, _)| x == a) {
-            aliases.push((a.clone(), c.clone()));
+            // An alias names its class under the class's advertised spelling.
+            let target = classes.iter().find(|k| same_model(&k.name, c)).map(|k| k.name.clone()).unwrap_or_else(|| c.clone());
+            aliases.push((a.clone(), target));
         }
     }
     for p in PURPOSE_ALIASES {
@@ -2133,7 +2167,7 @@ pub async fn load_declarations(db: &sqlx::PgPool) -> Result<Declarations, sqlx::
     .await?;
     let mut classes: Vec<DeclaredClass> = Vec::new();
     for (class, _pos, node_id, backend, model, degraded, pool) in rows {
-        let c = match classes.iter_mut().find(|c| c.name == class) {
+        let c = match classes.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&class)) {
             Some(c) => c,
             None => {
                 classes.push(DeclaredClass { name: class.clone(), candidates: Vec::new(), pool: false });
@@ -2154,7 +2188,7 @@ pub async fn load_declarations(db: &sqlx::PgPool) -> Result<Declarations, sqlx::
 /// that point at it. One transaction: a half-written class is never read.
 pub async fn save_class(db: &sqlx::PgPool, class: &DeclaredClass, aliases: &[String]) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
-    sqlx::query("DELETE FROM noo_model_classes WHERE class = $1").bind(&class.name).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM noo_model_classes WHERE lower(class) = lower($1)").bind(&class.name).execute(&mut *tx).await?;
     for (i, c) in class.candidates.iter().enumerate() {
         sqlx::query(
             "INSERT INTO noo_model_classes (class, position, node_id, backend, model, degraded, pool, updated_at) \
@@ -2172,7 +2206,7 @@ pub async fn save_class(db: &sqlx::PgPool, class: &DeclaredClass, aliases: &[Str
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query("DELETE FROM noo_model_aliases WHERE class = $1").bind(&class.name).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM noo_model_aliases WHERE lower(class) = lower($1)").bind(&class.name).execute(&mut *tx).await?;
     for a in aliases {
         sqlx::query(
             "INSERT INTO noo_model_aliases (alias, class, updated_at) VALUES ($1, $2, NOW()) \
@@ -2191,8 +2225,8 @@ pub async fn save_class(db: &sqlx::PgPool, class: &DeclaredClass, aliases: &[Str
 /// Remove a class and its aliases. Returns how many candidate rows went.
 pub async fn delete_class(db: &sqlx::PgPool, name: &str) -> Result<u64, sqlx::Error> {
     let mut tx = db.begin().await?;
-    let res = sqlx::query("DELETE FROM noo_model_classes WHERE class = $1").bind(name).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM noo_model_aliases WHERE class = $1").bind(name).execute(&mut *tx).await?;
+    let res = sqlx::query("DELETE FROM noo_model_classes WHERE lower(class) = lower($1)").bind(name).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM noo_model_aliases WHERE lower(class) = lower($1)").bind(name).execute(&mut *tx).await?;
     tx.commit().await?;
     invalidate_cache();
     Ok(res.rows_affected())
@@ -2243,6 +2277,10 @@ pub fn alias_refusal(table: &ClassTable, alias: &str, class: &str) -> Option<Str
 pub fn catalogue(table: &ClassTable) -> Vec<Value> {
     let mut out = Vec::new();
     for c in &table.classes {
+        // One entry per normalised id, under the advertised spelling.
+        if out.iter().any(|v| v["id"].as_str().is_some_and(|id| same_model(id, &c.name))) {
+            continue;
+        }
         out.push(serde_json::json!({
             "id": c.name,
             "object": "model",
@@ -2251,10 +2289,11 @@ pub fn catalogue(table: &ClassTable) -> Vec<Value> {
         }));
     }
     for (alias, class) in &table.aliases {
-        if out.iter().any(|v| v["id"] == *alias) {
+        if out.iter().any(|v| v["id"].as_str().is_some_and(|id| same_model(id, alias))) {
             continue;
         }
         let (n, h) = table.class(class).map(|c| (c.routable_count(), c.healthy_count())).unwrap_or((0, 0));
+        let class = table.class(class).map(|c| c.name.as_str()).unwrap_or(class.as_str());
         out.push(serde_json::json!({
             "id": alias,
             "object": "model",
@@ -2660,12 +2699,108 @@ mod tests {
         let matching: Vec<&Class> = t.classes.iter().filter(|c| same_model(&c.name, HF)).collect();
         assert_eq!(matching.len(), 1, "one class, not a derived and a declared one: {:?}", t.classes.iter().map(|c| &c.name).collect::<Vec<_>>());
         assert!(matching[0].declared);
+        assert_eq!(matching[0].name, HF, "advertised under the spelling the node serves");
         let c = resolve_hint(&t, Some(HF)).unwrap();
         assert!(c.declared, "the exact pin reaches the declaration");
         assert_eq!(ordered(c, &[]).len(), 2);
         assert_eq!(ordered(c, &[])[1].node_id, "host6");
         let ids = t.ids();
         assert_eq!(ids.iter().filter(|i| same_model(i, HF)).count(), 1, "{ids:?}");
+    }
+
+    // ── one spelling per model ────────────────────────────────────────
+
+    const MIXED: &str = "org/model-12B-it";
+
+    fn dc(node: &str, model: Option<&str>) -> DeclaredCandidate {
+        DeclaredCandidate { node_id: node.into(), backend: "vllm".into(), model: model.map(str::to_string), degraded: false }
+    }
+
+    fn declared(name: &str, pool: bool, cands: Vec<DeclaredCandidate>) -> Declarations {
+        Declarations { classes: vec![DeclaredClass { name: name.into(), pool, candidates: cands }], aliases: vec![] }
+    }
+
+    fn ids(t: &ClassTable) -> Vec<String> {
+        catalogue(t).iter().map(|v| v["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// A pool stored lowercase whose nodes serve a mixed-case id is
+    /// advertised under the served spelling: one entry, no derived twin, and
+    /// every ASCII case of the id reaches it.
+    #[test]
+    fn a_lowercase_declared_pool_is_advertised_under_the_served_spelling() {
+        let nodes = vec![
+            node("a", "10.0.0.1", &[("vllm", MIXED)], &[], true, 1, 0.1),
+            node("b", "10.0.0.2", &[("vllm", MIXED)], &[], true, 1, 0.1),
+        ];
+        let decl = declared(&MIXED.to_ascii_lowercase(), true, vec![dc("a", Some(&MIXED.to_ascii_lowercase())), dc("b", Some(&MIXED.to_ascii_lowercase()))]);
+        let t = build_table(&nodes, &[], &decl);
+        let listed = ids(&t);
+        assert_eq!(listed.iter().filter(|i| same_model(i, MIXED)).count(), 1, "{listed:?}");
+        assert!(listed.iter().any(|i| i == MIXED), "{listed:?}");
+        let entry = catalogue(&t).into_iter().find(|v| v["id"] == MIXED).unwrap();
+        assert_eq!(entry["noo"]["class"], MIXED);
+        assert_eq!(entry["noo"]["declared"], true);
+        assert_eq!(t.classes.iter().filter(|c| same_model(&c.name, MIXED)).count(), 1, "no derived twin");
+        for hint in [MIXED.to_string(), MIXED.to_ascii_lowercase(), MIXED.to_ascii_uppercase()] {
+            let c = resolve_hint(&t, Some(&hint)).unwrap_or_else(|| panic!("{hint} resolves"));
+            assert_eq!(c.name, MIXED);
+            assert!(c.declared && c.pool, "{hint} reaches the declared pool");
+            assert_eq!(class_label(c), MIXED);
+        }
+    }
+
+    /// Candidates that report the id in different cases: the first one in
+    /// declared order that is reporting wins.
+    #[test]
+    fn candidates_disagreeing_in_case_pick_the_first_reporting_in_declared_order() {
+        let upper = "Org/Model-12B-it";
+        let lower = "org/model-12b-it";
+        let nodes = vec![
+            node("a", "10.0.0.1", &[("vllm", upper)], &[], true, 1, 0.1),
+            node("b", "10.0.0.2", &[("vllm", lower)], &[], true, 1, 0.1),
+        ];
+        let ab = build_table(&nodes, &[], &declared(lower, false, vec![dc("a", Some(lower)), dc("b", Some(lower))]));
+        assert_eq!(ab.class(lower).unwrap().name, upper);
+        let ba = build_table(&nodes, &[], &declared(lower, false, vec![dc("b", Some(lower)), dc("a", Some(lower))]));
+        assert_eq!(ba.class(upper).unwrap().name, lower);
+        // The first candidate is not reporting: the next one that is decides.
+        let only_a = vec![node("a", "10.0.0.1", &[("vllm", upper)], &[], true, 1, 0.1)];
+        let t = build_table(&only_a, &[], &declared(lower, false, vec![dc("zz", Some(lower)), dc("a", Some(lower))]));
+        assert_eq!(t.class(lower).unwrap().name, upper);
+        // The same input twice gives the same answer.
+        assert_eq!(ids(&ab), ids(&build_table(&nodes, &[], &declared(lower, false, vec![dc("a", Some(lower)), dc("b", Some(lower))]))));
+    }
+
+    /// Nothing reports: the declared `=<model>` text, else the stored name;
+    /// the class still lists.
+    #[test]
+    fn a_class_with_no_live_candidate_falls_back_to_the_declared_text_then_the_stored_name() {
+        let lower = MIXED.to_ascii_lowercase();
+        let t = build_table(&[], &[], &declared(&lower, false, vec![dc("a", Some(MIXED))]));
+        assert_eq!(t.class(&lower).unwrap().name, MIXED);
+        assert!(ids(&t).iter().any(|i| i == MIXED), "{:?}", ids(&t));
+        let t = build_table(&[], &[], &declared(&lower, false, vec![dc("a", None)]));
+        assert_eq!(t.class(MIXED).unwrap().name, lower);
+        assert!(ids(&t).iter().any(|i| *i == lower), "{:?}", ids(&t));
+    }
+
+    /// A name that is no model id keeps its stored spelling; an alias works
+    /// in any case and names the class under its advertised spelling.
+    #[test]
+    fn a_non_model_name_is_untouched_and_an_alias_works_in_any_case() {
+        let nodes = vec![node("a", "10.0.0.1", &[("vllm", MIXED)], &[], true, 1, 0.1)];
+        let mut decl = declared("Fast", false, vec![dc("a", Some(MIXED))]);
+        decl.classes.push(DeclaredClass { name: MIXED.to_ascii_lowercase(), pool: false, candidates: vec![dc("a", Some(MIXED))] });
+        decl.aliases = vec![("quick".into(), MIXED.to_ascii_lowercase())];
+        let t = build_table(&nodes, &[], &decl);
+        assert!(t.classes.iter().any(|c| c.name == "Fast"), "stored name kept");
+        assert_eq!(resolve_hint(&t, Some("fast")).unwrap().name, "Fast");
+        assert_eq!(resolve_hint(&t, Some("QUICK")).unwrap().name, MIXED);
+        let quick = catalogue(&t).into_iter().find(|v| v["id"] == "quick").unwrap();
+        assert_eq!(quick["noo"]["class"], MIXED);
+        assert_eq!(advertised_name("chat-default", &[Some(MIXED.into())], &[MIXED.into()]), "chat-default");
+        assert_eq!(advertised_name("x:latest", &[Some("X".into())], &[]), "X", "the :latest rule applies");
     }
 
     // ── pools ────────────────────────────────────────────────────────
