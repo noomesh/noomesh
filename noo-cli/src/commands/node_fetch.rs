@@ -1410,7 +1410,8 @@ pub fn node_fetch(_g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
                     refused.join(", ")
                 ));
             }
-            let msg = with_binary_summary(apply_report_msg(&last_verified(), &refused), &binary_outcomes(), &binary_shas());
+            let shas = with_installed_vendor_shas(binary_shas(), &base);
+            let msg = with_binary_summary(apply_report_msg(&last_verified(), &refused), &binary_outcomes(), &shas);
             report(0, &format!("{msg}{}", release_check_note(&base, as_root)));
             Ok(0)
         }
@@ -2320,6 +2321,13 @@ fn binary_shas() -> Vec<String> {
     BINARY_SHAS.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// `shas` plus the sha of every vendor CLI intact under `base` (a CLI this
+/// bundle left out is still installed; omitting it never removes it).
+fn with_installed_vendor_shas(mut shas: Vec<String>, base: &Path) -> Vec<String> {
+    shas.extend(super::node_vendor::installed_cli_shas(base));
+    shas
+}
+
 fn binary_outcomes() -> Vec<String> {
     BINARY_OUTCOMES.lock().map(|g| g.clone()).unwrap_or_default()
 }
@@ -2329,7 +2337,12 @@ fn binary_outcomes() -> Vec<String> {
 /// bundle carried no binary, so such a message is unchanged).
 fn with_binary_summary(msg: String, tokens: &[String], shas: &[String]) -> String {
     if tokens.is_empty() {
-        return msg;
+        // A bundle that carried no binary still states what the node holds
+        // (the vendor CLIs), so the controller's proof outlives it.
+        if shas.is_empty() {
+            return msg;
+        }
+        return format!("{msg} binary-sha: {}", shas.join(" "));
     }
     let mut m = format!("{msg} applied: {}", tokens.join(" "));
     if !shas.is_empty() {
@@ -5205,6 +5218,12 @@ mod user_writes_tests {
         let m = with_binary_summary("applied v".into(), &["agent-binary=unchanged".into(), "hostd-binary".into()], &["agent-binary=ab".into()]);
         assert_eq!(m, "applied v applied: agent-binary=unchanged hostd-binary binary-sha: agent-binary=ab");
         assert_eq!(with_binary_summary("applied v".into(), &[], &[]), "applied v", "no binary, message unchanged");
+        // A bundle that carried no binary still states the vendor CLIs the node
+        // has, so the controller's proof outlives it (guards the empty-tokens arm).
+        let only = with_binary_summary("applied v".into(), &[], &["vendor/codex=ab".into()]);
+        assert_eq!(only, "applied v binary-sha: vendor/codex=ab");
+        let with = with_installed_vendor_shas(vec!["agent-binary=ab".into()], Path::new("/nonexistent-base"));
+        assert_eq!(with, ["agent-binary=ab"], "no vendor tree states nothing");
         // The controller's whole-token lookup: `=unchanged` is NOT "installed".
         assert!(!crate::commands::provision::applier_applied(&m, "agent-binary"));
         assert!(crate::commands::provision::applier_applied(&m, "agent-binary=unchanged"));

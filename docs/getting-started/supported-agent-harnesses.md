@@ -89,6 +89,16 @@ harness runs the CLI, and the harness reports the CLI's own error. A bundle
 that carries a vendor CLI is large (each artefact is 100-250 MB), so the
 first restage after a placement takes longer to stage and to fetch.
 
+After every apply the node reports, by name and sha256 only, each vendor CLI
+it has installed intact, whether or not that bundle carried it. A restage
+leaves out a CLI whose exact bytes the node's last successful report names
+(`provision` prints `<name>: unchanged since last apply, not carried`), so
+later restages stay small; a CLI the node has not reported, whose bytes
+changed, or whose last apply failed is carried again. Leaving a CLI out of a
+bundle never removes it from the node. A node needs the current applier (a
+Mac, the current `noo` CLI) before it reports vendor CLIs, so the first
+restage after moving to it carries them once more.
+
 #### The CLI runs jailed
 
 The harness never runs a vendor CLI unconfined. On Linux the CLI runs in

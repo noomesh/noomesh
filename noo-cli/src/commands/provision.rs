@@ -2777,6 +2777,17 @@ fn node_runs_asset(status: Option<&serde_json::Value>, kind: &str, asset_sha: &s
     reported_binary_shas(msg).iter().any(|(k, h)| k == kind && h == &asset_sha.to_ascii_lowercase())
 }
 
+/// The CLI's own name from its slot manifest (the signed bundle's JSON), when
+/// it is a plain name; None for anything else (the slot token is then the
+/// only proof considered).
+fn manifest_cli_name(manifest: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(manifest).ok()?;
+    let n = v["name"].as_str()?;
+    let plain = !n.is_empty() && n.len() <= 64 && n.as_bytes()[0].is_ascii_lowercase()
+        && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    plain.then(|| n.to_string())
+}
+
 /// Remove from the bundle the binary kinds the node has proven it already
 /// runs; returns one printed note per omission. Never touches the applier,
 /// fetcher, env, unit, certificate or harness-env kinds. Held back on purpose:
@@ -2803,14 +2814,25 @@ fn drop_proven_binaries(
     }
     // Each vendor CLI goes with its own manifest, slot by slot: the
     // appliers judge every slot on its own, so one proven CLI can stay
-    // home while another rides.
+    // home while another rides. A CLI is proven by its own name (the node
+    // states `vendor/<name>=<sha256>` for every CLI it has, whichever slot
+    // it rode in, even after a bundle that carried none), or by the slot
+    // token a carrying apply prints; both name exactly these bytes. A node
+    // that claimed a sha for bytes it does not hold could only make ITS OWN
+    // next bundle leave that CLI out: the bundle is signed for that node
+    // alone, and a carried CLI is verified against the signed manifest by
+    // the applier whatever the node said before.
     for (cli, manifest) in super::cluster_vendor::VENDOR_SLOTS {
         let Some(sha) = files.iter().find(|(k, _)| *k == cli).map(|(_, b)| sha256_hex(b)) else { continue };
-        if !node_runs_asset(status, cli, &sha) {
+        let name = files.iter().find(|(k, _)| *k == manifest).and_then(|(_, b)| manifest_cli_name(b));
+        let by_name = name.as_deref()
+            .is_some_and(|n| node_runs_asset(status, &super::cluster_vendor::vendor_identity_kind(n), &sha));
+        if !by_name && !node_runs_asset(status, cli, &sha) {
             continue;
         }
         files.retain(|(k, _)| *k != cli && *k != manifest);
-        notes.push(format!("vendor CLI: unchanged since last apply, not carried ({cli}; the node reported running these exact bytes)"));
+        notes.push(format!("{}: unchanged since last apply, not carried (the node reported running these exact bytes)",
+            name.as_deref().unwrap_or("vendor CLI")));
     }
     notes
 }
@@ -7593,7 +7615,7 @@ mod local_lane_tests {
         let mut f = mk();
         let notes = drop_proven_binaries(&mut f, Some(&proven), false, false);
         assert_eq!(names(&f), ["agent-env"], "{notes:?}");
-        assert!(notes.iter().any(|n| n.starts_with("vendor CLI: unchanged")));
+        assert!(notes.iter().any(|n| n.starts_with("vendor CLI: unchanged since last apply, not carried")), "{notes:?}");
         // A CLI the node did not report running: the group rides.
         let other = st(0, "s", "s", &format!("applied: x binary-sha: vendor-cli={}", sha256_hex(b"other")));
         let mut f = mk();
@@ -7608,6 +7630,110 @@ mod local_lane_tests {
             sha256_hex(b"cli2"), sha256_hex(b"stale")));
         drop_proven_binaries(&mut f, Some(&one), false, false);
         assert_eq!(names(&f), ["vendor-cli", "vendor-cli-manifest"]);
+    }
+
+    // ── a vendor CLI the node already has is proven by its name ─────────
+
+    fn cli_manifest_bytes(name: &str, sha: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"name": name, "version": "1.0.0", "sha256": sha, "unpack": "tgz", "entry": "x"})).unwrap()
+    }
+    /// Three CLIs in slots 1..3: codex, copilot, claude-code.
+    fn three_clis() -> Vec<(&'static str, Vec<u8>)> {
+        let mut f: Vec<(&'static str, Vec<u8>)> = vec![("agent-env", b"E".to_vec())];
+        for ((slot, mk), (name, bytes)) in super::super::cluster_vendor::VENDOR_SLOTS
+            .into_iter().zip([("codex", &b"codex-bytes"[..]), ("copilot", b"copilot-bytes"), ("claude-code", b"cc-bytes")])
+        {
+            f.push((slot, bytes.to_vec()));
+            f.push((mk, cli_manifest_bytes(name, &sha256_hex(bytes))));
+        }
+        f
+    }
+    fn kinds<'a>(f: &[(&'a str, Vec<u8>)]) -> Vec<&'a str> { f.iter().map(|(k, _)| *k).collect() }
+    fn states(pairs: &[(&str, &[u8])]) -> String {
+        let t: Vec<String> = pairs.iter().map(|(n, b)| format!("vendor/{n}={}", sha256_hex(b))).collect();
+        format!("applied: agent-env binary-sha: {}", t.join(" "))
+    }
+
+    #[test]
+    fn a_vendor_cli_the_node_states_by_name_is_not_carried() {
+        // Guards the by_name arm of drop_proven_binaries and its printed line.
+        let mut f = three_clis();
+        let proven = st(0, "s", "s", &states(&[("codex", b"codex-bytes"), ("copilot", b"copilot-bytes"), ("claude-code", b"cc-bytes")]));
+        let notes = drop_proven_binaries(&mut f, Some(&proven), false, false);
+        assert_eq!(kinds(&f), ["agent-env"], "{notes:?}");
+        assert_eq!(notes, [
+            "codex: unchanged since last apply, not carried (the node reported running these exact bytes)",
+            "copilot: unchanged since last apply, not carried (the node reported running these exact bytes)",
+            "claude-code: unchanged since last apply, not carried (the node reported running these exact bytes)",
+        ]);
+    }
+
+    #[test]
+    fn the_name_is_the_proof_not_the_slot() {
+        // The node ran codex from slot 3 once; today codex sits in slot 1.
+        let mut f = three_clis();
+        let proven = st(0, "s", "s", &format!("applied: x binary-sha: vendor-cli-3={}", "0".repeat(64)));
+        drop_proven_binaries(&mut f, Some(&proven), false, false);
+        assert_eq!(f.len(), 7, "a stale slot token for other bytes proves nothing");
+        let mut f = three_clis();
+        let proven = st(0, "s", "s", &states(&[("codex", b"codex-bytes")]));
+        drop_proven_binaries(&mut f, Some(&proven), false, false);
+        assert_eq!(kinds(&f), ["agent-env", "vendor-cli-2", "vendor-cli-2-manifest", "vendor-cli-3", "vendor-cli-3-manifest"]);
+    }
+
+    #[test]
+    fn a_vendor_cli_is_carried_without_proof_or_with_a_mismatch_failure_or_stale_report() {
+        // Guards node_runs_asset's conditions as the vendor arm uses them.
+        let all = states(&[("codex", b"codex-bytes"), ("copilot", b"copilot-bytes"), ("claude-code", b"cc-bytes")]);
+        // No status / an applier that states no vendor sha: all ride.
+        let mut f = three_clis();
+        assert!(drop_proven_binaries(&mut f, None, false, false).is_empty());
+        assert_eq!(f.len(), 7);
+        let mut f = three_clis();
+        drop_proven_binaries(&mut f, Some(&st(0, "s", "s", "applied: agent-binary binary-sha: agent-binary=ab")), false, false);
+        assert_eq!(f.len(), 7);
+        // The CLI changed since the node's statement: only that one rides.
+        let mut f = three_clis();
+        f[1].1 = b"codex-v2".to_vec();
+        f[2].1 = cli_manifest_bytes("codex", &sha256_hex(b"codex-v2"));
+        drop_proven_binaries(&mut f, Some(&st(0, "s", "s", &all)), false, false);
+        assert_eq!(kinds(&f), ["agent-env", "vendor-cli", "vendor-cli-manifest"]);
+        // A failed apply: all ride.
+        let mut f = three_clis();
+        drop_proven_binaries(&mut f, Some(&st(65, "s", "s", &all)), false, false);
+        assert_eq!(f.len(), 7);
+        // The report predates the staged bundle (the node re-enrolled since): all ride.
+        let mut f = three_clis();
+        drop_proven_binaries(&mut f, Some(&st(0, "new", "old", &all)), false, false);
+        assert_eq!(f.len(), 7);
+        // A statement under another name proves nothing.
+        let mut f = three_clis();
+        drop_proven_binaries(&mut f, Some(&st(0, "s", "s", &states(&[("other", b"codex-bytes")]))), false, false);
+        assert_eq!(f.len(), 7);
+    }
+
+    #[test]
+    fn two_of_three_vendor_clis_proven_leaves_one_carried_with_its_manifest() {
+        let mut f = three_clis();
+        let proven = st(0, "s", "s", &states(&[("codex", b"codex-bytes"), ("claude-code", b"cc-bytes")]));
+        let notes = drop_proven_binaries(&mut f, Some(&proven), false, false);
+        assert_eq!(kinds(&f), ["agent-env", "vendor-cli-2", "vendor-cli-2-manifest"]);
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].starts_with("codex: unchanged since last apply, not carried"));
+        assert!(notes[1].starts_with("claude-code: unchanged since last apply, not carried"));
+    }
+
+    #[test]
+    fn what_is_carried_is_what_counts_against_the_bundle_budget() {
+        // Guards the budget being a sum over the CLIs a bundle carries: the
+        // CLIs left out by drop_proven_binaries are gone from `files` before
+        // the bundle is signed, so only the carried bytes ride the rail.
+        let mut f = three_clis();
+        let before: usize = f.iter().map(|(_, b)| b.len()).sum();
+        drop_proven_binaries(&mut f, Some(&st(0, "s", "s", &states(&[("codex", b"codex-bytes")]))), false, false);
+        let after: usize = f.iter().map(|(_, b)| b.len()).sum();
+        assert_eq!(before - after, b"codex-bytes".len() + cli_manifest_bytes("codex", &sha256_hex(b"codex-bytes")).len());
+        // The budget itself (a set past it is refused) is held by cluster_vendor's own test.
     }
 
     #[test]
