@@ -231,8 +231,24 @@ pub fn cluster_class_set(g: &Globals, args: &[String]) -> Result<i32, Unhandled>
         if degraded.is_empty() { String::new() } else { format!(" + {} degraded", degraded.len()) },
         if aliases.is_empty() { String::new() } else { format!(", aliases {}", aliases.join(", ")) },
     ));
+    if let Some(note) = spelling_note(class, &resp) {
+        println!("{}", ui::status_line(Glyph::Bullet, &note));
+    }
     ui::guide(&[("noo cluster class list", "shows every candidate's placement and health")]);
     Ok(0)
+}
+
+/// The one note line `class set` prints when the name it was given differs
+/// only by case from the spelling the gateway advertises (the one its nodes
+/// serve). The gateway names it in the response (`advertised_as`); an older
+/// gateway names none and the CLI says nothing.
+pub(crate) fn spelling_note(typed: &str, resp: &serde_json::Value) -> Option<String> {
+    let adv = resp["advertised_as"].as_str()?;
+    if adv != typed.trim() && adv.eq_ignore_ascii_case(typed.trim()) {
+        Some(format!("advertised as {adv} (the spelling its nodes serve); requests match it in any case"))
+    } else {
+        None
+    }
 }
 
 /// The alias block of `class list`. An alias is what a consumer sends as
@@ -365,7 +381,7 @@ pub(crate) fn prefer_rows(body: &serde_json::Value) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{alias_rows, chat_default_line, class_source, parse_candidate, prefer_rows, set_body};
+    use super::{alias_rows, chat_default_line, class_source, parse_candidate, prefer_rows, set_body, spelling_note};
 
     #[test]
     fn prefer_rows_say_what_each_purpose_tries_first() {
@@ -459,6 +475,20 @@ mod tests {
         assert_eq!(list[2]["degraded"], true);
         assert_eq!(body["aliases"][0], "gemma4:12b-any");
         assert_eq!(body["pool"], false);
+    }
+
+    /// The note appears only on a case-only difference.
+    #[test]
+    fn the_spelling_note_appears_only_on_a_case_only_difference() {
+        let same = serde_json::json!({"class": "org/model-12b-it", "advertised_as": "org/model-12b-it"});
+        assert_eq!(spelling_note("org/model-12b-it", &same), None);
+        let case = serde_json::json!({"class": "org/model-12b-it", "advertised_as": "org/model-12B-it"});
+        let note = spelling_note("org/model-12b-it", &case).expect("note");
+        assert!(note.contains("org/model-12B-it"), "{note}");
+        let other = serde_json::json!({"class": "fast", "advertised_as": "fast"});
+        assert_eq!(spelling_note("fast", &other), None);
+        assert_eq!(spelling_note("Fast", &serde_json::json!({"advertised_as": "something-else"})), None, "not a case difference");
+        assert_eq!(spelling_note("fast", &serde_json::json!({"ok": true})), None, "an older gateway names none");
     }
 
     /// `--pool` reaches the PUT body; without it the class fails over in order.

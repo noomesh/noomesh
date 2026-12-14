@@ -311,7 +311,12 @@ A **model class** is a name a consumer sends as `model` on
 list of `node/backend[=model]` candidates the gateway tries first.
 `node/backend` with no `=model` means the placement's model (a class never
 restates a placement); `--degraded` candidates come after the others. A
-class is a preference, not a fence: when none of its candidates can
+class named after a model is advertised under the spelling its nodes serve
+(`/v1/models` and `class list` show that one spelling, whatever case you
+typed; the first candidate that reports the model decides, else the `=model`
+text, else the name as typed). `class set` prints one note line when the
+advertised spelling differs from the name you gave only by case; requests
+match the name in any case. A class is a preference, not a fence: when none of its candidates can
 answer, every other live chat node follows in the dynamic ranking below,
 and a model nothing serves is answered by `chat-default`. With nothing declared, every served model is its own class and
 `chat-default` is **dynamic**: every live chat node in the mesh, whatever

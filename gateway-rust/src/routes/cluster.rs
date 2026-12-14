@@ -6567,6 +6567,24 @@ pub(crate) struct ModelClassBody {
     pub candidates: Vec<ModelClassCandidateBody>,
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// The name an operator types is what is stored (`org/Model-12B-it` stays
+    /// as typed; lookups compare normalised, the advertised spelling comes
+    /// from the nodes). Only the reserved `chat-default` is folded.
+    #[test]
+    fn a_class_name_is_stored_as_typed_except_the_reserved_one() {
+        let body = ModelClassBody { candidates: vec![cand("host3", "vllm", Some("org/Model-12B-it"), false)], aliases: vec![], pool: true };
+        let d = validate_model_class("  org/Model-12B-it ", &body, &[], &[], NONE).expect("valid");
+        assert_eq!(d.name, "org/Model-12B-it");
+        let d = validate_model_class("org/model-12b-it", &body, &[], &[], NONE).expect("valid");
+        assert_eq!(d.name, "org/model-12b-it");
+        let d = validate_model_class("Fast", &body, &[], &[], NONE).expect("valid");
+        assert_eq!(d.name, "Fast", "a non-model name keeps its spelling");
+        // A served model named in another case is accepted when the first
+        // candidate serves it.
+        let live = vec!["org/Model-12B-it".to_string()];
+        assert!(validate_model_class("org/model-12b-it", &body, &live, &[], NONE).is_ok());
+    }
+
     /// Peers sharing the load instead of a failover order
     /// (`noo cluster class set … --pool`).
     #[serde(default)]
@@ -6575,7 +6593,9 @@ pub(crate) struct ModelClassBody {
 
 /// Validate a class declaration. Pure, so the rules are tested: a valid
 /// name (compared case-insensitively — `Chat-Default` IS `chat-default`,
-/// and is stored lowercase), at least one candidate, inference backends
+/// and is stored as the reserved lowercase `chat-default`; any other name is
+/// stored as typed and advertised under the spelling its nodes serve, see
+/// `classes::advertised_name`), at least one candidate, inference backends
 /// only, a well-formed `model` where given, no duplicate (node, backend),
 /// the first candidate not degraded (a class whose first choice is already
 /// "a different model" declares nothing), aliases valid and NOT the name of
@@ -6602,7 +6622,11 @@ pub(crate) fn validate_model_class(
 ) -> Result<crate::coordinator::classes::DeclaredClass, String> {
     use crate::coordinator::classes::{norm_model, valid_model, valid_name, DeclaredCandidate, DeclaredClass};
     valid_name(name)?;
-    let name = name.trim().to_ascii_lowercase();
+    let name = if name.trim().eq_ignore_ascii_case(crate::coordinator::classes::CHAT_DEFAULT) {
+        crate::coordinator::classes::CHAT_DEFAULT.to_string()
+    } else {
+        name.trim().to_string()
+    };
     if body.candidates.is_empty() {
         return Err("a class needs at least one candidate".into());
     }
@@ -6695,14 +6719,15 @@ async fn model_class_put(
         .map_err(|e| AppError::Internal(format!("model class write: {e}")))?;
     // A node nobody has heard from is allowed (the placement may be on its
     // way; `cluster verify` flags it) — but say so now, not later.
-    let unknown_nodes: Vec<String> = match classes::load_table(&state).await {
-        Ok(t) => t
-            .class(&declared.name)
-            .map(|c| c.candidates.iter().filter(|c| c.health == "no heartbeat record").map(|c| c.node_id.clone()).collect())
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-    tracing::info!(class = %declared.name, candidates = declared.candidates.len(), aliases = aliases.len(), unknown_nodes = ?unknown_nodes, "model_class_declared");
+    let after = classes::load_table(&state).await.ok();
+    let unknown_nodes: Vec<String> = after
+        .as_ref()
+        .and_then(|t| t.class(&declared.name))
+        .map(|c| c.candidates.iter().filter(|c| c.health == "no heartbeat record").map(|c| c.node_id.clone()).collect())
+        .unwrap_or_default();
+    // The spelling `/v1/models` and `class list` show for it.
+    let advertised = after.as_ref().and_then(|t| t.class(&declared.name)).map(|c| c.name.clone()).unwrap_or_else(|| declared.name.clone());
+    tracing::info!(class = %advertised, candidates = declared.candidates.len(), aliases = aliases.len(), unknown_nodes = ?unknown_nodes, "model_class_declared");
     // A class write changes routing for every consumer: audited like a
     // placement change or a node forget.
     crate::audit::record(
@@ -6715,7 +6740,7 @@ async fn model_class_put(
             "unknown_nodes": unknown_nodes,
         })),
     ).await;
-    let mut out = json!({"ok": true, "class": declared.name, "candidates": declared.candidates.len(), "aliases": aliases});
+    let mut out = json!({"ok": true, "class": declared.name, "advertised_as": advertised, "candidates": declared.candidates.len(), "aliases": aliases});
     if let Some(note) = unknown_nodes_note(&unknown_nodes) {
         out["unknown_nodes"] = json!(unknown_nodes);
         out["note"] = json!(note);
@@ -6753,7 +6778,7 @@ async fn model_class_delete(
     State(state): State<Arc<AppState>>,
     Path(class): Path<String>,
 ) -> AppResult {
-    let class = class.trim().to_ascii_lowercase();
+    let class = class.trim().to_string();
     let n = crate::coordinator::classes::delete_class(&state.db, &class)
         .await
         .map_err(|e| AppError::Internal(format!("model class delete: {e}")))?;
@@ -9476,7 +9501,7 @@ mod model_class_tests {
             pool: false,
         };
         let d = validate_model_class("Chat-Default", &body, &["fast".into()], &[], NONE).expect("valid");
-        assert_eq!(d.name, "chat-default", "stored lowercase");
+        assert_eq!(d.name, "chat-default", "the reserved name is stored lowercase");
         assert_eq!(d.candidates.len(), 3);
         assert_eq!(d.candidates[0].model, None);
         assert_eq!(d.candidates[1].model.as_deref(), Some("gemma4:12b"));
