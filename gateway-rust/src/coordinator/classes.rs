@@ -4374,10 +4374,9 @@ mod lane_routing_tests {
         let d = decl(true, vec![dcand("gold-pa", "vllm", None), dcand("gold-pb", "vllm", None), dcand("gold-pc", "vllm", None)]);
         let t = build_table(&pool_nodes, &pool_rows, &d);
         let c = t.class("lanes").unwrap();
-        let by = |b: &[(&str, usize)]| {
-            let b = b.to_vec();
-            move |c: &Candidate| b.iter().find(|(id, _)| *id == c.node_id).map(|(_, n)| *n).unwrap_or(0)
-        };
+        fn by<'a>(busy: &'a [(&'a str, usize)]) -> impl Fn(&Candidate) -> usize + 'a {
+            move |c: &Candidate| busy.iter().find(|(id, _)| *id == c.node_id).map(|(_, n)| *n).unwrap_or(0)
+        }
         // Idle: load, then position (b before c on the load tie).
         assert_eq!(backends(&ordered_by(c, &[], &|_| 0)), ["gold-pb/vllm", "gold-pc/vllm", "gold-pa/vllm"]);
         // In flight comes before load: a 0, c 1, b 2.
