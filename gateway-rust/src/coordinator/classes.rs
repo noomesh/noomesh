@@ -4369,7 +4369,7 @@ mod lane_routing_tests {
             f.load = Some(load);
             f
         };
-        let pool_nodes = [mk("gold-pa", "100.64.0.261", 0.5), mk("gold-pb", "100.64.0.262", 0.2), mk("gold-pc", "100.64.0.263", 0.2)];
+        let pool_nodes = [mk("gold-pa", "100.64.0.161", 0.5), mk("gold-pb", "100.64.0.162", 0.2), mk("gold-pc", "100.64.0.163", 0.2)];
         let pool_rows = rows(&[("gold-pa", "vllm", M1), ("gold-pb", "vllm", M1), ("gold-pc", "vllm", M1)]);
         let d = decl(true, vec![dcand("gold-pa", "vllm", None), dcand("gold-pb", "vllm", None), dcand("gold-pc", "vllm", None)]);
         let t = build_table(&pool_nodes, &pool_rows, &d);
