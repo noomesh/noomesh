@@ -466,10 +466,14 @@ front, only when all of these hold:
 
 - it is one of the class's own candidates (never the fallback tier) and stands
   no worse than the current first by the same notion the batch gate's lane
-  steering uses: not degraded, healthy, serving, not stalled, not thermally
-  hot, no full slots;
+  steering uses: not degraded, healthy, available now (not stalled, not thermally
+  hot, a free slot), serving, GPU not shared (the leading part of the pool's
+  own ordering key, so it never lifts an engine the ranking puts behind for
+  another reason than load);
 - it has at most `inference.affinity_slack` (default 1, 0 to 8) more requests
-  in flight than the current first; where the quicker-replica order and the
+  in flight than the current first, the slack applying only to an engine that
+  takes concurrent requests (vLLM, or one reporting a free slot; any other
+  engine must be no busier); where the quicker-replica order and the
   remembered engine differ, affinity wins only within that slack;
 - the class is a pool, or the remembered engine and the first are lanes of one
   declared candidate (one node's `vllm` and `vllm:b`): the declared order of
@@ -503,13 +507,16 @@ same bound, lifetime, slack and pin rules apply, a prompt match wins over a
 Log lines carry `affinity_key=user|prefix|none`.
 
 All three keys are read per request. The memory is per gateway process, so a
-restart, or a second gateway, starts empty; it holds at most 50,000 callers
-(the oldest goes first) and forgets a caller after the TTL. The key is the
+restart, or a second gateway, starts empty; it holds at most 50,000 entries (a
+served request leaves up to three: its `user` key and two prompt boundaries;
+the oldest goes first, across all callers) and forgets a caller after the TTL. The key is the
 caller's identity (service key name or account, never a secret) with the
 `user` string, the class and the model, kept as a 128-bit keyed hash; the
 `user` value is not logged. Each `raw_chat_candidates` and `raw_chat_served`
 line carries `affinity=hit|moved|none|skipped_standing|skipped_load`, and
-`noo_chat_affinity_total{result,key}` counts the same. A `user` that is
+`noo_chat_affinity_total{result,key}` counts the same for served requests (a
+move another engine overrode, by failover or the expected-wait plan, says
+`overridden`). A `user` that is
 absent, not a string, blank or over 128 bytes earns no `user` entry; with
 `inference.affinity_ttl_secs: 0` every request is routed exactly as without the
 feature. Batch items on the service-key lane may carry `user`;
