@@ -75,11 +75,11 @@ def test_v1_chat_completions_routes_on_the_requested_model() -> None:
     entry = entry[: entry.index("\n}\n")]
     # `chat_completions` is `chat_completions_with` and a no-op per-candidate
     # adjust (120): the resolution below lives there, for every caller.
-    assert re.search(r"chat_completions_with\(state,\s*body,\s*source,\s*actor,\s*pin,\s*\|_, _\| \{\}\)", entry), entry
+    assert re.search(r"chat_completions_with\(state,\s*body,\s*source,\s*actor,\s*pin,\s*None,\s*\|_, _\| \{\}\)", entry), entry
     helper = raw[raw.index("pub async fn chat_completions_with(") :]
     helper = helper[: helper.index("\n}\n")]
     assert re.search(r'model_hint\(body\.get\("model"\)', helper), "the shared path reads the body's model as the hint"
-    assert re.search(r"resolve_candidates\(state,\s*hint\.as_deref\(\),", helper), (
+    assert re.search(r"resolve_(?:candidates|affine)\(state,\s*hint\.as_deref\(\),", helper), (
         "the shared path must hand its hint to the class resolver unchanged"
     )
     assert "coordinator::resolve_backend(&state)" not in handler

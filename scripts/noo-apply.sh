@@ -1199,6 +1199,46 @@ vendor_apply_slot() {
         echo "$2: $_va_n $_va_v installed ($VENDOR_ROOT/$_va_n/$_va_v, wrapper $VENDOR_BIN/$_va_n)"
     fi
     note_binary_sha "$2" "$1/$2"
+    # By the CLI's own name too: the slot a CLI rides in can differ from one
+    # bundle to the next, the name cannot (vendor_report_installed).
+    binary_shas="$binary_shas vendor/$_va_n=$(vendor_get "$_va_m" sha256)"
+    return 0
+}
+# vendor_report_installed — state the sha of every vendor CLI that is
+# installed here, as `vendor/<name>=<sha256>`, whether or not THIS bundle
+# carried it (a CLI the bundle left out is still installed; omitting it never
+# removes it: only vendor_apply_slot installs or prunes, and only for a slot
+# the bundle carries). The controller leaves a CLI out of a bundle only when
+# the node's last report names the same bytes. A claim for bytes the node
+# does not hold gains it nothing: it only decides what ITS OWN next bundle
+# carries. Only an intact copy states a sha: a wrapper this applier wrote
+# (not a symlink) naming name/version, whose directory under $VENDOR_ROOT is
+# a real directory holding a well-formed `.noo-sha256` and an executable
+# regular entry file. Names and shas only: no path ever leaves the node.
+vendor_report_installed() {
+    for _vr_w in "$VENDOR_BIN"/*; do
+        [ -f "$_vr_w" ] && [ ! -L "$_vr_w" ] || continue
+        [ "$(head -c 9 "$_vr_w" 2>/dev/null)" = '#!/bin/sh' ] || continue
+        _vr_h="$(sed -n 2p "$_vr_w")"
+        case "$_vr_h" in "$VENDOR_MARK "*) ;; *) continue ;; esac
+        _vr_r="${_vr_h#"$VENDOR_MARK "}"
+        _vr_n="${_vr_r%% *}"; _vr_v="${_vr_r#* }"; _vr_v="${_vr_v%%,*}"
+        _vendor_re "$_vr_n" '[a-z][a-z0-9-]{0,63}' || continue
+        _vendor_re "$_vr_v" '[A-Za-z0-9][A-Za-z0-9._+-]{0,63}' || continue
+        case " $binary_shas " in *" vendor/$_vr_n="*) continue ;; esac
+        _vr_d="$VENDOR_ROOT/$_vr_n/$_vr_v"
+        [ -d "$_vr_d" ] && [ ! -L "$_vr_d" ] || continue
+        _vr_e="$(sed -n 3p "$_vr_w")"
+        _vr_p="exec \"$_vr_d/"
+        case "$_vr_e" in "$_vr_p"*'" "$@"') ;; *) continue ;; esac
+        _vr_e="${_vr_e#"$_vr_p"}"; _vr_e="${_vr_e%'" "$@"'}"
+        _vendor_path_ok "$_vr_e" || continue
+        [ -f "$_vr_d/$_vr_e" ] && [ ! -L "$_vr_d/$_vr_e" ] && [ -x "$_vr_d/$_vr_e" ] || continue
+        [ -f "$_vr_d/.noo-sha256" ] && [ ! -L "$_vr_d/.noo-sha256" ] || continue
+        _vr_s="$(head -c 200 "$_vr_d/.noo-sha256" | tr -d '\n')"
+        _vendor_re "$_vr_s" '[0-9a-f]{64}' || continue
+        binary_shas="$binary_shas vendor/$_vr_n=$_vr_s"
+    done
     return 0
 }
 # vendor_apply DIR — every slot the bundle carries, in order.
@@ -3653,6 +3693,8 @@ case " $binary_shas " in
         fi
         ;;
 esac
+# The vendor CLIs this node has, by name (see vendor_report_installed).
+vendor_report_installed
 # END report_installed_binaries
 # The release check's state (i908), for `noo cluster verify`'s `release check`
 # row: this applier's generation and the floor it now holds.

@@ -64,7 +64,7 @@ pub const LOOP_TOOLS: &[&str] = &[DELEGATE, DONE, STATUS, WAIT, ASK];
 pub const WAIT_MAX_SECS: u64 = crate::ops::MAX_WAIT_SECS;
 /// The wait when the caller names none.
 pub const WAIT_DEFAULT_SECS: u64 = WAIT_MAX_SECS;
-/// How often a wait re-reads the task.
+/// How often a wait re-reads the task when no state change wakes it.
 const WAIT_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What `noo_task_status` lists when it is given no id.
@@ -177,7 +177,8 @@ pub fn tool_list() -> Vec<Value> {
             "description": format!(
                 "Wait for one of your tasks: returns when it settles (done, failed, stopped), when one of its \
                  sub-tasks settles, or after `seconds` (at most {WAIT_MAX_SECS}) with the task as it stands — \
-                 state running means call again."
+                 state running means call again. \
+                 One call replaces polling noo_task_status: it is woken when the task changes."
             ),
             "inputSchema": {
                 "type": "object",
@@ -280,6 +281,10 @@ async fn wait<S: TaskStore>(store: &S, user: &str, args: &Map<String, Value>, po
     let mut seen_live = None::<usize>;
     let mut task = task;
     loop {
+        // Armed before the read, so a change made after it still wakes the sleep below.
+        let changed = crate::wait::task_changed().notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let kids = store.children(&task.id).await.map_err(|e| format!("children lookup failed: {e}"))?;
         let live_kids = kids.iter().filter(|k| live(&k.state)).count();
         let child_settled = seen_live.is_some_and(|n| live_kids < n);
@@ -292,7 +297,10 @@ async fn wait<S: TaskStore>(store: &S, user: &str, args: &Map<String, Value>, po
             return Ok(out);
         }
         seen_live = Some(live_kids);
-        tokio::time::sleep(poll.min(until.saturating_duration_since(now))).await;
+        tokio::select! {
+            _ = &mut changed => {}
+            _ = tokio::time::sleep(poll.min(until.saturating_duration_since(now))) => {}
+        }
         task = match store.get(&task.id).await {
             Ok(Some(t)) => t,
             Ok(None) => return Err(NOT_FOUND.into()),
@@ -348,7 +356,10 @@ pub async fn call(state: &Arc<AppState>, user: &str, name: &str, args: &Map<Stri
             crate::tools::task_tree::delegate(state, Some(user), parent.as_ref(), &argv).await
         }
         STATUS => status(&store, user, args).await,
-        WAIT => wait(&store, user, args, WAIT_POLL).await,
+        WAIT => {
+            let _slot = crate::wait::SLOTS.acquire(crate::auth::account_of(user), "end one, or read the task with noo_task_status")?;
+            wait(&store, user, args, WAIT_POLL).await
+        }
         DONE => {
             let (task, ok, text) = finish(&store, user, args).await?;
             crate::tools::post_task_result(state, &task, user, ok, &text).await;
@@ -672,5 +683,36 @@ mod tests {
         assert_eq!(out["all_settled"], true);
         assert_eq!(out["timed_out"], false);
         assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{:?}", t0.elapsed());
+    }
+
+    /// A task that settles during the wait wakes it at once: the poll is an
+    /// hour here, so only the state-change notify can end it in time.
+    #[tokio::test]
+    async fn wait_wakes_when_the_task_changes_state() {
+        let store = std::sync::Arc::new(fixture());
+        let writer = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                for t in store.tasks.lock().unwrap().iter_mut().filter(|t| t.id == "mine") {
+                    t.state = "done".into();
+                }
+                crate::wait::task_changed().notify_waiters();
+            })
+        };
+        let t0 = std::time::Instant::now();
+        let out = wait(&*store, "alice", &args(json!({"task_id": "mine", "seconds": 20})), std::time::Duration::from_secs(3600)).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!((out["state"].as_str(), out["timed_out"].as_bool()), (Some("done"), Some(false)));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn the_task_wait_takes_a_slot_from_the_shared_bound() {
+        let code = crate::test_src::own_code(include_str!("mcp_user_tasks.rs"));
+        let body = crate::test_src::fn_body(&code, "pub async fn call(");
+        let slot = body.find("SLOTS.acquire(").expect("the wait takes a slot");
+        let wait = body.find("wait(&store, user, args, WAIT_POLL)").expect("the wait");
+        assert!(slot < wait);
     }
 }

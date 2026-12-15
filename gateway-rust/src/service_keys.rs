@@ -53,6 +53,9 @@ pub struct Consumer {
     /// VALIDATION time, never from anything captured at issuance (the #408
     /// bug class). `None` when `user` is `None`.
     pub user_role: Option<crate::auth::Role>,
+    /// `noo_service_keys.id`: the key's own stable identity, which a re-created
+    /// key of the same `name` does not share. `None` for internal callers.
+    pub key_id: Option<uuid::Uuid>,
 }
 
 impl Consumer {
@@ -73,6 +76,7 @@ impl Consumer {
             user: None,
             user_scopes: Vec::new(),
             user_role: None,
+            key_id: None,
         }
     }
 
@@ -93,6 +97,7 @@ struct KeyInfo {
     user: Option<String>,
     user_scopes: Vec<String>,
     user_role: Option<crate::auth::Role>,
+    key_id: uuid::Uuid,
 }
 
 impl KeyInfo {
@@ -104,6 +109,7 @@ impl KeyInfo {
             user: self.user.clone(),
             user_scopes: self.user_scopes.clone(),
             user_role: self.user_role,
+            key_id: Some(self.key_id),
         }
     }
 }
@@ -272,8 +278,8 @@ async fn resolve_in(slot: &RwLock<Option<Cache>>, db: &PgPool, token: &str) -> R
     // the key still authenticates as a machine key and is visibly unbound,
     // instead of vanishing and reading as "revoked".
     #[allow(clippy::type_complexity)]
-    let rows = sqlx::query_as::<_, (String, String, Value, Option<i64>, Option<String>, Option<Value>, Option<String>, Option<jiff_sqlx::Timestamp>)>(
-        "SELECT k.key_hash, k.consumer, k.scopes, k.rpm_limit, u.username, u.scopes, u.role, k.expires_at \
+    let rows = sqlx::query_as::<_, (String, String, Value, Option<i64>, Option<String>, Option<Value>, Option<String>, Option<jiff_sqlx::Timestamp>, uuid::Uuid)>(
+        "SELECT k.key_hash, k.consumer, k.scopes, k.rpm_limit, u.username, u.scopes, u.role, k.expires_at, k.id \
          FROM noo_service_keys k \
          LEFT JOIN noo_users u ON u.username = k.user_id AND u.disabled = false \
          WHERE k.active = true AND (k.expires_at IS NULL OR k.expires_at > now())",
@@ -302,7 +308,7 @@ async fn resolve_in(slot: &RwLock<Option<Cache>>, db: &PgPool, token: &str) -> R
     };
 
     let mut map = HashMap::new();
-    for (key_hash, consumer, scopes_json, rpm_limit, user, user_scopes_json, user_role_str, expires_at) in rows {
+    for (key_hash, consumer, scopes_json, rpm_limit, user, user_scopes_json, user_role_str, expires_at, key_id) in rows {
         let scopes = scopes_json
             .as_array()
             .map(|a| {
@@ -333,7 +339,7 @@ async fn resolve_in(slot: &RwLock<Option<Cache>>, db: &PgPool, token: &str) -> R
         };
         map.insert(
             key_hash,
-            KeyInfo { expires_at: expires_at.map(jiff_sqlx::Timestamp::to_jiff), consumer, scopes, rpm_limit, user, user_scopes, user_role },
+            KeyInfo { expires_at: expires_at.map(jiff_sqlx::Timestamp::to_jiff), consumer, scopes, rpm_limit, user, user_scopes, user_role, key_id },
         );
     }
 
@@ -681,6 +687,7 @@ mod retired_scope_tests {
             user: None,
             user_scopes: Vec::new(),
             user_role: None,
+            key_id: None,
         }
     }
 
@@ -716,6 +723,7 @@ mod door_quota_tests {
             user: Some("alice".into()),
             user_scopes: vec![],
             user_role: Some(crate::auth::Role::User),
+            key_id: None,
         }
     }
 
@@ -770,6 +778,7 @@ mod key_store_unavailable_tests {
                 user: None,
                 user_scopes: Vec::new(),
                 user_role: None,
+                key_id: uuid::Uuid::nil(),
             },
         );
         let loaded = Instant::now().checked_sub(age).expect("an instant that far back");

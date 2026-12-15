@@ -126,7 +126,11 @@ noo upgrade --seats      # seats only
 noo upgrade --nodes --no-seats
 ```
 
-After the nodes have been staged and have reported, the seats stage builds
+During a roll with nodes, the seats are staged once the stack stage and the
+CLI asset upload are done and before the first node is staged, so a seat
+applies on its own timer while the nodes roll; the Seats stage after the
+nodes then waits for each seat and prints its verdict (`--no-seats` stages
+nothing early and waits for nothing). The seats stage builds
 one bundle per enrolled seat: the `noo` CLI for the seat's platform, the four
 `noo-kiosk-*` scripts, the kiosk units rendered for that seat's user, mode
 and VT, the signing public key, and the controller's console build. It is

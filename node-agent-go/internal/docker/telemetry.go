@@ -25,6 +25,8 @@ package docker
 import (
 	"sort"
 	"strings"
+
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 )
 
 var (
@@ -63,7 +65,7 @@ const BackendEnvGeneration = 1
 // container must carry. nil = the software has no phone-home to switch off
 // (llama.cpp, which is also the reranker).
 func TelemetrySwitchesFor(backend string) map[string]string {
-	switch backend {
+	switch backendkey.KindOf(backend) {
 	case "vllm", "vllm-secondary":
 		return telemetryOffVLLM
 	case "airllm":

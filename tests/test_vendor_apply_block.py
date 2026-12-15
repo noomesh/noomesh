@@ -74,6 +74,9 @@ def run(tmp: Path, files_dir: Path, func: str = "apply") -> subprocess.Completed
     body = {
         "apply": f'vendor_check "{files_dir}" || exit $?\nvendor_apply "{files_dir}" || exit $?',
         "check": f'vendor_check "{files_dir}" || exit $?',
+        # What the report step does after a bundle that carried nothing.
+        "report": "vendor_report_installed",
+        "apply_report": f'vendor_check "{files_dir}" || exit $?\nvendor_apply "{files_dir}" || exit $?\nvendor_report_installed',
     }[func]
     script = f"""set -eu
 logger() {{ :; }}
@@ -247,3 +250,124 @@ def test_the_applier_runs_the_check_before_installing_and_the_step_after() -> No
     assert re.search(r"^VENDOR_ROOT=/opt/noo/vendor$", block(), re.M)
     assert re.search(r"^VENDOR_BIN=/usr/local/bin$", block(), re.M)
     assert re.search(r"^VENDOR_OWN=1 ", block(), re.M)
+
+
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def reported(out: str) -> dict[str, str]:
+    """The pairs after the last `binary-sha:`, parsed as the controller does."""
+    line = out[out.rfind("binary-sha:"):].splitlines()[0]
+    return dict(p.split("=", 1) for p in line[len("binary-sha:"):].split() if "=" in p)
+
+
+def install_two(tmp: Path) -> tuple[bytes, bytes]:
+    cod = tgz({"bin/codex": ELF + b"codex"})
+    cop = tgz({"copilot": ELF})
+    d = stage(tmp, {
+        "vendor-cli": cod, "vendor-cli-manifest": cli_manifest(cod, "codex", "0.46.0", "bin/codex"),
+        "vendor-cli-2": cop, "vendor-cli-2-manifest": cli_manifest(cop, "copilot", "1.0.0", "copilot"),
+    })
+    r = run(tmp, d)
+    assert r.returncode == 0, r.stderr
+    return cod, cop
+
+
+def test_a_carried_cli_is_stated_by_name_as_well_as_by_slot(tmp_path: Path) -> None:
+    """Guards the `vendor/$_va_n=` line in vendor_apply_slot."""
+    # A bundle that carries codex in the THIRD slot: slot and name are both stated.
+    cod2 = tgz({"bin/codex": ELF + b"codex"})
+    d = stage(tmp_path, {"vendor-cli-3": cod2, "vendor-cli-3-manifest": cli_manifest(cod2, "codex", "0.46.0", "bin/codex")})
+    r = run(tmp_path, d)
+    got = reported(r.stdout)
+    assert got["vendor-cli-3"] == sha(cod2) and got["vendor/codex"] == sha(cod2), r.stdout
+
+
+def test_a_bundle_without_vendor_slots_still_states_every_installed_cli(tmp_path: Path) -> None:
+    """The proof must survive an applier-only or key-only bundle: guards
+    vendor_report_installed, called from the report_installed block."""
+    cod, cop = install_two(tmp_path)
+    d = stage(tmp_path, {})
+    r = run(tmp_path, d, "report")
+    assert r.returncode == 0, r.stderr
+    got = reported(r.stdout)
+    assert got == {"vendor/codex": sha(cod), "vendor/copilot": sha(cop)}, r.stdout
+    # Names and shas only: no path of this node appears in the line.
+    line = r.stdout[r.stdout.rfind("binary-sha:"):]
+    assert str(tmp_path) not in line and "/" not in line.replace("vendor/", "")
+
+
+def test_a_carried_cli_is_not_restated(tmp_path: Path) -> None:
+    cod, cop = install_two(tmp_path)
+    d = stage(tmp_path, {"vendor-cli": cod, "vendor-cli-manifest": cli_manifest(cod, "codex", "0.46.0", "bin/codex")})
+    r = run(tmp_path, d, "apply_report")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.count("vendor/codex=") == 1, r.stdout
+    assert reported(r.stdout)["vendor/copilot"] == sha(cop)
+
+
+def test_a_cli_failing_the_intact_check_states_nothing(tmp_path: Path) -> None:
+    """Each case breaks one condition of the intact check in
+    vendor_report_installed on a fresh node; only the CLI left whole is
+    stated."""
+    def fresh(tag: str) -> tuple[Path, bytes, bytes]:
+        t = tmp_path / tag
+        t.mkdir()
+        cod, cop = install_two(t)
+        return t, cod, cop
+
+    def only(t: Path) -> dict[str, str]:
+        return reported(run(t, stage(t, {}), "report").stdout)
+
+    cases = {
+        "no-sha": lambda d: (d / ".noo-sha256").unlink(),
+        "bad-sha": lambda d: (d / ".noo-sha256").write_text("not-a-sha\n"),
+        "no-entry": lambda d: (d / "copilot").unlink(),
+        "not-exec": lambda d: (d / "copilot").chmod(0o644),
+    }
+    for tag, break_it in cases.items():
+        t, cod, _ = fresh(tag)
+        break_it(t / "opt/noo/vendor/copilot/1.0.0")
+        assert only(t) == {"vendor/codex": sha(cod)}, tag
+    # A directory replaced by a symlink states nothing.
+    t, _, cop = fresh("symlink")
+    cod_dir = t / "opt/noo/vendor/codex/0.46.0"
+    cod_dir.rename(t / "elsewhere")
+    cod_dir.symlink_to(t / "elsewhere")
+    assert only(t) == {"vendor/copilot": sha(cop)}
+    # A wrapper this applier did not write states nothing.
+    t, _, cop = fresh("foreign")
+    (t / "usr/local/bin/codex").write_text("#!/bin/sh\nexec /opt/other \"$@\"\n")
+    assert only(t) == {"vendor/copilot": sha(cop)}
+
+
+def test_a_bundle_that_omits_a_cli_does_not_remove_it(tmp_path: Path) -> None:
+    """Omission is not uninstall: guards vendor_apply (loops only over the
+    slots the bundle carries) and vendor_prune (runs only for a carried
+    slot). Another CLI's bundle leaves codex, its wrapper and its tree alone."""
+    cod, cop = install_two(tmp_path)
+    cop2 = tgz({"copilot": ELF + b"v2"})
+    d = stage(tmp_path, {"vendor-cli": cop2, "vendor-cli-manifest": cli_manifest(cop2, "copilot", "1.1.0", "copilot")})
+    r = run(tmp_path, d, "apply_report")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "opt/noo/vendor/codex/0.46.0/bin/codex").read_bytes() == ELF + b"codex"
+    assert "/codex/0.46.0/bin/codex" in (tmp_path / "usr/local/bin/codex").read_text()
+    assert reported(r.stdout)["vendor/codex"] == sha(cod)
+    # And a bundle with no vendor slot at all.
+    r = run(tmp_path, stage(tmp_path, {}), "apply_report")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "opt/noo/vendor/codex/0.46.0/bin/codex").exists()
+    assert (tmp_path / "usr/local/bin/codex").exists()
+
+
+def test_a_carried_cli_is_still_verified_before_install(tmp_path: Path) -> None:
+    """Guards vendor_check/vendor_install: a payload that does not hash to
+    its manifest is refused and nothing is stated or installed, whatever the
+    node reported before."""
+    cod, cop = install_two(tmp_path)
+    bad = tgz({"bin/codex": ELF + b"evil"})
+    d = stage(tmp_path, {"vendor-cli": bad, "vendor-cli-manifest": cli_manifest(cod, "codex", "0.47.0", "bin/codex")})
+    r = run(tmp_path, d, "apply_report")
+    assert r.returncode != 0
+    assert not (tmp_path / "opt/noo/vendor/codex/0.47.0").exists()

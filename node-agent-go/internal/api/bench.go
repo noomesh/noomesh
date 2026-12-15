@@ -202,7 +202,7 @@ func (s *Server) chatTarget(ctx context.Context, cp ChatPlacement, running, nati
 	if !up {
 		return benchTarget{}, fmt.Errorf("%w: the chat placement's backend %s is not running", errNoChatBackend, cp.Backend)
 	}
-	port := dockerpkg.BackendPorts[cp.Backend]
+	port := dockerpkg.BackendPort(cp.Backend)
 	base, scheme := s.inferenceTarget(ctx, cp.Backend, port, native)
 	if served == "" {
 		served = cp.Model
@@ -212,7 +212,7 @@ func (s *Server) chatTarget(ctx context.Context, cp ChatPlacement, running, nati
 		model:   cp.Model,
 		served:  served,
 		url:     strings.TrimRight(base, "/") + "/v1/chat/completions",
-		client:  &http.Client{Transport: s.inferenceTransport(scheme, benchBudget)},
+		client:  &http.Client{Transport: s.inferenceTransportTo(base, scheme, benchBudget)},
 	}, nil
 }
 

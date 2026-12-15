@@ -300,6 +300,7 @@ mod tests {
             walks,
         };
         use crate::commands::{approval, ops, security, security_local};
+        use crate::commands::inference_batch;
         use crate::commands::{
             agents, cluster, cluster_class, cluster_embedding_space, cluster_provision, cluster_push_secrets, models,
             models_fetch, models_sets,
@@ -316,6 +317,7 @@ mod tests {
             row(&["cluster", "workloads", "place"], |a| { let _ = cluster_node_workloads::parse_place_with(a); }),
             row(&["cluster", "gpu", "hold"], |a| { let _ = cluster_gpu::parse_gpu_hold_with(a); }),
             row(&["cluster", "gpu", "release"], |a| { let _ = cluster_gpu::parse_gpu_release_with(a); }),
+            row(&["cluster", "gpu", "status"], |a| { let _ = cluster_gpu::parse_gpu_status_with(a); }),
             row(&["cluster", "vendor", "stage"], |a| { let _ = cluster_vendor::parse_stage_with(a); }),
             // `jobs_list` runs `ui::take_watch` (`-w|--watch [SECS]`) before its
             // parser; the probe asks for it in the same order.
@@ -367,6 +369,7 @@ mod tests {
             row(&["approval", "approve"], |a| { let _ = approval::parse_decide_with(a, false); }),
             row(&["approval", "deny"], |a| { let _ = approval::parse_decide_with(a, true); }),
             row(&["ops", "list"], |a| { let _ = ops::parse_list_with(a); }),
+            row(&["inference", "batch"], |a| { let _ = inference_batch::parse_submit_with(a); }),
             row(&["memory", "embed"], |a| { let _ = memory::parse_embed_with(a); }),
             row(&["cluster", "proposals"], |a| { let _ = cluster::parse_proposals_with(a); }),
             row(&["cluster", "place"], |a| { let _ = cluster::parse_place_with(a); }),

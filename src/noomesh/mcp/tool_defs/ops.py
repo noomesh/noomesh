@@ -74,7 +74,8 @@ class PaiOpStatus(ToolDef):
     """Status, progress and (once finished) the result or error of an operation.
 
     `wait` (seconds, at most 25) holds the call until the operation finishes or the time is up, so
-    you can wait without polling in a loop. status is queued, running, succeeded, failed, cancelled
+    you can wait without polling in a loop (a wake on completion, not a poll). `elapsed_s` is the
+    seconds since the operation was created (to its end once finished). status is queued, running, succeeded, failed, cancelled
     or expired; a finished operation carries `result` (or `error`). Only the account that started an
     operation can read it: any other id is "not found"."""
 

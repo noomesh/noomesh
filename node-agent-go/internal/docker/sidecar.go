@@ -246,7 +246,8 @@ func sidecarConnectPort(backend string, spec BackendSpec, envOverrides map[strin
 			return n
 		}
 	}
-	return backendDoors[backend].PlainPort
+	d, _ := doorFor(backend)
+	return d.PlainPort
 }
 
 // startSidecar creates and starts noo-stunnel-<svc> for a backend, on the
@@ -257,7 +258,7 @@ func sidecarConnectPort(backend string, spec BackendSpec, envOverrides map[strin
 // NET_BIND_SERVICE only for a door below 1024 (the reranker door on
 // 443).
 func (c *Client) startSidecar(ctx context.Context, backend, image, networkName string, connectPort int) error {
-	door := backendDoors[backend]
+	door, _ := doorFor(backend)
 	name := SidecarContainerFor(backend)
 	self, err := doorSelfName()
 	if err != nil {

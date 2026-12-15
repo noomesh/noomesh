@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	dockerpkg "github.com/noomesh/noomesh/node-agent-go/internal/docker"
 	"github.com/noomesh/noomesh/node-agent-go/internal/modelstats"
 	"github.com/noomesh/noomesh/node-agent-go/internal/preseed"
@@ -32,7 +33,7 @@ func (s *Server) ChatModelStats(ctx context.Context) []modelstats.ModelStat {
 	known := map[string]modelstats.ModelStat{}
 	var out []modelstats.ModelStat
 	for _, t := range s.chatTargets(ctx) {
-		if t.backend != "vllm" && t.backend != "llamacpp" {
+		if k := backendkey.KindOf(t.backend); k != "vllm" && k != "llamacpp" {
 			continue
 		}
 		key := t.backend + "\x00" + t.model + "\x00" + t.served
@@ -82,7 +83,7 @@ func (s *Server) chatTargets(ctx context.Context) []benchTarget {
 func (s *Server) chatCeiling(ctx context.Context, t benchTarget) modelstats.ModelStat {
 	st := modelstats.ModelStat{Name: t.model, Loaded: true}
 	body := backendGet(ctx, t, "/v1/models")
-	switch t.backend {
+	switch backendkey.KindOf(t.backend) {
 	case "vllm":
 		root := vllmRoot(body, t.served)
 		if root == "" {

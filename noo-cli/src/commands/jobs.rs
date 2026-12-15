@@ -160,23 +160,59 @@ fn job_glyph(status: &str) -> Glyph {
 /// Terminal job states (parity with `jobs_cli.py` `_TERMINAL_STATES`).
 const TERMINAL_STATES: &[&str] = &["completed", "failed", "dead", "cancelled"];
 
-/// Poll GET /api/jobs/{id} every 2s until the job reaches a terminal state.
-/// Returns the final record, or `None` if `timeout` seconds elapsed first.
-/// Non-2xx responses are swallowed and polling continues (Python parity);
-/// transport failures exit 3 inside `get_json_poll`.
-pub(crate) fn poll_job(g: &Globals, job_id: &str, timeout: u64) -> Option<serde_json::Value> {
-    let deadline = Instant::now() + Duration::from_secs(timeout);
+/// The seconds each request asks the gateway to hold for (`?wait=`).
+const POLL_WAIT_SECS: u64 = 20;
+
+/// The least time between the starts of two requests. A gateway that holds
+/// the request returns later than this on its own; one that ignores `wait`
+/// answers at once and is polled no faster than every 2 s, as before.
+const POLL_MIN_GAP: Duration = Duration::from_secs(2);
+
+/// Follow a job until it reaches a terminal state. `fetch(wait_secs)` returns
+/// the job's current record (the gateway holds the request for up to
+/// `wait_secs`); `None` is a failed fetch, swallowed so the follow continues.
+/// Returns the final record, or `None` once `timeout` seconds have passed.
+/// Pure over `fetch`, so the state machine is testable without a gateway.
+pub(crate) fn poll_job_with(
+    mut fetch: impl FnMut(u64) -> Option<serde_json::Value>,
+    timeout: Duration,
+    wait_secs: u64,
+    min_gap: Duration,
+) -> Option<serde_json::Value> {
+    let start = Instant::now();
     loop {
-        if let Some(job) = get_json_poll(g, &format!("/api/jobs/{job_id}"), true, 10) {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return None;
+        }
+        // Round UP: 2.99 s left is a 3 s hold, not 2 s.
+        let remaining = ((timeout - elapsed).as_secs_f64().ceil() as u64).max(1);
+        let began = Instant::now();
+        if let Some(job) = fetch(wait_secs.min(remaining).max(1)) {
             if TERMINAL_STATES.contains(&job["status"].as_str().unwrap_or("")) {
                 return Some(job);
             }
         }
-        if Instant::now() >= deadline {
-            return None;
+        let took = began.elapsed();
+        if took < min_gap {
+            // Never sleep past the deadline.
+            let nap = (min_gap - took).min(timeout.saturating_sub(start.elapsed()));
+            std::thread::sleep(nap);
         }
-        std::thread::sleep(Duration::from_secs(2));
     }
+}
+
+/// Follow GET /api/jobs/{id}?wait=N until the job reaches a terminal state.
+/// Returns the final record, or `None` if `timeout` seconds elapsed first.
+/// Non-2xx responses are swallowed and polling continues (Python parity);
+/// transport failures exit 3 inside `get_json_poll`.
+pub(crate) fn poll_job(g: &Globals, job_id: &str, timeout: u64) -> Option<serde_json::Value> {
+    poll_job_with(
+        |w| get_json_poll(g, &format!("/api/jobs/{job_id}?wait={w}"), true, w + 20),
+        Duration::from_secs(timeout),
+        POLL_WAIT_SECS,
+        POLL_MIN_GAP,
+    )
 }
 
 /// Print a terminal-state job record; exit code 0 only if it completed
@@ -703,5 +739,108 @@ mod parse_tests {
         assert_eq!(parse_list_with(&mut a(&["-n", "5", "-s", "queued"])).unwrap(), (5, Some("queued".to_string()), None));
         assert!(parse_list_with(&mut a(&["--wat"])).is_err());
         assert!(parse_history_with(&mut a(&["extra"])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn job(status: &str) -> serde_json::Value {
+        json!({"job_id": "j1", "status": status})
+    }
+
+    #[test]
+    fn the_follow_stops_at_the_first_terminal_record() {
+        for terminal in ["completed", "failed", "dead", "cancelled"] {
+            let mut seen = Vec::new();
+            let out = poll_job_with(
+                |w| {
+                    seen.push(w);
+                    Some(job(if seen.len() < 3 { "running" } else { terminal }))
+                },
+                Duration::from_secs(30),
+                20,
+                Duration::from_millis(1),
+            );
+            assert_eq!(out.unwrap()["status"], terminal);
+            assert_eq!(seen.len(), 3, "no request after the terminal record");
+        }
+    }
+
+    #[test]
+    fn each_request_asks_for_the_wait_but_never_past_the_budget() {
+        let mut asked = Vec::new();
+        let out = poll_job_with(
+            |w| {
+                asked.push(w);
+                Some(job("running"))
+            },
+            Duration::from_millis(1500),
+            20,
+            Duration::from_millis(400),
+        );
+        assert!(out.is_none(), "the budget ran out first");
+        assert_eq!(asked[0], 2, "a 1.5 s budget rounds up to a 2 s hold, not the full 20");
+        assert!(asked.iter().all(|w| *w <= 2), "never past the budget: {asked:?}");
+    }
+
+    #[test]
+    fn a_gateway_that_ignores_wait_is_polled_no_faster_than_the_minimum_gap() {
+        let gap = Duration::from_millis(120);
+        let mut starts = Vec::new();
+        let began = Instant::now();
+        let out = poll_job_with(
+            |_| {
+                starts.push(began.elapsed());
+                Some(job("queued"))
+            },
+            Duration::from_millis(500),
+            20,
+            gap,
+        );
+        assert!(out.is_none());
+        assert!(starts.len() >= 3, "{starts:?}");
+        for pair in starts.windows(2) {
+            assert!(pair[1] - pair[0] >= gap, "two requests {:?} apart: {starts:?}", pair[1] - pair[0]);
+        }
+    }
+
+    #[test]
+    fn a_request_that_held_for_the_gap_is_followed_at_once() {
+        let gap = Duration::from_millis(300);
+        let mut starts = Vec::new();
+        let began = Instant::now();
+        let out = poll_job_with(
+            |_| {
+                starts.push(began.elapsed());
+                // The gateway held this request for longer than the gap.
+                std::thread::sleep(Duration::from_millis(350));
+                Some(job("running"))
+            },
+            Duration::from_millis(1500),
+            20,
+            gap,
+        );
+        assert!(out.is_none());
+        for pair in starts.windows(2) {
+            assert!(pair[1] - pair[0] < Duration::from_millis(600), "no extra sleep after a held request: {starts:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_fetch_is_swallowed_and_the_follow_continues() {
+        let mut n = 0;
+        let out = poll_job_with(
+            |_| {
+                n += 1;
+                if n < 3 { None } else { Some(job("completed")) }
+            },
+            Duration::from_secs(30),
+            20,
+            Duration::from_millis(1),
+        );
+        assert_eq!(out.unwrap()["status"], "completed");
     }
 }

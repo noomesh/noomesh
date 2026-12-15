@@ -1170,7 +1170,6 @@ impl Catalog {
 
     pub(crate) fn write_cache(&mut self, backend: &str, models: &[Value]) {
         use std::io::Write as _;
-        use std::os::unix::io::AsRawFd as _;
 
         if let Some(parent) = self.cache_file.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1187,8 +1186,15 @@ impl Catalog {
             .write(true)
             .open(&lock_path)
             .ok();
+        // Waits as long as it takes (as the plain blocking call did) and names
+        // the holder once the wait passes a short grace. The record is removed
+        // before the lock file closes at the end of this function.
+        let record = crate::lock_holder::sidecar_for(std::path::Path::new(&lock_path));
+        let mut _holding = None;
         if let Some(lf) = &lock_file {
-            unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX) };
+            if crate::lock_holder::flock_waiting(lf, &record).is_ok() {
+                _holding = Some(crate::lock_holder::publish(&record));
+            }
         }
 
         // Re-read FRESH under the lock (never trust the in-memory copy —
@@ -1550,6 +1556,17 @@ mod cache_write_tests {
         assert_eq!(final_doc["catalogs"]["ollama"][0]["id"], "m1");
         assert_eq!(final_doc["catalogs"]["vllm"][0]["id"], "other-proc");
         assert_eq!(final_doc["catalogs"]["llamacpp"][0]["id"], "m2");
+    }
+
+    /// The cache write names itself in a holder record while it holds the
+    /// lock, and leaves none behind.
+    #[test]
+    fn write_cache_leaves_no_holder_record() {
+        let mut cat = temp_catalog("holderless");
+        cat.write_cache("ollama", &[json!({"id": "m1"})]);
+        let lock = format!("{}.lock", cat.cache_file.display());
+        assert!(std::path::Path::new(&lock).is_file(), "the lock file Python shares");
+        assert!(!crate::lock_holder::sidecar_for(std::path::Path::new(&lock)).exists());
     }
 
     #[test]

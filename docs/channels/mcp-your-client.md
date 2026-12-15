@@ -50,6 +50,36 @@ is not told: the list result says `ttlMs` (an hour), and reconnecting
 says so when the catalogue moved. Tools from bridged MCP servers
 (`mcp_*`) change without a restart and are not covered.
 
+**Tool results.** A tool's JSON answer comes back as one compact line of
+text (same keys, same values, same order as before; only the whitespace is
+gone). How long the gateway spent on the call is in the result's `_meta`
+object as `elapsed_ms` (whole milliseconds), on errors too, never inside the
+tool's own JSON.
+
+**Long lists.** Six list tools answer with one page by default and take a
+`limit` (at least 1; a larger number is cut to the tool's maximum). Tools
+that can page also take `offset`.
+
+| Tool | Default | Max | Pages with |
+|---|---|---|---|
+| `noo_graph_neighbors` | 50 | 500 | `offset` |
+| `noo_models_cached` (operator door) | 100 | 500 | `offset` |
+| `noo_prompt_skills_list` (operator door) | 50 | 500 | `offset` |
+| `noo_heartbeat_list_tasks` (operator door) | 50 | 500 | `offset` |
+| `noo_channel_list_recipients` (operator door) | 100 | 500 | `offset` |
+| `noo_job_list` | 50 | 200 | `limit` only (newest first) |
+
+An answer that fits is exactly what it always was. When rows were left out,
+the result says so in its `_meta` (`truncated: true`, `returned`, `total`
+when the gateway knows it, and `next`, the argument that fetches more, for
+example `{"offset": 50}`), and a second text block carries the same facts as
+one sentence. The tool's own JSON keeps its shape, a bare array included.
+Pages are cut from the order the gateway already returns (name, depth,
+newest first); where the gateway has no fixed order the door orders by name,
+so a second page never repeats the first. A `limit` of 0 or less is refused. A call that needs
+every row loops: ask again with `offset` set to `next.offset` until the
+result has no `truncated`.
+
 Each session has its own agent name, `<account>/<type>-<session>`: the type
 is your client (`claude`, `codex`, `cursor`, `gemini`, else the name your
 client reports, else your key's label) and the session part is random, so a
@@ -63,6 +93,27 @@ become one address (the reply's `shared_with` says how many were already
 there). Address agent
 mail to these full names: mail to a bare name outside your account
 (`to: "general"`) is outside your account, so no session's inbox shows it.
+
+### Reading mail cheaply
+
+`noo_agent_inbox` answers with the mail you have not acknowledged and did not
+send, as one row per message: `id`, `from`, `thread`, `ts`, `kind` and a
+one-line `preview` (the first 160 characters, whitespace collapsed), with
+`total` (what the view holds before `limit`, default 20) and `left_out` (how
+many acknowledged and own messages it hid). `include_acknowledged=true`,
+`include_own=true` and `full=true` (whole bodies and envelope fields) bring
+the rest back. Read a message in full with `noo_agent_thread`; its
+`after=<message id>` returns only what is newer than a message you have seen.
+
+To wait for a reply, call `noo_agent_wait` instead of calling the inbox in a
+loop. It returns the same rows as soon as unacknowledged mail from someone
+else arrives (`thread=` narrows it to one thread), or after `timeout_s`
+seconds (default and maximum 25) with `arrived: false`; call it again to keep
+waiting. It reads only your own mailbox, and one account holds at most eight
+waits open at once, counting job, operation and task waits too (a ninth is
+refused with `429`). The HTTP route
+`GET /api/agents/messages` keeps its whole-envelope default; the three flags,
+`after` and `timeout_s` are query parameters on it.
 
 This page is about the external door. The rest of the page assumes an
 operator has opened it (see [Open the door](#open-the-door-operator)).
@@ -261,7 +312,8 @@ running a task it was given.
   lists your recent tasks.
 - `noo_task_wait {task_id, seconds?}` returns when the task or one of its
   sub-tasks settles, or after 25 s at most with `state: running`. Then call
-  it again.
+  it again. It replaces polling `noo_task_status`: the call is woken when the
+  task changes state.
 - `noo_task_done {task_id, result, failed?}` finishes the task and posts the
   result to its thread.
 - `noo_task_ask {task_id, question}` asks the task's owner a question the task
@@ -276,6 +328,72 @@ How token budgets work: [Token budgets](../operating/token-budgets.md).
 They act only on **your own** tasks, whatever your role: an admin's door
 cannot see anyone else's. Any other id answers `task not found`. Full
 reference: [API → MCP doors](../reference/api.md#mcp-doors).
+
+### Batch inference
+
+Three tools run many chat prompts as one batch, on both doors. They call the
+gateway's batch routes (`POST /api/inference/batches`, `GET` and `DELETE
+/api/inference/batches/{batch_id}`; see [API → Batch chat
+inference](../reference/api.md#batch-chat-inference-routesinference_batchrs)).
+
+- `noo_inference_batch {items, defaults?, concurrency?, deadline_s?, wait?}`
+  submits the batch. Each item has an `id`, a `prompt` or `messages`, and
+  optionally its own `system`, `model`, `max_tokens`, `temperature`;
+  `defaults` holds the same fields (plus a shared `messages`) for every item
+  that does not set its own. A batch that finishes inside `wait` seconds
+  (0-25, default 20) comes back complete in the same call; a larger one comes
+  back with its `batch_id` and the items finished so far.
+- `noo_inference_batch_status {batch_id, wait?, after_done?, limit?, offset?}`
+  reads it. `wait` (0-25) holds the call until the batch ends, or with
+  `after_done` until more than that many items have ended, so one call waits
+  instead of a polling loop. Items come in submit order, 50 a page (`limit` up
+  to 200); when `truncated` is true, `next.offset` is the `offset` that fetches
+  the rest.
+- `noo_inference_batch_cancel {batch_id}` stops the running items and keeps the
+  results already finished.
+
+Each item in an answer has `id`, `state` (`queued`, `running`, `done`, `failed`,
+`cancelled`), `text`, `usage`, `served` (which node and model answered),
+`elapsed_ms` and, when it failed, `error` with a `code` and `message`. One item
+failing never fails the others.
+
+Many personas over one shared task: put the task in `defaults.messages` and give
+each item its own `system`. Three reviewers over one question:
+
+```json
+{
+  "defaults": {
+    "max_tokens": 300,
+    "messages": [{"role": "user", "content": "Should we move the nightly backup from 02:00 to 04:00? Answer in three sentences."}]
+  },
+  "items": [
+    {"id": "operator", "system": "You are the on-call operator. You care about pages at night."},
+    {"id": "finance", "system": "You are the finance lead. You care about egress cost."},
+    {"id": "security", "system": "You are the security lead. You care about the exposure window."}
+  ]
+}
+```
+
+Pass that object as the arguments of `noo_inference_batch`. Three items finish
+well inside the wait, so the answer holds all three `text` fields. For a batch
+that does not, call `noo_inference_batch_status` with its `batch_id` and
+`wait: 25` until `status` is `completed`, `partial`, `cancelled` or `expired`.
+
+What applies through the door:
+
+- At most 64 items per batch (256 at operator tier), 4 live batches and 60
+  submits an hour per account; the route names a limit it refuses on.
+- The door takes at most 256 KiB per call. A larger batch goes through
+  [`noo inference batch`](../cli/fleet.md#run-many-prompts-as-one-batch) or
+  `POST /api/inference/batches`.
+- A user-tier account sends text prompts, `system`, `model`, `max_tokens` and
+  `temperature`. `tools`, `response_format`, `reasoning` and a `node` pin need
+  operator tier and are refused with `not_allowed_for_tier`.
+- The tools take no idempotency key: the `Idempotency-Key` header the route reads
+  it from is not something a door tool can set. To retry a submit safely, use the
+  CLI (`--idempotency-key`) or HTTP.
+- The status tool's pages are the route's own (`truncated`, `returned`, `total`,
+  `next` in the answer); the door does not cut them again.
 
 ### Knowledge-base visibility
 

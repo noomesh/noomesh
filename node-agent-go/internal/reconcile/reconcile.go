@@ -32,8 +32,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/noomesh/noomesh/node-agent-go/internal/addonwl"
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	"github.com/noomesh/noomesh/node-agent-go/internal/ctrlreach"
 	"github.com/noomesh/noomesh/node-agent-go/internal/diskreclaim"
+	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -96,6 +98,12 @@ type placement struct {
 	// spec hash: it changes no container. A pre-keep-warm gateway omits it,
 	// which is false.
 	KeepWarm bool `json:"keep_warm"`
+	// GPUDevices names the cards a vLLM placement runs on, by GPU UUID. Absent
+	// or empty is today's behaviour: the engine asks Docker for a count of
+	// cards. The node checks every UUID against its OWN live card list and
+	// never starts the engine on cards it was not asked for (lane_rules.go,
+	// docker/vllm_devices.go). Part of the spec hash only when set.
+	GPUDevices []string `json:"gpu_devices"`
 }
 
 type nodeConfig struct {
@@ -166,7 +174,10 @@ type Reconciler struct {
 	nudgeOnce sync.Once
 	cfg       *config.Config
 	docker    *dockerpkg.Client
-	client    *http.Client
+	// deviceLabelsFn replaces the container-label read of the cards a running
+	// lane holds (tests).
+	deviceLabelsFn func(context.Context) (map[string]string, error)
+	client         *http.Client
 	// onReclaimPolicy receives desired-config's disk_reclaim on every
 	// successful fetch (nil when the gateway sends none).
 	onReclaimPolicy func(*diskreclaim.Policy)
@@ -279,6 +290,8 @@ type Reconciler struct {
 	// goroutine only. ggufExists checks the file; nil = r.docker's.
 	ggufMissing map[string]string
 	ggufExists  func(ctx context.Context, dir, file string) (bool, error)
+	// gpuCards: nil = dockerpkg.LiveGPUCards. A seam for tests only.
+	gpuCards func() ([]hardware.GPUCard, error)
 	// startBackendFn: nil = r.docker.StartBackend. A seam for tests only.
 	startBackendFn func(ctx context.Context, backend, model string, gpuCount int, o dockerpkg.StartOverrides) error
 	// reverifyFn: nil = dockerpkg.ReverifyUnvouchedGGUF. A seam for tests only
@@ -689,9 +702,14 @@ type tick struct {
 	running    map[string]string
 	native     map[string]string
 	specLabels map[string]string
-	floating   map[string]string
+	// runningCards: the cards a refused, still-running named lane was
+	// started on (lane_rules.go).
+	runningCards map[string][]string
+	floating     map[string]string
 	// effective: ONE placement per backend after multi-role merging.
 	effective []placement
+	// laneRefused: backend key -> why this pass will not start it (lane_rules.go).
+	laneRefused map[string]string
 	// ollamaRows: every still-wanted ollama placement (all roles).
 	ollamaRows []placement
 	// reapConfirmed: the unplace tombstones this read may act on
@@ -967,6 +985,7 @@ func (r *Reconciler) planEffective(ctx context.Context, t *tick) bool {
 	t.effective = withProfileContext(t.effective, harnessprofile.Current())
 	r.surfaceEnvConflicts(envWarnings)
 	t.ollamaRows = runningOllama(t.desired.Placements)
+	t.laneRefused = r.planLaneRefusals(ctx, t)
 	return true
 }
 
@@ -980,16 +999,19 @@ func (r *Reconciler) sizeGpuYield(ctx context.Context, t *tick) bool {
 		r.docker.RefreshGPUFacts(ctx)
 	}
 	// The shared-GPU yield sizes what the GPU backends need from these.
-	gpuyield.PublishPlacements(gpuPlacements(t.effective))
+	// A placement this node refuses (a lane rule) and that is not running
+	// claims no GPU or slots; one that still runs keeps both.
+	startable := withHeldCards(withoutRefusedUnlessRunning(t.effective, t.laneRefused, t.running), t.laneRefused, t.runningCards)
+	gpuyield.PublishPlacements(gpuPlacements(startable))
 	// The proxy's admission counts requests against these (occupancy).
-	occupancy.SetSlots(backendSlots(t.effective))
+	occupancy.SetSlots(backendSlots(startable))
 	return true
 }
 
 func (r *Reconciler) prefetch(ctx context.Context, t *tick) bool {
 	// Fetch the images this tick will start, concurrently, before the
 	// ordered start loop (which then finds them local).
-	r.prefetchImages(ctx, t.effective, t.running, t.specLabels, t.floating, t.native, r.nativeOnly)
+	r.prefetchImages(ctx, withoutRefused(t.effective, t.laneRefused), t.running, t.specLabels, t.floating, t.native, r.nativeOnly)
 	return true
 }
 
@@ -1005,6 +1027,15 @@ func (r *Reconciler) convergePlacements(ctx context.Context, t *tick) bool {
 		r.convergeContainer(ctx, t, p)
 	}
 	return true
+}
+
+// stopBackend stops one backend key's container and its door; stopBackendFn
+// replaces it in tests.
+func (r *Reconciler) stopBackend(ctx context.Context, backend string) error {
+	if r.stopBackendFn != nil {
+		return r.stopBackendFn(ctx, backend)
+	}
+	return r.docker.StopBackend(ctx, backend)
 }
 
 // convergeContainer converges one non-harness placement: stop it, leave a
@@ -1025,7 +1056,7 @@ func (r *Reconciler) convergeContainer(ctx context.Context, t *tick, p placement
 		}
 		if _, ok := t.running[p.Backend]; ok {
 			slog.Info("reconcile.stopping_backend", "backend", p.Backend)
-			if err := r.docker.StopBackend(ctx, p.Backend); err != nil {
+			if err := r.stopBackend(ctx, p.Backend); err != nil {
 				slog.Warn("reconcile.stop_failed", "backend", p.Backend, "error", err)
 			}
 		}
@@ -1033,6 +1064,14 @@ func (r *Reconciler) convergeContainer(ctx context.Context, t *tick, p placement
 		// A placement of a removed engine is refused with its replacement,
 		// not skipped: `noo cluster show` says why nothing runs.
 		if why := retiredBackendRefusal(p.Backend, r.cfg.NodeID); why != "" {
+			slog.Error("reconcile.backend_refused", "backend", p.Backend, "reason", why)
+			refusals.Record("backend_start", p.Backend, why)
+			return
+		}
+		// A lane or device list this node will not run (lane_rules.go): the
+		// refusal is recorded with its machine-readable token and nothing
+		// is started or touched. A container already running keeps running.
+		if why := t.laneRefused[p.Backend]; why != "" {
 			slog.Error("reconcile.backend_refused", "backend", p.Backend, "reason", why)
 			refusals.Record("backend_start", p.Backend, why)
 			return
@@ -1100,6 +1139,11 @@ func (r *Reconciler) convergeContainer(ctx context.Context, t *tick, p placement
 		// container is stopped ON PURPOSE. Starting it here would fight
 		// the yield every tick; the yield resumes it itself.
 		if gpuHeld(p) {
+			if why := heldCardRefusal(p); why != "" {
+				// Not the node's pause but a lent card: said as a start
+				// refusal, in the style of gpu_device_busy.
+				refusals.Record("backend_start", p.Backend, why)
+			}
 			slog.Info("reconcile.backend_paused",
 				"backend", p.Backend, "paused", gpuyield.PauseReason,
 				"detail", "GPU in use by other work; not starting until the GPU frees (or `noo cluster gpu release`)")
@@ -1228,7 +1272,7 @@ func (r *Reconciler) convergeContainer(ctx context.Context, t *tick, p placement
 			slog.Warn("reconcile.stopping_misconfigured_backend",
 				"backend", p.Backend,
 				"reason", "model is not a gguf file")
-			if err := r.docker.StopBackend(ctx, p.Backend); err != nil {
+			if err := r.stopBackend(ctx, p.Backend); err != nil {
 				slog.Warn("reconcile.stop_failed",
 					"backend", p.Backend, "error", err)
 			}
@@ -1280,6 +1324,7 @@ func (r *Reconciler) convergeContainer(ctx context.Context, t *tick, p placement
 			SpecHash:    desiredHash,
 			Target:      dockerpkg.StartTarget(p.Backend, p.Target, p.Env),
 			MemoryLimit: p.MemoryLimitBytes,
+			GPUDevices:  p.GPUDevices,
 		}
 		if p.Backend == "ollama" {
 			// Before the start: an import already pushing through the door
@@ -1375,6 +1420,18 @@ func (r *Reconciler) reportAndCleanup(ctx context.Context, t *tick) bool {
 // so the reconciler must not start it.
 func gpuHeld(p placement) bool { return gpuyield.HoldsStart(p.Backend) }
 
+// heldCardRefusal is the start refusal of a placement a lent card keeps down
+// ("" when none of its cards is lent): `gpu_device_held: <uuid>` leads it, as
+// gpu_device_busy leads the lane rules' refusals. Pure but for the yield's
+// own table of lent cards.
+func heldCardRefusal(p placement) string {
+	u := gpuyield.HeldCardOf(p.Backend, p.GPUDevices)
+	if u == "" {
+		return ""
+	}
+	return fmt.Sprintf("gpu_device_held: card %s is lent (noo cluster gpu hold --gpu); %s is not started on it until the hold ends", u, p.Backend)
+}
+
 // gpuPlacements is what the shared-GPU yield needs to know of the
 // placements: the running ones, and how big they are.
 func gpuPlacements(ps []placement) []gpuyield.Placed {
@@ -1383,7 +1440,7 @@ func gpuPlacements(ps []placement) []gpuyield.Placed {
 		if p.DesiredState != "running" || p.Backend == "harness" {
 			continue
 		}
-		out = append(out, gpuyield.Placed{Backend: p.Backend, Target: p.Target, Env: p.Env, MemoryLimitBytes: p.MemoryLimitBytes})
+		out = append(out, gpuyield.Placed{Backend: p.Backend, Target: p.Target, Env: p.Env, MemoryLimitBytes: p.MemoryLimitBytes, GPUDevices: p.GPUDevices})
 	}
 	return out
 }
@@ -1864,6 +1921,15 @@ func specHashWith(p placement, key contentKeyFn) (string, bool) {
 	// Likewise the derived memory limit: a new limit needs a new container.
 	if p.MemoryLimitBytes > 0 {
 		fmt.Fprintf(h, "memlimit=%d\n", p.MemoryLimitBytes)
+	}
+	// The lane and the cards are part of a container's spec, folded in ONLY
+	// when set: a default-lane placement with no device list keeps the hash
+	// it had before lanes existed (spec_hash_golden_test.go).
+	if lane := backendkey.LaneOf(p.Backend); lane != "" {
+		fmt.Fprintf(h, "lane=%s\n", lane)
+	}
+	if len(p.GPUDevices) > 0 {
+		fmt.Fprintf(h, "gpu_devices=%s\n", strings.Join(p.GPUDevices, ","))
 	}
 
 	keys := make([]string, 0, len(p.Env))

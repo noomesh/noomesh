@@ -6,6 +6,7 @@ package reconcile
 import (
 	"fmt"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	dockerpkg "github.com/noomesh/noomesh/node-agent-go/internal/docker"
 	"github.com/noomesh/noomesh/node-agent-go/internal/nodewl"
 	"github.com/noomesh/noomesh/node-agent-go/internal/refusals"
@@ -28,7 +29,7 @@ func (r *Reconciler) minComputeCap() func() (string, error) {
 // failing, no nvidia-smi answer) starts as asked; the gateway warned at place
 // time and the `vllm compute` verify row warns while it stays unknown.
 func vllmComputeRefusal(backend string, minCap func() (string, error)) string {
-	if (backend != "vllm" && backend != "vllm-secondary") || minCap == nil {
+	if !backendkey.IsVLLM(backend) || minCap == nil {
 		return ""
 	}
 	have, err := minCap()
@@ -57,6 +58,21 @@ func clearUnplacedVllmRefusals(ps []placement) {
 		}
 		if !wanted {
 			refusals.Clear("backend_start", b)
+		}
+	}
+	// Likewise each named lane (the default and secondary are cleared above).
+	for _, ref := range refusals.List() {
+		if ref.Scope != "backend_start" || backendkey.LaneOf(ref.Target) == "" || !backendkey.IsKind(ref.Target, "vllm") {
+			continue
+		}
+		wanted := false
+		for _, p := range ps {
+			if p.Backend == ref.Target && p.DesiredState == "running" {
+				wanted = true
+			}
+		}
+		if !wanted {
+			refusals.Clear("backend_start", ref.Target)
 		}
 	}
 }

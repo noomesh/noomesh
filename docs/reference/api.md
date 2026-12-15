@@ -234,7 +234,7 @@ add-on service key with the `metrics` scope; at most 256 series per source,
 | POST | `/api/inference/stream` | a plain model call as Server-Sent Events, proxied token-by-token from the backend (no coordinator: no retrieval or tools; `data: {…}` lines in OpenAI streaming format, ending `data: [DONE]`) |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat, routed by **model class** with failover (below); what external clients and `pipeline/llm.py` use |
 | POST | `/v1/responses` | OpenAI Responses API, for harnesses that speak only it (Codex CLI since February 2026); same auth, class resolution, failover and accounting as `/v1/chat/completions`. Streaming supported; stateless (no `GET /v1/responses/{id}`) |
-| GET | `/v1/models`, `/v1/models/{model_id}` | the **catalogue**: every class and alias a consumer may send as `model`, `owned_by: "noomesh"`, with `noo: {class, candidates, healthy}`; `/v1/models/{id}` is `404 model_not_found` for an id that is no class, alias or served model. Still the dashboard's readiness probe: `503` until the first `chat-default` candidate answers its own model list |
+| GET | `/v1/models`, `/v1/models/{model_id}` | the **catalogue**: every class and alias a consumer may send as `model`, `owned_by: "noomesh"`, with `noo: {class, candidates, healthy}`; each model appears once, under the spelling its nodes serve (ids match in any ASCII case on requests, so compare the configured model case-insensitively against this list); `/v1/models/{id}` is `404 model_not_found` for an id that is no class, alias or served model. Still the dashboard's readiness probe: `503` until the first `chat-default` candidate answers its own model list |
 | GET | `/api/tags`, `/api/version` | Ollama-compatible discovery so Ollama clients can point at the gateway |
 | POST | `/api/tasks/inference` | submit inference as a scheduler job |
 | POST | `/api/external/chat/completions`, `/api/external/inference`, `/api/external/embeddings`, `/api/external/rerank`, `/api/external/classify` | the service-key surface for external consumers; `chat/completions` (and `inference` with `kind: chat`) is the same class-routed path as `/v1/chat/completions` and honours `model` the same way. On `embeddings` (and `inference` with `kind: embedding`), `model` names an **embedding space** (`knowledge` when absent or `default`; a space's model name also selects it); an unknown one is 400 naming the spaces, never another model's vectors. `capabilities.embedding.spaces` lists them. On `rerank`, `model` is a preference: rerankers serving it go first, every other reranker after, then the LLM reranker; the answer's `noo` block says `served_by`, `model`, `fallback` and `requested_model` |
@@ -301,6 +301,73 @@ check — add `"node_strict": true` or `X-Noo-Node-Strict: 1` (`0`,
 request never reaches another node: `422` (`node_serves_no_chat`) when
 the node serves no chat, `409` (`node_cannot_serve`) when it serves chat
 but not the `model` named, and a `504`/`502` when it cannot answer.
+
+**Keeping a caller on one engine (`user`).** A tool loop sends the same long
+prompt again each round, and an engine that served the last round still holds
+that prompt in its cache. Send the OpenAI `user` field (a stable id per end
+user or agent, a string of 1 to 128 bytes after trimming) on
+`/v1/chat/completions`, `/api/external/chat/completions` or `/api/inference`,
+and the gateway remembers which engine (a node's backend lane) served it:
+the caller's next request is ranked as usual and that engine is then moved to
+the front when it stands as well as the first candidate (not degraded,
+unhealthy, stalled, held, draining or reported full) and carries at most one
+more request in flight than that candidate. A `user` that is longer or not a
+string earns no `user` entry (the prompt key below still applies). What this
+never does:
+
+- It never overrides a pin. A `node` pin (strict or not) still decides the
+  node: affinity only picks among that node's own lanes. A named `model`
+  still decides the class, and only the class's own candidates are
+  considered, never the fallback tier.
+- It never overrides a declared order. In a declared class that is not a
+  pool, only lanes of one declared candidate (one node's `vllm` and
+  `vllm:b`) are interchangeable for it; different declared candidates keep
+  their order. In a pool any engine of the class may be chosen.
+- It never changes the order behind the first candidate, so failover is as
+  before; a request that fails over updates what is remembered to the engine
+  that answered.
+
+The key is the caller's identity (the service key's name or the account,
+never a secret), the `user` string, the class and the requested model, kept
+only as a 128-bit keyed hash: the `user` value is not logged or stored in
+clear. The memory is per gateway process (another gateway, or a restart,
+starts empty), holds at most 50,000 entries (a served request leaves up to
+three: its `user` key and two prompt boundaries; the oldest goes first,
+across all callers) and forgets a caller after `inference.affinity_ttl_secs` (default 600; `0` turns
+the feature off). `inference.affinity_slack` (default 1, 0 to 8) is how many
+more requests in flight than the first candidate the remembered engine may
+carry and still be moved ahead of it; the slack applies only to an engine that
+takes concurrent requests (vLLM, or one reporting a free slot), any other
+engine moves only when it is no busier than the first. Where a pool's quicker-replica order
+and the remembered engine differ, affinity wins only within that slack. The
+`raw_chat_candidates` and `raw_chat_served` log lines carry
+`affinity=hit|moved|none|skipped_standing|skipped_load`, and
+`noo_chat_affinity_total{result,key}` counts the same results for served
+requests that carried a `user` or whose prompt was hashed; `overridden` marks
+a request whose order led to the remembered engine but another one answered
+(a failover, the expected-wait plan or the context filter). The `fallback` flag
+of an answer is judged against the order the request was sent in, so an
+affinity move onto an engine that then answers is not a fallback.
+`/v1/responses` does not use affinity.
+
+A caller that sends no `user` is followed by its prompt instead: the mesh
+keeps a caller's follow-up request on the engine that already read its
+prompt, by `user` when sent and by the prompt's leading messages otherwise.
+The gateway takes a chain of keyed hashes over the request (the caller's
+identity, class, model, the leading system messages, `tools` in the order
+sent and the reasoning settings, then each further message in turn), and
+after a serve remembers the last two message boundaries against the engine
+that answered. A later request whose chain reaches one of them follows it:
+the next round of a tool loop contains the previous round's whole request,
+so it matches; a request that shares only the system text and tools, or that
+comes from another caller, does not. A match must cover at least
+`inference.affinity_min_prefix_bytes` (default 2048) of hashed content, at
+most 64 messages and 256 KiB per request are hashed, and nothing is hashed
+when the class has only one candidate of its own tier. Nothing of the prompt
+is stored or logged, only the hashes, with the same bound, lifetime, slack
+and pin rules as `user`. When both a prompt match and a `user` entry exist,
+the prompt match wins. The log lines add `affinity_key=user|prefix|none`
+and the metric a `key` label.
 
 The gateway tries
 candidates in order (non-degraded before degraded, healthy before not,
@@ -655,15 +722,15 @@ capped at 200 000 characters a turn. It is not the answer, which arrives as
 | GET | `/api/cluster/status` | nodes, backends, scheduler and knowledge-base summary |
 | GET | `/api/cluster/nodes` | the node registry (from the `mesh_nodes` KV bucket merged with the database) |
 | POST | `/api/cluster/nodes/register`, `/api/cluster/nodes/{id}/register` | node-agent registration (hostname, ip, tier, capabilities) |
-| POST | `/api/cluster/nodes/{id}/heartbeat` | node-agent heartbeat: `load`, `cpu_load`, `cpu_cores`, `ram_gb`, `mem_used_gb`, `gpu_model`, `vram_gb` (one card), `vram_total_gb` and `gpu_vram_gb` (every card, summed and listed; omitted with `vram_gb` on a failed probe), `vram_used_gb`, `running_backends`, `ip_address`; `404` tells the agent to re-register. The reply advertises `accept_encoding: ["gzip"]`, after which the agent sends `Content-Encoding: gzip` (signed as sent; decoded after auth, capped at 256 KiB like a plain body, `413` beyond) |
+| POST | `/api/cluster/nodes/{id}/heartbeat` | node-agent heartbeat: `load`, `cpu_load`, `cpu_cores`, `ram_gb`, `mem_used_gb`, `gpu_model`, `vram_gb` (one card), `vram_total_gb` and `gpu_vram_gb` (every card, summed and listed; omitted with `vram_gb` on a failed probe), `gpus` (each card's `index`, `uuid`, `name`, `vram_gb`; omitted when the agent has no list, and an omitted or malformed list clears the stored one), `vram_used_gb`, `running_backends`, `ip_address`; `404` tells the agent to re-register. The reply advertises `accept_encoding: ["gzip"]`, after which the agent sends `Content-Encoding: gzip` (signed as sent; decoded after auth, capped at 256 KiB like a plain body, `413` beyond) |
 | DELETE | `/api/cluster/nodes/{id}/forget` | remove a node |
-| GET | `/api/cluster/nodes/{node_id}/desired-config` | what the node-agent reconciles against |
+| GET | `/api/cluster/nodes/{node_id}/desired-config` | what the node-agent reconciles against; a placement carries `gpu_devices` (GPU UUIDs) and `lane` only when set, and a node's own read leaves out a row that names cards while its latest heartbeat lists none, and a named-lane row that carries no cards |
 | PUT | `/api/cluster/nodes/{node_id}/config` | set node config (`usage_profile`: `shared` \| `dedicated` \| null for the default) |
-| PUT, DELETE | `/api/cluster/nodes/{node_id}/placements/{backend}` | declare / remove a placement, keyed (node, backend, role): PUT takes `role` in the body (absent = `chat`), `force`, `target` (`cpu` \| `gpu`; `cpu` refused for vLLM, `gpu` refused on a node with no GPU) and `model_size_bytes` (a fit-check size hint, not stored); a llama.cpp placement stores a derived container `memory_limit_bytes` and the response carries `memory_limit` `{bytes, why}`; a does-not-fit memory verdict is a 409 unless forced; DELETE takes `?role=<role>` (`all` for every role; refused when several roles exist and none is named) (`noo cluster place` / `unplace`) |
+| PUT, DELETE | `/api/cluster/nodes/{node_id}/placements/{backend}` | declare / remove a placement, keyed (node, backend, role): PUT takes `role` in the body (absent = `chat`), `force`, `target` (`cpu` \| `gpu`; `cpu` refused for vLLM, `gpu` refused on a node with no GPU) and `model_size_bytes` (a fit-check size hint, not stored), and `gpu` (vLLM only: a list of card indices and/or `GPU-...` UUIDs from the node's reported `gpus`, resolved to UUIDs once and stored as `gpu_devices`; absent keeps the stored cards, `[]` clears them on the default lane); `{backend}` is an engine kind or, for `vllm`, a lane key `vllm:<lane>` (`<lane>` is 1 to 12 lowercase letters or digits, not `secondary`; a named lane must name its cards); a refused lane or card ask is a 400 `{error, code}` with `code` one of `node_reports_no_cards`, `gpu_not_on_node`, `gpu_duplicate`, `gpu_selector_invalid`, `lane_not_vllm`, `lane_needs_gpu`, `gpu_not_for_backend`, `gpu_with_cpu_target`, `gpu_count_mismatch`, `gpu_in_use`, `gpu_unpinned_multi`, `backend_key_invalid` (`force` does not pass them); the response carries `lane` and `gpu_devices` (`null` when none); a llama.cpp placement stores a derived container `memory_limit_bytes` and the response carries `memory_limit` `{bytes, why}`; a does-not-fit memory verdict is a 409 unless forced; DELETE takes `?role=<role>` (`all` for every role; refused when several roles exist and none is named) (`noo cluster place` / `unplace`) |
 | POST | `/api/cluster/nodes/{node_id}/fit` | read-only memory-fit verdict for the node's placements, optionally with one more (`{"with": {backend, model, role, env, target, model_size_bytes}}`), one budget per pool (`budgets`: gpu and cpu) (`noo cluster fit`) |
 | POST | `/api/cluster/nodes/{node_id}/restart-agent`, `/pull`, `/clean` | agent operations, forwarded to `:8081` |
 | GET | `/api/cluster/backends`, `/api/cluster/gpu-metrics` | running backends; live GPU probe across nodes |
-| POST | `/api/cluster/backends/start`, `/stop`, `/clear-cooldowns` | backend lifecycle |
+| POST | `/api/cluster/backends/start`, `/stop`, `/clear-cooldowns` | backend lifecycle; `start` (and `/api/models/pull`) take an engine kind, and a lane key is a 400 `backend_name_is_a_kind`: a lane starts and stops with its placement |
 | POST | `/api/cluster/suggest-placement` | hardware-fit recommendation |
 | POST | `/api/cluster/discover`, `/propose` (`proposed_by` is the authenticated caller; a body field of that name is ignored), `/proposals` (the list), `/proposals/decide`; GET `/proposals/{id}` | node discovery and the propose/approve enrollment flow (`enroll_now` and `proposals/{id}/retry` were removed; re-enroll with a new bootstrap token) |
 | POST | `/api/cluster/nodes/{node_id}/logs` | a node pushes its log batch (Loki push shape, optional gzip); node credential only, `{node_id}` must be the caller; `node` label overwritten with the verified id. `204` accepted, `400`/`413` drop the batch, `429` + `Retry-After` over the per-node budget (`NOO_LOGS_INGEST_BYTES_PER_MIN`, `NOO_LOGS_INGEST_REQUESTS_PER_MIN`), `503` Loki unavailable |
@@ -692,7 +759,7 @@ capped at 200 000 characters a turn. It is not the answer, which arrives as
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/jobs/submit` (alias `/api/tasks/submit`) | `{job_type, payload, priority, backend, force_node, min_vram_gb, timeout_sec, max_retries, allow_queue_without_backend, expire_after_sec}`; a named `backend` that no healthy node is serving is refused 400 unless `force_node` or `allow_queue_without_backend` is set; job types: `inference`, `tool_exec`, `model_download`, `model_file`, `fetch_bundle`, `background_graph`, `background_cache` (node) and `test_run` (gateway) (`background_embed` is retired; `embed_batch` is created only by `POST /api/external/embeddings/jobs` and is refused here). **User tier** (also `noo_job_submit` on the user MCP door): `inference` only, an object payload up to 64 KiB, `force_node` / `min_vram_gb` / `allow_queue_without_backend` refused (`403`), `backend` one of `vllm`/`ollama`/`llamacpp`, priority capped at 5, `timeout_sec` at 600, `max_retries` at 2; 30 submits per hour per account (`429` with `Retry-After`). Every submit writes a `job_submit` audit row. `/api/tasks/submit` stays Operator+. A job still queued past `expire_after_sec`, or 24 h after submit, or of a type no node executes, is set `dead` by the scheduler janitor with an error starting `expired:`. A job pinned with `force_node` to a node that is not healthy waits without blocking the jobs behind it (`status_detail` says why) |
-| GET | `/api/jobs`, `/api/jobs/history`, `/api/jobs/{job_id}` | queue, history, one job. Scoped by ACCOUNT (a job submitted from any session of `alice` is `alice`'s): a `user`-tier caller sees its own jobs plus unowned ones; Operator+ sees every job. An unreadable id is a `404` |
+| GET | `/api/jobs`, `/api/jobs/history`, `/api/jobs/{job_id}[?wait=<s>]` | queue, history, one job. Scoped by ACCOUNT (a job submitted from any session of `alice` is `alice`'s): a `user`-tier caller sees its own jobs plus unowned ones; Operator+ sees every job. An unreadable id is a `404`, answered at once whatever `wait` says. `wait` (0-25 s, default 0) holds the request until the job is `completed`, `cancelled` or `dead`, or the time is up, and answers with the job as it then stands; it is woken when the job finishes. A job record carries `elapsed_s`, the seconds from creation to its end (to now while it is live), absent when the stored timestamps do not give one. A wait takes one of the account's 8 open-wait slots (shared with mail, operation and task waits); a ninth is refused with `429` |
 | DELETE | `/api/jobs/{job_id}` | cancel. Open to the User tier for the caller's own account's jobs; Operator+ may cancel any job. Another account's job, or an unowned fleet job, is a `404` to a User. Writes a `job_cancel` audit row (`job_cancel_denied` on a refusal) |
 | POST | `/api/jobs/{job_id}/reprioritize` | change a queued job's priority. Operator+ only at the tier gate; the handler is also owner-scoped (`404` otherwise) |
 | GET | `/api/scheduler/status` | running/paused, queue depth, active jobs, drained nodes |
@@ -801,7 +868,7 @@ in the environment; see [config.md](config.md#asynchronous-operations).
 | Method | Path | Does |
 |---|---|---|
 | POST | `/api/v1/ops` | `{type, params}` → `202 {op_id, status, poll, poll_interval_ms}`; never waits. `params` is the body the type's route takes (a JSON object, else `400`). An unknown `type` is `400` and lists the known ones |
-| GET | `/api/v1/ops/{id}[?wait=<s>]` | status, `progress`, and once finished the `result` (plus `result_status`, the status the route would have answered) or `error`. `wait` (≤ 25 s) long-polls until it finishes. A malformed id is `404` like an unknown one |
+| GET | `/api/v1/ops/{id}[?wait=<s>]` | status, `progress`, and once finished the `result` (plus `result_status`, the status the route would have answered) or `error`. `wait` (≤ 25 s) holds the request until it finishes, woken on completion, and takes one of the account's 8 open-wait slots (`429` past them). The view carries `elapsed_s`, the seconds since creation (to the end once finished). A malformed id is `404` like an unknown one |
 | DELETE | `/api/v1/ops/{id}` | cancel (see below) |
 | GET | `/api/v1/ops[?mine=1][&status=][&limit=]` | `{operations, count}`: your operations, newest first, without results (`limit` default 50, clamped 1-100; `status` must be one of the six below, else `400`). An admin sees everyone's unless `mine=1` (`1`, `true` or `yes`) |
 | GET | `/api/v1/ops/types` | the registered types, their route, waits, limits and cancel semantics |
@@ -888,6 +955,176 @@ From a terminal: `noo ops`, `noo ops show <id> --wait`, `noo ops cancel <id>`;
 `noo_op_start`, `noo_op_status` (long-poll with `wait`), `noo_op_cancel`,
 `noo_op_list`; the long tools themselves return the result or the handle.
 
+## Batch chat inference (`routes/inference_batch.rs`)
+
+One call takes an array of chat items. Each item runs through the same path as
+a single `POST /api/external/chat/completions` (routing, failover, the node pin,
+usage accounting), concurrently under a bound. The call answers with a result
+per item when they finish inside `wait` seconds, else with a handle to poll.
+
+From a terminal: `noo inference batch` ([the recipe](../cli/fleet.md#run-many-prompts-as-one-batch)).
+From an MCP client: `noo_inference_batch`, `noo_inference_batch_status` and
+`noo_inference_batch_cancel` ([Batch inference](../channels/mcp-your-client.md#batch-inference)).
+
+| Lane | Method | Path | Who |
+|---|---|---|---|
+| service key, scope `chat` | POST | `/api/external/inference/batches` | the key's bound account, else the key's own name |
+| service key, scope `chat` | GET, DELETE | `/api/external/inference/batches/{batch_id}` | the same owner |
+| JWT, User tier and up | POST | `/api/inference/batches` | the account |
+| JWT, User tier and up | GET, DELETE | `/api/inference/batches/{batch_id}` | the account; an Operator or above reads and cancels any batch |
+
+A batch is visible to its owner only. A batch that is not yours, never existed
+or has a malformed id is `404` (never `403`). A key bound to an account and
+that account's JWT see the same batches; an unbound key sees only its own.
+
+**Submit body** (unknown fields are `400` and name the field):
+
+```json
+{
+  "defaults": {"model": "...", "max_tokens": 256, "temperature": 0.2,
+               "system": "...", "messages": [], "response_format": {}, "tools": [],
+               "reasoning": {}, "user": "..."},
+  "items": [
+    {"id": "a", "prompt": "one user message"},
+    {"id": "b", "messages": [{"role": "user", "content": "..."}], "max_tokens": 64,
+     "node": "node_a", "node_strict": true}
+  ],
+  "concurrency": 8, "deadline_s": 1800, "wait": 20
+}
+```
+
+- `items[].id` is required and unique in the batch. An item gives `messages` or
+  `prompt` (not both); an item with neither inherits `defaults.messages`.
+  `system` (the item's, else the default) is prepended as a system message.
+  `prompt` is one user message. An item may override `model`, `max_tokens`,
+  `temperature`, `response_format`, `tools`, `reasoning` and may pin a `node`
+  (`node_strict` as on a single chat). An item (or `defaults`) may carry `user`,
+  which keeps a batch of agents on the engines that served them as on a single
+  chat; the gate's lane accounting does not read it, and an item the gate steers
+  to an exact lane or places under its non-strict node preference keeps that
+  choice (affinity then moves only among that node's own lanes). Each item renders to an ordinary chat
+  completions body with `stream` unset. A string holding a NUL character (U+0000)
+  anywhere in the body is `400 nul_character`, naming the item id and field
+  (never the content), before anything is stored or counted.
+- **What a User may send on the JWT lane.** The same fields `POST /api/inference`
+  takes for a raw call: per item `id`, `prompt` or text-only `messages` (roles
+  `user` and `assistant`, string content), `system`, `model`, `max_tokens` and
+  `temperature` (and the same in `defaults`), with thinking turned off as that
+  route does. `tools`, `response_format`, `reasoning`, a non-string content part,
+  another role, `user` and `node` / `node_strict` are `403 not_allowed_for_tier`. An Operator
+  or above on the JWT lane, and a service key with scope `chat`, send the full body.
+- The shared `defaults` are stored once for the batch, not copied into each item,
+  and are cleared when the batch ends (an item stores only its own fields, cleared
+  when it ends). One item renders to at most 256 KiB, and one batch to at most
+  8 MiB in all (the defaults counted for each item as it is sent); a batch names at
+  most 8 different models.
+- `concurrency` (default 8, 1-16) is how many of this batch's items run at once.
+  `deadline_s` (default 1800, 1-7200): items not started by then end `failed`
+  with the code `deadline`. `wait` (default 20, 0-25 seconds; `0` answers with the
+  handle at once) is how long the submit holds the call, and takes one of the
+  account's open-wait slots (the handle is returned instead when none is free).
+- The `Idempotency-Key` header (1-200 visible ASCII characters): the same key
+  from the same owner within 24 hours returns the same batch with
+  `"idempotent_replay": true` and starts nothing.
+
+**Answer.** `200` with every item when the batch ended inside `wait`, else `202`
+with the handle: `batch_id`, `path` (poll it), `status`, `counts`
+(`total`, `done`, `failed`, `cancelled`, `queued`, `running`), the dates
+(`created_at`, `deadline_at`, `finished_at`, `expires_at`) and the first page (50) of
+the batch's one ordered item list, each item in whatever state it is in. `status` is
+`queued`, `running` (once the first item has really started), `completed`, `partial`
+(some item failed or was cancelled), `cancelled` (at least one item was cancelled
+after a cancel request) or `expired`; a cancel requested after every item had
+finished leaves the batch `completed`. One item failing never fails the batch. Each item:
+
+```json
+{"id": "a", "state": "done", "text": "...", "tool_calls": null, "finish_reason": "stop",
+ "usage": {"prompt_tokens": 12, "completion_tokens": 40},
+ "served": {"node": "node_a", "backend": "vllm", "model": "...", "class": "chat-default", "fallback": false},
+ "queued_ms": 120, "elapsed_ms": 3400, "attempts": 1,
+ "error": null}
+```
+
+`state` is `queued`, `running`, `done`, `failed` or `cancelled`. A failed item
+carries `error: {code, message, retry_safe}` (and `ref` when the chat path gave one).
+Codes include the chat path's own (for example `backend_error`, `model_not_found`), `deadline`,
+`retries_exhausted` (the mesh answered busy or restarting three times),
+`result_too_large`, `cancelled`, `caller_no_longer_allowed` and `gateway_restarted`.
+`ref` is the reference the chat path logged the refusal under, so an operator can
+find it in the gateway log.
+
+**Poll.** `GET .../{batch_id}[?wait=<0-25>][&after_done=<n>][&limit=<=200>][&offset=<n>]`.
+With `wait` the call holds until the batch ends, or with `after_done` until more
+than `n` items (done, failed or cancelled) have ended; that decides only when the
+call returns, not what it lists. The answer lists every item of the batch in submit
+order, `limit` default 50, the same list the submit's answer pages, so `total` is
+always the batch's item count. It carries `truncated`, `returned`, `total` and, when
+truncated, `next: {"offset": n}`: following `next` reaches every item.
+
+**Cancel.** `DELETE .../{batch_id}` sets a flag that any gateway instance can
+set and the running one acts on within a second: it aborts the running items,
+ends the rest `cancelled` and keeps the finished results. A finished batch
+answers `200` with `cancel: "already_ended"`.
+
+**Limits** (each a `4xx` with a machine-readable `code` in `error.code`):
+
+| Limit | Value | Code |
+|---|---|---|
+| items per batch | 64 (256 for an Operator or above on the JWT lane) | `too_many_items` |
+| one item's rendered request | 256 KiB | `item_too_large` (`413`) |
+| one batch's rendered items, in all | 8 MiB | `batch_too_large` (`413`) |
+| different models in one batch | 8 | `too_many_models` |
+| batches held in a gateway process's memory | 256 MiB in all | `batch_memory_full` (`503`, `Retry-After`) |
+| the submit body | 2 MiB | `body_too_large` (`413`) |
+| one stored result | 256 KiB | the item fails `result_too_large` |
+| live batches per owner | 4 | `too_many_batches` (`429`) |
+| items waiting or running per owner | 256 | `too_many_queued_items` (`429`) |
+| submits per account | 60 per hour | `submit_rate_limited` (`429`) |
+| `concurrency`, `deadline_s`, `wait` | 1-16, 1-7200, 0-25 | `bad_concurrency`, `bad_deadline`, `bad_wait` |
+
+Other `400` codes: `unknown_field`, `missing_items`, `no_items`, `missing_item_id`,
+`bad_item_id`, `duplicate_item_id`, `missing_messages`, `ambiguous_input`,
+`bad_value`, `invalid_json`, `nul_character`, `bad_idempotency_key`. A User-tier field
+the JWT lane does not take is `403 not_allowed_for_tier`. A key without scope `chat` is
+`403 missing_scope`. `503 batch_disabled` means `inference.batch_slots` is `0`.
+
+**Sharing capacity.** A batch item is not interactive: it takes no chat slot
+and is never sent an expected-wait answer. The gate places each item on one
+lane (a node's backend) of the item's own class, in the order a single chat would try
+them (the fallback tier is not a lane): the lane with the most room under a batch
+cap that leaves one slot for interactive callers, counting the items it has itself
+placed there until they end. The item runs with a non-strict preference for that
+node, so a failed attempt still fails over; nothing is released when no single lane
+has room, and an item with its own strict pin only considers that node. See
+[Sharing interactive chat capacity](../operating/operator-manual.md#sharing-interactive-chat-capacity)
+and the `inference.batch_slots` setting. A busy or restarting backend sends an
+item back to the queue (3 attempts, `Retry-After` honoured up to 30 s).
+
+**The caller's own limits.** Every item counts against the service key's
+per-minute request limit (`rpm_limit`) when it is released, through the limiter a
+single call uses: a key at its limit has its items wait for the window, they do not
+fail. Before releasing items the gate re-checks (at most every 30 seconds per batch)
+that the service key is still active with scope `chat` and that the account is still
+enabled and, on the JWT lane, still at a tier the route allows. If not, the batch
+is cancelled: its remaining items end `cancelled` with the code
+`caller_no_longer_allowed` and the running ones are aborted.
+
+**Identity and what is recorded.** Each item charges usage to the batch owner,
+as a single chat does (source `batch`). The service-key lane writes one audit
+row per submit and one per item that ran, with the usage units and the item's own
+status code. An unbound key's batches belong to that key (its name and its id), so a
+key re-created under the same name sees none of them. An item runs
+detached, outside the submitting request, so no request-trace row is written for
+it (a later slice); message text, prompts and answers are never written to a log,
+trace or metric. Stored requests are cleared when an item ends, and results are
+kept 24 hours after the batch ends, then cleared (`status: expired`) and removed a
+day later. Right-to-be-forgotten erases a user's batches.
+
+**Restarts.** A gateway restart ends its running items. At boot, and by a sweep for an
+instance that stopped reporting (30 s), the batch's queued and running items become
+`failed` with `gateway_restarted` and `retry_safe: true`; finished items keep their
+results and the batch ends `partial`. Resuming a batch is a later slice.
+
 ## Memory and conversations (`routes/memory.rs`)
 
 | Method | Path | Purpose |
@@ -950,7 +1187,7 @@ answers when it does not reply.
 |---|---|---|
 | GET | `/api/agents/roles` | agent roles (backends: `/api/cluster/backends`) |
 | POST | `/api/agents/collaborate` | `{prompt|task, roles?, wait?}` — one task per role, as the caller, on the nodes holding their models, all in one thread; answers `results` by role once they settle (or `wait` seconds pass), plus `task_id` and `thread_id` (`noo agents collaborate`) |
-| GET, POST | `/api/agents/messages`; GET `…/{id}`, `/api/agents/threads`; POST `…/{id}/ack` | agent-to-agent messages. A User-tier token may send (`POST /api/agents/messages`) and ack (`POST …/{id}/ack`), and only those two writes (collaborate, trust and keys stay Operator+): `from` must be an identity the caller owns, broadcast is refused, posting into an existing thread needs a seat, the recipient must exist and be the same owner or have trusted the sender (existence is checked for every caller, operators included: a bare name that is no account or node, or a name under an account that does not exist, is `404` with the closest registered names and nothing is sent; a name under a real account that no MCP session or service key holds is delivered with a `warning` naming what it may have meant), `to: "thread"` needs a `thread_id` and is authorised by the seat, and ack needs to own the recipient address (a connection `user/label` cannot ack mail addressed to the bare account `user`; a database error on the thread-seat check is `500`, never an admit) (a non-privileged GET lists what the credential owns: an account reads its connections' mail too, a connection only its own; sealed and signed by the CONTROLLER with `NOO_AGENT_REVIEW_KEY` when set — the signature attests the gateway authenticated the sender it names, it is not the sender's own signature). `from_id.node` is the node the sender runs on: a node token's node, the controller for an internal service, and absent for a door caller (a user or operator token, the external MCP door) or a WebSocket peer, whose machine the gateway does not know; `from_id.harness` names the door. Messages from those callers stored before 0.6.17 carry the controller's name in `node`, meaning the controller relayed them, not that they were sent from it; they are not rewritten, because the controller's signature covers `from_id` |
+| GET, POST | `/api/agents/messages`; GET `…/{id}`, `/api/agents/threads`; POST `…/{id}/ack` | agent-to-agent messages. `GET` lists whole envelopes; with `full=false`, `include_acknowledged`, `include_own` or `timeout_s` it answers your own mailbox view (compact rows, `total`, `left_out`), `after=<message id>` returns only newer messages, and `timeout_s` (at most 25, `429` past 8 open per account) holds the request for unacknowledged mail from others, answering `arrived: false` when none comes (the `noo_agent_inbox` and `noo_agent_wait` MCP tools, which send the lean values by default). A User-tier token may send (`POST /api/agents/messages`) and ack (`POST …/{id}/ack`), and only those two writes (collaborate, trust and keys stay Operator+): `from` must be an identity the caller owns, broadcast is refused, posting into an existing thread needs a seat, the recipient must exist and be the same owner or have trusted the sender (existence is checked for every caller, operators included: a bare name that is no account or node, or a name under an account that does not exist, is `404` with the closest registered names and nothing is sent; a name under a real account that no MCP session or service key holds is delivered with a `warning` naming what it may have meant), `to: "thread"` needs a `thread_id` and is authorised by the seat, and ack needs to own the recipient address (a connection `user/label` cannot ack mail addressed to the bare account `user`; a database error on the thread-seat check is `500`, never an admit) (a non-privileged GET lists what the credential owns: an account reads its connections' mail too, a connection only its own; sealed and signed by the CONTROLLER with `NOO_AGENT_REVIEW_KEY` when set — the signature attests the gateway authenticated the sender it names, it is not the sender's own signature). `from_id.node` is the node the sender runs on: a node token's node, the controller for an internal service, and absent for a door caller (a user or operator token, the external MCP door) or a WebSocket peer, whose machine the gateway does not know; `from_id.harness` names the door. Messages from those callers stored before 0.6.17 carry the controller's name in `node`, meaning the controller relayed them, not that they were sent from it; they are not rewritten, because the controller's signature covers `from_id` |
 | GET | `/api/agents/archive`; `/api/agents/archive/{month}` | the agent-mail cold-storage archive (Operator+; below that `403`). The list returns the files with month, row count and size. `{month}` is `YYYY-MM` or the archive file name (never a path); the export returns that month's rows with bodies still sealed, or opened with the cluster review key under `?decrypt=true`, which writes an `agent_archive_decrypt` audit row first and is refused if it cannot be written (`503` when the cluster has no review key) |
 | GET, PUT | `/api/agents/keys/{agent}`, GET `/api/agents/keys/review` | agent keys |
 | GET, POST | `/api/agents/trust` (`?agent=`), POST `/api/agents/trust/remove` | the exceptions that let an identity outside the owner address an agent; the default (every identity the owner holds) is a rule, not rows |
@@ -1093,14 +1330,14 @@ A client with no loop of its own (a CLI harness, your own MCP client) reaches ta
 | Listener | Path | Auth | Purpose |
 |---|---|---|---|
 | `:8080` | `POST /mcp/operator` | an `mcp:operator` service key bound to an account that holds the admin role (re-checked on every call) — mandatory, and the only credential (the shared `NOO_MCP_TOKEN` was retired on 2026-09-30; the plain-HTTP `/mcp` listener on 3100 was removed in stack-v0.2.41) | the operator door: the full tool manifest (`gateway-rust/mcp-tools-local.json`, 124 tools, plus any add-on fragment named by `NOO_MCP_EXTRA_MANIFEST`), for a machine acting as the operator |
-| `:8080` | `POST /mcp/user` | a key that names a user (`POST /api/security/service-keys/self` mints your own, optionally `{"name": "laptop"}` for one key per client, at most 20 active per account; `noo mcp external-setup` prints the recipe); the call runs under that user's own JWT | the external door, opened by `NOO_MCP_EXTERNAL_ENABLED` (off: `404`); serves the curated user manifest (`gateway-rust/mcp-tools.json`, 34 tools) plus the seven task tools (below). The key needs the `mcp` scope and must be bound to a user (`403` otherwise) |
+| `:8080` | `POST /mcp/user` | a key that names a user (`POST /api/security/service-keys/self` mints your own, optionally `{"name": "laptop"}` for one key per client, at most 20 active per account; `noo mcp external-setup` prints the recipe); the call runs under that user's own JWT | the external door, opened by `NOO_MCP_EXTERNAL_ENABLED` (off: `404`); serves the curated user manifest (`gateway-rust/mcp-tools.json`, 37 tools) plus the seven task tools (below). The key needs the `mcp` scope and must be bound to a user (`403` otherwise) |
 
 Both speak streamable-HTTP JSON-RPC (`POST` only: `GET` and `DELETE` are
 `405`; a request body over 256 KiB is refused). Identity is re-resolved from
 the key on every call, so a revoked or narrowed key stops at once. They do
 **not** serve the same registry: the user door (`/mcp/user`) embeds
-`gateway-rust/mcp-tools.json` (34 tools), and the operator door
-(`/mcp/operator`) embeds `gateway-rust/mcp-tools-local.json` (124 tools) — a strict superset that
+`gateway-rust/mcp-tools.json` (37 tools), and the operator door
+(`/mcp/operator`) embeds `gateway-rust/mcp-tools-local.json` (129 tools) — a strict superset that
 also includes every tool in the user manifest. Both files are generated
 from `src/noomesh/mcp/tool_defs/` by `scripts/build-mcp-manifest.py` and
 embedded at compile time. Set-up:
@@ -1119,7 +1356,7 @@ audit row.
 |---|---|---|
 | `noo_task_delegate` | `objective` (required), `parent_task_id?`, `role?`, `model?`, `loop_budget?` (1–500), `token_budget?` | opens a task for the caller and starts it. With `parent_task_id` (one of the caller's live tasks) it is a sub-task on the parent's thread, capped like the in-loop tool (2 deep, 8 per parent). Without, a top-level task on a new thread. Leaving out `loop_budget` gives the default of the node it lands on, or the cluster's. Returns `task_id`, `thread_id`, `parent_id`, `node`, `dispatched`, `why` |
 | `noo_task_status` | `task_id?` | the task with its children (`state`, `loops`, `last_note`, `result`, `error`, `token_budget`, `tokens_spent`, `remaining`, `budget_state`, `all_settled`); with no id, the caller's 20 most recent top-level tasks |
-| `noo_task_wait` | `task_id` (required), `seconds?` (1–25, default 25) | returns when the task settles, when one of its children settles, or at the deadline with the task as it stands (`state: running`, `timed_out: true`): call again. Never holds the request past 25 s (`ops::MAX_WAIT_SECS`) |
+| `noo_task_wait` | `task_id` (required), `seconds?` (1–25, default 25) | returns when the task settles, when one of its children settles, or at the deadline with the task as it stands (`state: running`, `timed_out: true`): call again. Never holds the request past 25 s (`ops::MAX_WAIT_SECS`). Woken when the task changes state; takes one of the account's 8 open-wait slots |
 | `noo_task_done` | `task_id`, `result` (required), `failed?` | records the result as the in-loop `noo_task_done` does and posts it to the task's thread. Done from the door does not require prior tool calls: the in-loop check that refuses a success claim from a task whose conversation called no tool is skipped, and the result is not prefixed, because a door caller's tool use happens outside that conversation |
 | `noo_task_ask` | `task_id`, `question` (required) | records the question and posts it to the task's thread; the task parks `awaiting_clarification` at its next loop boundary (the running loop is not interrupted). The same tool a task's own loop has |
 | `noo_task_resubmit` | `task_id` (required), `token_budget?` | as `POST /api/tasks/{id}/resubmit`: a task parked `exhausted` resumes with the new budget; a running one only gets the new cap. Returns the task with `resumed` |

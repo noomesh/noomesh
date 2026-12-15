@@ -192,6 +192,10 @@ writes the values that match the deployed profile.
 |---|---|---|---|
 | `vllm_max_model_len` | `VLLM_MAX_MODEL_LEN` | `16384` | context window the loop budgets against |
 | `vllm_max_tokens` | `VLLM_MAX_TOKENS` | `4096` | output reserve; keep ≥ 256 for thinking models |
+| `batch_slots` | — | `8` | batch chat items (`POST /api/inference/batches`) that may run at once on this gateway, all batches together; `0` turns batch inference off. Read at startup; see [Sharing interactive chat capacity](../operating/operator-manual.md#sharing-interactive-chat-capacity) |
+| `affinity_ttl_secs` | — | `600` | how long a caller (by its `user`, else by its prompt's leading messages) stays tied to the engine that last served it; `0` turns caller affinity off. Per gateway process, read per request; see [Caller affinity](../operating/operator-manual.md#caller-affinity-keeps-a-caller-on-one-engine) |
+| `affinity_min_prefix_bytes` | — | `2048` | the least prompt content (system and tools included) a prompt-prefix match must cover to steer a request that sends no `user`. Read per request |
+| `affinity_slack` | — | `1` | how many more requests in flight than the first candidate the remembered engine may carry and still be moved ahead of it (0 to 8). Read per request |
 
 ### `coordinator` — the agent loop (gateway)
 

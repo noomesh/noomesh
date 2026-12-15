@@ -128,6 +128,8 @@ pub fn router() -> Router<Arc<AppState>> {
         // Shared-GPU operator hold (node agent `internal/gpuyield`).
         .route("/api/cluster/nodes/{node_id}/gpu/hold", post(gpu_hold))
         .route("/api/cluster/nodes/{node_id}/gpu/release", post(gpu_release))
+        .route("/api/cluster/nodes/{node_id}/gpu/cards/hold", post(gpu_cards_hold))
+        .route("/api/cluster/nodes/{node_id}/gpu/cards/release", post(gpu_cards_release))
         // Measure the node's chat model (harness profile: first_byte_secs).
         .route("/api/cluster/nodes/{node_id}/bench", post(node_bench))
         // ── Native Rust [ported from workers/cluster.py 2026-07-18] ──
@@ -545,6 +547,57 @@ pub(crate) fn carry_load(data: &mut Value, body: &Value) {
     }
 }
 
+/// One reported card, or None when its shape is wrong: `index` a small
+/// non-negative integer, `uuid` `GPU-` plus 8 to 64 hex digits or dashes,
+/// `name` a string of at most 128 characters, `vram_gb` a finite
+/// non-negative number. Only these four keys are kept.
+fn valid_gpu_card(c: &Value) -> Option<Value> {
+    let index = c.get("index")?.as_u64().filter(|i| *i <= 255)?;
+    let uuid = c.get("uuid")?.as_str()?;
+    let tail = uuid.strip_prefix("GPU-")?;
+    if !(8..=64).contains(&tail.len()) || !tail.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return None;
+    }
+    let name = c.get("name")?.as_str().filter(|n| n.chars().count() <= 128)?;
+    let vram = c.get("vram_gb")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+    Some(json!({"index": index, "uuid": uuid, "name": name, "vram_gb": vram}))
+}
+
+/// The node's cards (`gpus`): the beat's list when every entry has the right
+/// shape (at most 16 entries), else none. A beat without `gpus`, with `null`,
+/// or with a malformed list clears the record's copy: the list is only ever
+/// what the latest beat reported, never a stale or half-valid one.
+pub(crate) fn carry_gpus(data: &mut Value, body: &Value) {
+    let cards: Option<Vec<Value>> = body
+        .get("gpus")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() <= 16)
+        .and_then(|a| a.iter().map(valid_gpu_card).collect());
+    match cards.filter(|c| !c.is_empty()) {
+        Some(c) => data["gpus"] = Value::Array(c),
+        None => {
+            if let Some(o) = data.as_object_mut() {
+                o.remove("gpus");
+            }
+        }
+    }
+}
+
+/// A registration rebuilds the record without `gpus`; carry the cards the
+/// stored record (the same node, beaten or registered a moment ago) held until
+/// the first heartbeat replaces or clears them. A registration body that lists
+/// cards is validated as a heartbeat's is and wins. Heartbeats keep
+/// [`carry_gpus`]'s semantics.
+pub(crate) fn carry_gpus_on_register(data: &mut Value, stored: Option<&Value>, body: &Value) {
+    carry_gpus(data, body);
+    if data.get("gpus").is_some() {
+        return;
+    }
+    if let Some(cards) = stored.and_then(|s| s.get("gpus")).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+        data["gpus"] = cards.clone();
+    }
+}
+
 pub(crate) fn carry_lanes(data: &mut Value, body: &Value) {
     match body.get("lanes").filter(|v| v.is_array()) {
         Some(v) => data["lanes"] = v.clone(),
@@ -948,6 +1001,9 @@ async fn node_heartbeat(
     // (placement_fit::gpu_pool_spanning). Omitted = keep the stored value.
     if let Some(v) = body.get("vram_total_gb") { if !v.is_null() { data["vram_total_gb"] = v.clone(); } }
     if let Some(v) = body.get("gpu_vram_gb") { if !v.is_null() { data["gpu_vram_gb"] = v.clone(); } }
+    // Each card's identity (index, uuid, name, vram_gb): exactly the latest
+    // beat's valid list, cleared by a beat without one.
+    carry_gpus(&mut data, &body);
     // Node-broadcast network identity: geographic/site label and the interface
     // the node published its control API on (surfaced for the eval report +
     // dashboard; see NODE_LOCATION and the H-N5 bind_addr broadcast).
@@ -1069,6 +1125,7 @@ async fn node_heartbeat(
     // CLI: {state, foreign_mb, total_mb, free_mb, method, since,
     // paused_backends, need_mb, reason, policy}. An older agent omits it.
     carry_reported(&mut data, &body, "gpu_contention");
+    end_marks_of_finished_holds(&node_id, &body);
     // Per placed backend: does its model server HOLD the placement's model
     // (`crate::model_presence`). Unlike the reports above this
     // is REPLACED every beat and dropped when the beat omits it: a stale
@@ -1706,8 +1763,15 @@ async fn node_register_body(
                 kept.push(key);
             }
         }
+        carry_gpus_on_register(&mut data, from, &body);
         let payload = serde_json::to_vec(&data).unwrap_or_default();
-        let _ = kv.put(node_id, payload.into()).await;
+        if kv.put(node_id, payload.into()).await.is_ok() && node_id != "unknown" {
+            // An agent registers on every start, and an applied bundle
+            // restarts it: dial this node now, in the background, rather
+            // than leaving "reachable again" to the next sweep. Authenticated
+            // above as this node (or the stack); one node cannot name another.
+            crate::node_reachability::probe_on_registration(&state, node_id);
+        }
     }
 
     tracing::info!(node_id = %node_id, kept_from_stored = ?kept, "node registered");
@@ -3155,6 +3219,38 @@ async fn gpu_hold(
 ) -> AppResult {
     let actor = operator.sub().to_string();
     let b = body.map(|Json(b)| b).unwrap_or_else(|| json!({}));
+    no_cards_on_the_node_route(&b)?;
+    let (payload, wait) = hold_payload(&b, &actor)?;
+    gpu_hold_op(&state, actor, &node_id, "hold", payload, wait).await
+}
+
+/// POST /api/cluster/nodes/{node_id}/gpu/cards/hold: the same hold, for the
+/// cards the body's `gpu` names (a list of card indices and `GPU-...` UUIDs,
+/// the grammar of `noo cluster place --gpu`; required). The node's engines on
+/// those cards yield as a node-wide hold yields them (drain first, the same
+/// lease, expiry and refusals); engines on other cards keep serving and keep
+/// taking traffic. The cards are resolved to UUIDs here and sent to the agent
+/// as `gpu_devices`. A node whose agent does not advertise per-card holds is
+/// refused (`gpu_card_hold_unsupported`), never widened to the whole node.
+/// A gateway that predates per-card holds has no such route, so an older one
+/// answers 404 and nothing is held. Operator only; audited as `node_gpu_hold`.
+async fn gpu_cards_hold(
+    State(state): State<Arc<AppState>>,
+    operator: crate::authz::Operator,
+    Path(node_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> AppResult {
+    let actor = operator.sub().to_string();
+    let b = body.map(|Json(b)| b).unwrap_or_else(|| json!({}));
+    let (mut payload, wait) = hold_payload(&b, &actor)?;
+    plan_card_payload(&state, &node_id, b.get("gpu"), &mut payload, false).await?;
+    gpu_hold_op(&state, actor, &node_id, "hold", payload, wait).await
+}
+
+/// The agent's hold request for a body, and how long to wait for it. Pure.
+/// The keys and their order are what a node-wide hold has always sent; a
+/// per-card hold adds `gpu_devices` after this, and nothing else.
+fn hold_payload(b: &Value, actor: &str) -> Result<(Value, std::time::Duration), AppError> {
     let text = |k: &str, max: usize| -> String {
         b.get(k).and_then(Value::as_str).unwrap_or("").trim().chars().take(max).collect()
     };
@@ -3166,7 +3262,7 @@ async fn gpu_hold(
     let legacy = operation_id.is_empty();
     let mut owner = text("owner", 200);
     if owner.is_empty() {
-        owner = actor.clone();
+        owner = actor.to_string();
     }
     let mode = match text("mode", 16).as_str() {
         "" if legacy => "immediate".to_string(),
@@ -3191,7 +3287,50 @@ async fn gpu_hold(
         payload["for_secs"] = json!(secs);
     }
     let wait = std::time::Duration::from_secs(if mode == "drain" { timeout_secs + 60 } else { 90 });
-    gpu_hold_op(&state, actor, &node_id, "hold", payload, wait).await
+    Ok((payload, wait))
+}
+
+/// The whole-node routes never read `gpu`: a body that names cards is refused
+/// there, so a client that means one card can never hold the whole node.
+fn no_cards_on_the_node_route(b: &Value) -> Result<(), AppError> {
+    if b.get("gpu").is_some_and(|v| !v.is_null()) {
+        return Err(AppError::BadRequestCode {
+            code: crate::lane_devices::GPU_SELECTOR_INVALID,
+            msg: "this route holds or releases the whole node and takes no gpu; cards go to /gpu/cards/hold and /gpu/cards/release".into(),
+        });
+    }
+    Ok(())
+}
+
+/// A refused card ask of a hold or release: the selector codes are 400 as
+/// they are for a placement; a node whose agent takes no per-card holds is a
+/// 409 that names the way out.
+fn card_hold_refusal(r: crate::lane_devices::Refusal) -> AppError {
+    if r.code == crate::lane_devices::GPU_CARD_HOLD_UNSUPPORTED {
+        return AppError::ConflictNext { code: r.code, msg: r.msg, next: json!([super::bootstrap::next_cmd("noo upgrade --all", &[])]) };
+    }
+    lane_refusal(r)
+}
+
+/// The body's `gpu` as `gpu_devices` (card UUIDs) in the payload for the
+/// agent; required, so a card route never sends the node-wide request. Pure
+/// beside the record read.
+fn card_payload(gpu: Option<&Value>, node: &Value, node_id: &str, payload: &mut Value, release: bool) -> Result<(), AppError> {
+    let Some(gpu) = gpu.filter(|v| !v.is_null()) else {
+        return Err(AppError::BadRequestCode {
+            code: crate::lane_devices::GPU_SELECTOR_INVALID,
+            msg: "gpu names the cards: indices (1) or GPU UUIDs (GPU-...), for example [1]; the whole node is /gpu/hold".into(),
+        });
+    };
+    let planned = if release { crate::lane_devices::plan_card_release(gpu, node, node_id) } else { crate::lane_devices::plan_card_hold(gpu, node, node_id) };
+    let cards = planned.map_err(card_hold_refusal)?;
+    payload["gpu_devices"] = json!(cards);
+    Ok(())
+}
+
+async fn plan_card_payload(state: &AppState, node_id: &str, gpu: Option<&Value>, payload: &mut Value, release: bool) -> Result<(), AppError> {
+    let node = node_record(state, node_id).await.unwrap_or_else(|| json!({}));
+    card_payload(gpu, &node, node_id, payload, release)
 }
 
 /// Seconds a user hold lasts before it hands back to the automatic policy.
@@ -3232,6 +3371,8 @@ fn gpu_hold_purpose(purpose: &str, workload: &str) -> Result<String, String> {
 /// must match the lease (compare-and-set; 409 `held_by_other` with the
 /// current lease otherwise). `force: true` ends any hold. **A body with no
 /// `operation_id` is a legacy release** (an older CLI): a force, audited so.
+/// A force release of the node also ends every per-card hold; to end one
+/// card's, use `/gpu/cards/release`.
 async fn gpu_release(
     State(state): State<Arc<AppState>>,
     operator: crate::authz::Operator,
@@ -3240,16 +3381,42 @@ async fn gpu_release(
 ) -> AppResult {
     let actor = operator.sub().to_string();
     let b = body.map(|Json(b)| b).unwrap_or_else(|| json!({}));
+    no_cards_on_the_node_route(&b)?;
+    let payload = release_payload(&b);
+    gpu_hold_op(&state, actor, &node_id, "release", payload, std::time::Duration::from_secs(90)).await
+}
+
+/// POST /api/cluster/nodes/{node_id}/gpu/cards/release: ends the hold on the
+/// cards the body's `gpu` names (required; the grammar of a hold's), with the
+/// release's own `{operation_id?, generation?, force?, resume?: "now"}`: the
+/// ids must match each card's lease unless forced, and a body with no
+/// `operation_id` is a force of those cards. Each engine resumes when none of
+/// its cards is held any more. Operator only; audited as `node_gpu_release`.
+async fn gpu_cards_release(
+    State(state): State<Arc<AppState>>,
+    operator: crate::authz::Operator,
+    Path(node_id): Path<String>,
+    body: Option<Json<Value>>,
+) -> AppResult {
+    let actor = operator.sub().to_string();
+    let b = body.map(|Json(b)| b).unwrap_or_else(|| json!({}));
+    let mut payload = release_payload(&b);
+    plan_card_payload(&state, &node_id, b.get("gpu"), &mut payload, true).await?;
+    gpu_hold_op(&state, actor, &node_id, "release", payload, std::time::Duration::from_secs(90)).await
+}
+
+/// The agent's release request for a body. Pure; the keys a node-wide
+/// release has always sent.
+fn release_payload(b: &Value) -> Value {
     let operation_id: String = b.get("operation_id").and_then(Value::as_str).unwrap_or("").trim().chars().take(64).collect();
     let legacy = operation_id.is_empty();
     let generation = b.get("generation").and_then(Value::as_u64).unwrap_or(0);
     let force = legacy || b.get("force").and_then(Value::as_bool).unwrap_or(false);
     let resume_now = b.get("resume").and_then(Value::as_str).is_some_and(|r| r.eq_ignore_ascii_case("now"));
-    let payload = json!({
+    json!({
         "operation_id": operation_id, "generation": generation, "force": force, "legacy": legacy,
         "resume": if resume_now { "now" } else { "" },
-    });
-    gpu_hold_op(&state, actor, &node_id, "release", payload, std::time::Duration::from_secs(90)).await
+    })
 }
 
 /// A drain hold waits this long for the GPU backends to go idle unless the
@@ -3274,6 +3441,12 @@ impl GpuTransition {
         }
         Ok(Self(node_id.to_string()))
     }
+
+    /// Is a hold or release in flight on the node? Looks only: the slot is
+    /// not taken, so nothing that asks can make a call answer 409.
+    pub(crate) fn in_flight(node_id: &str) -> bool {
+        GPU_TRANSITIONS.get().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).contains(node_id))
+    }
 }
 
 impl Drop for GpuTransition {
@@ -3294,13 +3467,30 @@ pub(crate) async fn node_record(state: &AppState, node_id: &str) -> Option<Value
 /// The lanes a hold will pause, as the node last reported them
 /// (`gpu_contention.gpu_backends`, agents from 0.6.10); empty when unknown.
 pub(crate) async fn reported_gpu_lanes(state: &AppState, node_id: &str) -> Vec<String> {
-    node_record(state, node_id)
-        .await
-        .as_ref()
+    drain_lane_set(node_record(state, node_id).await.as_ref())
+}
+
+/// The lanes a drain takes out of routing: the node's reported GPU lanes
+/// (full backend keys: `vllm`, `vllm:b`) and, whenever it reports any, every
+/// vLLM lane its record lists as running, so a lane the report has not caught
+/// up with yet does not keep taking traffic through the drain. A node that
+/// reports none is drained whole by the caller. Pure.
+pub(crate) fn drain_lane_set(record: Option<&Value>) -> Vec<String> {
+    let mut lanes: Vec<String> = record
         .and_then(|r| r.pointer("/gpu_contention/gpu_backends"))
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if lanes.is_empty() {
+        return lanes;
+    }
+    let running = record.and_then(|r| r.get("running_backends")).and_then(Value::as_object);
+    for key in running.into_iter().flat_map(|m| m.keys()) {
+        if crate::backend_key::is_vllm(key) && !lanes.iter().any(|l| l == key) {
+            lanes.push(key.clone());
+        }
+    }
+    lanes
 }
 
 /// The node record with the agent's `gpu_contention` in place of the one the
@@ -3339,12 +3529,37 @@ pub(crate) async fn gpu_hold_op(
     wait: std::time::Duration,
 ) -> AppResult {
     let _slot = GpuTransition::take(node_id)?;
+    // A hold or release that names cards (`gpu_devices`) acts on those cards'
+    // engines only; the node's own marks (`set_node_draining`) are never
+    // touched by it.
+    let cards: Option<Vec<String>> = payload
+        .get("gpu_devices")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
     let draining = op == "hold" && payload["mode"] == "drain";
     // Which lanes leave routing while the hold drains: the GPU lanes the
     // node reported, so its CPU lanes keep serving; a node that reports
     // none (an older agent) loses every lane for the drain.
     let mut drain_lanes: Vec<String> = Vec::new();
-    if draining {
+    // The gateway's own marks before this call (not the heartbeat's list): a
+    // card hold adds to them and a failed one leaves them as they were.
+    let own_marks: Vec<String> = crate::coordinator::classes::lanes_marked(node_id);
+    // A node-wide lease with this operation id already in force before the call:
+    // a card hold that reuses its id is never taken to have created it.
+    let had_node_lease = if op == "hold" && cards.is_some() {
+        node_record(state, node_id).await.is_some_and(|r| node_lease_has_op(&r, payload["operation_id"].as_str().unwrap_or("")))
+    } else {
+        false
+    };
+    if let (true, Some(cards)) = (draining, cards.as_deref()) {
+        let record = node_record(state, node_id).await;
+        drain_lanes = card_drain_lanes(record.as_ref(), cards, &own_marks);
+        // Only the engines on the held cards leave routing; with none on
+        // them nothing is marked.
+        if !drain_lanes.is_empty() {
+            crate::coordinator::classes::set_lanes_paused(node_id, &drain_lanes);
+        }
+    } else if draining {
         drain_lanes = reported_gpu_lanes(state, node_id).await;
         // Nothing new is routed to those lanes from this moment: before the
         // agent closes admission, before anything stops.
@@ -3354,10 +3569,21 @@ pub(crate) async fn gpu_hold_op(
             crate::coordinator::classes::set_lanes_paused(node_id, &drain_lanes);
         }
     }
-    let link = crate::node_link::NodeLink::for_node(state, node_id).await?;
+    let link = match crate::node_link::NodeLink::for_node(state, node_id).await {
+        Ok(link) => link,
+        Err(e) => {
+            // The agent was never asked: a card route leaves the marks as they
+            // were before this call. (A node-wide route keeps its drain marks
+            // here, as it always has.)
+            if cards.is_some() {
+                crate::coordinator::classes::set_lanes_paused(node_id, &own_marks);
+            }
+            return Err(e);
+        }
+    };
     let req = link.request(reqwest::Method::POST, &format!("/gpu/{op}")).json(&payload).timeout(wait);
     let outcome = req.send().await;
-    let (ok, result) = match outcome {
+    let (mut ok, mut result) = match outcome {
         Ok(resp) if resp.status().is_success() => {
             // The 2xx says the hold changed; an answer that cannot be read
             // does not undo that, so `ok` stays true and the caller gets the
@@ -3380,7 +3606,42 @@ pub(crate) async fn gpu_hold_op(
         }
         Err(e) => (false, Err(AppError::Upstream(format!("Failed to contact node agent: {e}")))),
     };
-    let marks = hold_marks(op, ok, result.as_ref().ok(), draining, &drain_lanes);
+    // An agent that took the ask for a hold on the whole node (one rolled back
+    // since its heartbeat said otherwise) answers without the held cards: the
+    // gateway ends exactly that lease at once and says the cards are not
+    // supported; it is never left holding more than was asked.
+    let mut widened = false;
+    if let (true, "hold", Some(cs), Ok(ans)) = (ok, op, cards.as_deref(), result.as_ref()) {
+        if !crate::lane_devices::answer_holds_cards(ans, cs) {
+            widened = true;
+            let undone = !had_node_lease && end_widened_hold(&link, ans, &payload).await;
+            ok = false;
+            result = Err(AppError::ConflictNext {
+                code: crate::lane_devices::GPU_CARD_HOLD_UNSUPPORTED,
+                msg: format!(
+                    "{node_id}'s agent answered a hold on named cards without holding them; {}",
+                    if undone {
+                        "the hold it took on the whole node was ended at once, and nothing is held"
+                    } else {
+                        "it may be holding the whole node: read its GPU status and release it"
+                    }
+                ),
+                next: json!([super::bootstrap::next_cmd("noo upgrade --all", &[])]),
+            });
+        }
+    }
+    // The marks this call sets belong to the generation its answer returned:
+    // a heartbeat older than it never ends them.
+    if ok && !widened {
+        if let Some(g) = result.as_ref().ok().and_then(|v| v.pointer("/gpu_contention/generation")).and_then(Value::as_u64) {
+            crate::coordinator::classes::note_hold_generation(node_id, g);
+        }
+    }
+    let marks = match cards.as_deref() {
+        Some(_) if widened => HoldMarks { draining: Some(false), lanes: Some(own_marks.clone()) },
+        Some(cs) => card_hold_marks(op, ok, result.as_ref().ok(), cs, &own_marks),
+        None => hold_marks(op, ok, result.as_ref().ok(), draining, &drain_lanes),
+    };
     if let Some(on) = marks.draining {
         crate::coordinator::classes::set_node_draining(node_id, on);
     }
@@ -3407,7 +3668,9 @@ pub(crate) async fn gpu_hold_op(
         )
         .outcome(if ok { crate::audit::Outcome::Ok } else { crate::audit::Outcome::Error })
         .details(json!({"node": node_id, "op": op, "request": payload, "lease": lease,
-               "force": payload["force"], "legacy": payload["legacy"]})),
+               "force": payload["force"], "legacy": payload["legacy"],
+               "cards": payload.get("gpu_devices").cloned().unwrap_or(Value::Null),
+               "card_leases": result.as_ref().ok().and_then(|v| v.pointer("/gpu_contention/held_cards").cloned()).unwrap_or(Value::Null)})),
     ).await;
     let mut out = result?;
     out["node"] = json!(node_id);
@@ -3440,10 +3703,147 @@ pub(crate) fn hold_marks(op: &str, ok: bool, body: Option<&Value>, draining: boo
             None => keep,
         },
         ("hold", false) if draining => HoldMarks { draining: Some(false), lanes: (!drain_lanes.is_empty()).then(Vec::new) },
-        // A release ends both marks, whatever the hold's answer was: before
-        // this it cleared only the lanes, so a kept drain mark outlived it.
-        ("release", true) => HoldMarks { draining: Some(false), lanes: Some(Vec::new()) },
+        // A release ends both marks, whatever the hold's answer was, except
+        // the lanes a lent card still keeps paused (none unless a per-card
+        // hold is in force on the node).
+        ("release", true) => HoldMarks { draining: Some(false), lanes: Some(body.map(lanes_after_release).unwrap_or_default()) },
         _ => keep,
+    }
+}
+
+/// The lanes still out of routing after a release, from the agent's answer: the
+/// ones a lent card keeps paused, and every paused one while the node-wide
+/// hold is still in force. Empty for an answer that carries neither.
+pub(crate) fn lanes_after_release(body: &Value) -> Vec<String> {
+    let mut out = crate::lane_devices::held_card_backends(body);
+    if matches!(body.pointer("/gpu_contention/state").and_then(Value::as_str), Some("held" | "draining")) {
+        out.extend(crate::coordinator::classes::paused_backends_of(body));
+        out.sort();
+        out.dedup();
+    }
+    out
+}
+
+/// The lanes a drain for a hold on `cards` takes out of routing: the engines
+/// on them (from the record's `backend_cards`), added to the lanes the
+/// gateway has marked itself (`own`). Empty when no engine sits on them:
+/// nothing is marked. Pure.
+pub(crate) fn card_drain_lanes(record: Option<&Value>, cards: &[String], own: &[String]) -> Vec<String> {
+    let on = record.map(|r| crate::lane_devices::engines_on_cards(r, cards)).unwrap_or_default();
+    if on.is_empty() {
+        return on;
+    }
+    let mut lanes = own.to_vec();
+    lanes.extend(on);
+    lanes.sort();
+    lanes.dedup();
+    lanes
+}
+
+/// The marks after a hold or release that names `cards`, pure. The node is not
+/// marked draining: only lanes move, and only from `own`, the gateway's own
+/// marks before the call.
+///
+/// - A hold that is on adds exactly the keys whose cards (`backend_cards` of
+///   the answer) intersect the cards just held.
+/// - A hold that failed, was refused or timed out puts `own` back exactly.
+/// - A release removes exactly the keys on the released cards that have no
+///   held card left, and none while the node-wide hold is in force.
+pub(crate) fn card_hold_marks(op: &str, ok: bool, body: Option<&Value>, cards: &[String], own: &[String]) -> HoldMarks {
+    let keep = HoldMarks { draining: None, lanes: None };
+    match (op, ok) {
+        // An answer that cannot be read leaves the drain's marks as they are.
+        ("hold", true) => match body {
+            Some(v) => {
+                let mut lanes = own.to_vec();
+                lanes.extend(crate::lane_devices::engines_on_cards(v, cards));
+                lanes.sort();
+                lanes.dedup();
+                HoldMarks { draining: None, lanes: Some(lanes) }
+            }
+            None => keep,
+        },
+        ("hold", false) => HoldMarks { draining: None, lanes: Some(own.to_vec()) },
+        ("release", true) => match body {
+            Some(v) => {
+                let node_wide = matches!(v.pointer("/gpu_contention/state").and_then(Value::as_str), Some("held" | "draining"));
+                let still = crate::lane_devices::held_card_backends(v);
+                let ended = crate::lane_devices::engines_on_cards(v, cards);
+                let lanes = own.iter().filter(|l| node_wide || still.contains(l) || !ended.contains(l)).cloned().collect();
+                HoldMarks { draining: None, lanes: Some(lanes) }
+            }
+            None => keep,
+        },
+        _ => keep,
+    }
+}
+
+/// Does the node's record show a node-wide lease carrying this operation id?
+pub(crate) fn node_lease_has_op(record: &Value, op: &str) -> bool {
+    !op.is_empty() && record.pointer("/gpu_contention/lease/operation_id").and_then(Value::as_str) == Some(op)
+}
+
+/// Clear the gateway's marks for lanes a heartbeat says are no longer held:
+/// the agent's lease or card hold ended by itself (an expiry), so the lane
+/// returns to routing without a release. Nothing is touched while a hold or
+/// release call on the node is in flight, nor while the heartbeat still shows
+/// the node-wide lease, the held card or the lane paused.
+pub(crate) fn end_marks_of_finished_holds(node_id: &str, beat: &Value) {
+    let own = crate::coordinator::classes::lanes_marked(node_id);
+    if own.is_empty() || GpuTransition::in_flight(node_id) {
+        // A hold or release call is in flight: its answer sets the marks. The
+        // beat only looks at the slot; it never takes it, so it can never make
+        // a hold or release answer "already in progress".
+        return;
+    }
+    let noted = crate::coordinator::classes::hold_generation(node_id);
+    if let Some(keep) = marks_after_beat(&own, beat, noted) {
+        // Replaced only if the marks are still what this beat judged: a hold
+        // that set them meanwhile is not overwritten.
+        if crate::coordinator::classes::replace_lanes_if(node_id, &own, &keep) {
+            tracing::info!(node_id, kept = ?keep, ended = ?own.iter().filter(|l| !keep.contains(l)).collect::<Vec<_>>(), "gpu_hold_marks_ended_by_heartbeat");
+        }
+    }
+}
+
+/// The marks a heartbeat leaves: `None` when it changes nothing. A heartbeat
+/// with no `gpu_contention` (an older agent), one that carries no
+/// `generation`, one OLDER than the last hold or release answer (its
+/// generation is below the one that answer returned: it was taken before the
+/// hold) or one that shows the node-wide lease changes nothing; otherwise a
+/// mark stays only while the agent still lists the lane paused or a held card
+/// keeps it. Pure.
+pub(crate) fn marks_after_beat(marks: &[String], beat: &Value, noted_generation: Option<u64>) -> Option<Vec<String>> {
+    let gc = beat.get("gpu_contention").filter(|v| v.is_object())?;
+    let generation = gc.get("generation").and_then(Value::as_u64)?;
+    if noted_generation.is_some_and(|n| generation < n) {
+        return None;
+    }
+    if matches!(gc.get("state").and_then(Value::as_str), Some("held" | "draining")) || gc.get("lease").is_some_and(|l| !l.is_null()) {
+        return None;
+    }
+    let mut still = crate::coordinator::classes::paused_backends_of(beat);
+    still.extend(crate::lane_devices::held_card_backends(beat));
+    let keep: Vec<String> = marks.iter().filter(|m| still.contains(m)).cloned().collect();
+    (keep.len() != marks.len()).then_some(keep)
+}
+
+/// End the hold an agent took on the whole node when it was asked for cards:
+/// release exactly that lease (compare-and-set on the id and generation the
+/// answer names, and only when the id is the one this call sent). True when
+/// the agent accepted the release.
+async fn end_widened_hold(link: &crate::node_link::NodeLink, answer: &Value, sent: &Value) -> bool {
+    let op = sent["operation_id"].as_str().unwrap_or("");
+    let lease = answer.pointer("/gpu_contention/lease");
+    let (Some(lease), false) = (lease, op.is_empty()) else { return false };
+    if lease.get("operation_id").and_then(Value::as_str) != Some(op) {
+        return false;
+    }
+    let body = json!({"operation_id": op, "generation": lease.get("generation").and_then(Value::as_u64).unwrap_or(0),
+        "force": false, "legacy": false, "resume": "now"});
+    match link.request(reqwest::Method::POST, "/gpu/release").json(&body).timeout(std::time::Duration::from_secs(90)).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
     }
 }
 
@@ -3924,7 +4324,7 @@ pub(crate) fn backend_start_cooled_down(node_id: &str, backend: &str) -> bool {
 /// `:latest` from a 0.6.6 agent, 2026-10-20). It is skipped, logged, and the
 /// next candidate (or the node's own versioned default) is used.
 pub(crate) fn backend_image_ref(backend: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let (operator, locked) = match backend {
+    let (operator, locked) = match crate::backend_key::kind_of(backend) {
         "vllm" => ("VLLM_IMAGE", "NOO_BACKEND_IMAGE_VLLM"),
         "vllm-secondary" => ("VLLM2_IMAGE", "NOO_BACKEND_IMAGE_VLLM_SECONDARY"),
         "ollama" => ("OLLAMA_IMAGE", "NOO_BACKEND_IMAGE_OLLAMA"),
@@ -3984,6 +4384,28 @@ pub(crate) fn is_floating_image_ref(r: &str) -> bool {
     }
 }
 
+/// The machine-readable code of a backend name that carries the kind/lane
+/// separator.
+pub(crate) const BACKEND_NAME_IS_A_KIND: &str = "backend_name_is_a_kind";
+
+/// A backend name an operator types is an engine kind (`vllm`, `ollama`,
+/// `llamacpp`, ...): a name that contains the key separator is refused with
+/// [`BACKEND_NAME_IS_A_KIND`]. Every name without a separator is unchanged.
+/// Removing (`placement_delete`) and stopping stay permissive so a stray row
+/// can always be cleared.
+pub(crate) fn refuse_backend_key_separator(backend: &str) -> Result<(), AppError> {
+    if !backend.contains(crate::backend_key::SEP) {
+        return Ok(());
+    }
+    Err(AppError::BadRequestCode {
+        code: BACKEND_NAME_IS_A_KIND,
+        msg: format!(
+            "backend name '{backend}' is not an engine kind: a backend name is an engine kind such as vllm, vllm-secondary, ollama or llamacpp, with no '{}' in it",
+            crate::backend_key::SEP
+        ),
+    })
+}
+
 /// POST /api/cluster/backends/start — Start a backend on a node.
 ///
 /// Native Rust: resolves node, sends POST to node-agent, polls health.
@@ -3996,6 +4418,7 @@ async fn backends_start(
         .or(body.backend_type)
         .or(body.type_field)
         .unwrap_or_else(|| "ollama".into());
+    refuse_backend_key_separator(&backend)?;
     let model = body.model.unwrap_or_default();
     Ok(Json(
         start_backend_core(&state, body.node_id.as_deref(), &backend, &model).await?,
@@ -4067,14 +4490,14 @@ pub(crate) async fn start_backend_core(
     // what their local .env says. Empty/missing fields fall through to
     // the worker's env (backwards compat for hand-started backends).
     let mut start_body = json!({"backend": backend, "model": model});
-    if backend == "vllm" {
+    if crate::backend_key::is_kind(&backend, "vllm") {
         start_body["gpu_count"] = json!(1);
     }
     if let Some(image) = backend_image_ref(backend.as_str(), &|k: &str| std::env::var(k).ok()) {
         start_body["image"] = json!(image);
     }
     let env = std::env::var;
-    if backend == "vllm" {
+    if crate::backend_key::is_kind(&backend, "vllm") {
         for (key, json_field) in [
             ("VLLM_TOOL_PARSER", "tool_parser"),
             ("VLLM_REASONING_PARSER", "reasoning_parser"),
@@ -4447,6 +4870,7 @@ pub(crate) async fn models_pull(
         return Err(AppError::BadRequest("model is required".into()));
     }
     let backend = body.backend.unwrap_or_else(|| "ollama".into());
+    refuse_backend_key_separator(&backend)?;
 
     // Resolve target node
     let node_id = if let Some(ref nid) = body.node_id {
@@ -4549,6 +4973,7 @@ async fn desired_config_get(
     // apply: an admin reading a node's desired config is a legitimate and
     // different act from a node reading its neighbour's. Narrowing that would
     // break the UI and CLI to no security end.
+    let caller_is_node = caller.is_some();
     if let Some(axum::Extension(crate::auth::ClusterNode(caller_node, _))) = caller {
         if caller_node != node_id {
             tracing::warn!(
@@ -4589,8 +5014,9 @@ async fn desired_config_get(
         Option<String>,
         Option<i64>,
         bool,
+        Option<Value>,
     )> = sqlx::query_as(
-        "SELECT backend, model, image, port, tls, env, desired_state, role, target, memory_limit_bytes, keep_warm \
+        "SELECT backend, model, image, port, tls, env, desired_state, role, target, memory_limit_bytes, keep_warm, gpu_devices \
              FROM noo_backend_placements WHERE node_id = $1 ORDER BY backend, role",
     )
     .bind(&node_id)
@@ -4601,9 +5027,9 @@ async fn desired_config_get(
     let placement_json: Vec<Value> = placements
         .into_iter()
         .map(
-            |(backend, model, image, port, tls, env, desired_state, role, target, memory_limit_bytes, keep_warm)| {
+            |(backend, model, image, port, tls, env, desired_state, role, target, memory_limit_bytes, keep_warm, gpu_devices)| {
                 let image = placement_image(&backend, image, &|k: &str| std::env::var(k).ok());
-                json!({
+                let mut row = json!({
                     "backend": backend,
                     "model": model,
                     "image": image,
@@ -4621,10 +5047,26 @@ async fn desired_config_get(
                     // (keep_alive -1 + a preload) on any ollama runtime. An
                     // agent that predates it ignores the key.
                     "keep_warm": keep_warm,
-                })
+                });
+                placement_cards_json(&mut row, &backend, &gpu_devices_of(gpu_devices.as_ref()));
+                row
             },
         )
         .collect();
+    // A node is never handed a named-lane row without cards (it would run
+    // unpinned), nor, when its latest record reports no cards, a row that
+    // names cards (an agent that predates cards would run it on every card).
+    // Only the node's own read is filtered; the operator sees every row.
+    let placement_json = if caller_is_node {
+        let has_cards = if placement_json.iter().any(|r| r.get("gpu_devices").is_some()) {
+            node_record(&state, &node_id).await.is_some_and(|n| crate::lane_devices::node_has_cards(&n))
+        } else {
+            true
+        };
+        crate::lane_devices::rows_for_node(placement_json, has_cards)
+    } else {
+        placement_json
+    };
 
     // External MCP servers placed on THIS node: the
     // registry row joined to its placement, enabled servers only. The
@@ -5133,6 +5575,12 @@ struct PlacementBody {
     /// stored flag for the same model and clears it on a model change (the
     /// target's rule): warm was declared for THAT model.
     keep_warm: Option<bool>,
+    /// `--gpu`: the cards a vLLM placement is bound to, each a card index or a
+    /// GPU UUID, resolved against the node's reported cards at place time and
+    /// stored as UUIDs (`crate::lane_devices`). Absent keeps the stored cards;
+    /// an empty list clears them (the default lane only: a named lane names
+    /// its cards).
+    gpu: Option<Value>,
 }
 
 /// Which placements may be declared warm: an ollama chat model. vLLM and
@@ -5160,7 +5608,7 @@ pub(crate) fn validate_target(backend: &str, target: Option<&str>, node: &Value)
     if backend == "harness" {
         return Err("the harness is a host service: it has no hardware target".into());
     }
-    if t == "cpu" && (backend == "vllm" || backend == "vllm-secondary") {
+    if t == "cpu" && crate::backend_key::is_vllm(backend) {
         return Err("vLLM runs on a GPU only: place a llamacpp or ollama model to run on cpu".into());
     }
     if t == "gpu" && crate::placement_fit::node_reports_memory(node) && !crate::placement_fit::node_has_gpu(node) {
@@ -5186,7 +5634,7 @@ pub(crate) const VLLM_MIN_COMPUTE_CAP: &str = "7.5";
 
 /// The backends that run the pinned vLLM image.
 pub(crate) fn is_vllm_backend(backend: &str) -> bool {
-    matches!(backend, "vllm" | "vllm-secondary")
+    crate::backend_key::is_vllm(backend)
 }
 
 /// What the pinned vLLM makes of a GPU of compute capability `cap` (the
@@ -5251,7 +5699,7 @@ pub(crate) fn validate_vllm_compute(node_id: &str, backend: &str, desired: &str,
 /// and says so). A node that reports no card count is not refused. Only the
 /// `vllm` backend carries the ask: the node agent reads it for no other.
 pub(crate) fn validate_vllm_gpus(node_id: &str, backend: &str, desired: &str, env: Option<&Value>, node: &Value, force: bool) -> Result<Option<String>, String> {
-    if desired != "running" || backend != "vllm" {
+    if desired != "running" || !crate::backend_key::is_kind(backend, "vllm") {
         return Ok(None);
     }
     let Some(env) = env.and_then(Value::as_object) else { return Ok(None) };
@@ -5585,6 +6033,26 @@ pub(crate) const PLACEMENT_UPSERT: &str =
        desired_state = $8, \
        updated_at = NOW()";
 
+/// No env: the peer of a placement whose stored env is not an object.
+static EMPTY_ENV: std::sync::LazyLock<serde_json::Map<String, Value>> = std::sync::LazyLock::new(serde_json::Map::new);
+
+/// A placement row's lane and cards, added to its JSON only when set: an
+/// older agent ignores a key it does not know, and a row with neither is
+/// byte-for-byte what it was.
+pub(crate) fn placement_cards_json(row: &mut Value, backend: &str, devices: &[String]) {
+    if let Some(lane) = crate::backend_key::lane_of(backend) {
+        row["lane"] = json!(lane);
+    }
+    if !devices.is_empty() {
+        row["gpu_devices"] = json!(devices);
+    }
+}
+
+/// A refused card or lane ask as its 400 with the machine-readable code.
+fn lane_refusal(r: crate::lane_devices::Refusal) -> AppError {
+    AppError::BadRequestCode { code: r.code, msg: r.msg }
+}
+
 /// One stored placement, as the fit check needs it.
 #[derive(Clone, Debug)]
 pub(crate) struct StoredPlacement {
@@ -5597,6 +6065,17 @@ pub(crate) struct StoredPlacement {
     pub target: Option<String>,
     /// `--keep-warm`: held resident by the node agent (the fit check marks it).
     pub keep_warm: bool,
+    /// The GPU UUIDs a vLLM placement is bound to (`--gpu`); empty for every
+    /// placement that names no cards.
+    pub gpu_devices: Vec<String>,
+}
+
+/// A stored `gpu_devices` column as the list of UUIDs it holds (NULL, or
+/// anything that is not an array of strings, is none).
+pub(crate) fn gpu_devices_of(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
 }
 
 /// The keep-warm flag a placement would have AFTER the upsert: the given one,
@@ -5658,6 +6137,7 @@ fn spec_of(sp: &StoredPlacement) -> Option<crate::placement_fit::Spec> {
         env: sp.env.as_object().cloned().unwrap_or_default(),
         target: sp.target.clone(),
         keep_warm: sp.keep_warm,
+        gpu_devices: sp.gpu_devices.clone(),
     })
 }
 
@@ -5747,8 +6227,9 @@ async fn harness_kind_fit(
 }
 
 pub(crate) async fn stored_placements(state: &AppState, node_id: &str) -> Result<Vec<StoredPlacement>, AppError> {
-    let rows: Vec<(String, String, Option<String>, Value, String, Option<String>, bool)> = sqlx::query_as(
-        "SELECT backend, role, model, env, desired_state, target, keep_warm FROM noo_backend_placements WHERE node_id = $1 ORDER BY backend, role",
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(String, String, Option<String>, Value, String, Option<String>, bool, Option<Value>)> = sqlx::query_as(
+        "SELECT backend, role, model, env, desired_state, target, keep_warm, gpu_devices FROM noo_backend_placements WHERE node_id = $1 ORDER BY backend, role",
     )
     .bind(node_id)
     .fetch_all(&state.db)
@@ -5756,7 +6237,9 @@ pub(crate) async fn stored_placements(state: &AppState, node_id: &str) -> Result
     .map_err(|e| AppError::Internal(format!("placements query: {e}")))?;
     Ok(rows
         .into_iter()
-        .map(|(backend, role, model, env, desired_state, target, keep_warm)| StoredPlacement { backend, role, model, env, desired_state, target, keep_warm })
+        .map(|(backend, role, model, env, desired_state, target, keep_warm, devices)| StoredPlacement {
+            backend, role, model, env, desired_state, target, keep_warm, gpu_devices: gpu_devices_of(devices.as_ref()),
+        })
         .collect())
 }
 
@@ -6054,6 +6537,10 @@ async fn placement_put(
     Path((node_id, backend)): Path<(String, String)>,
     Json(mut body): Json<PlacementBody>,
 ) -> AppResult {
+    // A key is `<kind>` or `<kind>:<lane>`; only kind vllm takes a lane. The
+    // whole ask (lane, cards, card in use) is judged below by
+    // `lane_devices::plan`; a malformed key is refused before anything is read.
+    crate::lane_devices::check_key(&backend).map_err(lane_refusal)?;
     let desired = body.desired_state.clone().unwrap_or_else(|| "running".into());
     if !matches!(desired.as_str(), "running" | "stopped") {
         return Err(AppError::BadRequest(
@@ -6118,6 +6605,50 @@ async fn placement_put(
     }
 
     let target = body.target.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    // The cards (`gpu`, a lane): index to UUID against the node's reported
+    // cards, the count against the env, and every card against the other
+    // stored vLLM placements. Before the target and fit checks, so a lane or a
+    // card is refused with its own code; `force` is not read here, because it
+    // passes fit verdicts and never a card the node cannot give.
+    let mut gpu_devices: Option<Vec<String>> = None;
+    let mut stored_devices: Vec<String> = Vec::new();
+    if crate::backend_key::is_kind(&backend, "vllm") || backend.contains(crate::backend_key::SEP) || body.gpu.is_some() {
+        let existing = stored_placements(&state, &node_id).await?;
+        let mine = existing.iter().find(|e| same_placement_slot(e, &backend, &role, body.model.as_deref()));
+        stored_devices = mine.map(|m| m.gpu_devices.clone()).unwrap_or_default();
+        let node = node_record(&state, &node_id).await.unwrap_or_else(|| json!({}));
+        let (_, eff_env) = effective_after_upsert(mine, body.model.as_deref(), body.env.as_ref());
+        let eff_env = eff_env.as_object().cloned().unwrap_or_default();
+        let eff_target = effective_target_after_upsert(mine, body.model.as_deref(), target);
+        let peers: Vec<crate::lane_devices::Peer> = existing
+            .iter()
+            .filter(|e| e.desired_state == "running" && e.backend != backend)
+            .map(|e| crate::lane_devices::Peer { backend: &e.backend, env: e.env.as_object().unwrap_or(&EMPTY_ENV), gpu_devices: &e.gpu_devices })
+            .collect();
+        let ask = crate::lane_devices::Ask {
+            node_id: &node_id,
+            backend: &backend,
+            desired_running: desired == "running",
+            gpu: body.gpu.as_ref(),
+            stored: &stored_devices,
+            target: eff_target.as_deref(),
+            env: &eff_env,
+        };
+        gpu_devices = crate::lane_devices::plan(&ask, &node, &peers).map_err(lane_refusal)?;
+        // A card that is lent is not placed onto; `force` never passes this either.
+        crate::lane_devices::held_refusal(
+            &node,
+            &node_id,
+            &backend,
+            desired == "running",
+            gpu_devices.as_deref(),
+            &stored_devices,
+            &eff_env,
+            mine.map(|m| m.env.as_object().unwrap_or(&EMPTY_ENV)),
+            mine.is_some_and(|m| m.desired_state == "running"),
+        )
+        .map_err(lane_refusal)?;
+    }
     if target.is_some() {
         let node = node_fit_facts(&state, &node_id).await?;
         validate_target(&backend, target, &node).map_err(AppError::BadRequest)?;
@@ -6146,7 +6677,7 @@ async fn placement_put(
         let (model, env) = effective_after_upsert(mine, body.model.as_deref(), body.env.as_ref());
         let ptarget = effective_target_after_upsert(mine, body.model.as_deref(), target);
         let keep_warm = effective_keep_warm_after_upsert(mine, body.model.as_deref(), body.keep_warm);
-        let proposed = StoredPlacement { backend: backend.clone(), role: role.clone(), model, env, desired_state: "running".into(), target: ptarget, keep_warm };
+        let proposed = StoredPlacement { backend: backend.clone(), role: role.clone(), model, env, desired_state: "running".into(), target: ptarget, keep_warm, gpu_devices: gpu_devices.clone().unwrap_or_default() };
         if proposed.model.as_deref().is_some_and(|m| !m.is_empty()) {
             let mut node = node_fit_facts(&state, &node_id).await?;
             with_size_hint(&mut node, proposed.model.as_deref(), body.model_size_bytes);
@@ -6163,6 +6694,14 @@ async fn placement_put(
                 fit_warnings.push(format!("forced past a does-not-fit verdict: {}", after.refusal_message(&node_id)));
             }
             fit_warnings.extend(after.warnings.iter().cloned());
+            // A model larger than the cards it is bound to: the minimal
+            // per-card check (what else sits on each card is the node's rule).
+            if let Some(why) = spec_of(&proposed).and_then(|sp| crate::placement_fit::pinned_cards_refusal(&node, &sp)) {
+                if !body.force {
+                    return Err(AppError::Conflict(format!("{why} (--force places it anyway)")));
+                }
+                fit_warnings.push(format!("forced past a model larger than its cards: {why}"));
+            }
             // The llama.cpp container's memory limit, from this placement's row.
             if backend == "llamacpp" {
                 if let Some(r) = after.rows.iter().find(|r| r.backend == backend && r.role == role && body.model.as_deref().is_none_or(|m| r.model == m)) {
@@ -6311,6 +6850,14 @@ async fn placement_put(
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Internal(format!("placement upsert: {e}")))?;
+    // The cards are written only when they change (never for a placement that
+    // names none, so an existing row and an existing body are untouched).
+    if gpu_devices.clone().unwrap_or_default() != stored_devices {
+        let slot_model = if role == "embed" { body.model.clone().unwrap_or_default() } else { String::new() };
+        crate::repo::cluster::set_placement_gpu_devices(&mut tx, &node_id, &backend, &role, &slot_model, gpu_devices.as_ref().map(|d| json!(d)).as_ref())
+            .await
+            .map_err(|e| AppError::Internal(format!("placement upsert: gpu_devices: {e}")))?;
+    }
     crate::repo::backend_unplaced::kill(&mut *tx, &node_id, &backend, &role)
         .await
         .map_err(|e| AppError::Internal(format!("placement upsert: unplace record: {e}")))?;
@@ -6321,6 +6868,8 @@ async fn placement_put(
     nudge_reconcile(state.clone(), node_id.clone());
     Ok(Json(json!({
         "ok": true, "node_id": node_id, "backend": backend, "role": role,
+        "lane": crate::backend_key::lane_of(&backend),
+        "gpu_devices": gpu_devices,
         "keep_warm": body.keep_warm,
         "fit": fit_json, "warnings": fit_warnings,
         "memory_limit": memory_limit.map(|(b, why)| json!({"bytes": b, "why": why})),
@@ -6468,7 +7017,7 @@ async fn placement_fit_post(
             let target = effective_target_after_upsert(mine, Some(&w.model), target);
             with_size_hint(&mut node, Some(&w.model), w.model_size_bytes);
             let keep_warm = effective_keep_warm_after_upsert(mine, Some(&w.model), None);
-            (Some((w.backend.clone(), role.clone(), Some(w.model.clone()))), Some(StoredPlacement { backend: w.backend.clone(), role, model, env, desired_state: "running".into(), target, keep_warm }))
+            (Some((w.backend.clone(), role.clone(), Some(w.model.clone()))), Some(StoredPlacement { backend: w.backend.clone(), role, model, env, desired_state: "running".into(), target, keep_warm, gpu_devices: mine.map(|m| m.gpu_devices.clone()).unwrap_or_default() }))
         }
         None => (None, None),
     };
@@ -6528,12 +7077,20 @@ async fn model_classes_get(State(state): State<Arc<AppState>>) -> AppResult {
                     let stalled = crate::coordinator::classes::recently_stalled(&x.url, &x.backend);
                     json!({
                         "node_id": x.node_id, "backend": x.backend, "model": x.model,
-                        "gpu": x.gpu || x.backend.starts_with("vllm"),
+                        "gpu": x.gpu || crate::backend_key::is_vllm(&x.backend),
                         "reason": crate::coordinator::classes::rank_reason(x, busy, stalled),
                     })
                 })
                 .collect();
             let skipped: Vec<Value> = ranked.skipped.iter().map(|(x, why)| json!({"node_id": x.node_id, "backend": x.backend, "reason": why})).collect();
+            // Each candidate (a lane of a node's engine is its own) with the
+            // requests this gateway has open to it right now.
+            let mut candidates = serde_json::to_value(&c.candidates).unwrap_or(Value::Null);
+            if let Some(list) = candidates.as_array_mut() {
+                for (row, x) in list.iter_mut().zip(&c.candidates) {
+                    row["in_flight"] = json!(crate::coordinator::classes::in_flight(&x.url, &x.backend));
+                }
+            }
             json!({
                 "name": c.name,
                 "declared": c.declared,
@@ -6541,7 +7098,7 @@ async fn model_classes_get(State(state): State<Arc<AppState>>) -> AppResult {
                 "dynamic": c.dynamic,
                 "routable": c.routable_count(),
                 "healthy": c.healthy_count(),
-                "candidates": c.candidates,
+                "candidates": candidates,
                 "routing_order": order,
                 "skipped": skipped,
                 "last_resort": ranked.last_resort,
@@ -6573,9 +7130,27 @@ pub(crate) struct ModelClassBody {
     pub pool: bool,
 }
 
+/// The machine-readable code of a class candidate whose backend key is
+/// malformed (it leads the 400's message).
+pub(crate) const CLASS_BACKEND_KEY_INVALID: &str = "class_backend_key_invalid";
+
+/// The engine kinds a class candidate may name, with or without a lane.
+const CLASS_BACKEND_KINDS: [&str; 4] = ["vllm", "vllm-secondary", "ollama", "llamacpp"];
+
+/// A validation message as its 400: a message that leads with
+/// [`CLASS_BACKEND_KEY_INVALID`] carries that code.
+fn class_refusal(msg: String) -> AppError {
+    match msg.strip_prefix(&format!("{CLASS_BACKEND_KEY_INVALID}: ")) {
+        Some(rest) => AppError::BadRequestCode { code: CLASS_BACKEND_KEY_INVALID, msg: rest.to_string() },
+        None => AppError::BadRequest(msg),
+    }
+}
+
 /// Validate a class declaration. Pure, so the rules are tested: a valid
 /// name (compared case-insensitively — `Chat-Default` IS `chat-default`,
-/// and is stored lowercase), at least one candidate, inference backends
+/// and is stored as the reserved lowercase `chat-default`; any other name is
+/// stored as typed and advertised under the spelling its nodes serve, see
+/// `classes::advertised_name`), at least one candidate, inference backends
 /// only, a well-formed `model` where given, no duplicate (node, backend),
 /// the first candidate not degraded (a class whose first choice is already
 /// "a different model" declares nothing), aliases valid and NOT the name of
@@ -6602,7 +7177,11 @@ pub(crate) fn validate_model_class(
 ) -> Result<crate::coordinator::classes::DeclaredClass, String> {
     use crate::coordinator::classes::{norm_model, valid_model, valid_name, DeclaredCandidate, DeclaredClass};
     valid_name(name)?;
-    let name = name.trim().to_ascii_lowercase();
+    let name = if name.trim().eq_ignore_ascii_case(crate::coordinator::classes::CHAT_DEFAULT) {
+        crate::coordinator::classes::CHAT_DEFAULT.to_string()
+    } else {
+        name.trim().to_string()
+    };
     if body.candidates.is_empty() {
         return Err("a class needs at least one candidate".into());
     }
@@ -6614,8 +7193,16 @@ pub(crate) fn validate_model_class(
         if node.is_empty() || backend.is_empty() {
             return Err(format!("candidate {i}: node and backend are required"));
         }
-        if !matches!(backend, "vllm" | "vllm-secondary" | "ollama" | "llamacpp") {
-            return Err(format!("candidate {i}: backend must be vllm, vllm-secondary, ollama or llamacpp (got '{backend}')"));
+        // `<kind>` (every running lane of the kind) or `<kind>:<lane>`: the
+        // key must be well formed and of an inference kind. The lane need
+        // not be running now, as for a plain backend.
+        if let Err(e) = crate::backend_key::parse(backend) {
+            return Err(format!(
+                "{CLASS_BACKEND_KEY_INVALID}: candidate {i}: backend '{backend}' is not <kind> or <kind>:<lane> ({e:?}); a lane name is 1-12 lowercase letters or digits and not 'secondary'"
+            ));
+        }
+        if !CLASS_BACKEND_KINDS.contains(&crate::backend_key::kind_of(backend)) {
+            return Err(format!("candidate {i}: backend must be vllm, vllm-secondary, ollama or llamacpp, optionally with a :<lane> (got '{backend}')"));
         }
         if !seen.insert((node.to_string(), backend.to_string())) {
             return Err(format!("candidate {i}: {node}/{backend} is listed twice"));
@@ -6688,21 +7275,22 @@ async fn model_class_put(
         .map_err(|e| AppError::Unavailable(format!("model classes unavailable: {e}")))?;
     let others: Vec<String> = table.classes.iter().map(|c| c.name.clone()).filter(|n| !n.eq_ignore_ascii_case(&class)).collect();
     let served_by = |node: &str, backend: &str| served_model_in(&table, node, backend);
-    let declared = validate_model_class(&class, &body, &others, &decl.aliases, &served_by).map_err(AppError::BadRequest)?;
+    let declared = validate_model_class(&class, &body, &others, &decl.aliases, &served_by).map_err(class_refusal)?;
     let aliases: Vec<String> = body.aliases.iter().map(|a| a.trim().to_string()).collect();
     classes::save_class(&state.db, &declared, &aliases)
         .await
         .map_err(|e| AppError::Internal(format!("model class write: {e}")))?;
     // A node nobody has heard from is allowed (the placement may be on its
     // way; `cluster verify` flags it) — but say so now, not later.
-    let unknown_nodes: Vec<String> = match classes::load_table(&state).await {
-        Ok(t) => t
-            .class(&declared.name)
-            .map(|c| c.candidates.iter().filter(|c| c.health == "no heartbeat record").map(|c| c.node_id.clone()).collect())
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-    tracing::info!(class = %declared.name, candidates = declared.candidates.len(), aliases = aliases.len(), unknown_nodes = ?unknown_nodes, "model_class_declared");
+    let after = classes::load_table(&state).await.ok();
+    let unknown_nodes: Vec<String> = after
+        .as_ref()
+        .and_then(|t| t.class(&declared.name))
+        .map(|c| c.candidates.iter().filter(|c| c.health == "no heartbeat record").map(|c| c.node_id.clone()).collect())
+        .unwrap_or_default();
+    // The spelling `/v1/models` and `class list` show for it.
+    let advertised = after.as_ref().and_then(|t| t.class(&declared.name)).map(|c| c.name.clone()).unwrap_or_else(|| declared.name.clone());
+    tracing::info!(class = %advertised, candidates = declared.candidates.len(), aliases = aliases.len(), unknown_nodes = ?unknown_nodes, "model_class_declared");
     // A class write changes routing for every consumer: audited like a
     // placement change or a node forget.
     crate::audit::record(
@@ -6715,7 +7303,7 @@ async fn model_class_put(
             "unknown_nodes": unknown_nodes,
         })),
     ).await;
-    let mut out = json!({"ok": true, "class": declared.name, "candidates": declared.candidates.len(), "aliases": aliases});
+    let mut out = json!({"ok": true, "class": declared.name, "advertised_as": advertised, "candidates": declared.candidates.len(), "aliases": aliases});
     if let Some(note) = unknown_nodes_note(&unknown_nodes) {
         out["unknown_nodes"] = json!(unknown_nodes);
         out["note"] = json!(note);
@@ -6753,7 +7341,7 @@ async fn model_class_delete(
     State(state): State<Arc<AppState>>,
     Path(class): Path<String>,
 ) -> AppResult {
-    let class = class.trim().to_ascii_lowercase();
+    let class = class.trim().to_string();
     let n = crate::coordinator::classes::delete_class(&state.db, &class)
         .await
         .map_err(|e| AppError::Internal(format!("model class delete: {e}")))?;
@@ -7939,7 +8527,7 @@ native process)".into());
                     let (model, env) = effective_after_upsert(mine, w["model"].as_str(), w.get("env").filter(|e| e.is_object()));
                     let target = effective_target_after_upsert(mine, w["model"].as_str(), w["target"].as_str());
                     let keep_warm = effective_keep_warm_after_upsert(mine, w["model"].as_str(), None);
-                    Some(StoredPlacement { backend, role, model, env, desired_state: "running".into(), target, keep_warm })
+                    Some(StoredPlacement { backend, role, model, env, desired_state: "running".into(), target, keep_warm, gpu_devices: mine.map(|m| m.gpu_devices.clone()).unwrap_or_default() })
                 }
                 None => None,
             };
@@ -8529,6 +9117,95 @@ async fn cluster_propose(
 mod heartbeat_carry_tests {
     use super::*;
 
+    const GPU_A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+    const GPU_B: &str = "GPU-00000000-0000-0000-0000-00000000000b";
+
+    fn card(index: i64, uuid: &str) -> Value {
+        json!({"index": index, "uuid": uuid, "name": "Tesla P40", "vram_gb": 24.0})
+    }
+
+    /// A valid `gpus` list is stored as reported and replaced by the next one;
+    /// the node's other GPU fields are not touched.
+    #[test]
+    fn gpus_are_stored_as_reported_and_leave_the_other_gpu_fields_alone() {
+        let mut data = json!({"id": "n1", "gpu_model": "Tesla P40", "vram_gb": 24.0, "gpu_vram_gb": [24.0, 24.0]});
+        let beat = json!({"gpus": [card(0, GPU_A), card(1, GPU_B)]});
+        carry_gpus(&mut data, &beat);
+        assert_eq!(data["gpus"], beat["gpus"]);
+        assert_eq!(data["gpu_model"], "Tesla P40");
+        assert_eq!(data["vram_gb"], 24.0);
+        assert_eq!(data["gpu_vram_gb"], json!([24.0, 24.0]));
+        carry_gpus(&mut data, &json!({"gpus": [card(0, GPU_B)]}));
+        assert_eq!(data["gpus"], json!([card(0, GPU_B)]));
+    }
+
+    /// A malformed list is dropped whole, never stored as given.
+    #[test]
+    fn a_malformed_gpus_list_is_dropped() {
+        let long_name = "x".repeat(129);
+        let too_many: Vec<Value> = (0..17).map(|i| card(i, GPU_A)).collect();
+        let bad: Vec<Value> = vec![
+            json!([card(0, "not-a-uuid")]),
+            json!([card(0, "GPU-xyz12345")]),
+            json!([card(0, "GPU-abc")]),
+            json!([card(0, "")]),
+            json!([card(0, "[N/A]")]),
+            json!(too_many),
+            json!([card(-1, GPU_A)]),
+            json!([card(1000, GPU_A)]),
+            json!([{"index": 0.5, "uuid": GPU_A, "name": "n", "vram_gb": 1.0}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": "n", "vram_gb": f64::NAN}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": "n", "vram_gb": "NaN"}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": "n", "vram_gb": -1.0}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": long_name, "vram_gb": 1.0}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": 7, "vram_gb": 1.0}]),
+            json!([{"index": 0, "uuid": GPU_A, "name": "n"}]),
+            json!([card(0, GPU_A), "oops"]),
+            json!([card(0, GPU_A), card(1, "bad")]),
+            json!("a string"),
+            json!({"0": card(0, GPU_A)}),
+            json!(7),
+            json!([]),
+        ];
+        for gpus in bad {
+            let mut data = json!({"id": "n1", "vram_gb": 24.0, "gpus": [card(0, GPU_B)]});
+            carry_gpus(&mut data, &json!({"gpus": gpus.clone()}));
+            assert!(data.get("gpus").is_none(), "{gpus} must drop the list");
+            assert_eq!(data["vram_gb"], 24.0);
+        }
+        // Sixteen entries and a 128-character name are the limits, allowed.
+        let max: Vec<Value> = (0..16).map(|i| card(i, GPU_A)).collect();
+        let mut data = json!({"id": "n1"});
+        carry_gpus(&mut data, &json!({"gpus": max}));
+        assert_eq!(data["gpus"].as_array().unwrap().len(), 16);
+        let mut c = card(0, GPU_A);
+        c["name"] = json!("x".repeat(128));
+        carry_gpus(&mut data, &json!({"gpus": [c]}));
+        assert_eq!(data["gpus"].as_array().unwrap().len(), 1);
+    }
+
+    /// A beat without `gpus` (an agent downgrade, an absent list) or with
+    /// null clears a stored list.
+    #[test]
+    fn a_beat_without_gpus_clears_the_stored_list() {
+        for beat in [json!({"load": 0.1}), json!({"gpus": null})] {
+            let mut data = json!({"id": "n1", "gpu_model": "Tesla P40", "gpus": [card(0, GPU_A)]});
+            carry_gpus(&mut data, &beat);
+            assert!(data.get("gpus").is_none(), "{beat}");
+            assert_eq!(data["gpu_model"], "Tesla P40");
+        }
+    }
+
+    /// The handler must call it, or the tests above pin a function no beat
+    /// reaches (a source pin: the handler needs an AppState).
+    #[test]
+    fn the_heartbeat_handler_carries_gpus() {
+        let src = include_str!("cluster.rs");
+        let handler = src.split("async fn node_heartbeat(").nth(1).expect("the handler")
+            .split("\nasync fn ").next().unwrap();
+        assert!(handler.contains("carry_gpus(&mut data, &body)"), "node_heartbeat does not carry gpus");
+    }
+
     /// The shipper's account rides the record (fleet logging phase 6): a
     /// beat that carries `log_ship` replaces the record's copy; one that
     /// omits it, or sends null, leaves the last report where it was.
@@ -8698,11 +9375,26 @@ mod heartbeat_carry_tests {
         // The code above the tests only: this test's own literals would
         // otherwise satisfy every `contains` below.
         let src = include_str!("cluster.rs").split("fn gpu_hold_is_operator_only_and_audited").next().unwrap();
-        for name in ["async fn gpu_hold(", "async fn gpu_release("] {
+        for name in ["async fn gpu_hold(", "async fn gpu_release(", "async fn gpu_cards_hold(", "async fn gpu_cards_release("] {
             let h = src.split(name).nth(1).expect(name).split("\nasync fn ").next().unwrap();
             // The extractor runs before the handler body, so the body can never be read first.
             assert!(h.contains("operator: crate::authz::Operator"), "{name}: the operator gate");
+        }
+        // The payloads (`hold_payload`, `release_payload`) are what the handlers send; a legacy call is audited as such.
+        for name in ["fn hold_payload(", "fn release_payload("] {
+            let h = src.split(name).nth(1).expect(name).split("\nfn ").next().unwrap();
             assert!(h.contains("\"legacy\": legacy"), "{name}: a legacy call is audited as such");
+        }
+        // All four handlers build the agent's request from the payload builders and send it through gpu_hold_op.
+        for (name, build, op_name) in [
+            ("async fn gpu_hold(", "hold_payload(&b", "\"hold\""),
+            ("async fn gpu_cards_hold(", "hold_payload(&b", "\"hold\""),
+            ("async fn gpu_release(", "release_payload(&b)", "\"release\""),
+            ("async fn gpu_cards_release(", "release_payload(&b)", "\"release\""),
+        ] {
+            let h = src.split(name).nth(1).expect(name).split("\nasync fn ").next().unwrap();
+            assert!(h.contains(build), "{name} builds its request with the payload builder");
+            assert!(h.contains(&format!("gpu_hold_op(&state, actor, &node_id, {op_name}")), "{name} goes through gpu_hold_op");
         }
         let op = src.split("async fn gpu_hold_op(").nth(1).expect("gpu_hold_op")
             .split("\nasync fn ").next().unwrap();
@@ -8715,6 +9407,8 @@ mod heartbeat_carry_tests {
         assert!(drain < call && lanes < call, "the lanes leave routing before the agent is asked to stop anything");
         assert!(src.contains(".route(\"/api/cluster/nodes/{node_id}/gpu/hold\", post(gpu_hold))"));
         assert!(src.contains(".route(\"/api/cluster/nodes/{node_id}/gpu/release\", post(gpu_release))"));
+        assert!(src.contains(".route(\"/api/cluster/nodes/{node_id}/gpu/cards/hold\", post(gpu_cards_hold))"));
+        assert!(src.contains(".route(\"/api/cluster/nodes/{node_id}/gpu/cards/release\", post(gpu_cards_release))"));
     }
 
     /// i460: an unreadable hold answer keeps the drain's marks (the hold is
@@ -8739,6 +9433,282 @@ mod heartbeat_carry_tests {
         assert_eq!(hold_marks("release", false, None, false, &[]), HoldMarks { draining: None, lanes: None }, "a refused release changes nothing");
     }
 
+    /// A hold or release that names no card is the request it always was. The
+    /// goldens are what dev's `gpu_hold` and `gpu_release` build for these
+    /// bodies (read from their code: the keys, `reason` .. `legacy`, and the
+    /// defaults), with no `gpu_devices`; the whole-node handlers never reach
+    /// the card planner.
+    #[test]
+    fn a_node_wide_hold_and_release_send_the_agent_the_same_body_as_before() {
+        let (hold, wait) = hold_payload(&json!({"operation_id": "op-1", "owner": "alice"}), "bob").unwrap();
+        let golden: Value = serde_json::from_str(
+            r#"{"force":false,"legacy":false,"mode":"drain","operation_id":"op-1","owner":"alice","reason":"","timeout_secs":120,"workload":""}"#,
+        )
+        .unwrap();
+        assert_eq!(hold, golden);
+        assert_eq!(wait, std::time::Duration::from_secs(180));
+        // A body with no operation id is a legacy hold: immediate, a force, owned by the caller.
+        let (legacy, wait) = hold_payload(&json!({}), "bob").unwrap();
+        let golden: Value = serde_json::from_str(
+            r#"{"force":true,"legacy":true,"mode":"immediate","operation_id":"","owner":"bob","reason":"","timeout_secs":120,"workload":""}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy, golden);
+        assert_eq!(wait, std::time::Duration::from_secs(90));
+        let rel: Value = serde_json::from_str(r#"{"force":true,"generation":0,"legacy":true,"operation_id":"","resume":""}"#).unwrap();
+        assert_eq!(release_payload(&json!({})), rel);
+        let rel: Value = serde_json::from_str(r#"{"force":false,"generation":4,"legacy":false,"operation_id":"op-1","resume":"now"}"#).unwrap();
+        assert_eq!(release_payload(&json!({"operation_id": "op-1", "generation": 4, "resume": "now"})), rel);
+        for p in [&hold, &legacy, &rel] {
+            assert!(p.get("gpu_devices").is_none() && p.get("gpu").is_none());
+        }
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        for name in ["async fn gpu_hold(", "async fn gpu_release("] {
+            let h = crate::test_src::fn_body(&own, name);
+            assert!(!h.contains("plan_card_payload") && !h.contains("card_payload") && !h.contains("gpu_devices"), "{name} never plans cards");
+            assert!(h.contains("no_cards_on_the_node_route(&b)?"), "{name} refuses a body that names cards");
+        }
+        for name in ["async fn gpu_cards_hold(", "async fn gpu_cards_release("] {
+            assert!(crate::test_src::fn_body(&own, name).contains("plan_card_payload(&state, &node_id, b.get(\"gpu\"), &mut payload, "), "{name} plans the cards");
+        }
+        assert_eq!(crate::test_src::fn_body(&own, "fn card_payload(").matches("gpu_devices").count(), 1);
+        assert_eq!(own.matches("payload[\"gpu_devices\"]").count(), 1, "one place writes the key");
+    }
+
+    #[test]
+    fn the_whole_node_routes_refuse_a_body_that_names_cards_and_the_card_routes_need_them() {
+        assert!(no_cards_on_the_node_route(&json!({"operation_id": "x"})).is_ok());
+        assert!(no_cards_on_the_node_route(&json!({"gpu": null})).is_ok());
+        match no_cards_on_the_node_route(&json!({"gpu": [1]})).unwrap_err() {
+            AppError::BadRequestCode { code, .. } => assert_eq!(code, "gpu_selector_invalid"),
+            other => panic!("{other:?}"),
+        }
+        let node = json!({"gpus": [{"index": 0, "uuid": "GPU-00000000-0000-0000-0000-00000000000a"}], "gpu_contention": {"card_hold_capable": true}});
+        for gpu in [None, Some(&Value::Null)] {
+            match card_payload(gpu, &node, "node_a", &mut json!({}), false).unwrap_err() {
+                AppError::BadRequestCode { code, .. } => assert_eq!(code, "gpu_selector_invalid", "a card route never falls back to the whole node"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_hold_names_its_cards_and_every_refusal_is_structured() {
+        let a = "GPU-00000000-0000-0000-0000-00000000000a";
+        let b = "GPU-00000000-0000-0000-0000-00000000000b";
+        let node = json!({"gpus": [{"index": 0, "uuid": a}, {"index": 1, "uuid": b}], "gpu_contention": {"card_hold_capable": true}});
+        let mut payload = json!({"operation_id": "op-1"});
+        card_payload(Some(&json!([1])), &node, "node_a", &mut payload, false).unwrap();
+        assert_eq!(payload["gpu_devices"], json!([b]));
+        let code = |gpu: Value, n: &Value| match card_payload(Some(&gpu), n, "node_a", &mut json!({}), false).unwrap_err() {
+            AppError::BadRequestCode { code, .. } => code.to_string(),
+            AppError::ConflictNext { code, next, .. } => {
+                assert_eq!(next[0]["command"], "noo upgrade --all");
+                code.to_string()
+            }
+            other => panic!("not a structured refusal: {other:?}"),
+        };
+        assert_eq!(code(json!([7]), &node), "gpu_not_on_node");
+        assert_eq!(code(json!([1, 1]), &node), "gpu_duplicate");
+        assert_eq!(code(json!("1"), &node), "gpu_selector_invalid");
+        assert_eq!(code(json!([0]), &json!({"gpu_contention": {"card_hold_capable": true}})), "node_reports_no_cards");
+        let old = json!({"gpus": [{"index": 0, "uuid": a}], "gpu_contention": {"state": "free"}});
+        assert_eq!(code(json!([0]), &old), "gpu_card_hold_unsupported", "an agent that does not advertise it is refused, never widened");
+    }
+
+    #[test]
+    fn a_card_hold_marks_only_the_lanes_on_its_cards_and_a_release_keeps_what_is_still_held() {
+        let a = "GPU-00000000-0000-0000-0000-00000000000a".to_string();
+        let b = "GPU-00000000-0000-0000-0000-00000000000b".to_string();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        // The node yielded by itself: the heartbeat lists x and y, the gateway marked nothing.
+        let rec = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["x", "y"],
+            "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a, b], "x": [a], "y": [b]}}});
+        // Draining card B marks the engines on B beside the gateway's own marks, never the heartbeat's.
+        assert_eq!(card_drain_lanes(Some(&rec), std::slice::from_ref(&b), &[]), ["llamacpp", "vllm:b", "y"]);
+        assert_eq!(card_drain_lanes(Some(&rec), std::slice::from_ref(&b), &s(&["z"])), ["llamacpp", "vllm:b", "y", "z"]);
+        assert!(card_drain_lanes(Some(&rec), &["GPU-x".to_string()], &s(&["z"])).is_empty(), "no engine on the card: nothing marked");
+        assert!(card_drain_lanes(None, std::slice::from_ref(&b), &[]).is_empty());
+        // A refused, failed or timed-out card hold leaves the marks exactly as they were: still empty.
+        assert_eq!(card_hold_marks("hold", false, None, std::slice::from_ref(&b), &[]), HoldMarks { draining: None, lanes: Some(vec![]) });
+        assert_eq!(card_hold_marks("hold", false, None, std::slice::from_ref(&b), &s(&["z"])), HoldMarks { draining: None, lanes: Some(s(&["z"])) });
+        // A hold that is on adds only the keys on the cards just held (from the answer's backend_cards).
+        let answer = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["x", "y", "vllm:b", "llamacpp"],
+            "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a, b], "x": [a], "y": [b]},
+            "held_cards": [{"uuid": b, "backends": ["llamacpp", "vllm:b"]}]}});
+        assert_eq!(
+            card_hold_marks("hold", true, Some(&answer), std::slice::from_ref(&b), &[]),
+            HoldMarks { draining: None, lanes: Some(s(&["llamacpp", "vllm:b", "y"])) },
+            "the node is never marked draining by a card hold; x (on card A) is not marked, y is (it sits on B)"
+        );
+        assert_eq!(card_hold_marks("hold", true, Some(&answer), std::slice::from_ref(&b), &s(&["z"])).lanes, Some(s(&["llamacpp", "vllm:b", "y", "z"])));
+        assert_eq!(card_hold_marks("hold", true, None, std::slice::from_ref(&b), &s(&["z"])), HoldMarks { draining: None, lanes: None }, "an unreadable answer keeps the drain's marks");
+        // Release of card B while card A is still held: only what no held card keeps down leaves.
+        let after = json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm", "llamacpp"],
+            "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a, b]},
+            "held_cards": [{"uuid": a, "backends": ["llamacpp", "vllm"]}]}});
+        let own = s(&["llamacpp", "vllm", "vllm:b"]);
+        assert_eq!(card_hold_marks("release", true, Some(&after), std::slice::from_ref(&b), &own).lanes, Some(s(&["llamacpp", "vllm"])), "vllm:b is free; llamacpp's other card is held");
+        // The last card released: its engines leave the marks; a lane the gateway marked for another reason stays.
+        let none = json!({"gpu_contention": {"state": "free", "paused_backends": [], "backend_cards": {"vllm": [a], "vllm:b": [b]}}});
+        assert_eq!(card_hold_marks("release", true, Some(&none), std::slice::from_ref(&b), &s(&["vllm:b", "z"])).lanes, Some(s(&["z"])));
+        // While the node-wide hold is in force a card release removes nothing.
+        let wide = json!({"gpu_contention": {"state": "held", "paused_backends": ["vllm", "vllm:b"], "backend_cards": {"vllm": [a], "vllm:b": [b]}}});
+        assert_eq!(card_hold_marks("release", true, Some(&wide), std::slice::from_ref(&b), &s(&["vllm", "vllm:b"])).lanes, Some(s(&["vllm", "vllm:b"])));
+        assert_eq!(card_hold_marks("release", true, None, std::slice::from_ref(&b), &own), HoldMarks { draining: None, lanes: None });
+        assert_eq!(card_hold_marks("release", false, None, std::slice::from_ref(&b), &own), HoldMarks { draining: None, lanes: None });
+        // A node-wide release clears everything unless a lent card still holds a lane;
+        // while the node-wide hold is still in force every paused lane stays.
+        assert_eq!(hold_marks("release", true, Some(&after), false, &[]), HoldMarks { draining: Some(false), lanes: Some(s(&["llamacpp", "vllm"])) });
+        let still = json!({"gpu_contention": {"state": "held", "paused_backends": ["vllm", "vllm:b"], "held_cards": []}});
+        assert_eq!(lanes_after_release(&still), ["vllm", "vllm:b"]);
+        // Source: a card hold's drain never touches the node-wide mark, and starts from the gateway's own marks.
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
+        let card_branch = &op[op.find("if let (true, Some(cards))").expect("the card branch")..op.find("} else if draining {").expect("the node branch")];
+        assert!(!card_branch.contains("set_node_draining"), "a card hold never marks the node draining:\n{card_branch}");
+        assert!(op.contains("lanes_marked(node_id)") && !op.contains("prior_marks"), "the gateway's own marks are the starting point, not the heartbeat's list");
+        assert!(op.contains("Some(cs) => card_hold_marks("), "the card marks are used for a card hold");
+    }
+
+    #[test]
+    fn marks_end_when_a_heartbeat_shows_the_hold_over_and_never_before() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let marks = s(&["vllm", "vllm:b"]);
+        // A card hold that expired: nothing held, nothing paused, no lease.
+        let expired = json!({"gpu_contention": {"generation": 5, "state": "free", "paused_backends": [], "held_cards": []}});
+        assert_eq!(marks_after_beat(&marks, &expired, Some(5)), Some(vec![]), "a lease expiry returns the lanes to routing without a release");
+        assert_eq!(marks_after_beat(&marks, &expired, Some(4)), Some(vec![]), "a newer generation too");
+        assert_eq!(marks_after_beat(&marks, &expired, None), Some(vec![]), "no hold answer was kept for the node");
+        // A heartbeat older than the hold's answer (lower generation, state free) changes nothing.
+        assert_eq!(marks_after_beat(&marks, &expired, Some(6)), None, "a beat taken before the hold never clears its marks");
+        // A beat that carries no generation clears nothing.
+        let no_gen = json!({"gpu_contention": {"state": "free", "paused_backends": [], "held_cards": []}});
+        assert_eq!(marks_after_beat(&marks, &no_gen, None), None);
+        assert_eq!(marks_after_beat(&marks, &no_gen, Some(1)), None);
+        // A node-wide timed hold that expired: the same function.
+        let node_expired = json!({"gpu_contention": {"generation": 7, "state": "yielded", "paused_backends": ["vllm"]}});
+        assert_eq!(marks_after_beat(&marks, &node_expired, Some(7)), Some(s(&["vllm"])), "only what the agent still pauses stays marked");
+        // Still held: the card, the lane, or the node-wide lease keeps every mark.
+        let card_still = json!({"gpu_contention": {"generation": 9, "state": "free", "paused_backends": ["vllm:b"],
+            "held_cards": [{"uuid": "GPU-b", "backends": ["vllm:b", "vllm"]}]}});
+        assert_eq!(marks_after_beat(&marks, &card_still, Some(9)), None, "a held card keeps its lanes marked");
+        let lease_still = json!({"gpu_contention": {"generation": 9, "state": "held", "paused_backends": [], "lease": {"operation_id": "op-1"}}});
+        assert_eq!(marks_after_beat(&marks, &lease_still, Some(9)), None, "the node-wide lease in force touches nothing");
+        let draining = json!({"gpu_contention": {"generation": 9, "state": "draining", "paused_backends": []}});
+        assert_eq!(marks_after_beat(&marks, &draining, Some(9)), None);
+        // An older agent sends no gpu_contention: nothing is touched.
+        assert_eq!(marks_after_beat(&marks, &json!({"load": 0.1}), Some(1)), None);
+        // Nothing to clear.
+        assert_eq!(marks_after_beat(&s(&["vllm"]), &json!({"gpu_contention": {"generation": 3, "state": "free", "paused_backends": ["vllm"]}}), Some(3)), None);
+        // Source: the heartbeat route calls it, and it holds back while a hold or release call is in flight.
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        assert!(crate::test_src::fn_body(&src, "async fn node_heartbeat(").contains("end_marks_of_finished_holds(&node_id, &body)"));
+        let end = crate::test_src::fn_body(&src, "pub(crate) fn end_marks_of_finished_holds(");
+        assert!(end.contains("GpuTransition::in_flight(node_id)") && !end.contains("GpuTransition::take"), "the beat only looks at the slot:\n{end}");
+        assert!(end.contains("replace_lanes_if("), "the marks are replaced only if still what the beat judged");
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
+        assert!(op.contains("note_hold_generation(node_id, g)"), "the answer's generation is kept with the marks");
+    }
+
+    #[test]
+    fn a_beat_never_takes_the_transition_slot_and_never_overwrites_a_call_in_flight() {
+        use crate::coordinator::classes::{lanes_marked, replace_lanes_if, set_lanes_paused};
+        let node = "n-beat-slot";
+        let marks = vec!["vllm:b".to_string()];
+        let stale_free = json!({"gpu_contention": {"generation": 9, "state": "free", "paused_backends": []}});
+        // A hold in flight: the beat leaves the marks alone.
+        set_lanes_paused(node, &marks);
+        let Ok(slot) = GpuTransition::take(node) else { panic!("the slot is free") };
+        assert!(GpuTransition::in_flight(node));
+        end_marks_of_finished_holds(node, &stale_free);
+        assert_eq!(lanes_marked(node), marks, "never touched during a hold call");
+        drop(slot);
+        assert!(!GpuTransition::in_flight(node));
+        // No call in flight: the beat clears, and took no slot, so a hold that arrives is not refused.
+        end_marks_of_finished_holds(node, &stale_free);
+        assert!(lanes_marked(node).is_empty());
+        let again = GpuTransition::take(node);
+        assert!(again.is_ok(), "a hold arriving during a beat is not refused");
+        drop(again);
+        // The replacement is a compare-and-set on what the beat judged.
+        set_lanes_paused(node, &marks);
+        assert!(!replace_lanes_if(node, &["other".to_string()], &[]));
+        assert_eq!(lanes_marked(node), marks);
+        assert!(replace_lanes_if(node, &marks, &[]));
+        assert!(lanes_marked(node).is_empty());
+    }
+
+    #[test]
+    fn a_stale_beat_after_a_node_wide_hold_keeps_the_marks_and_a_current_one_ends_them() {
+        use crate::coordinator::classes::{lanes_marked, note_hold_generation, set_lanes_paused};
+        let node = "n-stale-beat";
+        set_lanes_paused(node, &["vllm".to_string()]);
+        note_hold_generation(node, 8); // the hold's answer returned generation 8
+        let stale = json!({"gpu_contention": {"generation": 7, "state": "free", "paused_backends": []}});
+        end_marks_of_finished_holds(node, &stale);
+        assert_eq!(lanes_marked(node), ["vllm"], "a beat taken before the hold changes nothing");
+        let current = json!({"gpu_contention": {"generation": 8, "state": "free", "paused_backends": []}});
+        end_marks_of_finished_holds(node, &current);
+        assert!(lanes_marked(node).is_empty(), "equal generation with the lane resumed ends the mark");
+        // The highest generation is the one kept.
+        note_hold_generation(node, 3);
+        assert_eq!(crate::coordinator::classes::hold_generation(node), Some(8));
+    }
+
+    #[test]
+    fn a_widened_answer_never_ends_a_node_wide_hold_that_was_there_before_the_call() {
+        let rec = json!({"gpu_contention": {"state": "held", "lease": {"operation_id": "op-1", "generation": 2}}});
+        assert!(node_lease_has_op(&rec, "op-1"), "the id of a hold in force");
+        assert!(!node_lease_has_op(&rec, "op-2"));
+        assert!(!node_lease_has_op(&rec, ""));
+        assert!(!node_lease_has_op(&json!({"gpu_contention": {"state": "free"}}), "op-1"));
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
+        assert!(op.contains("let undone = !had_node_lease && end_widened_hold("), "ended only when this call created it");
+        assert!(op.find("had_node_lease =").unwrap() < op.find("NodeLink::for_node(").unwrap(), "judged from the record before the call");
+    }
+
+    #[test]
+    fn an_early_error_before_the_agent_is_asked_leaves_a_card_routes_marks_as_they_were() {
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
+        let at = op.find("NodeLink::for_node(state, node_id).await").unwrap();
+        let early = &op[at..op.find("let req = link.request").unwrap()];
+        assert!(early.contains("if cards.is_some()") && early.contains("set_lanes_paused(node_id, &own_marks)") && early.contains("return Err(e)"), "{early}");
+        assert!(!early.contains("set_node_draining"), "a node-wide route keeps its drain marks here, as it always has");
+    }
+
+    #[test]
+    fn an_agent_that_widens_a_card_hold_to_the_node_is_refused_and_its_lease_ended() {
+        let b = "GPU-00000000-0000-0000-0000-00000000000b".to_string();
+        let widened = json!({"gpu_contention": {"state": "held", "paused_backends": ["vllm", "vllm:b"], "lease": {"operation_id": "op-1", "generation": 4}}});
+        let carded = json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm:b"], "held_cards": [{"uuid": b, "backends": ["vllm:b"]}]}});
+        assert!(!crate::lane_devices::answer_holds_cards(&widened, std::slice::from_ref(&b)));
+        assert!(crate::lane_devices::answer_holds_cards(&carded, std::slice::from_ref(&b)));
+        assert!(!crate::lane_devices::answer_holds_cards(&carded, &[b.clone(), "GPU-c".to_string()]));
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
+        let check = op.find("answer_holds_cards(ans, cs)").expect("the answer is checked");
+        let marks = op.find("let marks = match cards.as_deref()").expect("the marks");
+        assert!(check < marks && op[check..marks].contains("end_widened_hold(") && op[check..marks].contains("GPU_CARD_HOLD_UNSUPPORTED"));
+        let end = crate::test_src::fn_body(&src, "async fn end_widened_hold(");
+        assert!(end.contains("\"force\": false") && end.contains("\"generation\"") && end.contains("lease.get(\"operation_id\")"), "compare-and-set on the lease it was given:\n{end}");
+        assert!(op.contains("\"card_leases\"") && op.contains("\"cards\""), "the audit record carries the cards and their leases");
+    }
+
+    #[test]
+    fn placement_put_refuses_a_lent_card_after_the_card_plan_and_without_a_bypass() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        let plan = put.find("crate::lane_devices::plan(&ask, &node, &peers).map_err(lane_refusal)?").expect("the card plan");
+        let held = put.find("crate::lane_devices::held_refusal(").expect("the lent-card check");
+        let target = put.find("validate_target(&backend, target, &node)").expect("the target check");
+        assert!(plan < held && held < target, "judged with the cards, before the target and fit checks");
+        let call = &put[held..target];
+        assert!(!call.contains("force"), "no bypass: --force passes fit verdicts, never a lent card");
+    }
+
     #[test]
     fn a_hold_purpose_is_user_or_absent_and_never_beside_a_workload() {
         assert_eq!(gpu_hold_purpose("", "").unwrap(), "");
@@ -8747,7 +9717,7 @@ mod heartbeat_carry_tests {
         assert!(gpu_hold_purpose("user", "rhaddon/worker").is_err());
         assert_eq!(gpu_hold_purpose("", "rhaddon/worker").unwrap(), "");
         // Absent stays off the wire, so an unchanged hold is byte-identical.
-        let h = include_str!("cluster.rs").split("async fn gpu_hold(").nth(1).unwrap().split("\nasync fn ").next().unwrap();
+        let h = include_str!("cluster.rs").split("fn hold_payload(").nth(1).unwrap().split("\nfn ").next().unwrap();
         assert!(h.contains("if !purpose.is_empty()"), "purpose is sent only when set");
     }
 
@@ -8765,7 +9735,7 @@ mod heartbeat_carry_tests {
         assert!(gpu_hold_for(Some(&json!("30m")), "user").unwrap_err().contains("whole number"));
         assert!(gpu_hold_for(Some(&json!(1800)), "").unwrap_err().contains("purpose user"));
         // Absent stays off the wire, so an unchanged hold is byte-identical.
-        let h = include_str!("cluster.rs").split("async fn gpu_hold(").nth(1).unwrap().split("\nasync fn ").next().unwrap();
+        let h = include_str!("cluster.rs").split("fn hold_payload(").nth(1).unwrap().split("\nfn ").next().unwrap();
         assert!(h.contains("if let Some(secs) = for_secs"), "for_secs is sent only when set");
         assert!(h.contains("gpu_hold_for(b.get(\"for_secs\"), &purpose)"), "the route validates it");
     }
@@ -9466,6 +10436,24 @@ mod model_class_tests {
     }
     const NONE: &dyn Fn(&str, &str) -> Option<String> = &|_, _| None;
 
+    /// The name an operator types is what is stored (`org/Model-12B-it` stays
+    /// as typed; lookups compare normalised, the advertised spelling comes
+    /// from the nodes). Only the reserved `chat-default` is folded.
+    #[test]
+    fn a_class_name_is_stored_as_typed_except_the_reserved_one() {
+        let body = ModelClassBody { candidates: vec![cand("host3", "vllm", Some("org/Model-12B-it"), false)], aliases: vec![], pool: true };
+        let d = validate_model_class("  org/Model-12B-it ", &body, &[], &[], NONE).expect("valid");
+        assert_eq!(d.name, "org/Model-12B-it");
+        let d = validate_model_class("org/model-12b-it", &body, &[], &[], NONE).expect("valid");
+        assert_eq!(d.name, "org/model-12b-it");
+        let d = validate_model_class("Fast", &body, &[], &[], NONE).expect("valid");
+        assert_eq!(d.name, "Fast", "a non-model name keeps its spelling");
+        // A served model named in another case is accepted when the first
+        // candidate serves it.
+        let live = vec!["org/Model-12B-it".to_string()];
+        assert!(validate_model_class("org/model-12b-it", &body, &live, &[], NONE).is_ok());
+    }
+
     /// The operator's intended declaration round-trips: order kept, NULL model
     /// kept NULL (the placement's), degraded kept, aliases accepted.
     #[test]
@@ -9476,7 +10464,7 @@ mod model_class_tests {
             pool: false,
         };
         let d = validate_model_class("Chat-Default", &body, &["fast".into()], &[], NONE).expect("valid");
-        assert_eq!(d.name, "chat-default", "stored lowercase");
+        assert_eq!(d.name, "chat-default", "the reserved name is stored lowercase");
         assert_eq!(d.candidates.len(), 3);
         assert_eq!(d.candidates[0].model, None);
         assert_eq!(d.candidates[1].model.as_deref(), Some("gemma4:12b"));
@@ -9603,7 +10591,7 @@ mod placement_role_tests {
     use super::*;
 
     fn stored(backend: &str, role: &str, model: &str, env: Value) -> StoredPlacement {
-        StoredPlacement { backend: backend.into(), role: role.into(), model: Some(model.into()), env, desired_state: "running".into(), target: None, keep_warm: false }
+        StoredPlacement { backend: backend.into(), role: role.into(), model: Some(model.into()), env, desired_state: "running".into(), target: None, keep_warm: false, gpu_devices: Vec::new() }
     }
 
     #[test]
@@ -9676,7 +10664,7 @@ mod placement_role_tests {
     fn desired_config_delivers_keep_warm() {
         let own = crate::test_src::own_code(include_str!("cluster.rs"));
         let body = crate::test_src::fn_body(&own, "async fn desired_config_get(");
-        assert!(body.contains("memory_limit_bytes, keep_warm \\"), "the column is read");
+        assert!(body.contains("memory_limit_bytes, keep_warm, gpu_devices \\"), "the column is read");
         assert!(body.contains("\"keep_warm\": keep_warm,"), "and sent");
         let put = crate::test_src::fn_body(&own, "async fn placement_put(");
         assert!(put.contains(".bind(body.keep_warm)"), "the PUT stores the flag as given (None keeps)");
@@ -11755,6 +12743,43 @@ mod ollama_tag_check_tests {
         assert_eq!(next, json!([{"kind": "command", "command": "noo models fetch ollama:gemma4:12b"}]));
     }
 
+    /// A backend name with the key separator is a 400 with a code; every name
+    /// without one passes.
+    #[tokio::test]
+    async fn a_backend_name_with_the_separator_is_refused() {
+        use axum::response::IntoResponse;
+        for bad in ["vllm:b", "vllm:", ":b", "vllm:b:c", "a:"] {
+            let r = refuse_backend_key_separator(bad).expect_err(bad).into_response();
+            assert_eq!(r.status(), axum::http::StatusCode::BAD_REQUEST, "{bad}");
+            let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("the body reads");
+            let body: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(body["code"], "backend_name_is_a_kind", "{bad}");
+            assert!(body["error"].as_str().unwrap().contains("engine kind"), "{bad}");
+        }
+        for ok in ["vllm", "vllm-secondary", "ollama", "llamacpp", "reranker", "harness", "my-addon_2"] {
+            assert!(refuse_backend_key_separator(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(BACKEND_NAME_IS_A_KIND, "backend_name_is_a_kind", "the code clients read");
+    }
+
+    /// The routes that start or pull by a backend name ask first (a lane is
+    /// started and stopped by placing and unplacing it: those routes carry no
+    /// cards); `placement_put` judges the whole key instead; the removal
+    /// routes do not ask.
+    #[test]
+    fn the_routes_that_store_or_start_a_backend_refuse_the_separator() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        for marker in ["async fn backends_start(", "pub(crate) async fn models_pull("] {
+            assert!(crate::test_src::fn_body(&own, marker).contains("refuse_backend_key_separator(&backend)?;"), "{marker}");
+        }
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        assert!(!put.contains("refuse_backend_key_separator"), "a lane key is placed, judged by lane_devices");
+        assert!(put.contains("crate::lane_devices::check_key(&backend).map_err(lane_refusal)?;"), "the key is validated first");
+        for marker in ["async fn placement_delete(", "pub(crate) async fn backends_stop("] {
+            assert!(!crate::test_src::fn_body(&own, marker).contains("refuse_backend_key_separator"), "{marker} stays permissive");
+        }
+    }
+
     /// The 409 body carries `next` beside `error`.
     #[tokio::test]
     async fn conflict_next_answers_409_with_next() {
@@ -12224,6 +13249,81 @@ mod listing_backends_tests {
 }
 
 #[cfg(test)]
+mod lane_class_tests {
+    use super::*;
+
+    fn cand(node: &str, backend: &str, model: Option<&str>) -> ModelClassCandidateBody {
+        ModelClassCandidateBody { node: node.into(), backend: backend.into(), model: model.map(String::from), degraded: false }
+    }
+
+    fn declare(cands: Vec<ModelClassCandidateBody>) -> Result<crate::coordinator::classes::DeclaredClass, String> {
+        let body = ModelClassBody { candidates: cands, aliases: vec![], pool: false };
+        validate_model_class("fast", &body, &[], &[], &|_: &str, _: &str| None)
+    }
+
+    #[test]
+    fn a_lane_key_is_a_valid_candidate_backend_running_or_not() {
+        let d = declare(vec![cand("node_a", "vllm", None), cand("node_a", "vllm:b", Some("org/m")), cand("node_b", "vllm:gpu2", None)]).expect("valid");
+        assert_eq!(d.candidates.iter().map(|c| c.backend.as_str()).collect::<Vec<_>>(), ["vllm", "vllm:b", "vllm:gpu2"]);
+        // The same node may name two lanes; only the whole key is a duplicate.
+        assert!(declare(vec![cand("node_a", "vllm:b", None), cand("node_a", "vllm:b", None)]).unwrap_err().contains("listed twice"));
+    }
+
+    #[test]
+    fn a_malformed_key_is_refused_with_its_code() {
+        for bad in ["vllm:", ":b", "vllm:B", "vllm:b:c", "vllm:secondary", "vllm:thirteenchars1", "vllm:b-c"] {
+            let e = declare(vec![cand("node_a", bad, None)]).unwrap_err();
+            assert!(e.starts_with(&format!("{CLASS_BACKEND_KEY_INVALID}: ")), "{bad}: {e}");
+            match class_refusal(e) {
+                AppError::BadRequestCode { code, msg } => {
+                    assert_eq!(code, "class_backend_key_invalid");
+                    assert!(msg.contains(bad) && !msg.starts_with("class_backend_key_invalid"), "{msg}");
+                }
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        // A well-formed key of no inference kind keeps its own message.
+        let e = declare(vec![cand("node_a", "harness:b", None)]).unwrap_err();
+        assert!(e.contains("backend must be") && !e.starts_with(CLASS_BACKEND_KEY_INVALID), "{e}");
+        assert!(matches!(class_refusal(e), AppError::BadRequest(_)));
+    }
+
+    #[test]
+    fn a_lane_key_survives_the_gossip_merge() {
+        let now = 1_000_000.0;
+        let mut n = json!({"id": "node_a", "tier": 2, "last_heartbeat": now - 5.0,
+            "running_backends": {"vllm": "org/m", "vllm:b": "org/m"}});
+        merge_gossip_backends(&mut n, vec![("vllm".to_string(), "org/m2".to_string())], now);
+        let rb = n["running_backends"].as_object().unwrap();
+        assert_eq!(rb.get("vllm:b"), Some(&json!("org/m")), "{n}");
+        assert_eq!(rb.get("vllm"), Some(&json!("org/m2")), "gossip's model wins for the key it carries");
+    }
+
+    #[test]
+    fn a_drain_covers_every_vllm_lane_of_the_node() {
+        // The agent reports the default lane only; its record also runs lane b.
+        let rec = json!({"gpu_contention": {"gpu_backends": ["vllm"]},
+            "running_backends": {"vllm": "org/m", "vllm:b": "org/m", "ollama": "gemma4:12b", "vllm-secondary": "s"}});
+        let lanes = drain_lane_set(Some(&rec));
+        assert!(lanes.contains(&"vllm".to_string()) && lanes.contains(&"vllm:b".to_string()) && lanes.contains(&"vllm-secondary".to_string()), "{lanes:?}");
+        assert!(!lanes.contains(&"ollama".to_string()), "a CPU-capable engine is not added: {lanes:?}");
+        // Every key the agent reports is kept, lanes included, once.
+        let rec = json!({"gpu_contention": {"gpu_backends": ["vllm", "vllm:b", "llamacpp"]}, "running_backends": {"vllm:b": "m"}});
+        assert_eq!(drain_lane_set(Some(&rec)), ["vllm", "vllm:b", "llamacpp"]);
+        // Nothing reported: the caller drains the whole node.
+        assert!(drain_lane_set(Some(&json!({"running_backends": {"vllm:b": "m"}}))).is_empty());
+        assert!(drain_lane_set(None).is_empty());
+        // What the agent answers for a node-wide hold is every lane, and the
+        // marks the hold leaves are exactly that list.
+        let answer = json!({"gpu_contention": {"paused_backends": ["vllm", "vllm:b"]}});
+        assert_eq!(
+            hold_marks("hold", true, Some(&answer), true, &lanes).lanes,
+            Some(vec!["vllm".to_string(), "vllm:b".to_string()])
+        );
+    }
+}
+
+#[cfg(test)]
 mod reconcile_refusal_alert_text_tests {
     use super::reconcile_refusal_alert_text;
     use serde_json::json;
@@ -12253,5 +13353,168 @@ mod reconcile_refusal_alert_text_tests {
         ];
         let t = reconcile_refusal_alert_text("node-a", &items);
         assert!(t.contains("refused 2 ") && t.contains("noo enroll --resume") && t.contains("widen"), "{t}");
+    }
+}
+
+#[cfg(test)]
+mod lane_place_tests {
+    //! A vLLM lane bound to named cards: the route's wiring (`placement_put`,
+    //! the desired config, the stored columns). The rules themselves are
+    //! `lane_devices`' tests.
+    use super::*;
+
+    const A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+
+    #[tokio::test]
+    async fn a_refused_lane_ask_is_a_400_with_its_code_and_message() {
+        use axum::response::IntoResponse;
+        let r = lane_refusal(crate::lane_devices::Refusal { code: crate::lane_devices::GPU_IN_USE, msg: "card x is already used by vllm".into() }).into_response();
+        assert_eq!(r.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("the body reads");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body, json!({"error": "card x is already used by vllm", "code": "gpu_in_use"}));
+    }
+
+    #[test]
+    fn placement_put_judges_the_key_and_the_cards_before_any_write_and_force_cannot_pass_them() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        let key = put.find("crate::lane_devices::check_key(&backend)").expect("the key check");
+        let plan = put.find("crate::lane_devices::plan(&ask, &node, &peers).map_err(lane_refusal)?").expect("the card check");
+        let target = put.find("validate_target(&backend, target, &node)").expect("the target check");
+        let upsert = put.find("(PLACEMENT_UPSERT)").expect("the write");
+        let set = put.find("repo::cluster::set_placement_gpu_devices(").expect("the card write");
+        assert!(key < plan && plan < target, "the code of a cpu target or a lane is the card check's");
+        assert!(plan < upsert && upsert < set, "cards are written after the row, in its transaction");
+        // The card block never reads `force`: --force passes fit verdicts, not cards.
+        let from = put.find("let mut gpu_devices: Option<Vec<String>> = None;").expect("the card block");
+        let block = &put[from..plan];
+        assert!(!block.contains("force"), "the device validation is not bypassable:\n{block}");
+        let begin = put.find("let mut tx = state.db.begin()").expect("the transaction");
+        let commit = put.find("tx.commit()").expect("the commit");
+        assert!(begin < upsert && set < commit, "the row and its cards are written in ONE transaction: a reader sees the old pair or the new pair");
+        assert!(put[begin..commit].contains("set_placement_gpu_devices(&mut tx,"), "the card write runs on the transaction's connection");
+        let repo = include_str!("../repo/cluster.rs");
+        let from = repo.find("pub async fn set_placement_gpu_devices(").expect("the repo fn");
+        assert!(repo[from..from + 400].contains("conn: &mut sqlx::PgConnection"), "it takes a connection, never the pool, so it cannot run outside the caller's transaction");
+        assert!(put.contains("\"lane\": crate::backend_key::lane_of(&backend),") && put.contains("\"gpu_devices\": gpu_devices,"), "the answer carries both");
+    }
+
+    #[test]
+    fn the_card_write_is_a_separate_statement_so_every_existing_row_and_body_is_untouched() {
+        let repo = include_str!("../repo/cluster.rs");
+        assert!(repo.contains("UPDATE noo_backend_placements SET gpu_devices = $5 \\\n         WHERE node_id = $1 AND backend = $2 AND role = $3"), "one statement, keyed like the row");
+        assert!(!PLACEMENT_UPSERT.contains("gpu_devices"), "the upsert's binds and text are as they were");
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        assert!(put.contains("if gpu_devices.clone().unwrap_or_default() != stored_devices {"), "written only when they change");
+    }
+
+    #[test]
+    fn stored_cards_read_back_as_uuids_and_anything_else_is_none() {
+        assert_eq!(gpu_devices_of(Some(&json!([A, "GPU-b"]))), vec![A.to_string(), "GPU-b".to_string()]);
+        assert!(gpu_devices_of(None).is_empty(), "a row from before the column");
+        assert!(gpu_devices_of(Some(&Value::Null)).is_empty());
+        assert!(gpu_devices_of(Some(&json!("x"))).is_empty());
+    }
+
+    /// The agent reads `gpu_devices` (node-agent-go/internal/reconcile/reconcile.go,
+    /// `GPUDevices []string json:"gpu_devices"`); `lane` is for readers.
+    #[test]
+    fn the_desired_config_row_carries_the_cards_only_when_set() {
+        let plain = json!({"backend": "vllm", "model": "m"});
+        let mut row = plain.clone();
+        placement_cards_json(&mut row, "vllm", &[]);
+        assert_eq!(row, plain, "an unpinned default lane row is byte for byte what it was");
+        let mut ollama = json!({"backend": "ollama"});
+        placement_cards_json(&mut ollama, "ollama", &[]);
+        assert_eq!(ollama, json!({"backend": "ollama"}));
+        let mut pinned = json!({"backend": "vllm"});
+        placement_cards_json(&mut pinned, "vllm", &[A.to_string()]);
+        assert_eq!(pinned, json!({"backend": "vllm", "gpu_devices": [A]}), "a pinned default lane has cards and no lane");
+        let mut lane = json!({"backend": "vllm:b"});
+        placement_cards_json(&mut lane, "vllm:b", &[A.to_string()]);
+        assert_eq!(lane, json!({"backend": "vllm:b", "lane": "b", "gpu_devices": [A]}));
+    }
+
+    #[test]
+    fn the_desired_config_filters_only_the_nodes_own_read_by_its_latest_record() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let get = crate::test_src::fn_body(&own, "async fn desired_config_get(");
+        assert!(get.contains("let caller_is_node = caller.is_some();"));
+        assert!(get.contains("let placement_json = if caller_is_node {"), "a node's own read is filtered, the operator's is not");
+        assert!(get.contains("if placement_json.iter().any(|r| r.get(\"gpu_devices\").is_some())"), "the record is read only when a row names cards");
+        assert!(get.contains("crate::lane_devices::rows_for_node(placement_json, has_cards)"));
+        assert!(get.contains("node_record(&state, &node_id).await.is_some_and(|n| crate::lane_devices::node_has_cards(&n))"), "the latest record decides; none is no cards");
+        assert!(get.contains("gpu_devices FROM") || get.contains("keep_warm, gpu_devices"), "the column is read");
+    }
+
+    #[test]
+    fn a_lane_and_the_default_lane_are_two_slots() {
+        let default_lane = StoredPlacement { backend: "vllm".into(), role: "chat".into(), model: Some("m".into()), env: json!({}), desired_state: "running".into(), target: None, keep_warm: false, gpu_devices: vec![] };
+        assert!(same_placement_slot(&default_lane, "vllm", "chat", Some("m")));
+        assert!(!same_placement_slot(&default_lane, "vllm:b", "chat", Some("m")), "placing vllm:b never replaces vllm");
+        let lane = StoredPlacement { backend: "vllm:b".into(), gpu_devices: vec![A.into()], ..default_lane.clone() };
+        assert!(!same_placement_slot(&lane, "vllm", "chat", Some("m")), "placing vllm never replaces vllm:b");
+        let specs = fit_specs(&[default_lane, lane], None, None);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.iter().find(|s| s.backend == "vllm:b").map(|s| s.gpu_devices.clone()), Some(vec![A.to_string()]), "the fit sees the cards");
+    }
+}
+
+#[cfg(test)]
+mod register_keeps_cards_tests {
+    //! A re-registration of the same node keeps the cards its record listed,
+    //! so the card list does not vanish between a restart and the first beat.
+    use super::{carry_gpus, carry_gpus_on_register, stored_for_carry};
+    use serde_json::json;
+
+    const A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+
+    fn card() -> serde_json::Value {
+        json!({"index": 0, "uuid": A, "name": "T4", "vram_gb": 16.0})
+    }
+
+    #[test]
+    fn a_registration_without_cards_keeps_the_stored_ones() {
+        let stored = json!({"id": "node-a", "ts": 1000.0, "gpus": [card()]});
+        let mut data = json!({"id": "node-a"});
+        carry_gpus_on_register(&mut data, stored_for_carry(Some(&stored), "node-a", 1010.0), &json!({}));
+        assert_eq!(data["gpus"], json!([card()]));
+    }
+
+    #[test]
+    fn what_the_registration_lists_wins_and_another_node_or_an_old_record_carries_nothing() {
+        let stored = json!({"id": "node-a", "ts": 1000.0, "gpus": [card()]});
+        let other = json!({"uuid": "GPU-00000000-0000-0000-0000-00000000000b", "index": 1, "name": "T4", "vram_gb": 16.0});
+        let mut data = json!({"id": "node-a"});
+        carry_gpus_on_register(&mut data, Some(&stored), &json!({"gpus": [other.clone()]}));
+        assert_eq!(data["gpus"], json!([other]));
+        // A different node id, and a record past the carry age, give nothing.
+        let mut d2 = json!({"id": "node-b"});
+        carry_gpus_on_register(&mut d2, stored_for_carry(Some(&stored), "node-b", 1010.0), &json!({}));
+        assert!(d2.get("gpus").is_none());
+        let mut d3 = json!({"id": "node-a"});
+        carry_gpus_on_register(&mut d3, stored_for_carry(Some(&stored), "node-a", 1_000_000.0), &json!({}));
+        assert!(d3.get("gpus").is_none());
+        // A record with no cards carries none.
+        let mut d4 = json!({"id": "node-a"});
+        carry_gpus_on_register(&mut d4, Some(&json!({"id": "node-a", "gpus": []})), &json!({}));
+        assert!(d4.get("gpus").is_none());
+    }
+
+    /// Heartbeats are unchanged: a beat without cards clears them.
+    #[test]
+    fn a_heartbeat_without_cards_still_clears_them() {
+        let mut data = json!({"id": "node-a", "gpus": [card()]});
+        carry_gpus(&mut data, &json!({}));
+        assert!(data.get("gpus").is_none());
+    }
+
+    #[test]
+    fn the_register_path_calls_it_after_the_routing_carry() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let reg = crate::test_src::fn_body(&own, "async fn node_register_body(");
+        assert!(reg.contains("carry_gpus_on_register(&mut data, from, &body);"));
     }
 }

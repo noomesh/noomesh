@@ -201,6 +201,16 @@ impl Envelope {
         rpc_result(self.req.id.clone(), result)
     }
 
+    /// A `tools/call` answer: `result` plus how long the gateway spent on the
+    /// call, as `_meta.elapsed_ms` (whole milliseconds since `started`). The
+    /// timing rides in the result's `_meta` (valid on every result in both
+    /// protocol eras), never in the tool's own payload; an existing `_meta`
+    /// object is kept and gains the key.
+    pub(crate) fn tool_result(&self, started: std::time::Instant, result: Value, server_name: &str) -> Response {
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.result(with_elapsed(result, ms), server_name)
+    }
+
     /// `tools/list`. Modern results are cacheable and say so; `private`
     /// because every door authenticates, so a shared intermediary must not
     /// serve one caller's catalog to another.
@@ -432,6 +442,23 @@ pub(crate) fn modern_error(status: StatusCode, id: Value, code: i32, message: &s
     (status, Json(json!({ "jsonrpc": "2.0", "id": id, "error": err }))).into_response()
 }
 
+/// A tool's JSON payload as the single line a door puts in the result text.
+pub(crate) fn compact(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| v.to_string())
+}
+
+/// `result` with `_meta.elapsed_ms` set, keeping any `_meta` already there.
+pub(crate) fn with_elapsed(mut result: Value, ms: u64) -> Value {
+    if let Some(obj) = result.as_object_mut() {
+        let meta = obj.entry("_meta").or_insert_with(|| json!({}));
+        if !meta.is_object() {
+            *meta = json!({});
+        }
+        meta["elapsed_ms"] = json!(ms);
+    }
+    result
+}
+
 pub(crate) fn rpc_result(id: Value, result: Value) -> Response {
     Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
 }
@@ -486,6 +513,68 @@ mod tests {
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn fixture_payloads() -> Vec<Value> {
+        vec![
+            json!({"status": "ok", "count": 2, "name": "a b"}),
+            json!([{"id": 1, "tags": ["x", "y"]}, {"id": 2, "tags": []}]),
+            json!({"rows": [{"node": {"name": "n1", "gpus": [{"i": 0, "mem": 24}]}, "up": true, "note": null}], "page": {"next": null}}),
+        ]
+    }
+
+    #[test]
+    fn compact_text_is_one_line_and_parses_to_the_same_value() {
+        for v in fixture_payloads() {
+            let c = compact(&v);
+            assert!(!c.contains('\n'), "{c}");
+            let pretty = serde_json::to_string_pretty(&v).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&c).unwrap(), v);
+            assert_eq!(serde_json::from_str::<Value>(&c).unwrap(), serde_json::from_str::<Value>(&pretty).unwrap());
+        }
+    }
+
+    #[test]
+    fn compact_is_smaller_than_pretty_on_a_representative_fixture() {
+        let rows: Vec<Value> = (0..20)
+            .map(|i| json!({"id": i, "node": {"name": format!("n{i}"), "gpus": [{"i": 0, "mem": 24}]}, "up": true}))
+            .collect();
+        let v = json!({"rows": rows});
+        assert!(compact(&v).len() < serde_json::to_string_pretty(&v).unwrap().len());
+    }
+
+    #[tokio::test]
+    async fn tool_results_carry_elapsed_ms_in_meta_and_keep_the_payload() {
+        let legacy = parse_tls(&HeaderMap::new(), br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#).unwrap();
+        let modern = parse_tls(
+            &hm(&[("mcp-protocol-version", "2026-07-28"), ("mcp-method", "tools/call"), ("mcp-name", "t")]),
+            &modern_body("tools/call", json!({"name": "t", "arguments": {}})),
+        )
+        .unwrap();
+        for env in [&legacy, &modern] {
+            for is_error in [false, true] {
+                let result = json!({"content": [{"type": "text", "text": "{\"a\":1}"}], "isError": is_error});
+                let (_, v) = body_json(env.tool_result(std::time::Instant::now(), result.clone(), "t")).await;
+                let r = &v["result"];
+                assert!(r["_meta"]["elapsed_ms"].is_u64(), "{r}");
+                assert_eq!(r["content"], result["content"]);
+                assert_eq!(r["isError"], result["isError"]);
+            }
+        }
+        // Modern keeps serverInfo beside elapsed_ms; an existing _meta is merged.
+        let (_, v) = body_json(modern.tool_result(std::time::Instant::now(), json!({"content": [], "_meta": {"k": 1}}), "t")).await;
+        assert_eq!(v["result"]["_meta"]["k"], 1);
+        assert!(v["result"]["_meta"]["elapsed_ms"].is_u64());
+        assert_eq!(v["result"]["_meta"][META_SERVER_INFO]["name"], "t");
+        // Legacy has no serverInfo stamp, only the timing.
+        let (_, v) = body_json(legacy.tool_result(std::time::Instant::now(), json!({"content": []}), "t")).await;
+        assert!(v["result"]["_meta"].get(META_SERVER_INFO).is_none());
+    }
+
+    #[test]
+    fn a_non_object_meta_is_replaced_not_panicked_on() {
+        let v = with_elapsed(json!({"content": [], "_meta": 5}), 7);
+        assert_eq!(v["_meta"]["elapsed_ms"], 7);
     }
 
     #[test]

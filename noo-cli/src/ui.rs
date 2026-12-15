@@ -925,17 +925,42 @@ pub struct Step {
     stop: std::sync::Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     msg: String,
+    started: std::time::Instant,
+}
+
+/// A step that took less than this prints its closing line unchanged.
+pub const TOOK_FROM_SECS: u64 = 2;
+
+/// A length of time in plain units: `14 s`, `3 min 20 s`, `1 h 5 min`.
+pub fn fmt_span(secs: u64) -> String {
+    if secs >= 3600 {
+        let (h, m) = (secs / 3600, (secs % 3600) / 60);
+        if m == 0 { format!("{h} h") } else { format!("{h} h {m} min") }
+    } else if secs >= 60 {
+        let (m, s) = (secs / 60, secs % 60);
+        if s == 0 { format!("{m} min") } else { format!("{m} min {s} s") }
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// `msg` with ` (14 s)` appended when the work took [`TOOK_FROM_SECS`] or
+/// longer; `msg` unchanged otherwise.
+pub fn with_took(msg: &str, took: std::time::Duration) -> String {
+    let secs = took.as_secs();
+    if secs >= TOOK_FROM_SECS { format!("{msg} ({})", fmt_span(secs)) } else { msg.to_string() }
 }
 
 impl Step {
     pub fn start(msg: &str) -> Step {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let started = std::time::Instant::now();
         if quiet() {
-            return Step { stop, handle: None, msg: msg.to_string() };
+            return Step { stop, handle: None, msg: msg.to_string(), started };
         }
         if !(styled() && stderr_is_tty()) {
             step(msg);
-            return Step { stop, handle: None, msg: msg.to_string() };
+            return Step { stop, handle: None, msg: msg.to_string(), started };
         }
         let flag = stop.clone();
         let line = format!("{} {}", glyph(Glyph::Step), sentence_case(msg));
@@ -949,7 +974,7 @@ impl Step {
             }
             clear_line();
         });
-        Step { stop, handle: Some(handle), msg: msg.to_string() }
+        Step { stop, handle: Some(handle), msg: msg.to_string(), started }
     }
 
     fn finish(&mut self) {
@@ -959,20 +984,28 @@ impl Step {
         }
     }
 
+    /// The closing text: `msg` plus the time taken, as of `now`.
+    fn closing(&self, msg: &str, now: std::time::Instant) -> String {
+        with_took(msg, now.saturating_duration_since(self.started))
+    }
+
     /// `✓ msg` (defaults to the start message).
     pub fn done(mut self, msg: Option<&str>) {
         self.finish();
-        done(msg.unwrap_or(&self.msg));
+        let text = self.closing(msg.unwrap_or(&self.msg), std::time::Instant::now());
+        done(&text);
     }
     /// `! msg`.
     pub fn warned(mut self, msg: &str) {
         self.finish();
-        warned(msg);
+        let text = self.closing(msg, std::time::Instant::now());
+        warned(&text);
     }
     /// `✗ msg` on stderr (plus optional hint).
     pub fn failed(mut self, msg: &str, hint_cmd: Option<&str>) {
         self.finish();
-        failed(msg, hint_cmd);
+        let text = self.closing(msg, std::time::Instant::now());
+        failed(&text, hint_cmd);
     }
 }
 
@@ -1414,6 +1447,43 @@ pub fn pager_finish() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spans_read_in_plain_units() {
+        for (secs, want) in [
+            (0, "0 s"), (14, "14 s"), (59, "59 s"), (60, "1 min"), (200, "3 min 20 s"),
+            (3599, "59 min 59 s"), (3600, "1 h"), (3900, "1 h 5 min"), (7384, "2 h 3 min"),
+        ] {
+            assert_eq!(super::fmt_span(secs), want, "{secs}");
+        }
+    }
+
+    /// Guards `TOOK_FROM_SECS`: below it the line is unchanged, from it the suffix appears.
+    #[test]
+    fn a_closing_line_gets_the_time_only_from_two_seconds() {
+        use std::time::Duration;
+        assert_eq!(super::with_took("Pulled images", Duration::from_millis(1999)), "Pulled images");
+        assert_eq!(super::with_took("Pulled images", Duration::from_secs(2)), "Pulled images (2 s)");
+        assert_eq!(super::with_took("Pulled images", Duration::from_secs(14)), "Pulled images (14 s)");
+        assert_eq!(super::with_took("Pulled images", Duration::from_secs(200)), "Pulled images (3 min 20 s)");
+    }
+
+    /// A step measures from its own start to the clock it is given.
+    #[test]
+    fn a_step_closes_with_the_time_since_its_start() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let s = super::Step {
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            handle: None,
+            msg: "Staging bundle".into(),
+            started: t0,
+        };
+        assert_eq!(s.closing("Staged bundle", t0 + Duration::from_secs(14)), "Staged bundle (14 s)");
+        assert_eq!(s.closing("Staged bundle", t0 + Duration::from_millis(300)), "Staged bundle");
+        // A clock that reads earlier than the start never panics or prints a time.
+        assert_eq!(s.closing("Staged bundle", t0), "Staged bundle");
+    }
+
     /// What onboard reads back from a coloured `noo cluster place`: the
     /// text, without its escapes.
     #[test]

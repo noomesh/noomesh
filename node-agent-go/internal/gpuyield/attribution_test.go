@@ -134,7 +134,7 @@ func TestUnknownAttributionFailsSafeAndSaysSo(t *testing.T) {
 func TestYieldedNodeStaysPausedWhileAttributionIsUnknown(t *testing.T) {
 	cg := map[int]string{11: scope(embedID), 12: scope(oldID), 98: "0::/user.slice/app.scope\n"}
 	probe := &fakeProbe{r: Reading{Measured: true, TotalMB: 6144, UsedMB: 7000, AppsResolved: true,
-		Apps: []ComputeApp{{11, 3078}, {12, 676}, {98, 3200}}}}
+		Apps: []ComputeApp{{PID: 11, UsedMB: 3078}, {PID: 12, UsedMB: 676}, {PID: 98, UsedMB: 3200}}}}
 	c, d, clk := controllerRig(probe, cg)
 	tickFor(c, clk, 90*time.Second)
 	if c.Report().State != StateYielded {

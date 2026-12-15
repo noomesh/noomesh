@@ -229,6 +229,14 @@ pub(crate) const VENDOR_SLOTS: [(&str, &str); 3] = [
     ("vendor-cli-3", "vendor-cli-3-manifest"),
 ];
 
+/// The `binary-sha:` key a node states a vendor CLI under: the CLI's own
+/// name, not the slot it rode in (a CLI can sit in a different slot from one
+/// bundle to the next). `scripts/noo-apply.sh` (`vendor_report_installed`)
+/// and the Mac fetch (`node_vendor::installed_cli_shas`) print the same key.
+pub(crate) fn vendor_identity_kind(name: &str) -> String {
+    format!("vendor/{name}")
+}
+
 /// How much of a bundle the vendor CLIs may take, in MiB: the gateway's
 /// rail body cap (`routes::bootstrap::MAX_RAIL_BODY`, 768) less room for
 /// the rest of the bundle (the harness and agent binaries, ~100).

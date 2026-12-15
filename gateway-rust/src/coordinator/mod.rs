@@ -32,6 +32,7 @@ mod cloud;
 mod context;
 mod dispatch;
 pub mod expected_wait;
+mod pool_speed;
 mod gemma_channel;
 mod rail;
 mod remote;

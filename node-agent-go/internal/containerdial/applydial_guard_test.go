@@ -21,7 +21,7 @@ import (
 // ApplyDial's one wrapper). Paths are relative to node-agent-go.
 var backendDialSites = map[string][]string{
 	"internal/agent/agent.go":                 {"New"},
-	"internal/api/inference_proxy.go":         {"withBackendDial", "httpsTransportWithFirstByte", "backendClient"},
+	"internal/api/inference_proxy.go":         {"withBackendDial", "httpsTransportNamed", "backendClient"},
 	"internal/docker/ollama_mirror_import.go": {"ollamaTransport"},
 	"internal/backendrt/native.go":            {"laneTransport"},
 }

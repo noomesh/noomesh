@@ -1082,6 +1082,21 @@ fn erase_targets(keep_account: bool, episodes_have_user_id: bool) -> Vec<EraseTa
             table: "noo_ops",
             where_sql: "owner_uuid = (SELECT user_uuid FROM noo_users WHERE username = $1)",
         },
+        // Batch chat inference (`inference_batch.rs`): the items' rendered
+        // requests and results are the user's own content, kept up to a day
+        // after a batch ends. Items first (the batch delete also cascades
+        // them), keyed by the account's `user_uuid`.
+        EraseTarget {
+            label: "inference_batch_items",
+            table: "noo_inference_batch_items",
+            where_sql: "batch_id IN (SELECT batch_id FROM noo_inference_batches \
+                        WHERE owner_uuid = (SELECT user_uuid FROM noo_users WHERE username = $1))",
+        },
+        EraseTarget {
+            label: "inference_batches",
+            table: "noo_inference_batches",
+            where_sql: "owner_uuid = (SELECT user_uuid FROM noo_users WHERE username = $1)",
+        },
         // Agent-to-agent messages the user sent or received.
         // Bodies are sealed at rest; the staging archive carries ciphertext.
         EraseTarget { label: "agent_messages", table: "noo_agent_messages", where_sql: "from_user = $1 OR to_user = $1" },
@@ -1286,6 +1301,9 @@ pub(crate) async fn erase_account(
     let run_id = uuid::Uuid::new_v4();
     let mut tx = db.begin().await?;
     let owner: Option<uuid::Uuid> = crate::repo::users::uuid_by_username(&mut *tx, &username).await?;
+    // The account's running batches: their tasks are stopped after the commit
+    // (a rolled-back erase leaves them running).
+    let mut batch_ids: Vec<uuid::Uuid> = Vec::new();
     if let Some(owner) = owner {
         // The lock every operation start takes: from here no start for this
         // account can commit until this transaction ends.
@@ -1311,6 +1329,9 @@ pub(crate) async fn erase_account(
         crate::ops::abort_live_for_account(db, &username)
             .await
             .map_err(|e| AppError::Internal(format!("could not stop the account's live operations: {e}")))?;
+        batch_ids = crate::inference_batch::live_batches_of_account(db, &username)
+            .await
+            .map_err(|e| AppError::Internal(format!("could not list the account's live batches: {e}")))?;
         crate::ops::clear_erase_pending(&mut tx, owner).await?;
     }
     // The files behind the user's upload rows, read before the rows go.
@@ -1345,6 +1366,7 @@ pub(crate) async fn erase_account(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    crate::inference_batch::forget_batches(&batch_ids);
     // After the commit: a file cannot be rolled back, and a failure to remove
     // one must not undo the erase (it is logged, and the row is already gone).
     let files_removed = super::ui::remove_upload_files(std::path::Path::new(super::ui::UPLOAD_DIR), &orphaned_uploads).await;
@@ -4750,6 +4772,22 @@ pub(crate) mod tests {
             let o = t.iter().find(|x| x.table == "noo_ops").expect("noo_ops must be an erase target");
             assert_eq!(o.label, "ops");
             assert!(o.where_sql.contains("owner_uuid") && o.where_sql.contains("noo_users"), "keyed by user_uuid, never a name");
+        }
+    }
+
+    /// Batch chat inference (`noo_inference_batches` and its items) holds the rendered
+    /// requests and the answers: erased with the account, also when the account is kept,
+    /// the items first and both keyed by the account's `user_uuid`.
+    #[test]
+    fn rtbf_lists_the_inference_batch_stores_by_owner_uuid() {
+        for keep in [true, false] {
+            let t = super::erase_targets(keep, true);
+            let pos = |table: &str| t.iter().position(|x| x.table == table).unwrap_or_else(|| panic!("{table} must be an erase target"));
+            let (items, batches) = (pos("noo_inference_batch_items"), pos("noo_inference_batches"));
+            assert!(items < batches, "items go before their batch");
+            for i in [items, batches] {
+                assert!(t[i].where_sql.contains("owner_uuid") && t[i].where_sql.contains("noo_users"), "keyed by user_uuid, never a name");
+            }
         }
     }
 

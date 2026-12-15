@@ -169,6 +169,7 @@ pub fn spec_from_json(p: &Value) -> Option<Spec> {
         env: p["env"].as_object().cloned().unwrap_or_default(),
         target: p["target"].as_str().map(str::to_string),
         keep_warm: p["keep_warm"].as_bool().unwrap_or(false),
+        gpu_devices: p["gpu_devices"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect()).unwrap_or_default(),
     })
 }
 
@@ -338,6 +339,9 @@ pub struct Spec {
     /// `--keep-warm`: the node agent keeps it loaded, so it is resident ALL
     /// the time, never "loaded when asked" - always charged to its pool.
     pub keep_warm: bool,
+    /// The GPU UUIDs a vLLM placement is bound to (`gpu_devices`); empty is
+    /// every placement before lanes: one card, or `GPU_COUNT` of them.
+    pub gpu_devices: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -398,6 +402,44 @@ pub struct Report {
     pub total_gb: f64,
     pub shortfall_gb: f64,
     pub warnings: Vec<String>,
+    /// What the vLLM placements claim of each card ([`card_ledger`]). Empty
+    /// unless a placement is bound to named cards: a node with none judges
+    /// exactly as it always did, with no per-card figure.
+    pub cards: Vec<CardUse>,
+    /// The index of the card whose shortfall `shortfall_gb` is, when a card's
+    /// own shortfall is the larger of it and the pools' (the figure is the
+    /// larger of the two, never their sum: the card is part of the pool).
+    pub shortfall_card: Option<u64>,
+}
+
+/// One GPU card of the node and what the vLLM placements claim of it.
+#[derive(Clone, Debug)]
+pub struct CardUse {
+    pub index: u64,
+    pub uuid: String,
+    pub name: String,
+    /// 0 when the card reports no memory: it is kept in the ledger with its
+    /// claims listed but is never judged (`size_known` is false).
+    pub vram_gb: f64,
+    pub size_known: bool,
+    /// `(backend key, GB)`: each placement's `GPU_MEMORY_UTILIZATION` share of
+    /// this card.
+    pub claims: Vec<(String, f64)>,
+    pub used_gb: f64,
+    pub verdict: Verdict,
+    pub shortfall_gb: f64,
+}
+
+impl CardUse {
+    /// `card 1 (GPU-1a2b3c4d, T4, 24.0 GB)`.
+    pub fn label(&self) -> String {
+        let short: String = self.uuid.trim_start_matches("GPU-").chars().take(8).collect();
+        let name = if self.name.is_empty() { String::new() } else { format!(" {},", self.name) };
+        if !self.size_known {
+            return format!("card {} (GPU-{short},{name} size not reported)", self.index);
+        }
+        format!("card {} (GPU-{short},{name} {:.1} GB)", self.index, self.vram_gb)
+    }
 }
 
 fn reported(v: &Value) -> Option<f64> {
@@ -458,11 +500,11 @@ pub fn pool_for(node: &Value, target: &str) -> Option<Budget> {
 /// llama.cpp's layer split and Ollama's scheduler. `ollama` and `llamacpp`,
 /// whatever the role (chat, embed and rerank run on the same engines).
 pub fn splits_across_gpus(backend: &str) -> bool {
-    matches!(backend, "ollama" | "llamacpp")
+    crate::backend_key::is_kind(backend, "ollama") || crate::backend_key::is_kind(backend, "llamacpp")
 }
 
 fn is_vllm(backend: &str) -> bool {
-    matches!(backend, "vllm" | "vllm-secondary")
+    crate::backend_key::is_vllm(backend)
 }
 
 /// Each GPU's memory (`gpu_vram_gb`, top level else `capabilities`), when
@@ -470,13 +512,53 @@ fn is_vllm(backend: &str) -> bool {
 /// configured VRAM_GB, a unified node) or malformed.
 fn node_gpu_cards(node: &Value) -> Option<Vec<f64>> {
     let caps = &node["capabilities"];
-    let list = node["gpu_vram_gb"].as_array().or_else(|| caps["gpu_vram_gb"].as_array())?;
-    let cards = list.iter().map(|c| c.as_f64().filter(|g| *g > 0.0)).collect::<Option<Vec<f64>>>()?;
-    if cards.is_empty() {
-        None
-    } else {
-        Some(cards)
+    let listed = node["gpu_vram_gb"]
+        .as_array()
+        .or_else(|| caps["gpu_vram_gb"].as_array())
+        .and_then(|list| list.iter().map(|c| c.as_f64().filter(|g| *g > 0.0)).collect::<Option<Vec<f64>>>())
+        .filter(|c| !c.is_empty());
+    // An agent that reports its cards (`gpus`) but no per-card memory list.
+    listed.or_else(|| {
+        let cards = node["gpus"].as_array()?.iter().map(|c| c["vram_gb"].as_f64().filter(|g| *g > 0.0)).collect::<Option<Vec<f64>>>()?;
+        Some(cards).filter(|c| !c.is_empty())
+    })
+}
+
+/// The memory of each card in `uuids`, from the node's reported cards
+/// (`gpus`). `None` when any UUID is not on the record (a stale or missing
+/// list): the placement is then judged as an unpinned one.
+pub fn named_cards_gb(node: &Value, uuids: &[String]) -> Option<Vec<f64>> {
+    if uuids.is_empty() {
+        return None;
     }
+    let cards = node["gpus"].as_array()?;
+    uuids
+        .iter()
+        .map(|u| cards.iter().find(|c| c["uuid"].as_str() == Some(u.as_str())).and_then(|c| c["vram_gb"].as_f64()).filter(|g| *g > 0.0))
+        .collect()
+}
+
+/// A vLLM placement bound to cards whose weights are known to be larger than
+/// the share vLLM may take of THOSE cards (GPU_MEMORY_UTILIZATION x their
+/// memory): the sentence that says so. `None` when it fits, when the weights
+/// are not known, or when the placement names no cards the node reports. The
+/// minimal per-card check: no ledger of what else sits on each card.
+pub fn pinned_cards_refusal(node: &Value, spec: &Spec) -> Option<String> {
+    if !is_vllm(&spec.backend) {
+        return None;
+    }
+    let cards = named_cards_gb(node, &spec.gpu_devices)?;
+    let util = env_str(&spec.env, "GPU_MEMORY_UTILIZATION").and_then(|v| v.parse::<f64>().ok()).filter(|u| *u > 0.0).unwrap_or(VLLM_DEFAULT_UTIL);
+    let have: f64 = cards.iter().sum::<f64>() * util;
+    let (weights, source) = weights_gb(node, &spec.model);
+    let w = weights?;
+    (w > have).then(|| {
+        let listed = cards.iter().map(|c| format!("{c:.1} GB")).collect::<Vec<_>>().join(" + ");
+        format!(
+            "{} needs about {w:.1} GB of weights ({source}) and {} gives vLLM {have:.1} GB ({listed} x GPU_MEMORY_UTILIZATION {util}): name more or larger cards (--gpu), or place a smaller model",
+            spec.model, spec.backend
+        )
+    })
 }
 
 /// `vram_total_gb` (every GPU summed), top level else `capabilities`.
@@ -744,6 +826,99 @@ fn weights_gb(node: &Value, model: &str) -> (Option<f64>, &'static str) {
     (None, "unknown")
 }
 
+/// The node's cards, by index: `(index, uuid, name, vram_gb)`. A card that
+/// reports no memory is kept with 0.0 (unknown size: its claims are listed, it
+/// is never judged); one with no index takes its place in the list.
+fn listed_cards(node: &Value) -> Vec<(u64, String, String, f64)> {
+    let mut cards: Vec<(u64, String, String, f64)> = node["gpus"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .enumerate()
+                .filter(|(_, c)| c.is_object())
+                .map(|(pos, c)| {
+                    (
+                        c["index"].as_u64().unwrap_or(pos as u64),
+                        c["uuid"].as_str().unwrap_or("").to_string(),
+                        c["name"].as_str().unwrap_or("").to_string(),
+                        c["vram_gb"].as_f64().filter(|g| *g > 0.0).unwrap_or(0.0),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    cards.sort_by_key(|c| c.0);
+    cards
+}
+
+/// Positions in `cards` of the cards `spec` is pinned to, when it is pinned and
+/// the node reports every one of them; `None` when it names none, and `Some`
+/// of an empty list when it names a card the node does not report (it then
+/// claims no card: it is judged in the pool, as an unpinned one is).
+fn pinned_positions(spec: &Spec, cards: &[(u64, String, String, f64)]) -> Option<Vec<usize>> {
+    if spec.gpu_devices.is_empty() {
+        return None;
+    }
+    let pos: Vec<usize> = spec.gpu_devices.iter().filter_map(|u| cards.iter().position(|c| &c.1 == u)).collect();
+    Some(if pos.len() == spec.gpu_devices.len() { pos } else { Vec::new() })
+}
+
+/// The cards a vLLM placement holds, as positions in `cards` (index order): the
+/// cards it is pinned to, none when it names a card the node does not report,
+/// else the first N (`GPU_COUNT`, else `TENSOR_PARALLEL_SIZE`, a whole number
+/// above one; otherwise one card: the rule `lane_devices` and the node agent
+/// apply to an unpinned placement).
+fn held_positions(spec: &Spec, cards: &[(u64, String, String, f64)]) -> Vec<usize> {
+    if let Some(pos) = pinned_positions(spec, cards) {
+        return pos;
+    }
+    let ask = env_str(&spec.env, "GPU_COUNT").or_else(|| env_str(&spec.env, "TENSOR_PARALLEL_SIZE"));
+    let n = ask.as_deref().and_then(|a| a.trim().parse::<usize>().ok()).filter(|n| *n >= 1).unwrap_or(1);
+    (0..n.min(cards.len())).collect()
+}
+
+/// The per-card ledger: each card's memory against the share every vLLM
+/// placement takes of it (`GPU_MEMORY_UTILIZATION` x the card), the placements
+/// bound to named cards on their cards and the unbound ones on cards 0..N-1
+/// (`all`: every card). Empty (no ledger) unless some vLLM placement is bound
+/// to cards the node reports: a node with no pinned placement is judged on its
+/// pool alone, as it always was. A card claimed beyond its memory does not fit,
+/// beyond its usable memory (memory less the GPU headroom) is tight.
+pub fn card_ledger(node: &Value, specs: &[Spec]) -> Vec<CardUse> {
+    let cards = listed_cards(node);
+    let bound = specs.iter().any(|s| is_vllm(&s.backend) && pinned_positions(s, &cards).is_some_and(|p| !p.is_empty()));
+    if !bound {
+        return Vec::new();
+    }
+    let mut out: Vec<CardUse> = cards
+        .iter()
+        .map(|(index, uuid, name, vram)| CardUse {
+            index: *index, uuid: uuid.clone(), name: name.clone(), vram_gb: *vram, size_known: *vram > 0.0,
+            claims: Vec::new(), used_gb: 0.0, verdict: Verdict::Fits, shortfall_gb: 0.0,
+        })
+        .collect();
+    for s in specs.iter().filter(|s| is_vllm(&s.backend)) {
+        let util = env_str(&s.env, "GPU_MEMORY_UTILIZATION").and_then(|v| v.parse::<f64>().ok()).filter(|u| *u > 0.0).unwrap_or(VLLM_DEFAULT_UTIL);
+        for pos in held_positions(s, &cards) {
+            let gb = util * out[pos].vram_gb;
+            out[pos].claims.push((s.backend.clone(), gb));
+        }
+    }
+    for c in &mut out {
+        c.used_gb = c.claims.iter().map(|(_, gb)| gb).sum();
+        if !c.size_known {
+            // Claims are listed; nothing can be said against an unknown size.
+            c.verdict = if c.claims.is_empty() { Verdict::Fits } else { Verdict::Unknown };
+        } else if c.used_gb > c.vram_gb + 1e-9 {
+            c.verdict = Verdict::DoesNotFit;
+            c.shortfall_gb = c.used_gb - c.vram_gb;
+        } else if c.used_gb > c.vram_gb - gpu_headroom(node, c.vram_gb) + 1e-9 {
+            c.verdict = Verdict::Tight;
+        }
+    }
+    out
+}
+
 /// Judge `specs` (every running placement that would exist on the node) against
 /// the node's memory. `embed_ctx` is the gateway's `EMBED_NUM_CTX`.
 ///
@@ -765,7 +940,8 @@ pub fn evaluate(node: &Value, specs: &[Spec], embed_ctx: u64) -> Report {
     // across GPUs (ollama, llamacpp) or a vLLM one runs tensor-parallel;
     // otherwise it is one card, as before.
     let gpu_spans = specs.iter().any(|s| {
-        (is_vllm(&s.backend) && vllm_tp(s, node) > 1) || (splits_across_gpus(&s.backend) && resolve_target(s, node) == "gpu")
+        (is_vllm(&s.backend) && (vllm_tp(s, node) > 1 || named_cards_gb(node, &s.gpu_devices).is_some()))
+            || (splits_across_gpus(&s.backend) && resolve_target(s, node) == "gpu")
     });
     let pool_of = |target: &str| -> Option<Budget> {
         if target == "gpu" && gpu_spans {
@@ -780,8 +956,16 @@ pub fn evaluate(node: &Value, specs: &[Spec], embed_ctx: u64) -> Report {
         let target = resolve_target(s, node);
         if is_vllm(&s.backend) {
             let util = env_str(&s.env, "GPU_MEMORY_UTILIZATION").and_then(|v| v.parse::<f64>().ok()).unwrap_or(VLLM_DEFAULT_UTIL);
-            let (total_budget, tp) = vllm_budget_gb(s, node);
+            // Bound to named cards: its share is of THOSE cards' memory.
+            let named = named_cards_gb(node, &s.gpu_devices);
+            let (total_budget, tp) = match &named {
+                Some(c) => (c.iter().sum::<f64>(), c.len() as u64),
+                None => vllm_budget_gb(s, node),
+            };
             let mut vnotes = vec![format!("vLLM reserves GPU_MEMORY_UTILIZATION {util} of the GPU")];
+            if named.is_some() {
+                vnotes.push(format!("bound to {} named card(s): {total_budget:.1} GB", s.gpu_devices.len()));
+            }
             if tp > 1 {
                 vnotes.push(format!("tensor-parallel over {tp} GPUs: {total_budget:.1} GB"));
             }
@@ -945,8 +1129,52 @@ pub fn evaluate(node: &Value, specs: &[Spec], embed_ctx: u64) -> Report {
     };
     let budget = pools.first().and_then(|p| p.budget.clone()).or_else(|| budget_for(node));
     let total: f64 = rows.iter().map(|r| r.total_gb).sum();
-    let shortfall: f64 = pools.iter().map(|p| p.shortfall_gb).sum();
-    Report { verdict, budget, pools, usage, rows, total_gb: total, shortfall_gb: shortfall, warnings }
+    let mut shortfall: f64 = pools.iter().map(|p| p.shortfall_gb).sum();
+    let mut shortfall_card = None;
+    // The per-card ledger can only make the verdict worse: a card claimed
+    // beyond its memory is a placement that does not fit, whatever the pool says.
+    let cards = card_ledger(node, specs);
+    let mut verdict = verdict;
+    for c in &cards {
+        // A card is part of the pool: the shortfall is the larger of the two
+        // figures, not their sum (the per-card figures are in `cards`).
+        if c.shortfall_gb > shortfall + 1e-9 {
+            shortfall = c.shortfall_gb;
+            shortfall_card = Some(c.index);
+        }
+        if c.verdict == Verdict::Tight {
+            warnings.push(format!(
+                "tight: {} is claimed {:.1} of {:.1} GB by {}, inside its {:.1} GB headroom",
+                c.label(),
+                c.used_gb,
+                c.vram_gb,
+                c.claims.iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>().join(" + "),
+                gpu_headroom(node, c.vram_gb)
+            ));
+        }
+        if !c.size_known && !c.claims.is_empty() {
+            warnings.push(format!("{} reports no memory: its claims are listed ({}), not judged", c.label(), c.claims.iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>().join(" + ")));
+        }
+        if c.size_known && c.verdict.severity() > verdict.severity() {
+            verdict = c.verdict;
+        }
+    }
+    // A pin naming a card the node does not report claims no card: say so.
+    for s in specs.iter().filter(|s| is_vllm(&s.backend) && !s.gpu_devices.is_empty()) {
+        if named_cards_gb(node, &s.gpu_devices).is_none() && pinned_positions(s, &listed_cards(node)).is_some_and(|p| p.is_empty()) {
+            warnings.push(format!(
+                "{} is bound to a card the node does not report: it is judged in the memory pool, on no card",
+                s.backend
+            ));
+        }
+    }
+    // Card figures count vLLM only: another engine on the GPU names no card.
+    if specs.iter().any(|s| is_vllm(&s.backend) && !s.gpu_devices.is_empty()) {
+        for s in specs.iter().filter(|s| !is_vllm(&s.backend) && resolve_target(s, node) == "gpu") {
+            warnings.push(format!("{} may load on any card; card figures count vLLM only", s.backend));
+        }
+    }
+    Report { verdict, budget, pools, usage, rows, total_gb: total, shortfall_gb: shortfall, warnings, cards, shortfall_card }
 }
 
 /// Memory, GB, the DECLARED basis leaves for one row's KV cache: its pool's
@@ -994,6 +1222,10 @@ impl Report {
                     p.shortfall_gb
                 )
             })
+            .chain(self.cards.iter().filter(|c| c.verdict == Verdict::DoesNotFit).map(|c| {
+                let per: Vec<String> = c.claims.iter().map(|(b, gb)| format!("{b} {gb:.1} GB")).collect();
+                format!("on {}: {} claim {:.1} GB of it: short by {:.1} GB", c.label(), per.join(" + "), c.used_gb, c.shortfall_gb)
+            }))
             .collect();
         format!(
             "these placements do not fit on {node_id}: {}. Free memory (unplace a role, a smaller model, \
@@ -1011,7 +1243,7 @@ impl Report {
             "card_headroom_gb": b.span.as_ref().filter(|s| !s.cards.is_empty()).map(|s| s.cards.iter().map(|(_, h)| *h).collect::<Vec<f64>>()),
             "span": b.span_text(),
         });
-        json!({
+        let mut out = json!({
             "verdict": self.verdict.as_str(),
             "budget": self.budget.as_ref().map(budget_json),
             "budgets": self.pools.iter().map(|p| {
@@ -1026,6 +1258,8 @@ impl Report {
             "usage_profile": self.usage,
             "total_gb": self.total_gb,
             "shortfall_gb": self.shortfall_gb,
+            // The card whose own shortfall is `shortfall_gb`, else null (the pools').
+            "shortfall_card": self.shortfall_card,
             "warnings": self.warnings,
             "models": self.rows.iter().map(|r| json!({
                 "backend": r.backend, "role": r.role, "model": r.model, "target": r.target,
@@ -1034,7 +1268,16 @@ impl Report {
                 "total_gb": r.total_gb, "source": r.source, "keep_warm": r.keep_warm, "notes": r.notes,
                 "declared_gb": r.declared_gb, "kv_per_token_bytes": r.kv_per_token_bytes, "kv_basis": r.kv_basis,
             })).collect::<Vec<_>>(),
-        })
+        });
+        // Per-card figures ride along only when a placement is bound to cards.
+        if !self.cards.is_empty() {
+            out["cards"] = json!(self.cards.iter().map(|c| json!({
+                "index": c.index, "uuid": c.uuid, "name": c.name, "vram_gb": c.vram_gb, "size_known": c.size_known,
+                "claims": c.claims.iter().map(|(b, gb)| json!({"backend": b, "gb": gb})).collect::<Vec<_>>(),
+                "used_gb": c.used_gb, "verdict": c.verdict.as_str(), "shortfall_gb": c.shortfall_gb,
+            })).collect::<Vec<_>>());
+        }
+        out
     }
 }
 
@@ -1067,17 +1310,17 @@ mod tests {
         if let Some(p) = parallel {
             env.insert("OLLAMA_NUM_PARALLEL".into(), json!(p));
         }
-        Spec { backend: "ollama".into(), role: role.into(), model: model.into(), env, target: None, keep_warm: false }
+        Spec { backend: "ollama".into(), role: role.into(), model: model.into(), env, target: None, keep_warm: false, gpu_devices: Vec::new() }
     }
 
     fn spec_env(role: &str, model: &str, env: &[(&str, &str)]) -> Spec {
         let env = env.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-        Spec { backend: "ollama".into(), role: role.into(), model: model.into(), env, target: None, keep_warm: false }
+        Spec { backend: "ollama".into(), role: role.into(), model: model.into(), env, target: None, keep_warm: false, gpu_devices: Vec::new() }
     }
 
     fn llama(model: &str, target: Option<&str>, env: &[(&str, &str)]) -> Spec {
         let env = env.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-        Spec { backend: "llamacpp".into(), role: "chat".into(), model: model.into(), env, target: target.map(str::to_string), keep_warm: false }
+        Spec { backend: "llamacpp".into(), role: "chat".into(), model: model.into(), env, target: target.map(str::to_string), keep_warm: false, gpu_devices: Vec::new() }
     }
 
     /// host8-shaped: a 6 GB discrete GPU and 32 GB of RAM.
@@ -1605,7 +1848,7 @@ mod tests {
             let b = gpu_pool_spanning(&node).expect("a pool");
             assert_eq!(b.span_text().as_deref(), Some(want));
             let pool = PoolReport { budget: Some(b.clone()), target: "gpu", used_gb: 60.0, declared_used_gb: 60.0, stack_reserve_gb: 0.0, verdict: Verdict::DoesNotFit, shortfall_gb: 60.0 - b.total_gb };
-            let report = Report { verdict: Verdict::DoesNotFit, budget: Some(b), pools: vec![pool], usage: "dedicated", rows: Vec::new(), total_gb: 60.0, shortfall_gb: 12.0, warnings: Vec::new() };
+            let report = Report { verdict: Verdict::DoesNotFit, budget: Some(b), pools: vec![pool], usage: "dedicated", rows: Vec::new(), total_gb: 60.0, shortfall_gb: 12.0, warnings: Vec::new(), cards: Vec::new(), shortfall_card: None };
             let msg = report.refusal_message("node_a");
             assert!(msg.contains(want), "{msg}");
             let (c, r, usable) = parse_span(&msg);
@@ -1653,5 +1896,245 @@ mod tests {
         for (node, want) in cases {
             assert_eq!(ollama_default_ctx(&node, "gpu"), want, "{node}");
         }
+    }
+
+    const CARD_A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+    const CARD_B: &str = "GPU-00000000-0000-0000-0000-00000000000b";
+
+    fn two_card_node() -> Value {
+        json!({
+            "vram_gb": 24.0, "ram_gb": 64.0, "gpu_count": 2,
+            "gpus": [
+                {"index": 0, "uuid": CARD_A, "name": "T", "vram_gb": 24.0},
+                {"index": 1, "uuid": CARD_B, "name": "T", "vram_gb": 24.0},
+            ],
+            "model_size_hints": [{"name": "big-model", "size_bytes": 40_000_000_000u64}, {"name": "small-model", "size_bytes": 8_000_000_000u64}],
+        })
+    }
+
+    fn pinned(backend: &str, model: &str, cards: &[&str]) -> Spec {
+        Spec { backend: backend.into(), model: model.into(), gpu_devices: cards.iter().map(|c| c.to_string()).collect(), ..llama("m:7b", Some("gpu"), &[]) }
+    }
+
+    #[test]
+    fn named_cards_are_sized_from_the_nodes_reported_cards() {
+        let node = two_card_node();
+        assert_eq!(named_cards_gb(&node, &[CARD_B.to_string()]), Some(vec![24.0]));
+        assert_eq!(named_cards_gb(&node, &[CARD_A.to_string(), CARD_B.to_string()]), Some(vec![24.0, 24.0]));
+        assert_eq!(named_cards_gb(&node, &["GPU-00000000-0000-0000-0000-0000000000ff".to_string()]), None, "a card the record lacks is not sized");
+        assert_eq!(named_cards_gb(&node, &[]), None);
+        assert_eq!(named_cards_gb(&json!({"vram_gb": 24.0}), &[CARD_A.to_string()]), None);
+        // The card list alone gives a per-card pool.
+        assert_eq!(node_gpu_cards(&node), Some(vec![24.0, 24.0]));
+        assert_eq!(node_card_count(&node), Some(2));
+    }
+
+    /// Two lanes on two cards each take 0.9 of THEIR card: the pool spans both
+    /// cards, so the pair fits; unpinned, the same two would be charged to one.
+    #[test]
+    fn lanes_on_separate_cards_are_charged_to_their_own_cards() {
+        let node = two_card_node();
+        let lanes = [pinned("vllm", "small-model", &[CARD_A]), pinned("vllm:b", "small-model", &[CARD_B])];
+        let r = evaluate(&node, &lanes, 1024);
+        assert_ne!(r.verdict, Verdict::DoesNotFit, "{:?}", r.warnings);
+        for row in &r.rows {
+            assert!((row.total_gb - 0.9 * 24.0).abs() < 1e-9, "{}: {}", row.backend, row.total_gb);
+            assert!(row.notes.iter().any(|n| n.contains("bound to 1 named card(s): 24.0 GB")), "{:?}", row.notes);
+        }
+        let unpinned = [pinned("vllm", "small-model", &[]), pinned("vllm:b", "small-model", &[])];
+        assert_eq!(evaluate(&node, &unpinned, 1024).verdict, Verdict::DoesNotFit, "two unpinned engines share one card's budget");
+        // Two cards under one placement: 0.9 of both.
+        let both = evaluate(&node, &[pinned("vllm", "small-model", &[CARD_A, CARD_B])], 1024);
+        assert!((both.rows[0].total_gb - 0.9 * 48.0).abs() < 1e-9, "{}", both.rows[0].total_gb);
+    }
+
+    /// The minimal per-card check: the model against the named cards' share.
+    #[test]
+    fn a_model_larger_than_its_named_cards_is_refused_and_a_smaller_one_is_not() {
+        let node = two_card_node();
+        let why = pinned_cards_refusal(&node, &pinned("vllm:b", "big-model", &[CARD_B])).expect("40 GB does not fit 0.9 x 24 GB");
+        assert!(why.contains("big-model") && why.contains("40.0 GB") && why.contains("21.6 GB") && why.contains("vllm:b"), "{why}");
+        assert!(pinned_cards_refusal(&node, &pinned("vllm:b", "big-model", &[CARD_A, CARD_B])).is_none(), "two cards give 43.2 GB");
+        assert!(pinned_cards_refusal(&node, &pinned("vllm:b", "small-model", &[CARD_B])).is_none());
+        let mut half = pinned("vllm:b", "small-model", &[CARD_B]);
+        half.env.insert("GPU_MEMORY_UTILIZATION".into(), json!("0.2"));
+        assert!(pinned_cards_refusal(&node, &half).is_some(), "8 GB over 0.2 x 24 GB");
+        // Unknown weights, no named cards, another engine: nothing to judge.
+        assert!(pinned_cards_refusal(&node, &pinned("vllm:b", "unknown-thing", &[CARD_B])).is_none());
+        assert!(pinned_cards_refusal(&node, &pinned("vllm", "big-model", &[])).is_none());
+        assert!(pinned_cards_refusal(&node, &pinned("ollama", "big-model", &[CARD_B])).is_none());
+    }
+
+    /// A placement that names no cards is judged as it always was.
+    #[test]
+    fn an_unpinned_vllm_placement_is_unchanged() {
+        let plain = json!({"vram_gb": 24.0, "ram_gb": 64.0, "gpu_vram_gb": [24.0, 24.0], "vram_total_gb": 48.0});
+        let with_cards = two_card_node();
+        let a = first_row(&plain, vllm_spec(&[]));
+        let b = first_row(&with_cards, vllm_spec(&[]));
+        assert_eq!((a.total_gb, a.target), (b.total_gb, b.target));
+    }
+
+    fn lane_on(backend: &str, cards: &[&str], env: &[(&str, &str)]) -> Spec {
+        let mut s = pinned(backend, "small-model", cards);
+        s.env = env.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        s
+    }
+
+    /// Per-card fit: a card carries the share every placement takes of IT.
+    /// Expected numbers are 0.9 x 24 = 21.6 GB per default claim, read from the
+    /// pool's own `util x card` formula above (`vllm_budget_gb`).
+    #[test]
+    fn a_card_is_judged_against_its_own_memory_and_the_other_placements_on_it() {
+        let node = two_card_node();
+        // Two lanes on two cards: each card carries one claim.
+        let apart = evaluate(&node, &[lane_on("vllm", &[CARD_A], &[]), lane_on("vllm:b", &[CARD_B], &[])], 1024);
+        assert_ne!(apart.verdict, Verdict::DoesNotFit, "{:?}", apart.warnings);
+        assert_eq!(apart.cards.len(), 2);
+        assert!(apart.cards.iter().all(|c| (c.used_gb - 21.6).abs() < 1e-9 && c.verdict == Verdict::Fits && c.claims.len() == 1));
+        // Two lanes on one card: the pool (48 GB) would hold 43.2 GB, the card does not.
+        let same = evaluate(&node, &[lane_on("vllm", &[CARD_A], &[]), lane_on("vllm:b", &[CARD_A], &[])], 1024);
+        assert_eq!(same.verdict, Verdict::DoesNotFit);
+        assert!((same.cards[0].shortfall_gb - (43.2 - 24.0)).abs() < 1e-9, "{}", same.cards[0].shortfall_gb);
+        assert_eq!(same.cards[1].used_gb, 0.0);
+        let msg = same.refusal_message("node-a");
+        assert!(msg.contains("card 0 (GPU-00000000, T, 24.0 GB)") && msg.contains("vllm 21.6 GB + vllm:b 21.6 GB") && msg.contains("short by 19.2 GB"), "{msg}");
+        assert!(!msg.contains("card 1"), "only the over-claimed card is named: {msg}");
+        assert!((same.shortfall_gb - 19.2).abs() < 1e-9);
+        // Sharing a card by agreement: 0.5 + 0.4 fits, 0.5 + 0.5 sums to the whole card (tight).
+        let fits = evaluate(&node, &[lane_on("vllm", &[CARD_A], &[("GPU_MEMORY_UTILIZATION", "0.5")]), lane_on("vllm:b", &[CARD_A], &[("GPU_MEMORY_UTILIZATION", "0.4")])], 1024);
+        assert_eq!(fits.verdict, Verdict::Fits, "{:?}", fits.warnings);
+        let tight = evaluate(&node, &[lane_on("vllm", &[CARD_A], &[("GPU_MEMORY_UTILIZATION", "0.5")]), lane_on("vllm:b", &[CARD_A], &[("GPU_MEMORY_UTILIZATION", "0.5")])], 1024);
+        assert_eq!(tight.verdict, Verdict::Tight);
+        assert!(tight.warnings.iter().any(|w| w.contains("card 0") && w.contains("vllm + vllm:b")), "{:?}", tight.warnings);
+    }
+
+    /// An unpinned engine with count N holds cards 0..N-1 (the rule `lane_devices`
+    /// and the agent apply); a count that is not a whole number holds one card.
+    #[test]
+    fn an_unpinned_engine_holds_cards_zero_to_n_minus_one() {
+        let node = two_card_node();
+        let lane_b = lane_on("vllm:b", &[CARD_B], &[]);
+        // Count 1 (the default): card 0 only, beside a lane on card 1.
+        let one = evaluate(&node, &[lane_on("vllm", &[], &[]), lane_b.clone()], 1024);
+        assert_ne!(one.verdict, Verdict::DoesNotFit, "{:?}", one.warnings);
+        assert_eq!(one.cards[0].claims.len(), 1);
+        assert_eq!(one.cards[1].claims.len(), 1);
+        // Count 2 reaches card 1, where the lane already is.
+        for env in [("GPU_COUNT", "2"), ("TENSOR_PARALLEL_SIZE", "2")] {
+            let two = evaluate(&node, &[lane_on("vllm", &[], &[env]), lane_b.clone()], 1024);
+            assert_eq!(two.verdict, Verdict::DoesNotFit, "{env:?}");
+            assert_eq!(two.cards[0].verdict, Verdict::Fits, "{env:?}");
+            assert_eq!(two.cards[1].verdict, Verdict::DoesNotFit, "{env:?}");
+            let msg = two.refusal_message("node-a");
+            assert!(msg.contains("card 1 (GPU-00000000, T, 24.0 GB)") && msg.contains("vllm:b 21.6 GB"), "{msg}");
+        }
+        // `all` is not a vLLM count (the place path refuses it): one card.
+        let all = evaluate(&node, &[lane_on("vllm", &[], &[("GPU_COUNT", "all")]), lane_b], 1024);
+        assert_ne!(all.verdict, Verdict::DoesNotFit, "{:?}", all.warnings);
+        assert_eq!(all.cards[1].claims.len(), 1);
+    }
+
+    /// A pin naming a card the node does not report claims no card: it is
+    /// judged in the pool as an unpinned one is, and the report says so.
+    #[test]
+    fn a_pin_on_a_card_the_node_does_not_report_claims_no_card() {
+        let node = two_card_node();
+        let gone = "GPU-00000000-0000-0000-0000-0000000000ff";
+        // vllm -> A, vllm:b -> B, vllm:c -> a card that is gone: no refusal on card 0.
+        let r = evaluate(&node, &[lane_on("vllm", &[CARD_A], &[]), lane_on("vllm:b", &[CARD_B], &[]), lane_on("vllm:c", &[gone], &[])], 1024);
+        assert_eq!(r.cards.len(), 2);
+        assert_eq!(r.cards[0].claims.len(), 1, "card 0 carries only vllm: {:?}", r.cards[0].claims);
+        assert!(r.cards.iter().all(|c| c.verdict != Verdict::DoesNotFit), "{:?}", r.cards);
+        assert!(r.warnings.iter().any(|w| w.contains("vllm:c is bound to a card the node does not report")), "{:?}", r.warnings);
+        assert!(!r.refusal_message("node-a").contains("on card 0"));
+        // The scenario of two pinned lanes where B is gone: nothing is charged to card 0 for vllm:b.
+        let mut one_card = node.clone();
+        one_card["gpus"] = json!([one_card["gpus"][0].clone()]);
+        let r = evaluate(&one_card, &[lane_on("vllm", &[CARD_A], &[]), lane_on("vllm:b", &[CARD_B], &[])], 1024);
+        assert_eq!(r.cards[0].claims.len(), 1, "{:?}", r.cards[0].claims);
+        assert!(r.warnings.iter().any(|w| w.contains("bound to a card the node does not report")));
+    }
+
+    /// A card that reports no memory stays in the ledger: its claims are listed,
+    /// and nothing is judged against an unknown size.
+    #[test]
+    fn a_card_with_no_memory_figure_is_kept_as_unknown_size() {
+        let mut node = two_card_node();
+        node["gpus"][1]["vram_gb"] = json!(0.0);
+        let r = evaluate(&node, &[lane_on("vllm", &[CARD_A], &[]), lane_on("vllm:b", &[CARD_B], &[]), lane_on("vllm:c", &[CARD_B], &[])], 1024);
+        assert_eq!(r.cards.len(), 2, "the card is kept");
+        let b = &r.cards[1];
+        assert!(!b.size_known && b.claims.len() == 2 && b.shortfall_gb == 0.0, "{b:?}");
+        assert!(r.warnings.iter().any(|w| w.contains("reports no memory") && w.contains("vllm:b + vllm:c")), "{:?}", r.warnings);
+        assert!(r.to_json()["cards"][1]["size_known"] == json!(false));
+    }
+
+    /// The shortfall is the larger of the pool's and the largest card's, not
+    /// their sum: 64.8 GB claimed on 48 GB is short 16.8, card 0 holds 43.2 of
+    /// 24 GB, short 19.2 (0.9 x 24 = 21.6 per claim).
+    #[test]
+    fn the_shortfall_is_the_larger_of_pool_and_card_not_their_sum() {
+        let node = two_card_node();
+        let r = evaluate(&node, &[lane_on("vllm", &[CARD_A], &[]), lane_on("vllm:b", &[CARD_A], &[]), lane_on("vllm:c", &[CARD_B], &[])], 1024);
+        assert!((r.pools[0].shortfall_gb - 16.8).abs() < 1e-9, "{}", r.pools[0].shortfall_gb);
+        assert!((r.cards[0].shortfall_gb - 19.2).abs() < 1e-9);
+        assert!((r.shortfall_gb - 19.2).abs() < 1e-9, "{}", r.shortfall_gb);
+        assert_eq!(r.shortfall_card, Some(0));
+        assert_eq!(r.to_json()["shortfall_card"], json!(0));
+        // No card over its memory: no card is named as the shortfall.
+        let big = evaluate(&node, &[lane_on("vllm", &[CARD_A], &[("GPU_MEMORY_UTILIZATION", "0.5")]), lane_on("vllm:b", &[CARD_B], &[("GPU_MEMORY_UTILIZATION", "0.5")])], 1024);
+        assert!(big.shortfall_card.is_none());
+    }
+
+    /// Card figures count vLLM only: another GPU engine on a node with a pinned
+    /// placement may load on any card, and the report says so (a note, not a refusal).
+    #[test]
+    fn another_gpu_engine_beside_a_pinned_placement_is_noted() {
+        let node = two_card_node();
+        let oll = |t: &str| Spec { backend: "ollama".into(), ..llama("m:7b", Some(t), &[]) };
+        let pinned_b = lane_on("vllm:b", &[CARD_B], &[]);
+        let r = evaluate(&node, &[pinned_b.clone(), oll("gpu")], 1024);
+        assert!(r.warnings.iter().any(|w| w.contains("ollama may load on any card; card figures count vLLM only")), "{:?}", r.warnings);
+        // Not on the GPU, or no pinned placement: no note.
+        let cpu = evaluate(&node, &[pinned_b, oll("cpu")], 1024);
+        assert!(!cpu.warnings.iter().any(|w| w.contains("may load on any card")), "{:?}", cpu.warnings);
+        let plain = evaluate(&node, &[oll("gpu")], 1024);
+        assert!(!plain.warnings.iter().any(|w| w.contains("may load on any card")));
+    }
+
+    /// A node with no placement bound to cards has no ledger: its report, its
+    /// verdict and its JSON are the pool's alone, as before cards existed.
+    #[test]
+    fn a_node_with_no_pinned_placement_has_no_card_ledger() {
+        for node in [two_card_node(), json!({"vram_gb": 24.0, "ram_gb": 64.0}), json!({"vram_gb": 24.0, "gpu_vram_gb": [24.0, 24.0]})] {
+            for specs in [vec![], vec![vllm_spec(&[])], vec![vllm_spec(&[("GPU_COUNT", "2")]), vllm_spec(&[])], vec![llama("m:7b", Some("gpu"), &[])]] {
+                let r = evaluate(&node, &specs, 1024);
+                assert!(r.cards.is_empty(), "{node} {specs:?}");
+                assert!(r.to_json().get("cards").is_none());
+                assert!((r.shortfall_gb - r.pools.iter().map(|p| p.shortfall_gb).sum::<f64>()).abs() < 1e-12);
+            }
+        }
+        // A pinned placement whose card the record no longer lists is not bound.
+        let gone = lane_on("vllm:b", &["GPU-00000000-0000-0000-0000-0000000000ff"], &[]);
+        assert!(evaluate(&two_card_node(), &[gone], 1024).cards.is_empty());
+        // The ledger only ever worsens a verdict: with cards apart it equals the pool's.
+        let node = two_card_node();
+        let lanes = [lane_on("vllm", &[CARD_A], &[]), lane_on("vllm:b", &[CARD_B], &[])];
+        let with = evaluate(&node, &lanes, 1024);
+        let pool_only: Vec<Verdict> = with.pools.iter().map(|p| p.verdict).collect();
+        assert_eq!(pool_only.len(), 1);
+        assert_eq!(with.verdict, pool_only[0], "cards apart leave the pool's verdict alone");
+    }
+
+    /// The JSON carries `cards` only with a ledger, each card with its claims.
+    #[test]
+    fn the_report_json_lists_the_cards_when_a_placement_is_bound() {
+        let r = evaluate(&two_card_node(), &[lane_on("vllm:b", &[CARD_B], &[])], 1024);
+        let j = r.to_json();
+        let cards = j["cards"].as_array().expect("cards");
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[1]["claims"][0]["backend"], "vllm:b");
+        assert_eq!(cards[0]["claims"].as_array().map(Vec::len), Some(0));
     }
 }

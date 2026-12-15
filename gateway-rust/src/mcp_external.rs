@@ -612,7 +612,7 @@ async fn call_tool(
     session: Option<&str>,
     name: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<crate::door_limits::Truncation>), String> {
     let spec = tool(name).ok_or_else(|| format!("unknown tool: {name}"))?;
 
     let token = mint_caller_jwt(&caller.user, caller.user_role, &caller.user_scopes, &caller.consumer, session).ok_or_else(|| {
@@ -623,7 +623,7 @@ async fn call_tool(
         "cannot mint caller credential (NOO_JWT_SECRET unset?)".to_string()
     })?;
 
-    execute_spec(spec, args, ("Authorization".into(), format!("Bearer {token}"))).await
+    crate::door_limits::execute_bounded(spec, args, ("Authorization".into(), format!("Bearer {token}"))).await
 }
 
 /// The error for a failed self-call. Always names the method and the path
@@ -675,6 +675,26 @@ pub(crate) fn search_tools(list: &Value, query: &str, max_results: usize) -> Str
     out
 }
 
+/// The arguments with the declared defaults of the properties that mark
+/// themselves `x-send-default` filled in where the caller sent none. `None`
+/// when nothing was added. For a property whose route default differs from
+/// the tool's (`noo_agent_inbox` is compact here, whole envelopes over HTTP,
+/// where existing clients read them): the tool's schema states its default
+/// and the door sends it. Only marked properties: the other defaults in the
+/// schemas are documentation of what the route does anyway.
+pub(crate) fn with_sent_defaults(spec: &ToolSpec, args: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let props = spec.input_schema.get("properties")?.as_object()?;
+    let mut out: Option<Map<String, Value>> = None;
+    for (key, prop) in props {
+        if prop.get("x-send-default") != Some(&Value::Bool(true)) || args.get(key).is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let Some(default) = prop.get("default").filter(|d| !d.is_null()) else { continue };
+        out.get_or_insert_with(|| args.clone()).insert(key.clone(), default.clone());
+    }
+    out
+}
+
 /// Manifest → HTTP request against this gateway, with the given auth header.
 ///
 /// Shared by both doors: the external door passes the caller's own JWT
@@ -688,6 +708,8 @@ pub(crate) async fn execute_spec(
     if let Some(e) = unknown_args(spec, args) {
         return Err(e);
     }
+    let with_defaults = with_sent_defaults(spec, args);
+    let args = with_defaults.as_ref().unwrap_or(args);
     if spec.native {
         return Err(format!(
             "{} is answered by the door itself, never proxied to {} {}, and this door does not answer it",
@@ -920,6 +942,7 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
         }
 
         "tools/call" => {
+            let started = std::time::Instant::now();
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or_default();
             let empty = Map::new();
             let args = req
@@ -933,13 +956,13 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
             if name.starts_with(crate::mcp_bridge::PREFIX) {
                 let ids = match crate::mcp_bridge::server_ids(state).await {
                     Ok(ids) => ids,
-                    Err(e) => return env.result(json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                    Err(e) => return env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                 };
                 if let Some((server, tool_name)) = crate::mcp_bridge::split_name(name, &ids) {
                     let argv = Value::Object(args.clone());
                     return match crate::mcp_bridge::call(state, Some(&caller.user), &server, &tool_name, &argv).await {
-                        Ok(text) => env.result(json!({ "content": [{"type": "text", "text": text}], "isError": false }), SERVER_NAME),
-                        Err(e) => env.result(json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                        Ok(text) => env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": false }), SERVER_NAME),
+                        Err(e) => env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                     };
                 }
             }
@@ -958,10 +981,10 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
                 crate::agent_mailbox::DoorStep::Run { args, label, note } => (args, label, note),
                 crate::agent_mailbox::DoorStep::Done(r) => {
                     let (text, is_error) = match r {
-                        Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()), false),
+                        Ok(v) => (mcp_protocol::compact(&v), false),
                         Err(e) => (e, true),
                     };
-                    return env.result(json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
+                    return env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
                 }
             };
             let args = &args;
@@ -982,25 +1005,17 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
             .await;
 
             let outcome = if task_tool {
-                crate::mcp_user_tasks::call(state, &caller.user, name, args).await
+                crate::mcp_user_tasks::call(state, &caller.user, name, args).await.map(|v| (v, None))
             } else {
                 call_tool(&caller, mailbox.as_deref(), name, args).await
             };
-            let outcome = outcome.map(|v| crate::agent_mailbox::with_note(v, note));
+            let outcome = outcome.map(|(v, cut)| (crate::agent_mailbox::with_note(v, note), cut));
             match outcome {
                 // Content is the raw gateway JSON, serialised, with no prose
-                // formatting layered on top.
-                Ok(v) => env.result(
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
-                        }],
-                        "isError": false,
-                    }),
-                    SERVER_NAME,
-                ),
-                Err(e) => env.result(
+                // formatting layered on top. A list tool that cut its rows
+                // says so in `_meta` and in a second text block.
+                Ok((v, cut)) => env.tool_result(started, crate::door_limits::content(&v, cut.as_ref()), SERVER_NAME),
+                Err(e) => env.tool_result(started,
                     json!({
                         "content": [{"type": "text", "text": e}],
                         "isError": true,
@@ -1623,7 +1638,7 @@ mod tests {
 
 #[cfg(test)]
 mod body_field_tests {
-    use super::{body_payload, build_path, remaining_args, unknown_args, ToolSpec};
+    use super::{body_payload, build_path, remaining_args, unknown_args, with_sent_defaults, ToolSpec};
     use serde_json::{json, Map, Value};
     use std::collections::HashMap;
 
@@ -1655,6 +1670,30 @@ mod body_field_tests {
         assert_eq!(got.get("NOO_X").and_then(Value::as_str), Some("1"));
         assert!(!got.contains_key("updates"), "must not wrap: {got:?}");
         assert!(!got.contains_key("section"), "path arg must not leak in");
+    }
+
+    /// A property that marks itself `x-send-default` is sent with its default
+    /// when the caller leaves it out; an unmarked default and a value the
+    /// caller gave are never touched.
+    #[test]
+    fn a_marked_default_is_sent_and_nothing_else_is() {
+        let mut spec = spec_with("");
+        spec.input_schema = json!({"type": "object", "properties": {
+            "full": {"type": "boolean", "default": false, "x-send-default": true},
+            "limit": {"type": "integer", "default": 50},
+            "timeout_s": {"type": "integer", "default": 25, "x-send-default": true},
+            "thread": {"type": "string"},
+        }});
+        let got = with_sent_defaults(&spec, &args(json!({"thread": "thr_a"}))).expect("filled");
+        assert_eq!((got.get("full"), got.get("timeout_s")), (Some(&json!(false)), Some(&json!(25))));
+        assert!(!got.contains_key("limit"), "an unmarked default is documentation: {got:?}");
+        assert_eq!(got.get("thread"), Some(&json!("thr_a")));
+        let given = with_sent_defaults(&spec, &args(json!({"full": true, "timeout_s": 5}))).map(|m| (m.get("full").cloned(), m.get("timeout_s").cloned()));
+        assert_eq!(given, None, "what the caller sent stands");
+        let nulled = with_sent_defaults(&spec, &args(json!({"full": null, "timeout_s": 5}))).expect("null counts as absent");
+        assert_eq!(nulled.get("full"), Some(&json!(false)));
+        spec.input_schema = json!({"type": "object"});
+        assert!(with_sent_defaults(&spec, &args(json!({}))).is_none());
     }
 
     /// `thread_id` for a tool whose parameter is `thread` used to be dropped,
@@ -1752,6 +1791,7 @@ mod admit_order_tests {
             user: user.map(str::to_string),
             user_scopes: vec![],
             user_role: user.map(|_| crate::auth::Role::User),
+            key_id: None,
         }
     }
 

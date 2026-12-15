@@ -31,7 +31,9 @@ pub(crate) mod core;
 pub mod delegation;
 pub(crate) mod external;
 pub(crate) mod inference;
+mod inference_batch;
 pub(crate) mod chat_aggregate;
+mod chat_admission;
 pub(crate) mod raw_chat;
 pub(crate) mod responses_shim;
 mod intelligence;
@@ -145,6 +147,9 @@ pub enum AppError {
     /// client branches on the code, not on an English sentence. First use:
     /// `person_required` (`crate::person_gate`), i1096.
     ForbiddenCode { code: &'static str, msg: String },
+    /// 400 with a MACHINE-READABLE `code` beside the prose `error`, so a
+    /// client branches on the code, not on an English sentence.
+    BadRequestCode { code: &'static str, msg: String },
 }
 
 /// The message the error carries, without the variant name.
@@ -164,7 +169,8 @@ impl std::fmt::Display for AppError {
             | Self::Conflict(m)
             | Self::Forbidden(m)
             | Self::Unavailable(m)
-            | Self::ForbiddenCode { msg: m, .. } => m,
+            | Self::ForbiddenCode { msg: m, .. }
+            | Self::BadRequestCode { msg: m, .. } => m,
             Self::RetryLater { msg, .. } | Self::TooManyRequests { msg, .. } | Self::ConflictNext { msg, .. } => msg,
             Self::UnavailableRetry { detail, .. } => detail,
         };
@@ -183,6 +189,9 @@ impl IntoResponse for AppError {
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             Self::ForbiddenCode { code, msg } => {
                 return (StatusCode::FORBIDDEN, Json(json!({"error": msg, "code": code}))).into_response();
+            }
+            Self::BadRequestCode { code, msg } => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg, "code": code}))).into_response();
             }
             Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
             Self::ConflictNext { code, msg, next } => {
@@ -383,6 +392,7 @@ pub(crate) fn core_router() -> Router<Arc<AppState>> {
         .merge(bootstrap::router())
         .merge(seats::router())
         .merge(inference::router())
+        .merge(inference_batch::router())
         .merge(traces::router())
         .merge(addon_token::router())
         .merge(addon_access::router())

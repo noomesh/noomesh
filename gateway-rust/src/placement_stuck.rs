@@ -144,6 +144,17 @@ fn clock() -> &'static Mutex<Clock> {
 /// the placement-drift evaluator.
 pub fn paused_on_purpose(node: &Value, backend: &str, now_unix: u64) -> Option<String> {
     let gc = &node["gpu_contention"];
+    // A lane kept down by a card lent to someone (`gpu hold --gpu`) is paused
+    // on purpose while that card's hold stands; past its expiry it alerts.
+    if let Some(h) = lent_card_of(node, backend) {
+        if let Some(exp) = h["expires_at"].as_str().filter(|e| !e.is_empty()) {
+            match chrono::DateTime::parse_from_rfc3339(exp) {
+                Ok(t) if (t.timestamp().max(0) as u64) > now_unix => {}
+                _ => return None,
+            }
+        }
+        return Some(format!("paused for a lent GPU card ({})", lent_card_words(h)));
+    }
     let paused = gc["paused_backends"].as_array()?.iter().any(|b| b.as_str() == Some(backend));
     if !paused {
         return None;
@@ -175,6 +186,32 @@ pub fn paused_on_purpose(node: &Value, backend: &str, now_unix: u64) -> Option<S
         Some(r) => format!("paused: the GPU is in use outside noomesh ({r})"),
         None => "paused: the GPU is in use outside noomesh".to_string(),
     })
+}
+
+/// The held card (`gpu_contention.held_cards`) that keeps `backend` paused: it
+/// lists the lane, or the lane's cards (`backend_cards`) include it. None for
+/// a lane with none of its cards held.
+fn lent_card_of<'a>(node: &'a Value, backend: &str) -> Option<&'a Value> {
+    let gc = &node["gpu_contention"];
+    gc["held_cards"].as_array()?.iter().find(|h| {
+        h["backends"].as_array().is_some_and(|a| a.iter().any(|b| b.as_str() == Some(backend)))
+            || h["uuid"].as_str().is_some_and(|u| gc["backend_cards"][backend].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(u))))
+    })
+}
+
+/// `card 1, operation 7c1e, by alice`.
+fn lent_card_words(h: &Value) -> String {
+    let mut s = match h["index"].as_u64() {
+        Some(i) => format!("card {i}"),
+        None => format!("card {}", h["uuid"].as_str().unwrap_or("?")),
+    };
+    if let Some(op) = h["operation_id"].as_str().filter(|o| !o.is_empty()) {
+        s.push_str(&format!(", operation {op}"));
+    }
+    if let Some(o) = h["owner"].as_str().filter(|o| !o.is_empty()) {
+        s.push_str(&format!(", by {o}"));
+    }
+    s
 }
 
 /// The node's own standing reason for a backend, from its heartbeat.
@@ -284,6 +321,33 @@ mod tests {
         no_cause["gpu_contention"]["state"] = "shared".into();
         assert!(paused_on_purpose(&no_cause, "vllm", now).unwrap().contains("outside noomesh"));
         assert_eq!(paused_on_purpose(&serde_json::json!({"id": "n"}), "vllm", now), None, "an agent that reports nothing");
+    }
+
+    fn lent(expires: &str) -> Value {
+        serde_json::json!({"id": "node-a", "gpu_contention": {
+            "state": "free", "paused_backends": ["vllm:b", "vllm"], "lease": null,
+            "backend_cards": {"vllm": ["GPU-a"], "vllm:b": ["GPU-b"]},
+            "held_cards": [{"uuid": "GPU-b", "index": 1, "backends": ["vllm:b"], "owner": "alice", "operation_id": "op-9",
+                            "generation": 2, "since": "2026-11-12T15:00:00Z", "expires_at": expires}]}})
+    }
+
+    /// A lane kept down by a card someone else has is paused on purpose (no
+    /// stuck alert); a lane with none of its cards held is judged as ever, and
+    /// a lent card past its expiry excuses nothing.
+    #[test]
+    fn a_lane_on_a_lent_card_is_expected_and_a_lane_off_it_is_judged_as_ever() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-12T15:30:00Z").unwrap().timestamp() as u64;
+        let why = paused_on_purpose(&lent("2026-11-12T16:00:00Z"), "vllm:b", now).expect("lent card");
+        assert!(why.contains("card 1") && why.contains("op-9") && why.contains("by alice"), "{why}");
+        assert!(paused_on_purpose(&lent(""), "vllm:b", now).is_some(), "a hold with no expiry is live");
+        assert_eq!(paused_on_purpose(&lent("2026-11-12T16:00:00Z"), "vllm", now), None, "paused with none of its cards held: as on dev");
+        assert_eq!(paused_on_purpose(&lent("2026-11-12T15:00:00Z"), "vllm:b", now), None, "an expired card hold excuses nothing");
+        assert_eq!(paused_on_purpose(&lent("not a time"), "vllm:b", now), None);
+        // The card is found by the lane's cards when the agent lists no backends for it.
+        let mut by_cards = lent("");
+        by_cards["gpu_contention"]["held_cards"][0]["backends"] = json!([]);
+        assert!(paused_on_purpose(&by_cards, "vllm:b", now).is_some());
+        assert_eq!(paused_on_purpose(&by_cards, "vllm", now), None);
     }
 
     /// The loop drops an expected pause before the clock sees it.

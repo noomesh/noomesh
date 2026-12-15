@@ -408,6 +408,14 @@ pub fn note_principal(p: &crate::bus_principal::Principal) {
     }
 }
 
+/// Stable chat admission key from the same authenticated kind and subject
+/// that appear in the trace. Ignore attribution supplied with the request.
+pub(crate) fn authenticated_actor() -> Option<String> {
+    let rec = current().filter(|r| r.is_authenticated())?;
+    let s = rec.summary.lock().unwrap_or_else(|e| e.into_inner());
+    Some(format!("{}/{}", s.actor_kind.as_deref()?, s.actor.as_deref()?))
+}
+
 /// What serves this request, noted when the candidate is CHOSEN (raw_chat,
 /// at commit), before any usage exists. A streamed answer's backend, model
 /// and node otherwise reached its trace only through [`note_usage`], when
@@ -1117,11 +1125,13 @@ mod tests {
             .scope(rec.clone(), async {
                 note_usage(Some("node-a"), "vllm", "gemma", 10, 4);
                 note_usage(None, "vllm", "gemma", 1, 1);
+                assert_eq!(authenticated_actor(), None);
                 note_principal(&crate::bus_principal::Principal::user(
                     "alice",
                     crate::auth::Role::User,
                     vec!["read".into()],
                 ));
+                assert_eq!(authenticated_actor().as_deref(), Some("user/alice"));
                 assert_eq!(current_trace_id(), Some(rec.trace_id_hex()));
                 let tp = parse_traceparent(&current_traceparent().expect("in scope")).expect("valid");
                 assert_eq!((tp.trace_id, tp.span_id), (rec.ctx().trace_id, rec.ctx().span_id), "a worker hop parents on the request's span");
@@ -1132,6 +1142,7 @@ mod tests {
         assert_eq!(s.node.as_deref(), Some("node-a"), "a later completion with no node keeps the first one's");
         assert_eq!(s.actor.as_deref(), Some("alice"));
         assert_eq!(s.actor_kind.as_deref(), Some("user"));
+        assert_eq!(authenticated_actor(), None);
         assert_eq!(current_trace_id(), None);
     }
 

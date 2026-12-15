@@ -35,7 +35,7 @@ pub const HEADROOM: f64 = 1.25;
 /// the keys that divide it across parallel slots (llama-server's
 /// `--ctx-size` is shared by its slots).
 fn window_keys(backend: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
-    match backend {
+    match crate::backend_key::kind_of(backend) {
         "vllm" | "vllm-secondary" => Some((&["VLLM_MAX_MODEL_LEN"], &[])),
         "ollama" => Some((&["OLLAMA_CONTEXT_LENGTH"], &[])),
         "llamacpp" => Some((&["N_CTX", "LLAMA_ARG_CTX_SIZE"], &["N_PARALLEL", "LLAMA_ARG_N_PARALLEL"])),

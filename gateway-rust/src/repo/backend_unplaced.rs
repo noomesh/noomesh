@@ -68,8 +68,10 @@ pub struct Tombstone {
 /// this node's or a value that does not say when (never shipped).
 pub fn parse(node: &str, key: &str, value: &str) -> Option<Tombstone> {
     let rest = key.strip_prefix(PREFIX)?.strip_prefix(node)?.strip_prefix(':')?;
-    let (backend, role) = rest.split_once(':')?;
-    if backend.is_empty() || role.is_empty() || role.contains(':') {
+    // A role never holds a separator, a backend key may (`<kind>:<lane>`): the
+    // role is what follows the LAST one.
+    let (backend, role) = rest.rsplit_once(':')?;
+    if backend.is_empty() || role.is_empty() || crate::backend_key::parse(backend).is_err() {
         return None;
     }
     let v: Value = serde_json::from_str(value).ok()?;
@@ -267,6 +269,18 @@ mod tests {
         assert!(parse("node-a", &key("node-a", "ollama", "chat"), "not json").is_none());
     }
 
+    /// A backend key with a lane (`<kind>:<lane>`) holds a separator; the role
+    /// is what follows the last one, and a malformed key is no tombstone.
+    #[test]
+    fn a_lane_key_survives_the_round_trip() {
+        let t = tomb("vllm:b", "chat", NOW);
+        assert_eq!((t.backend.as_str(), t.role.as_str()), ("vllm:b", "chat"));
+        let malformed = key("node-a", "vllm:B", "chat");
+        assert!(parse("node-a", &malformed, &value(&at(NOW), "op")).is_none());
+        let extra = key("node-a", "vllm:b:c", "chat");
+        assert!(parse("node-a", &extra, &value(&at(NOW), "op")).is_none());
+    }
+
     /// The generic settings writes refuse the namespace.
     #[test]
     fn the_namespace_is_reserved() {
@@ -334,6 +348,33 @@ mod tests {
         let (u, _) = ship(&[tomb("reranker", "rerank", NOW)], &placements, NOW);
         assert!(placements.is_empty());
         assert!(u.iter().all(|x| x.get("desired_state").is_none() && x.get("model").is_none()), "not placement-shaped");
+    }
+
+    /// A lane's row and the default lane's row are two backends: removing one
+    /// never removes, tombstones or shadows the other. Every DELETE here
+    /// matches the whole backend string, and a tombstone is held back only by
+    /// a placement of exactly its own key.
+    #[test]
+    fn a_lane_and_the_default_lane_are_removed_and_reaped_apart() {
+        let own = crate::test_src::own_code(include_str!("backend_unplaced.rs"));
+        let del = crate::test_src::fn_body(&own, "pub async fn delete_placements<");
+        assert_eq!(del.matches("DELETE FROM noo_backend_placements WHERE node_id = $1 AND backend = $2").count(), 3, "all three deletes");
+        for banned in ["LIKE", "starts_with", "split_once", "kind_of", "is_kind"] {
+            assert!(!del.contains(banned), "{banned}: a delete is by the whole backend string");
+        }
+        // The default lane stays placed: the lane's tombstone ships.
+        let default_placed = vec![json!({"backend": "vllm", "role": "chat", "desired_state": "running"})];
+        let (u, _) = ship(&[tomb("vllm:b", "chat", NOW - 5)], &default_placed, NOW);
+        assert_eq!(u.len(), 1, "vllm:b is reaped while vllm stays");
+        assert_eq!(u[0]["backend"], "vllm:b");
+        // The lane stays placed: the default lane's tombstone ships.
+        let lane_placed = vec![json!({"backend": "vllm:b", "role": "chat", "desired_state": "running"})];
+        let (u, _) = ship(&[tomb("vllm", "chat", NOW - 5)], &lane_placed, NOW);
+        assert_eq!(u.len(), 1, "vllm is reaped while vllm:b stays");
+        assert_eq!(u[0]["backend"], "vllm");
+        // A lane placed again is held back by its own key only.
+        assert!(ship(&[tomb("vllm:b", "chat", NOW - 5)], &lane_placed, NOW).0.is_empty());
+        assert_ne!(key("node-a", "vllm", "chat"), key("node-a", "vllm:b", "chat"), "two tombstones");
     }
 
     #[test]

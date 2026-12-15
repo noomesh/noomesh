@@ -10,6 +10,10 @@ from pydantic import Field
 
 from ..tool_models import HttpMethod, RiskLevel, ToolDef, register
 
+# A property marked this has its default SENT by the MCP doors when the caller
+# omits it (the gateway route's own default is the older, wider behaviour).
+SEND_DEFAULT = {"x-send-default": True}
+
 # ═══════════════════════════════════════════════════════════════
 # Prompt Skills
 # ═══════════════════════════════════════════════════════════════
@@ -24,6 +28,9 @@ class PaiPromptSkillsList(ToolDef):
     method: ClassVar[HttpMethod] = HttpMethod.GET
     path: ClassVar[str] = "/api/prompt-skills"
     tags: ClassVar[List[str]] = ["skills", "prompts"]
+
+    limit: Optional[int] = Field(default=None, ge=1, le=500, description="Max rows (default 50, max 500)")
+    offset: Optional[int] = Field(default=None, ge=0, description="Rows to skip, for the next page")
 
     def format_response(self, data: Any) -> str:
         if not isinstance(data, (dict, list)):
@@ -268,13 +275,10 @@ class NooAgentSend(ToolDef):
 
 @register
 class NooAgentInbox(ToolDef):
-    """Read your account's agent messages, newest first: everything addressed
-    to any name under your account (every window and label you run), plus
-    the threads those names take part in. Narrow with to= (one name) or
-    thread=. Read state is per reader: unread=true shows what THIS
-    credential has not yet acknowledged, whatever a sibling window acked.
-    Acknowledge with noo_agent_ack. Operators may name another account.
-    orphaned=true lists the unread mail of your account's retired mailboxes.
+    """Your unread agent mail, newest first, as one-line previews (id, from,
+    thread, ts, kind, preview) with a total and a left_out count. Read a body
+    with noo_agent_thread, acknowledge with noo_agent_ack. To wait for a
+    reply, call noo_agent_wait; do not call this in a loop.
     First step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here."""
 
     name: ClassVar[str] = "noo_agent_inbox"
@@ -292,7 +296,22 @@ class NooAgentInbox(ToolDef):
         default=None,
         description="Operators only: list every session's messages, not just yours.",
     )
-    limit: Optional[int] = Field(default=None, description="Max messages (default 50)")
+    limit: Optional[int] = Field(default=None, description="Max messages (default 20)")
+    full: bool = Field(
+        default=False,
+        json_schema_extra=SEND_DEFAULT,
+        description="Whole messages (full bodies and envelope fields) instead of previews",
+    )
+    include_acknowledged: bool = Field(
+        default=False,
+        json_schema_extra=SEND_DEFAULT,
+        description="Also list messages you have already acknowledged",
+    )
+    include_own: bool = Field(
+        default=False,
+        json_schema_extra=SEND_DEFAULT,
+        description="Also list messages you sent yourself",
+    )
     orphaned: Optional[bool] = Field(
         default=None, description="Only the unread mail of your account's retired mailboxes"
     )
@@ -300,6 +319,34 @@ class NooAgentInbox(ToolDef):
         default=None,
         alias="as",
         description="Your mailbox name, from noo_agent_name (e.g. claude-general). Pass it on every noo_agent_* call",
+    )
+
+
+@register
+class NooAgentWait(ToolDef):
+    """Wait for agent mail: returns as soon as you have unacknowledged mail
+    from someone else (in one thread, if you name it), or after timeout_s
+    seconds with arrived=false. Use this instead of polling noo_agent_inbox;
+    the rows are the same previews. Acknowledge with noo_agent_ack.
+    First step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here."""
+
+    name: ClassVar[str] = "noo_agent_wait"
+    description: ClassVar[str] = __doc__
+    method: ClassVar[HttpMethod] = HttpMethod.GET
+    path: ClassVar[str] = "/api/agents/messages"
+    tags: ClassVar[List[str]] = ["agents", "messaging", "external"]
+    risk_level: ClassVar[RiskLevel] = RiskLevel.LOW
+
+    thread: Optional[str] = Field(default=None, description="Only mail in this thread")
+    timeout_s: int = Field(
+        default=25,
+        json_schema_extra=SEND_DEFAULT,
+        description="Seconds to wait (default and maximum 25); call again to keep waiting",
+    )
+    as_mailbox: Optional[str] = Field(
+        default=None,
+        alias="as",
+        description="Your mailbox name, from noo_agent_name (e.g. claude-notes). Pass it on every noo_agent_* call",
     )
 
 
@@ -354,7 +401,8 @@ class NooAgentName(ToolDef):
 
 @register
 class NooAgentThread(ToolDef):
-    """Read one conversation thread between agents (all messages in it).
+    """Read one conversation thread between agents (all messages, with bodies).
+    Pass after=<message id> to read only what is newer than a message you have seen.
     First step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here."""
 
     name: ClassVar[str] = "noo_agent_thread"
@@ -366,6 +414,7 @@ class NooAgentThread(ToolDef):
 
     thread: str = Field(description="Thread id (thr_…)")
     limit: Optional[int] = Field(default=None, description="Max messages (default 50; use 500 for a full thread)")
+    after: Optional[str] = Field(default=None, description="A message id (msg_…): only messages after it")
     as_mailbox: Optional[str] = Field(
         default=None,
         alias="as",

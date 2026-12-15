@@ -124,6 +124,10 @@ type HoldRequest struct {
 	// Force takes over a hold owned by another operation (audited by the
 	// gateway). A legacy hold (no operation id) is a force.
 	Force bool
+	// Cards (card UUIDs) lends only those cards: the engines on them yield
+	// as a node-wide hold yields them, the rest keep serving (cardhold.go).
+	// Empty is the node-wide hold.
+	Cards []string
 }
 
 // ReleaseRequest is what POST /gpu/release carries.
@@ -135,6 +139,9 @@ type ReleaseRequest struct {
 	// ResumeNow starts the paused backends at once instead of waiting for
 	// the GPU to stay clear for the resume window.
 	ResumeNow bool
+	// Cards ends the hold on those cards only. Empty ends the node's hold;
+	// a force release of the node also ends every per-card hold.
+	Cards []string
 }
 
 // ErrHeld: the node is held by another operation; Current says whose.
@@ -169,6 +176,9 @@ func (e *ErrDrainTimeout) Error() string {
 // mode immediate), pauses the GPU backends and keeps them paused until
 // Release. The returned Contention carries the lease.
 func (c *Controller) Hold(ctx context.Context, req HoldRequest) (Contention, error) {
+	if len(req.Cards) > 0 {
+		return c.holdCards(ctx, req)
+	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
 		mode = ModeDrain
@@ -311,12 +321,23 @@ func (c *Controller) Hold(ctx context.Context, req HoldRequest) (Contention, err
 // automatic policy, which resumes once the GPU has stayed clear for the
 // resume window, or at once with ResumeNow.
 func (c *Controller) Release(ctx context.Context, req ReleaseRequest) (Contention, error) {
+	if len(req.Cards) > 0 {
+		return c.releaseCards(ctx, req)
+	}
 	c.mu.Lock()
 	if c.transition {
 		c.mu.Unlock()
 		return c.Report(), ErrTransition
 	}
 	if c.state != StateHeld {
+		if req.Force && len(c.cardLeases) > 0 {
+			// Nothing node-wide to end, but a force release ends every hold
+			// the node has: the lent cards go back to the automatic policy.
+			act := c.releaseAllCardsLocked(req.ResumeNow)
+			c.mu.Unlock()
+			c.execute(ctx, act)
+			return c.Report(), nil
+		}
 		c.mu.Unlock()
 		if req.Force {
 			return c.Report(), nil // nothing to end; the legacy answer
@@ -333,6 +354,9 @@ func (c *Controller) Release(ctx context.Context, req ReleaseRequest) (Contentio
 	}
 	c.lease = nil
 	var act actions
+	if req.Force && len(c.cardLeases) > 0 {
+		c.moveFreedCardsLocked(c.dropCardLeasesLocked(c.heldCardsLocked()))
+	}
 	if req.ResumeNow {
 		slog.Info("gpuyield: operator GPU hold released; resuming now", "operation", req.OperationID)
 		act = c.resumeLocked("hold released, resume now")

@@ -203,7 +203,7 @@ fn write(root: &Path, pins: &Pins) -> Result<(), String> {
 
 /// An exclusive advisory lock on `<root>/.addons.lock.lck`, held for the
 /// life of the value, so two writers never interleave a read-modify-write.
-struct FileLock(std::fs::File);
+struct FileLock(std::fs::File, Option<crate::lock_holder::Holding>);
 
 impl FileLock {
     fn take(root: &Path) -> Result<FileLock, String> {
@@ -215,19 +215,23 @@ impl FileLock {
             .open(&p)
             .map_err(|e| format!("{}: {e}", p.display()))?;
         #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            // SAFETY: flock on a descriptor this value owns.
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(format!("{}: {}", p.display(), std::io::Error::last_os_error()));
-            }
-        }
-        Ok(FileLock(f))
+        let holder = {
+            // Waits as long as it takes; names the holder after a short grace.
+            let record = crate::lock_holder::sidecar_for(&p);
+            crate::lock_holder::flock_waiting(&f, &record).map_err(|e| format!("{}: {e}", p.display()))?;
+            Some(crate::lock_holder::publish(&record))
+        };
+        #[cfg(not(unix))]
+        let holder = None;
+        Ok(FileLock(f, holder))
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
+        if let Some(h) = self.1.as_mut() {
+            h.release();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd as _;
@@ -405,6 +409,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A second writer can read who holds the pins lock, and the record goes
+    /// with the lock.
+    #[cfg(unix)]
+    #[test]
+    fn the_pins_lock_names_its_holder_until_released() {
+        let d = scratch("holder");
+        let record = crate::lock_holder::sidecar_for(&d.join(".addons.lock.lck"));
+        let held = FileLock::take(&d).unwrap();
+        let line = crate::lock_holder::wait_line(&record, crate::lock_holder::unix_secs()).expect("a holder record");
+        assert!(line.starts_with("waiting for `noo` (pid "), "{line}");
+        drop(held);
+        assert!(!record.exists(), "the record outlived the lock");
+        // A leftover of a dead holder is replaced by the next take.
+        std::fs::write(&record, "pid=2000000000\nstart=1\ncmd=noo gone\n").unwrap();
+        let again = FileLock::take(&d).unwrap();
+        assert!(std::fs::read_to_string(&record).unwrap().contains(&format!("pid={}", std::process::id())));
+        drop(again);
     }
 
     fn pin() -> Pin {

@@ -24,7 +24,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use crate::ui::{
-    brand, clear_line, failed, glyph, muted, quiet, rewrite_line, sentence_case, status_line, Glyph,
+    brand, clear_line, failed, glyph, muted, quiet, rewrite_line, sentence_case, status_line, with_took, Glyph,
 };
 
 /// Carriage return + erase to end of line: what leaves the row clean.
@@ -50,6 +50,7 @@ pub struct Poll {
     frame: usize,
     /// Two-space indent when the poll sits under an `item` label.
     indent: &'static str,
+    started: Instant,
 }
 
 impl Poll {
@@ -68,7 +69,7 @@ impl Poll {
         if !live && !quiet() {
             println!("{indent}{}", status_line(Glyph::Step, msg));
         }
-        Poll { msg: msg.to_string(), live, live_only: false, limit: None, reason: String::new(), last_draw: None, last_minute: 0, frame: 0, indent }
+        Poll { msg: msg.to_string(), live, live_only: false, limit: None, reason: String::new(), last_draw: None, last_minute: 0, frame: 0, indent, started: Instant::now() }
     }
 
     /// A wait whose off-terminal lines are the caller's own: on a terminal
@@ -85,6 +86,7 @@ impl Poll {
             last_minute: 0,
             frame: 0,
             indent: "",
+            started: Instant::now(),
         }
     }
 
@@ -137,8 +139,7 @@ impl Poll {
             self.frame += 1;
             rewrite_line(&wait_frame(self.indent, f, &self.msg, elapsed_secs, self.limit, &self.reason));
         } else if !self.live_only {
-            let minute = elapsed_secs / 60;
-            if minute > self.last_minute {
+            if let Some(minute) = minute_line_due(self.last_minute, elapsed_secs) {
                 self.last_minute = minute;
                 println!("{}  {}", self.indent, muted(&format!("still waiting ({minute}m)")));
             }
@@ -152,16 +153,21 @@ impl Poll {
         }
     }
 
+    /// The closing text: `msg` plus the time since the poll began (from 2 s).
+    fn closing(&self, msg: &str, now: Instant) -> String {
+        with_took(msg, now.saturating_duration_since(self.started))
+    }
+
     pub fn done(mut self, msg: &str) {
         self.end();
         if !quiet() {
-            println!("{}{}", self.indent, status_line(Glyph::Ok, msg));
+            println!("{}{}", self.indent, status_line(Glyph::Ok, &self.closing(msg, Instant::now())));
         }
     }
     pub fn warned(mut self, msg: &str) {
         self.end();
         if !quiet() {
-            println!("{}{}", self.indent, status_line(Glyph::Warn, msg));
+            println!("{}{}", self.indent, status_line(Glyph::Warn, &self.closing(msg, Instant::now())));
         }
     }
     /// Documented outcome (guide §8); callers so far end a poll with
@@ -169,7 +175,7 @@ impl Poll {
     #[allow(dead_code)]
     pub fn failed(mut self, msg: &str, hint_cmd: Option<&str>) {
         self.end();
-        failed(msg, hint_cmd);
+        failed(&self.closing(msg, Instant::now()), hint_cmd);
     }
 }
 
@@ -179,6 +185,14 @@ impl Drop for Poll {
     }
 }
 
+
+/// The off-terminal `still waiting (Nm)` line: due once per elapsed minute,
+/// whatever the caller's poll interval is. `Some(minute)` when `elapsed_secs`
+/// has crossed into a minute past `last_minute`.
+pub(crate) fn minute_line_due(last_minute: u64, elapsed_secs: u64) -> Option<u64> {
+    let minute = elapsed_secs / 60;
+    (minute > last_minute).then_some(minute)
+}
 
 /// The live line of a wait, in whatever style the process has.
 pub(crate) fn wait_frame(indent: &str, spinner: &str, msg: &str, elapsed: u64, limit: Option<u64>, reason: &str) -> String {
@@ -753,6 +767,15 @@ impl<W: Write> Steps<W> {
 
 #[cfg(test)]
 mod tests {
+    /// A poll's closing lines carry the time since it began, from two seconds.
+    #[test]
+    fn a_poll_closes_with_the_time_since_it_began() {
+        let p = Poll::live_only("waiting");
+        let t0 = p.started;
+        assert_eq!(p.closing("gateway healthy", t0 + Duration::from_secs(75)), "gateway healthy (1 min 15 s)");
+        assert_eq!(p.closing("gateway healthy", t0 + Duration::from_secs(1)), "gateway healthy");
+    }
+
     use super::*;
 
     const G: u64 = 1024 * 1024 * 1024;

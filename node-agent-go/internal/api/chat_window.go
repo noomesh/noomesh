@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 )
 
 // chatWindowTimeout bounds the live window read: GET /harness/placement must
@@ -37,7 +39,7 @@ func (s *Server) liveChatContext(ctx context.Context) int {
 	}
 	var path string
 	var parse func([]byte, string) int
-	switch t.backend {
+	switch backendkey.KindOf(t.backend) {
 	case "vllm":
 		path, parse = "/v1/models", vllmMaxModelLen
 	case "llamacpp":

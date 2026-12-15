@@ -68,6 +68,7 @@ pub mod harrier_store;
 pub mod health;
 pub mod heartbeat;
 pub mod inference;
+pub mod inference_batch;
 pub mod jobs;
 pub mod kiosk;
 pub mod kiosk_seat;
@@ -176,6 +177,7 @@ pub use heartbeat::{
     heartbeat_proposals, heartbeat_reject, heartbeat_review_existing, heartbeat_remove, heartbeat_run, heartbeat_set_schedule, heartbeat_status, heartbeat_toggle,
 };
 pub use inference::{inference_agent, inference_run};
+pub use inference_batch::{inference_batch_cancel, inference_batch_run, inference_batch_status};
 pub use jobs::{
     jobs_cancel, jobs_drain, jobs_history, jobs_list, jobs_pause, jobs_reprioritize, jobs_resume,
     jobs_run, jobs_scheduler, jobs_status, jobs_submit, jobs_undrain,
@@ -232,7 +234,7 @@ pub use at_rest_seal::{at_rest_finalize, at_rest_seal};
 pub use cluster_host_telemetry::{cluster_host_telemetry_apply, cluster_host_telemetry_usage};
 pub use cluster_vendor::{cluster_vendor_install, cluster_vendor_stage, cluster_vendor_status, cluster_vendor_usage};
 pub use cluster_push_secrets::cluster_push_secrets;
-pub use cluster_gpu::{cluster_gpu_hold, cluster_gpu_release};
+pub use cluster_gpu::{cluster_gpu_hold, cluster_gpu_release, cluster_gpu_status};
 pub use cluster_gpu_mode::cluster_gpu_mode;
 pub use cluster_reserve::{cluster_release, cluster_reservations, cluster_reserve, cluster_workloads};
 pub use cluster_node_workloads::{cluster_workloads_place, cluster_workloads_retry, cluster_workloads_show, cluster_workloads_unplace};

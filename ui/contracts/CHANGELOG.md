@@ -1,5 +1,25 @@
 # Contract changes
 
+## 2026-12-15
+
+Added `POST /api/cluster/nodes/{node_id}/gpu/cards/hold` and
+`POST /api/cluster/nodes/{node_id}/gpu/cards/release` (operator only): the
+GPU hold and release for single cards. The body is the whole-node route's plus
+`gpu`, a required list of card indices and `GPU-...` UUIDs. Refusals carry a
+`code`: `gpu_not_on_node`, `node_reports_no_cards`, `gpu_selector_invalid`,
+`gpu_duplicate` (400) and `gpu_card_hold_unsupported` (409). `gpu_contention`
+on a node gains `card_hold_capable`, `held_cards` and `backend_cards`. The
+whole-node routes are unchanged and refuse a body that carries `gpu`.
+Additive.
+
+## 2026-12-14
+
+Added batch chat inference: `POST /api/inference/batches` and
+`GET`, `DELETE /api/inference/batches/{batch_id}` (User tier and up), and the
+service-key (scope `chat`) twins under `/api/external/inference/batches`. One
+call takes an array of chat items; the answer is `200` with every item when
+they finish inside `wait` seconds, else `202` with a handle to poll. Additive.
+
 ## 2026-11-26
 
 Added `GET /api/v1/docs/{doc_id}/pages/{page_no}`: the full text of one page

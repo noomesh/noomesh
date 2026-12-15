@@ -21,7 +21,9 @@
 //!   - Errors go to stderr — as JSON (`{"error","code","hint"}`) in json mode.
 //!   - Exit codes: 0 ok, 1 generic, 2 usage, 3 gateway unreachable,
 //!     4 auth failed, 5 gateway returned an error status,
-//!     6 stopped for a decision (it will not decide for you; the command to run is printed).
+//!     6 stopped for a decision (it will not decide for you; the command to run is printed),
+//!     7 a batch ended partial (`noo inference batch`: some item failed or was cancelled),
+//!     8 a batch ended cancelled or expired.
 //!
 //! Environment parity with `noomesh/cli_utils.py`: loads the repo `.env`
 //! (already-exported vars win) and resolves the gateway URL the same way.
@@ -56,6 +58,7 @@ mod addon_lock;
 mod addons;
 mod args;
 mod auth;
+mod backend_key;
 mod bounded;
 mod catalog;
 mod child_stdin;
@@ -80,6 +83,7 @@ mod release_gate;
 mod envfile;
 #[cfg(test)]
 mod hint_lint;
+mod lock_holder;
 mod host_access;
 mod host_exec;
 mod password_policy;
@@ -133,6 +137,11 @@ const NATIVE: &[(&[&str], Handler)] = &[
     (&["cluster", "status"], commands::cluster_status),
     (&["jobs", "list"], commands::jobs_list),
     (&["inference", "run"], commands::inference_run),
+    // Batch chat (gateway routes/inference_batch.rs). `status` and `cancel` come
+    // before the bare `batch`: dispatch takes the first prefix match.
+    (&["inference", "batch", "status"], commands::inference_batch_status),
+    (&["inference", "batch", "cancel"], commands::inference_batch_cancel),
+    (&["inference", "batch"], commands::inference_batch_run),
     (&["db", "status"], commands::db_status),
     (&["doctor", "docker"], commands::doctor_docker),
     (&["doctor", "privileges"], commands::doctor_privileges),
@@ -322,6 +331,7 @@ const NATIVE: &[(&[&str], Handler)] = &[
     (&["cluster", "maintenance"], commands::cluster_maintenance),
     (&["cluster", "gpu", "hold"], commands::cluster_gpu_hold),
     (&["cluster", "gpu", "release"], commands::cluster_gpu_release),
+    (&["cluster", "gpu", "status"], commands::cluster_gpu_status),
     (&["cluster", "gpu", "mode"], commands::cluster_gpu_mode),
     // Reservations: an add-on's declared workload takes a GPU out of the
     // pool (drain, owned hold, start) and gives it back (drain, stop,
@@ -1715,6 +1725,9 @@ fn main() {
                     prefix.join(" ")
                 );
             }
+            // The registry words only, never the arguments: what a lock's
+            // holder record says this process is running.
+            lock_holder::set_command(prefix);
             envfile::ensure_repo_env();
             // Role gate: a controller-only verb on a node-only box says where
             // it runs instead of stumbling through missing secrets (role.rs).

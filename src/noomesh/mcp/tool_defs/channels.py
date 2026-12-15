@@ -64,6 +64,8 @@ class PaiChannelListRecipients(ToolDef):
     tags: ClassVar[List[str]] = ["channels"]
 
     channel: str = Field(description="Channel adapter name: google_chat, telegram, whatsapp")
+    limit: Optional[int] = Field(default=None, ge=1, le=500, description="Max rows (default 100, max 500)")
+    offset: Optional[int] = Field(default=None, ge=0, description="Rows to skip, for the next page")
 
 
 @register

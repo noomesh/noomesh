@@ -108,6 +108,50 @@ pub(crate) fn check(payloads: &BTreeMap<String, Vec<u8>>) -> Result<(), String> 
     Ok(())
 }
 
+/// `vendor/<name>=<sha256>` for every vendor CLI intact under `base`, whether
+/// or not this apply carried it: the node states what it HAS. The controller
+/// leaves a CLI out of a bundle only when the node's last report names the
+/// same bytes. Intact means: a wrapper this applier wrote (a regular file,
+/// not a link) naming name/version/entry, a real directory at
+/// `<base>/vendor/<name>/<version>`, an executable regular entry file in it,
+/// and a well-formed `.noo-sha256` (the sha `install_one` records). Names and
+/// shas only; no path leaves the node. A node cannot gain anything by
+/// claiming bytes it does not hold: the claim only decides what its own next
+/// bundle carries. Sorted by name.
+pub(crate) fn installed_cli_shas(base: &Path) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let vendor = base.join("vendor");
+    let mut out: Vec<(String, String)> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(base.join("bin")) else { return Vec::new() };
+    for e in rd.flatten() {
+        let w = e.path();
+        let Ok(md) = std::fs::symlink_metadata(&w) else { continue };
+        if !md.is_file() || md.len() > 4096 { continue }
+        let Ok(text) = std::fs::read_to_string(&w) else { continue };
+        let mut lines = text.lines();
+        if lines.next() != Some("#!/bin/sh") { continue }
+        let Some(head) = lines.next().and_then(|l| l.strip_prefix("# noomesh vendor wrapper: ")) else { continue };
+        let Some((name, rest)) = head.split_once(' ') else { continue };
+        let version = rest.split(',').next().unwrap_or("");
+        if !re_name(name) || !re_version(version) { continue }
+        let dir = vendor.join(name).join(version);
+        let prefix = format!("exec \"{}/", dir.display());
+        let Some(entry) = lines.next()
+            .and_then(|l| l.strip_prefix(prefix.as_str()))
+            .and_then(|l| l.strip_suffix("\" \"$@\"")) else { continue };
+        if !re_path(entry) { continue }
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { continue }
+        if !std::fs::symlink_metadata(dir.join(entry)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) { continue }
+        let marker = dir.join(".noo-sha256");
+        if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.len() <= 200) { continue }
+        let sha = std::fs::read_to_string(&marker).unwrap_or_default().trim().to_string();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { continue }
+        if !out.iter().any(|(n, _)| n == name) { out.push((name.to_string(), sha)); }
+    }
+    out.sort();
+    out.into_iter().map(|(n, s)| format!("{}={s}", super::cluster_vendor::vendor_identity_kind(&n))).collect()
+}
+
 /// A native executable for this platform: Mach-O (64-bit or universal)
 /// on a Mac, ELF elsewhere.
 pub(crate) fn native_executable(head: &[u8], darwin: bool) -> bool {
@@ -404,5 +448,92 @@ mod tests {
         assert!(!native_executable(b"\x7fELF", true));
         assert!(native_executable(b"\x7fELF", false));
         assert!(!native_executable(b"#!/b", false));
+    }
+
+    /// Two CLIs installed from one bundle, then the Mac's report for a bundle
+    /// that carried neither.
+    fn two_installed(tag: &str) -> (PathBuf, PathBuf, String, String) {
+        let d = tmp(tag);
+        let base = d.join("noomesh");
+        let a = tgz(&d, &[("copilot", MACHO)]);
+        let b = tgz(&d, &[("bin/codex", &[MACHO, b"codex"].concat())]);
+        let mut p = BTreeMap::new();
+        p.insert("vendor-cli".to_string(), b.clone());
+        p.insert("vendor-cli-manifest".to_string(), cli_manifest(&b, "codex", "0.46.0", "bin/codex", "tgz"));
+        p.insert("vendor-cli-2".to_string(), a.clone());
+        p.insert("vendor-cli-2-manifest".to_string(), cli_manifest(&a, "copilot", "1.0.0", "copilot", "tgz"));
+        install(&p, &base, "tar", true, &write).unwrap();
+        (d, base, sha256_hex(&b), sha256_hex(&a))
+    }
+
+    #[test]
+    fn the_report_states_every_intact_installed_cli_by_name() {
+        // Guards installed_cli_shas: the report after a bundle that carried no
+        // vendor slot still names both CLIs, by name and sha only.
+        let (d, base, codex, copilot) = two_installed("report");
+        let got = installed_cli_shas(&base);
+        assert_eq!(got, [format!("vendor/codex={codex}"), format!("vendor/copilot={copilot}")]);
+        assert!(got.iter().all(|t| !t.contains(&d.display().to_string())), "no path leaves the node");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_cli_failing_the_intact_check_is_not_stated() {
+        // Guards each condition of installed_cli_shas.
+        use std::os::unix::fs::PermissionsExt;
+        let (d, base, codex, _) = two_installed("intact");
+        let cop = base.join("vendor/copilot/1.0.0");
+        let only_codex = || vec![format!("vendor/codex={codex}")];
+        std::fs::remove_file(cop.join(".noo-sha256")).unwrap();
+        assert_eq!(installed_cli_shas(&base), only_codex(), "no recorded sha");
+        std::fs::write(cop.join(".noo-sha256"), "XYZ\n").unwrap();
+        assert_eq!(installed_cli_shas(&base), only_codex(), "malformed sha");
+        std::fs::write(cop.join(".noo-sha256"), format!("{}\n", "a".repeat(64))).unwrap();
+        std::fs::set_permissions(cop.join("copilot"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(installed_cli_shas(&base), only_codex(), "entry not executable");
+        std::fs::remove_file(cop.join("copilot")).unwrap();
+        assert_eq!(installed_cli_shas(&base), only_codex(), "entry gone");
+        // A foreign wrapper (not written by the applier) states nothing.
+        std::fs::write(base.join("bin/codex"), "#!/bin/sh\nexec /opt/other \"$@\"\n").unwrap();
+        assert!(installed_cli_shas(&base).is_empty(), "foreign wrapper");
+        // A symlinked version directory states nothing.
+        let (d2, base2, _, copilot2) = two_installed("intact-link");
+        let dir = base2.join("vendor/codex/0.46.0");
+        std::fs::rename(&dir, base2.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(base2.join("elsewhere"), &dir).unwrap();
+        assert_eq!(installed_cli_shas(&base2), vec![format!("vendor/copilot={copilot2}")]);
+        assert!(installed_cli_shas(&d.join("nothing")).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn omitting_a_cli_from_a_bundle_leaves_it_installed() {
+        // Guards install(): only slots the bundle carries are touched, and
+        // prune() runs per carried name; the other CLI stays and stays stated.
+        let (d, base, codex, _) = two_installed("omit");
+        let a2 = tgz(&d, &[("copilot", &[MACHO, b"v2"].concat())]);
+        let mut p = BTreeMap::new();
+        p.insert("vendor-cli".to_string(), a2.clone());
+        p.insert("vendor-cli-manifest".to_string(), cli_manifest(&a2, "copilot", "1.1.0", "copilot", "tgz"));
+        install(&p, &base, "tar", true, &write).unwrap();
+        assert!(base.join("vendor/codex/0.46.0/bin/codex").exists() && base.join("bin/codex").exists());
+        assert!(installed_cli_shas(&base).contains(&format!("vendor/codex={codex}")));
+        install(&BTreeMap::new(), &base, "tar", true, &write).unwrap();
+        assert!(base.join("vendor/codex/0.46.0/bin/codex").exists() && base.join("vendor/copilot/1.1.0/copilot").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_carried_cli_is_still_verified_against_its_manifest() {
+        // Guards check(): the node's earlier statements change nothing there.
+        let (d, base, _, _) = two_installed("verify");
+        let good = tgz(&d, &[("bin/codex", &[MACHO, b"new"].concat())]);
+        let mut p = BTreeMap::new();
+        p.insert("vendor-cli".to_string(), [good.clone(), vec![0]].concat());
+        p.insert("vendor-cli-manifest".to_string(), cli_manifest(&good, "codex", "0.47.0", "bin/codex", "tgz"));
+        assert!(check(&p).unwrap_err().contains("does not hash"));
+        assert!(!base.join("vendor/codex/0.47.0").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
