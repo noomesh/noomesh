@@ -563,6 +563,13 @@ type StartOverrides struct {
 	// when > 0: the controller derives it from the model's fit estimate and
 	// caps it by the node's usage profile. Ignored for other backends.
 	MemoryLimit int64
+
+	// GPUDevices names the cards a vLLM engine runs on, by GPU UUID
+	// (placement `gpu_devices`). Empty = today's behaviour: the device
+	// request counts cards. Set: every UUID must be on this node's own live
+	// card list; the device request names them; tensor parallelism and the
+	// GPU count follow the list (vllm_devices.go).
+	GPUDevices []string
 }
 
 // LlamacppHasGPUBuild says whether a GPU build of llama.cpp exists: since
@@ -707,9 +714,23 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 		_, present := ollamaBinary()
 		return nativeDown(backend, present)
 	}
-	spec, ok := backendSpecs[backend]
+	// A lane key this agent will not run is refused before anything else,
+	// as an unknown backend is: the container, the door and the image are
+	// untouched.
+	if err := CheckBackendKey(backend); err != nil {
+		return err
+	}
+	spec, ok := specFor(backend)
 	if !ok {
 		return fmt.Errorf("unknown backend: %s", backend)
+	}
+	// A pinned device list is judged before the image is resolved or pulled
+	// and before the running container is touched: a refusal costs nothing
+	// that runs today.
+	if len(overrides.GPUDevices) > 0 {
+		if err := c.checkPinnedDevices(ctx, backend, overrides); err != nil {
+			return err
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
@@ -735,7 +756,7 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 
 	// Override model in env
 	envOverrides := map[string]string{}
-	switch backend {
+	switch backendkey.KindOf(backend) {
 	case "vllm":
 		if model != "" {
 			envOverrides["VLLM_MODEL"] = model
@@ -800,7 +821,7 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 	// A vLLM placement that asks for GPUs (GPU_COUNT in its env) gets that
 	// many cards in the device request and the same tensor-parallel size;
 	// fewer cards on the node refuses the start (vllm_gpus.go).
-	if backendkey.IsKind(backend, "vllm") {
+	if backendkey.IsKind(backend, "vllm") && len(overrides.GPUDevices) == 0 {
 		r, err := applyVLLMGPUAsk(overrides.ExtraEnv, envOverrides, gpuReserve)
 		if err != nil {
 			return fmt.Errorf("backend %s: %w", backend, err)
@@ -883,6 +904,13 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 		mirrorLlamaArgs(envOverrides)
 		spec.CPULimit = llamacppCPULimit(spec.CPULimit, envOverrides["N_THREADS"], runtime.NumCPU())
 		spec.MemoryLimit = llamacppMemoryLimit(spec.MemoryLimit, overrides.MemoryLimit)
+	}
+
+	// A pinned engine's device visibility is the agent's: asserted after
+	// every override above, so no env value (a placement's, the node's, a
+	// cpu target's) changes which cards the engine sees.
+	if len(overrides.GPUDevices) > 0 {
+		assertVLLMDeviceEnv(envOverrides, overrides.GPUDevices)
 	}
 
 	// A fronted backend listens on loopback inside its door's namespace
@@ -1058,7 +1086,10 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 	// device driver nvidia", reconciling into the same wall every five
 	// minutes (2026-09-28 newcomer rehearsal). Ask the daemon; without the
 	// runtime, start on CPU and say so once per start.
-	if gpuReserve != "" && gpuReserve != "0" && hasNvidiaGPU() {
+	if len(overrides.GPUDevices) > 0 {
+		// checkPinnedDevices established the runtime and the cards.
+		hostCfg.Resources.DeviceRequests = gpuDeviceRequestsFor(overrides.GPUDevices)
+	} else if gpuReserve != "" && gpuReserve != "0" && hasNvidiaGPU() {
 		if c.nvidiaRuntimeRegistered(ctx) {
 			hostCfg.Resources.DeviceRequests = gpuDeviceRequests(gpuReserve)
 		} else {
@@ -1073,7 +1104,7 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 	// A sidecar-fronted backend's raw port is never published — its door is
 	// the sidecar's (startSidecar), and a container in another's namespace
 	// cannot publish anyway.
-	if door, ok := backendDoors[backend]; ok && door.Sidecar == "" && LoopbackDoorPublish() {
+	if door, ok := doorFor(backend); ok && door.Sidecar == "" && LoopbackDoorPublish() {
 		applyLoopbackDoor(containerCfg, hostCfg, door.Port)
 	}
 
@@ -1147,7 +1178,7 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 
 // StopBackendSDK stops and removes a backend container using the Docker API.
 func (c *Client) StopBackendSDK(ctx context.Context, backend string) error {
-	spec, ok := backendSpecs[backend]
+	spec, ok := specFor(backend)
 	if !ok {
 		return fmt.Errorf("unknown backend: %s", backend)
 	}
@@ -1707,14 +1738,19 @@ func requireMountSources(backend string, mounts []mount.Mount) error {
 // Called BEFORE the running container is touched, so a refusal costs
 // nothing that runs today.
 func backendDoorCheck(backend string, mounts []mount.Mount) error {
-	door, ok := backendDoors[backend]
+	door, ok := doorFor(backend)
 	if !ok {
 		// Plain by named exception (airllm) — nothing to check.
 		refusals.Clear("backend_tls", backend)
 		return nil
 	}
 	svc := doorLeafService(backend)
+	// The name the door's leaf must carry: the name callers VERIFY, which for
+	// a lane door (dialled by its own container name) is the vllm leaf's.
 	dialHost := doorDialHost(backend)
+	if n := DoorTLSName(dialHost); n != "" {
+		dialHost = n
+	}
 	fix := "re-run `noo cluster provision <this node>` on the controller (or `noo upgrade --nodes`): " +
 		"the provision bundle carries this node's backend door leaves (svc-" + svc + ".crt/.key, SAN " +
 		dialHost + ") and noo-apply installs them under $NOO_PKI_DIR/services/" + svc + "/"
@@ -2045,7 +2081,8 @@ func runtimesIncludeNvidia[V any](runtimes map[string]V) bool {
 // ContainerNameFor is the container a managed backend runs as, "" for a
 // backend the agent does not know.
 func ContainerNameFor(backend string) string {
-	return backendSpecs[backend].ContainerName
+	s, _ := specFor(backend)
+	return s.ContainerName
 }
 
 // ReleaseBackendImage is the image this node derives for backend from its
@@ -2195,7 +2232,7 @@ func ExpectsGGUFModel(backend string) bool {
 
 // hfBackend: backends that load an HF repo id (vs a flat GGUF / ollama tag).
 func hfBackend(backend string) bool {
-	switch backend {
+	switch backendkey.KindOf(backend) {
 	case "vllm":
 		return true
 	}

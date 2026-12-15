@@ -167,7 +167,7 @@ func (c *Client) GPUBackendContainers(ctx context.Context) ([]GPUBackend, error)
 		if !strings.HasPrefix(name, "noo-") || stunnelBackendKey(name) != "" {
 			continue
 		}
-		key := backendKeyFromName(name)
+		key := backendKeyOf(ctr)
 		if key == "" {
 			continue
 		}

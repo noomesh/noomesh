@@ -102,7 +102,7 @@ func (c *Client) BackendContainersBeside(ctx context.Context, adopted map[string
 			sidecars[sk] = append(sidecars[sk], name)
 			continue
 		}
-		key := backendKeyFromName(name)
+		key := backendKeyOf(ctr)
 		if key == "" {
 			continue
 		}

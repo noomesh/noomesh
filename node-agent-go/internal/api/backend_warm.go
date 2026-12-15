@@ -38,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	dockerpkg "github.com/noomesh/noomesh/node-agent-go/internal/docker"
 )
 
@@ -98,7 +99,7 @@ func newBackendWarmer(dial func(ctx context.Context, backend string) (warmTarget
 // warmup goroutines (the agent's life, not a heartbeat's).
 func (w *backendWarmer) gate(ctx context.Context, m map[string]any) {
 	for key, v := range m {
-		if !warmedBackends[key] {
+		if !warmedBackends[backendkey.KindOf(key)] {
 			continue
 		}
 		life, ok := v.(map[string]any)
@@ -261,10 +262,10 @@ func (s *Server) warmDial(ctx context.Context, backend string) (warmTarget, erro
 	if !up {
 		return warmTarget{}, fmt.Errorf("backend %s is not running", backend)
 	}
-	base, scheme := s.inferenceTarget(ctx, backend, dockerpkg.BackendPorts[backend], native)
+	base, scheme := s.inferenceTarget(ctx, backend, dockerpkg.BackendPort(backend), native)
 	return warmTarget{
 		base:   strings.TrimRight(base, "/"),
-		client: &http.Client{Transport: s.inferenceTransport(scheme, warmRequestTimeout)},
+		client: &http.Client{Transport: s.inferenceTransportTo(base, scheme, warmRequestTimeout)},
 		model:  model,
 	}, nil
 }

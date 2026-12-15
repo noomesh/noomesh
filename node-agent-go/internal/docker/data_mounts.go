@@ -48,7 +48,7 @@ func managedDataMounts(containers []container.Summary) map[string][]string {
 		if ctr.Labels["noo.managed-by"] != "node-agent-go" || len(ctr.Names) == 0 {
 			continue
 		}
-		key := backendKeyFromName(strings.TrimPrefix(ctr.Names[0], "/"))
+		key := backendKeyOf(ctr)
 		if key == "" {
 			continue
 		}

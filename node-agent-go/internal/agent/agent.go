@@ -17,6 +17,7 @@ import (
 	"github.com/noomesh/noomesh/node-agent-go/internal/stopdrain"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -410,12 +411,12 @@ func (a *Agent) Run() error {
 		// The container name is `noo-<backend>`, which is the same mapping
 		// the inference proxy uses to address it.
 		wd.SetServingProbe(func(ctx context.Context, container string) bool {
-			backend := strings.TrimPrefix(container, "noo-")
+			backend := dockerpkg.ServingProbeKey(container)
 			base := a.docker.BackendDialURL(ctx, backend)
 			if base == "" {
 				return false
 			}
-			return backendAnswers(ctx, a.http, base)
+			return backendAnswers(ctx, clientForDoor(a.http, base), base)
 		})
 		a.server.SetGPUWatch(func() any { return wd.State() })
 		go wd.Run(ctx)
@@ -848,6 +849,34 @@ func (a *Agent) shutdown() {
 // disagrees. The bar is deliberately low — any HTTP response at all, including
 // a 404, proves a server is listening and handling requests. Only a transport
 // failure counts as "not serving".
+// clientForDoor is c, or a copy of it that verifies the certificate name a
+// lane door carries when base is one (a lane door is dialled by its container
+// name and verified as noo-vllm; dockerpkg.DoorTLSName).
+func clientForDoor(c *http.Client, base string) *http.Client {
+	u, err := url.Parse(base)
+	if err != nil || c == nil {
+		return c
+	}
+	name := dockerpkg.DoorTLSName(u.Hostname())
+	if name == "" {
+		return c
+	}
+	t, ok := c.Transport.(*http.Transport)
+	if !ok {
+		return c
+	}
+	t = t.Clone()
+	if t.TLSClientConfig == nil {
+		t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		t.TLSClientConfig = t.TLSClientConfig.Clone()
+	}
+	t.TLSClientConfig.ServerName = name
+	cc := *c
+	cc.Transport = t
+	return &cc
+}
+
 func backendAnswers(ctx context.Context, client *http.Client, base string) bool {
 	for _, path := range []string{"/v1/models", "/health"} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+path, nil)
