@@ -784,10 +784,13 @@ mod tests {
         parse_submit_with(&mut Args::new(&a(v)))
     }
 
+    /// One recorded call: method, path, body, extra headers.
+    type Call = (String, String, Option<Value>, Vec<(String, String)>);
+
     /// A scripted gateway: replies in order, every call recorded.
     struct Fake {
         replies: VecDeque<Result<RawAnswer, String>>,
-        calls: Vec<(String, String, Option<Value>, Vec<(String, String)>)>,
+        calls: Vec<Call>,
         slept: Vec<Duration>,
     }
 
