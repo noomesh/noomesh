@@ -796,16 +796,18 @@ async fn nothing_is_released_while_the_lanes_have_no_headroom() {
     let probe: ProbeFn = Arc::new(|_| Box::pin(async { Some(vec![lane("ollama", Some(1), 0)]) }) as ProbeFuture);
     let in_flight: InFlightFn = Arc::new(move |_| usize::from(b.load(Ordering::SeqCst)));
     let eng = Engine::new(db.clone(), "test-instance".into(), 8, scripted(echo(), Default::default()), probe, in_flight);
-    eng.start_loop();
     let who = caller_for(Some(uuid_of(&db, &alice.sub).await), None, "alice");
     let sub = submit(&eng, &who, &spec_of(&["x"], json!({})), None).await.expect("submits");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // The gate is driven tick by tick: no clock decides whether it released.
+    for _ in 0..3 {
+        eng.tick().await;
+    }
     let items = items_of(&db, sub.batch_id).await;
     assert_eq!(items[0].status, "queued", "released with no headroom");
     assert_eq!(items[0].attempts, 0);
     // Room appears: the next tick releases it.
     busy.store(false, Ordering::SeqCst);
-    eng.nudge();
+    eng.tick().await;
     let row = ended(&eng, sub.batch_id, 20).await;
     assert_eq!(row.status, "completed");
 }
