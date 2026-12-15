@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/noomesh/noomesh/node-agent-go/internal/diskreclaim"
 	"github.com/noomesh/noomesh/node-agent-go/internal/stopdrain"
@@ -395,7 +396,14 @@ func (a *Agent) Run() error {
 	gpuyield.SetDefault(gy)
 	a.hb.SetGPUContention(func() any { return gy.Report() })
 	gy.SetDrainer(occupancyDrainer{})
-	gy.SetCards(dockerpkg.LiveGPUCards)
+	// The yield's card list is the heartbeat's own cached one: no second
+	// nvidia-smi caller, and nothing in the yield waits on a card query.
+	gy.SetCards(func() ([]hardware.GPUCard, error) {
+		if cards := a.hb.CachedGPUCards(); len(cards) > 0 {
+			return cards, nil
+		}
+		return nil, errors.New("the card list has not been reported yet")
+	})
 	a.server.SetGPUHold(gy.Hold, gy.Release)
 	// The node-held tunnel (followup i131 phase 2): dial the controller
 	// outbound so streaming and bulk calls need no inbound connection.

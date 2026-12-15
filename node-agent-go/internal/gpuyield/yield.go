@@ -587,8 +587,12 @@ func (c *Controller) Tick(ctx context.Context) {
 	c.execute(ctx, act)
 }
 
-// ProbeDeadline bounds one probe in the controller loop. SMIProbe makes up to
-// two nvidia-smi calls of 5 s each (hardware.NvidiaSMI); this is above both.
+// ProbeDeadline bounds one probe in the controller loop. SMIProbe makes two
+// nvidia-smi calls of at most 5 s each (hardware.NvidiaSMI): 10 s at worst
+// with no card lent. While a card is lent it asks the compute-apps query for
+// the card column; a missed deadline there is not retried, and a driver that
+// rejects the column is asked again once (only when 5 s of this deadline
+// remain, so 12 s at worst) and then remembered for the life of the process.
 const ProbeDeadline = 12 * time.Second
 
 // sample reads the probe without ever letting it block the loop for longer
@@ -609,6 +613,11 @@ func (c *Controller) sample(ctx context.Context) Reading {
 	}
 	ch := make(chan Reading, 1)
 	c.inflight = ch
+	if pc, ok := c.probe.(interface{ SetPerCard(bool) }); ok {
+		c.mu.Lock()
+		pc.SetPerCard(len(c.cardLeases) > 0 || len(c.cardWait) > 0)
+		c.mu.Unlock()
+	}
 	pctx, cancel := context.WithTimeout(ctx, c.probeDeadline)
 	go func() {
 		defer cancel()
@@ -674,7 +683,13 @@ func (c *Controller) decideNodeLocked(r Reading, backends []docker.GPUBackend) (
 		if r.Unmeasured == UnmeasuredProbeTimeout && c.everMeasured && c.cfg.Enabled {
 			// A probe that answered before and now stops answering: on WSL2
 			// that is a Windows program loading the GPU (i396). It is
-			// pressure, judged by the same window as foreign use.
+			// pressure, judged by the same window as foreign use. While a
+			// card is lent it is not counted: a stalled probe cannot say
+			// which card the work is on, so engines on the cards that are
+			// not lent are never paused by it.
+			if c.excludedCardsLocked() != nil {
+				return c.cardSuspendLocked(backends)
+			}
 			return c.timeoutPressureLocked(now, backends)
 		}
 		c.pressureAt = time.Time{}

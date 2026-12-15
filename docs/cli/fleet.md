@@ -1034,7 +1034,8 @@ cards only, by each card's own memory: a borrower on the lent card never
 stops an engine on another one (without per-card figures it judges nothing
 until the hold ends). A card released or expired without `--now` does not move the node to
 `yielded`: its engines wait, as a yielded node waits, until that card has
-stayed free of foreign use for `NOO_GPU_RESUME_AFTER_S`, then start. `release --gpu` quotes `--operation`
+stayed free of foreign use for `NOO_GPU_RESUME_AFTER_S`, then start. Without per-card figures that wait is judged on the node-wide reading, as on a node without card support. While a card is
+lent, a stalled GPU probe (`probe-timeout`) is not counted as pressure either, since it cannot say which card the work is on; with no card lent it is judged as ever. `release --gpu` quotes `--operation`
 and `--generation` like a node-wide release (a repeat hold that added a card
 prints one release line per generation), or is a force without them; a held card
 that has left the node can still be released by its full UUID;

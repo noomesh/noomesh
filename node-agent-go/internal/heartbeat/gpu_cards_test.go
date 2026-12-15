@@ -6,6 +6,7 @@ package heartbeat
 import (
 	"errors"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,4 +121,65 @@ func TestGPUCardsCacheProbesOncePerMinuteAndHoldsThroughErrors(t *testing.T) {
 	if got := c.get(g); got != nil {
 		t.Fatalf("a definite empty answer replaces the cache: %v", got)
 	}
+}
+
+// The yield reads the card list from the beat's cache without probing and
+// without waiting on a probe in flight: a wedged card query can never stall
+// the yield's tick.
+func TestPeekNeverProbesAndNeverWaitsOnAProbe(t *testing.T) {
+	var c gpuCardsCache
+	clock := time.Unix(1000, 0)
+	c.now = func() time.Time { return clock }
+	gpu := &blockingCards{cards: []hardware.GPUCard{{Index: 0, UUID: "GPU-a"}}, release: make(chan struct{}), entered: make(chan struct{}, 4)}
+	if got := c.peek(); got != nil || gpu.n.Load() != 0 {
+		t.Fatalf("peek before any beat = %v, probes %d", got, gpu.n.Load())
+	}
+	close(gpu.release)
+	c.get(gpu) // the first beat probes
+	if got := c.peek(); len(got) != 1 || gpu.n.Load() != 1 {
+		t.Fatalf("peek after a beat = %v, probes %d", got, gpu.n.Load())
+	}
+	// A second probe wedges inside the query; peek still answers at once with
+	// the last list and starts no probe of its own.
+	gpu.release = make(chan struct{})
+	clock = clock.Add(2 * gpuCardsRefresh)
+	done := make(chan struct{})
+	go func() { c.get(gpu); close(done) }()
+	<-gpu.entered
+	<-gpu.entered
+	answered := make(chan []hardware.GPUCard, 1)
+	go func() { answered <- c.peek() }()
+	select {
+	case got := <-answered:
+		if len(got) != 1 {
+			t.Fatalf("peek during a probe = %v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("peek waited on the probe in flight")
+	}
+	if gpu.n.Load() != 2 {
+		t.Fatalf("peek started a probe: %d", gpu.n.Load())
+	}
+	close(gpu.release)
+	<-done
+	// Past the hold with no good answer the list is gone.
+	clock = clock.Add(2 * gpuCardsHold)
+	if got := c.peek(); got != nil {
+		t.Fatalf("a list older than the hold = %v", got)
+	}
+}
+
+type blockingCards struct {
+	scriptedGPU
+	n       atomic.Int32
+	release chan struct{}
+	entered chan struct{}
+	cards   []hardware.GPUCard
+}
+
+func (g *blockingCards) DetectGPUCards() ([]hardware.GPUCard, error) {
+	g.n.Add(1)
+	g.entered <- struct{}{}
+	<-g.release
+	return g.cards, nil
 }

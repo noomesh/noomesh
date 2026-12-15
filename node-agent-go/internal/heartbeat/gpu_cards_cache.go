@@ -5,6 +5,7 @@ package heartbeat
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
@@ -31,6 +32,34 @@ type gpuCardsCache struct {
 	lastTry  time.Time
 	lastGood time.Time
 	cards    []hardware.GPUCard
+	// snap is the answer get last kept, readable without the lock: get holds
+	// the lock across an nvidia-smi call, and a reader of the cached list
+	// must never wait on that call.
+	snap atomic.Pointer[cardsSnap]
+}
+
+type cardsSnap struct {
+	cards    []hardware.GPUCard
+	lastGood time.Time
+}
+
+// peek is the card list get last kept, or nil when none was kept yet or the
+// last good one is older than gpuCardsHold. It never probes and never takes
+// the lock get holds while it probes: the shared-GPU yield reads its card
+// list here, so its memory probe and its tick can never wait on a card query.
+func (c *gpuCardsCache) peek() []hardware.GPUCard {
+	s := c.snap.Load()
+	if s == nil || s.cards == nil {
+		return nil
+	}
+	now := time.Now()
+	if c.now != nil {
+		now = c.now()
+	}
+	if now.Sub(s.lastGood) > gpuCardsHold {
+		return nil
+	}
+	return s.cards
 }
 
 func (c *gpuCardsCache) get(gpu hardware.GPUProbe) []hardware.GPUCard {
@@ -50,5 +79,6 @@ func (c *gpuCardsCache) get(gpu hardware.GPUProbe) []hardware.GPUCard {
 	if c.cards != nil && now.Sub(c.lastGood) > gpuCardsHold {
 		c.cards = nil
 	}
+	c.snap.Store(&cardsSnap{cards: c.cards, lastGood: c.lastGood})
 	return c.cards
 }
