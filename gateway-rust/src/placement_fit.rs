@@ -2092,13 +2092,14 @@ mod tests {
     #[test]
     fn another_gpu_engine_beside_a_pinned_placement_is_noted() {
         let node = two_card_node();
+        let oll = |t: &str| Spec { backend: "ollama".into(), ..llama("m:7b", Some(t), &[]) };
         let pinned_b = lane_on("vllm:b", &[CARD_B], &[]);
-        let r = evaluate(&node, &[pinned_b.clone(), llama("m:7b", Some("gpu"), &[])], 1024);
-        assert!(r.warnings.iter().any(|w| w.contains("llamacpp may load on any card; card figures count vLLM only")), "{:?}", r.warnings);
+        let r = evaluate(&node, &[pinned_b.clone(), oll("gpu")], 1024);
+        assert!(r.warnings.iter().any(|w| w.contains("ollama may load on any card; card figures count vLLM only")), "{:?}", r.warnings);
         // Not on the GPU, or no pinned placement: no note.
-        let cpu = evaluate(&node, &[pinned_b, llama("m:7b", Some("cpu"), &[])], 1024);
+        let cpu = evaluate(&node, &[pinned_b, oll("cpu")], 1024);
         assert!(!cpu.warnings.iter().any(|w| w.contains("may load on any card")), "{:?}", cpu.warnings);
-        let plain = evaluate(&node, &[llama("m:7b", Some("gpu"), &[])], 1024);
+        let plain = evaluate(&node, &[oll("gpu")], 1024);
         assert!(!plain.warnings.iter().any(|w| w.contains("may load on any card")));
     }
 
