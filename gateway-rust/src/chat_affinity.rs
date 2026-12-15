@@ -14,6 +14,17 @@
 //! `raw_chat::prefer_affine`). This module is the memory and the key; the
 //! bounded move is beside `prefer_lane` in `routes/raw_chat.rs`.
 //!
+//! A second key needs no `user`: the leading messages of the prompt. A
+//! chain of keyed hashes is taken over the request as the engine will see it
+//! (caller identity, class, model, the leading system messages, `tools` and
+//! the reasoning settings, then each further message in turn); after a serve
+//! the last two message boundaries are remembered against the engine, and a
+//! later request whose chain reaches one of them (a tool loop's next round
+//! contains the previous round's whole request) follows it. The system and
+//! tools alone never match: a boundary after at least one more message is
+//! required. At most [`MAX_MESSAGES`] messages and [`MAX_HASHED_BYTES`] bytes
+//! are hashed, nothing of the prompt is stored, and the hashes are not logged.
+//!
 //! What it keeps:
 //! - The key is a 128-bit keyed hash (two independent SipHash keys drawn at
 //!   process start) of the caller's identity as the gateway knows it (the
@@ -28,9 +39,10 @@
 //!   it is held. A request without a usable `user` takes none and allocates
 //!   nothing here.
 
-use std::collections::hash_map::RandomState;
+use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -52,8 +64,61 @@ pub const MAX_ENTRIES: usize = 50_000;
 /// The longest `user` (bytes, after trimming) that earns affinity.
 pub const MAX_USER_BYTES: usize = 128;
 
+/// The most messages hashed per request.
+pub const MAX_MESSAGES: usize = 64;
+/// The most bytes of prompt content hashed per request.
+pub const MAX_HASHED_BYTES: usize = 256 * 1024;
+/// `inference.affinity_min_prefix_bytes` when the config does not say.
+pub const DEFAULT_MIN_PREFIX_BYTES: usize = 2048;
+
 /// A caller's key: two 64-bit keyed hashes.
 pub type Key = (u64, u64);
+
+/// Which key an affinity engine was found by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    None,
+    User,
+    Prefix,
+}
+
+impl Via {
+    /// The value of the log field `affinity_key` and the metric's `key` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::None => "none",
+            Via::User => "user",
+            Via::Prefix => "prefix",
+        }
+    }
+}
+
+/// What affinity did to one request, for the logs and the metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub outcome: Outcome,
+    pub via: Via,
+}
+
+impl Note {
+    pub const NONE: Note = Note { outcome: Outcome::None, via: Via::None };
+}
+
+/// What a request asked of the memory and what to remember once it is served.
+#[derive(Clone, Debug)]
+pub struct Applied {
+    pub user: Option<Key>,
+    /// `(key, content bytes hashed so far)` at each message boundary.
+    pub chain: Vec<(Key, usize)>,
+    pub note: Note,
+}
+
+impl Applied {
+    /// A key was taken for this request (a `user`, or a prompt chain).
+    pub fn active(&self) -> bool {
+        self.user.is_some() || !self.chain.is_empty()
+    }
+}
 
 /// What affinity did to one request's candidate order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,30 +160,37 @@ pub fn user_of(body: &Value) -> Option<&str> {
 }
 
 /// What one request asks of the memory. Borrowed from the request; made only
-/// when the feature is on and the request carries a usable `user`.
+/// when the feature is on (`inference.affinity_ttl_secs` is not 0).
 pub struct Input<'a> {
     pub actor: &'a UsageActor,
-    pub user: &'a str,
+    pub body: &'a Value,
+    /// The caller's usable `user`, when it sent one.
+    pub user: Option<&'a str>,
     /// The model the caller named (the hint), or empty.
     pub model: &'a str,
     pub ttl: Duration,
     pub slack: usize,
+    /// The least hashed content a prompt-prefix match must cover.
+    pub min_prefix: usize,
 }
 
 impl<'a> Input<'a> {
-    /// `None` when `ttl_secs` is 0 (the feature is off) or the body has no
-    /// usable `user`.
-    pub fn of(body: &'a Value, actor: &'a UsageActor, model: Option<&'a str>, ttl_secs: u64, slack: usize) -> Option<Input<'a>> {
+    /// `None` when `ttl_secs` is 0: the feature is off.
+    pub fn of(body: &'a Value, actor: &'a UsageActor, model: Option<&'a str>, ttl_secs: u64, slack: usize, min_prefix: usize) -> Option<Input<'a>> {
         if ttl_secs == 0 {
             return None;
         }
-        let user = user_of(body)?;
-        Some(Input { actor, user, model: model.unwrap_or(""), ttl: Duration::from_secs(ttl_secs), slack: slack.min(MAX_SLACK) })
+        Some(Input { actor, body, user: user_of(body), model: model.unwrap_or(""), ttl: Duration::from_secs(ttl_secs), slack: slack.min(MAX_SLACK), min_prefix })
     }
 
-    /// The key for the class the request resolved to.
-    pub fn key(&self, class: &str) -> Key {
-        key_with(hashers(), self.actor, self.user, class, self.model)
+    /// The `user` key for the class the request resolved to.
+    pub fn user_key(&self, class: &str) -> Option<Key> {
+        self.user.map(|u| key_with(hashers(), self.actor, u, class, self.model))
+    }
+
+    /// The prompt chain for the class the request resolved to.
+    pub fn chain(&self, class: &str) -> Vec<(Key, usize)> {
+        chain_with(hashers(), self.actor, class, self.model, self.body)
     }
 }
 
@@ -144,6 +216,161 @@ pub fn key_with(h: &Hashers, actor: &UsageActor, user: &str, class: &str, model:
         x.finish()
     };
     (one(&h.0), one(&h.1))
+}
+
+/// Two keyed hashers fed alike, counting what they were fed against a cap.
+struct Pair {
+    a: DefaultHasher,
+    b: DefaultHasher,
+    fed: usize,
+    limit: usize,
+    over: bool,
+}
+
+impl Pair {
+    fn new(h: &Hashers) -> Pair {
+        Pair { a: h.0.build_hasher(), b: h.1.build_hasher(), fed: 0, limit: usize::MAX, over: false }
+    }
+    fn key(&self) -> Key {
+        (self.a.finish(), self.b.finish())
+    }
+    /// A field separator, so no two splits of the same bytes hash alike.
+    fn sep(&mut self, tag: u8) {
+        self.a.write_u8(tag);
+        self.b.write_u8(tag);
+    }
+}
+
+impl Write for Pair {
+    /// Takes up to the cap and ignores the rest, saying so in `over`.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = self.limit.saturating_sub(self.fed);
+        let take = buf.len().min(room);
+        if take < buf.len() {
+            self.over = true;
+        }
+        self.a.write(&buf[..take]);
+        self.b.write(&buf[..take]);
+        self.fed += take;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Counts the bytes written to it and keeps none.
+struct Counter(usize);
+
+impl Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn is_system(m: &Value) -> bool {
+    matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer"))
+}
+
+/// One message into the chain: its role, its content (text as text, any
+/// other part as a fixed marker and its byte length) and its tool-call
+/// fields.
+fn feed_message(p: &mut Pair, m: &Value) {
+    p.sep(1);
+    let _ = p.write_all(m.get("role").and_then(Value::as_str).unwrap_or("").as_bytes());
+    p.sep(2);
+    match m.get("content") {
+        Some(Value::String(t)) => {
+            let _ = p.write_all(t.as_bytes());
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                match (part.get("type").and_then(Value::as_str), part.get("text").and_then(Value::as_str)) {
+                    (Some("text"), Some(t)) => {
+                        p.sep(3);
+                        let _ = p.write_all(t.as_bytes());
+                    }
+                    _ => {
+                        let mut n = Counter(0);
+                        let _ = serde_json::to_writer(&mut n, part);
+                        p.sep(4);
+                        let _ = p.write_all(&n.0.to_le_bytes());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for field in ["tool_calls", "tool_call_id", "name"] {
+        if let Some(v) = m.get(field) {
+            p.sep(5);
+            let _ = p.write_all(field.as_bytes());
+            let _ = serde_json::to_writer(&mut *p, v);
+        }
+    }
+}
+
+/// The prompt chain under the given hashers: one `(key, content bytes)` per
+/// message boundary after the leading system messages. The seed holds the
+/// caller's identity, class, model, those system messages, the `tools` in
+/// the order sent and the reasoning settings, and is never a boundary by
+/// itself. At most [`MAX_MESSAGES`] messages and [`MAX_HASHED_BYTES`] bytes
+/// of content are hashed; past either the chain stops extending, keeping
+/// what it has (a seed over the byte cap leaves no boundary at all).
+pub fn chain_with(h: &Hashers, actor: &UsageActor, class: &str, model: &str, body: &Value) -> Vec<(Key, usize)> {
+    let Some(msgs) = body.get("messages").and_then(Value::as_array) else { return Vec::new() };
+    let mut p = Pair::new(h);
+    p.sep(b'p');
+    actor.username.as_deref().hash(&mut p.a);
+    actor.username.as_deref().hash(&mut p.b);
+    actor.consumer.as_deref().hash(&mut p.a);
+    actor.consumer.as_deref().hash(&mut p.b);
+    actor.keyed.hash(&mut p.a);
+    actor.keyed.hash(&mut p.b);
+    for text in [class, model] {
+        p.sep(6);
+        let _ = p.write_all(text.as_bytes());
+    }
+    // From here on what is fed counts against the cap.
+    p.limit = p.fed.saturating_add(MAX_HASHED_BYTES);
+    let base = p.fed;
+    let mut next = 0;
+    for m in msgs.iter().take(MAX_MESSAGES) {
+        if !is_system(m) {
+            break;
+        }
+        feed_message(&mut p, m);
+        next += 1;
+    }
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        for t in tools {
+            p.sep(7);
+            let _ = serde_json::to_writer(&mut p, t);
+        }
+    }
+    for field in ["reasoning", "reasoning_effort", "think"] {
+        p.sep(8);
+        let _ = p.write_all(field.as_bytes());
+        if let Some(v) = body.get(field) {
+            let _ = serde_json::to_writer(&mut p, v);
+        }
+    }
+    let mut out = Vec::new();
+    if p.over {
+        return out;
+    }
+    for m in msgs.iter().take(MAX_MESSAGES).skip(next) {
+        feed_message(&mut p, m);
+        if p.over {
+            break;
+        }
+        out.push((p.key(), p.fed - base));
+    }
+    out
 }
 
 struct Slot {
@@ -188,6 +415,29 @@ impl Store {
         self.map.insert(key, Slot { url: url.to_string(), backend: backend.to_string(), at: now, seq });
     }
 
+    /// [`recall_prefix`] on this store.
+    pub fn recall_prefix(&mut self, chain: &[(Key, usize)], ttl: Duration, min_bytes: usize, now: Instant) -> Option<(String, String)> {
+        for (key, bytes) in chain.iter().rev() {
+            if *bytes < min_bytes {
+                break;
+            }
+            if let Some(at) = self.recall(key, ttl, now) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// [`remember_served`] on this store.
+    pub fn remember_applied(&mut self, applied: &Applied, url: &str, backend: &str, now: Instant) {
+        if let Some(k) = applied.user {
+            self.remember(k, url, backend, now);
+        }
+        for (k, _) in applied.chain.iter().rev().take(2) {
+            self.remember(*k, url, backend, now);
+        }
+    }
+
     /// The engine remembered for `key`, unless it was served more than `ttl`
     /// before `now` (an expired entry is dropped).
     pub fn recall(&mut self, key: &Key, ttl: Duration, now: Instant) -> Option<(String, String)> {
@@ -213,8 +463,24 @@ pub fn recall(key: &Key, ttl: Duration) -> Option<(String, String)> {
 }
 
 /// [`Store::remember`] on the process-wide memory.
+#[cfg(test)]
 pub fn remember(key: Key, url: &str, backend: &str) {
     global().lock().unwrap_or_else(|e| e.into_inner()).remember(key, url, backend, Instant::now());
+}
+
+/// The engine remembered for the longest boundary of `chain` that covers at
+/// least `min_bytes` of hashed content, under one short lock.
+pub fn recall_prefix(chain: &[(Key, usize)], ttl: Duration, min_bytes: usize) -> Option<(String, String)> {
+    if chain.is_empty() {
+        return None;
+    }
+    global().lock().unwrap_or_else(|e| e.into_inner()).recall_prefix(chain, ttl, min_bytes, Instant::now())
+}
+
+/// Remember a served request: its `user` key, and its chain's last two
+/// message boundaries (the whole request and the one before it).
+pub fn remember_served(applied: &Applied, url: &str, backend: &str) {
+    global().lock().unwrap_or_else(|e| e.into_inner()).remember_applied(applied, url, backend, Instant::now());
 }
 
 #[cfg(test)]
@@ -245,16 +511,17 @@ mod tests {
     fn a_ttl_of_zero_turns_the_feature_off_and_a_missing_user_asks_for_nothing() {
         let a = actor("svc");
         let body = json!({"user": "u"});
-        assert!(Input::of(&body, &a, None, 0, 1).is_none());
-        assert!(Input::of(&body, &a, None, 600, 1).is_some());
-        assert!(Input::of(&json!({"messages": []}), &a, None, 600, 1).is_none());
-        assert_eq!(Input::of(&body, &a, None, 600, 99).unwrap().slack, MAX_SLACK, "the slack is clamped");
+        assert!(Input::of(&body, &a, None, 0, 1, 2048).is_none());
+        assert!(Input::of(&json!({"messages": []}), &a, None, 0, 1, 2048).is_none(), "off for the prompt chain too");
+        assert_eq!(Input::of(&body, &a, None, 600, 1, 2048).unwrap().user, Some("u"));
+        assert_eq!(Input::of(&json!({"messages": []}), &a, None, 600, 1, 2048).unwrap().user, None, "no user: the prompt chain alone");
+        assert_eq!(Input::of(&body, &a, None, 600, 99, 2048).unwrap().slack, MAX_SLACK, "the slack is clamped");
     }
 
     #[test]
     fn the_config_keys_default_to_600_seconds_and_a_slack_of_one() {
         let mut c = crate::config::InferenceConfig::default();
-        assert_eq!((c.affinity_ttl_secs(), c.affinity_slack()), (600, 1));
+        assert_eq!((c.affinity_ttl_secs(), c.affinity_slack(), c.affinity_min_prefix_bytes()), (600, 1, 2048));
         c.affinity_ttl_secs = Some(0);
         c.affinity_slack = Some(0);
         assert_eq!((c.affinity_ttl_secs(), c.affinity_slack()), (0, 0));
@@ -262,6 +529,108 @@ mod tests {
         assert_eq!(c.affinity_slack(), 8, "clamped to 8");
         let y: crate::config::InferenceConfig = serde_yaml::from_str("affinity_ttl_secs: 30\naffinity_slack: 3").unwrap();
         assert_eq!((y.affinity_ttl_secs(), y.affinity_slack()), (30, 3));
+    }
+
+    fn chain(a: &UsageActor, class: &str, body: &Value) -> Vec<(Key, usize)> {
+        chain_with(hashers(), a, class, "m", body)
+    }
+
+    fn big(n: usize) -> String {
+        "x".repeat(n)
+    }
+
+    fn round(extra: &[Value]) -> Value {
+        let mut messages = vec![json!({"role": "system", "content": big(3000)}), json!({"role": "user", "content": "do the thing"})];
+        messages.extend(extra.iter().cloned());
+        json!({"messages": messages, "tools": [{"type": "function", "function": {"name": "t"}}]})
+    }
+
+    fn served(store: &mut Store, chain: Vec<(Key, usize)>, url: &str, now: Instant) {
+        let applied = Applied { user: None, chain, note: Note::NONE };
+        store.remember_applied(&applied, url, "vllm", now);
+    }
+
+    #[test]
+    fn round_two_of_a_tool_loop_follows_round_one_without_a_user() {
+        let a = actor("svc");
+        let (mut s, now, ttl) = (Store::new(100), Instant::now(), Duration::from_secs(600));
+        served(&mut s, chain(&a, "pool", &round(&[])), "http://one", now);
+        let two = round(&[json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1"}]}), json!({"role": "tool", "tool_call_id": "c1", "content": "ok"})]);
+        let c2 = chain(&a, "pool", &two);
+        assert_eq!(c2.len(), 3);
+        assert_eq!(s.recall_prefix(&c2, ttl, 2048, now), Some(("http://one".into(), "vllm".into())));
+        served(&mut s, c2.clone(), "http://two", now);
+        // Round three follows round two (the last two boundaries are kept).
+        let mut more = vec![json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1"}]}), json!({"role": "tool", "tool_call_id": "c1", "content": "ok"})];
+        more.extend([json!({"role": "assistant", "content": "next"}), json!({"role": "tool", "content": "r2"})]);
+        assert_eq!(s.recall_prefix(&chain(&a, "pool", &round(&more)), ttl, 2048, now).map(|x| x.0), Some("http://two".into()));
+    }
+
+    #[test]
+    fn two_callers_with_identical_prompts_do_not_share_and_neither_do_other_classes() {
+        let (a, b) = (actor("svc-a"), actor("svc-b"));
+        let (mut s, now, ttl) = (Store::new(100), Instant::now(), Duration::from_secs(600));
+        served(&mut s, chain(&a, "pool", &round(&[])), "http://a", now);
+        assert_eq!(s.recall_prefix(&chain(&b, "pool", &round(&[])), ttl, 0, now), None);
+        assert_eq!(s.recall_prefix(&chain(&a, "other", &round(&[])), ttl, 0, now), None);
+        assert!(s.recall_prefix(&chain(&a, "pool", &round(&[])), ttl, 0, now).is_some());
+    }
+
+    #[test]
+    fn a_request_sharing_only_system_and_tools_is_not_matched() {
+        let a = actor("svc");
+        let (mut s, now, ttl) = (Store::new(100), Instant::now(), Duration::from_secs(600));
+        served(&mut s, chain(&a, "pool", &round(&[])), "http://a", now);
+        let mut other = round(&[]);
+        other["messages"][1]["content"] = json!("a different task");
+        assert_eq!(s.recall_prefix(&chain(&a, "pool", &other), ttl, 0, now), None);
+        // Nor does a request with no message after the system text have a boundary.
+        let only = json!({"messages": [{"role": "system", "content": big(5000)}]});
+        assert!(chain(&a, "pool", &only).is_empty());
+    }
+
+    #[test]
+    fn a_short_prefix_below_the_minimum_does_not_steer() {
+        let a = actor("svc");
+        let (mut s, now, ttl) = (Store::new(100), Instant::now(), Duration::from_secs(600));
+        let small = json!({"messages": [{"role": "user", "content": "hi"}]});
+        served(&mut s, chain(&a, "pool", &small), "http://a", now);
+        let c = chain(&a, "pool", &small);
+        assert!(s.recall_prefix(&c, ttl, 0, now).is_some());
+        assert_eq!(s.recall_prefix(&c, ttl, 2048, now), None);
+    }
+
+    #[test]
+    fn the_message_and_byte_caps_stop_the_chain_without_error() {
+        let a = actor("svc");
+        let many: Vec<Value> = (0..100).map(|i| json!({"role": "user", "content": format!("m{i}")})).collect();
+        let c = chain(&a, "pool", &json!({"messages": many}));
+        assert_eq!(c.len(), MAX_MESSAGES, "the 65th message is not hashed");
+        let few: Vec<Value> = (0..MAX_MESSAGES).map(|i| json!({"role": "user", "content": format!("m{i}")})).collect();
+        assert_eq!(chain(&a, "pool", &json!({"messages": few})), c, "the same first 64 give the same chain");
+        // Content past 256 KiB: the chain keeps the boundaries before the cap.
+        let msgs = vec![
+            json!({"role": "user", "content": big(100_000)}),
+            json!({"role": "user", "content": big(100_000)}),
+            json!({"role": "user", "content": big(100_000)}),
+            json!({"role": "user", "content": "tail"}),
+        ];
+        let c = chain(&a, "pool", &json!({"messages": msgs}));
+        assert_eq!(c.len(), 2);
+        assert!(c.iter().all(|(_, b)| *b <= MAX_HASHED_BYTES));
+        // A seed over the cap (huge tools) leaves nothing to match.
+        let tools = json!([{"type": "function", "function": {"name": "t", "description": big(300_000)}}]);
+        assert!(chain(&a, "pool", &json!({"messages": [{"role": "user", "content": "x"}], "tools": tools})).is_empty());
+    }
+
+    #[test]
+    fn non_text_parts_hash_as_a_marker_and_their_length_and_tools_in_order_sent_matter() {
+        let a = actor("svc");
+        let msg = |url: &str| json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": url}}]}]});
+        assert_eq!(chain(&a, "p", &msg("aaaa")), chain(&a, "p", &msg("bbbb")), "same length, same marker");
+        assert_ne!(chain(&a, "p", &msg("aaaa")), chain(&a, "p", &msg("aaaaa")));
+        let t = |order: [&str; 2]| json!({"messages": [{"role": "user", "content": "q"}], "tools": [{"n": order[0]}, {"n": order[1]}]});
+        assert_ne!(chain(&a, "p", &t(["a", "b"])), chain(&a, "p", &t(["b", "a"])));
     }
 
     #[test]

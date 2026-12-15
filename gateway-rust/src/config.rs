@@ -343,12 +343,22 @@ pub struct InferenceConfig {
     /// 1; values above 8 read as 8. Read per request.
     #[serde(default)]
     pub affinity_slack: Option<u8>,
+    /// The least prompt content (bytes hashed, system and tools included)
+    /// a prompt-prefix match must cover to steer a request. Unset is 2048.
+    /// Read per request.
+    #[serde(default)]
+    pub affinity_min_prefix_bytes: Option<u32>,
 }
 
 impl InferenceConfig {
     /// The affinity memory's lifetime: the configured value, else the default.
     pub fn affinity_ttl_secs(&self) -> u64 {
         self.affinity_ttl_secs.unwrap_or(crate::chat_affinity::DEFAULT_TTL_SECS)
+    }
+
+    /// The least hashed content a prompt-prefix match must cover.
+    pub fn affinity_min_prefix_bytes(&self) -> usize {
+        self.affinity_min_prefix_bytes.map(|n| n as usize).unwrap_or(crate::chat_affinity::DEFAULT_MIN_PREFIX_BYTES)
     }
 
     /// The affinity load slack: the configured value (at most 8), else the default.

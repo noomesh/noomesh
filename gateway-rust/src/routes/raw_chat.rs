@@ -389,7 +389,7 @@ pub async fn resolve_candidates(state: &AppState, hint: Option<&str>, node: Opti
 pub struct Resolved {
     pub class: String,
     pub candidates: Vec<Candidate>,
-    pub affinity: Option<(chat_affinity::Key, chat_affinity::Outcome)>,
+    pub affinity: Option<chat_affinity::Applied>,
 }
 
 /// [`resolve_candidates`], with caller affinity applied to the ranked order
@@ -438,12 +438,23 @@ async fn resolve_affine(
         Err(r) => return Err(refusal_error(r)),
     };
     let affinity = aff.map(|a| {
-        let key = a.key(&sel.class);
-        let at = chat_affinity::recall(&key, a.ttl);
+        use chat_affinity::Via;
+        let user = a.user_key(&sel.class);
+        // Hashing the prompt is worth it only where there is a choice.
+        let chain = if wants_chain(&sel.candidates) { a.chain(&sel.class) } else { Vec::new() };
+        // A prompt-prefix match wins over the `user` entry when both exist.
+        let (at, via) = match chat_affinity::recall_prefix(&chain, a.ttl, a.min_prefix) {
+            Some(at) => (Some(at), Via::Prefix),
+            None => match user.and_then(|k| chat_affinity::recall(&k, a.ttl)) {
+                Some(at) => (Some(at), Via::User),
+                None => (None, Via::None),
+            },
+        };
         let outcome = affine_outcome(&mut sel.candidates, at.as_ref(), sel.pool, node.is_some(), a.slack, &live_standing, &|c| classes::in_flight(&c.url, &c.backend));
-        (key, outcome)
+        let via = if outcome == chat_affinity::Outcome::None { Via::None } else { via };
+        chat_affinity::Applied { user, chain, note: chat_affinity::Note { outcome, via } }
     });
-    log_selection(&sel, node, strict, affinity.map_or(chat_affinity::Outcome::None, |(_, o)| o));
+    log_selection(&sel, node, strict, affinity.as_ref().map_or(chat_affinity::Note::NONE, |a| a.note));
     Ok(Resolved { class: sel.class, candidates: sel.candidates, affinity })
 }
 
@@ -525,12 +536,12 @@ pub fn refusal_error(r: classes::Refusal) -> RawChatError {
 
 /// One line per request saying where it can go and why, and which nodes
 /// were left out or demoted (offline, thermal, stalled, quarantined).
-fn log_selection(sel: &classes::Selection, node: Option<&str>, strict: bool, affinity: chat_affinity::Outcome) {
+fn log_selection(sel: &classes::Selection, node: Option<&str>, strict: bool, affinity: chat_affinity::Note) {
     let order: Vec<String> = sel.candidates.iter().map(|c| format!("{}/{}={} [{}]", c.node_id, c.backend, c.model, c.rank)).collect();
     if sel.last_resort {
         tracing::warn!(class = %sel.label, order = ?order, "raw_chat_only_excluded_candidates_left");
     }
-    tracing::info!(class = %sel.label, node_pin = ?node, node_strict = strict, order = ?order, skipped = ?sel.skipped, affinity = affinity.as_str(), "raw_chat_candidates");
+    tracing::info!(class = %sel.label, node_pin = ?node, node_strict = strict, order = ?order, skipped = ?sel.skipped, affinity = affinity.outcome.as_str(), affinity_key = affinity.via.as_str(), "raw_chat_candidates");
 }
 
 // ── the loop ─────────────────────────────────────────────────────────────
@@ -926,7 +937,7 @@ pub async fn send_with_failover<F>(
 where
     F: FnMut(&Candidate) -> (String, Value),
 {
-    send_with_failover_pinned(state, class, candidates, stream, source, actor, false, chat_affinity::Outcome::None, build).await
+    send_with_failover_pinned(state, class, candidates, stream, source, actor, false, chat_affinity::Note::NONE, build).await
 }
 
 /// Whether this call's key is set to refuse an over-long prompt: a service
@@ -1000,7 +1011,7 @@ pub async fn send_with_failover_pinned<F>(
     source: &'static str,
     actor: UsageActor,
     strict: bool,
-    affinity: chat_affinity::Outcome,
+    affinity: chat_affinity::Note,
     build: F,
 ) -> Result<Outcome, RawChatError>
 where
@@ -1138,7 +1149,7 @@ where
     let label = if cand.class_label.is_empty() { class } else { cand.class_label.as_str() };
     tracing::info!(
         class = %label, node = %cand.node_id, backend = %cand.backend, model = %cand.model,
-        rank = %cand.rank, affinity = affinity.as_str(),
+        rank = %cand.rank, affinity = affinity.outcome.as_str(), affinity_key = affinity.via.as_str(),
         attempt = ok.attempts, fallback = served.fallback, stream, source, "raw_chat_served"
     );
     // On the request's trace NOW, not only when a usage frame arrives: a
@@ -1229,18 +1240,19 @@ pub async fn chat_completions_with(
         None
     } else {
         let cfg = &state.config.inference;
-        chat_affinity::Input::of(body, &actor, hint.as_deref(), cfg.affinity_ttl_secs(), cfg.affinity_slack())
+        chat_affinity::Input::of(body, &actor, hint.as_deref(), cfg.affinity_ttl_secs(), cfg.affinity_slack(), cfg.affinity_min_prefix_bytes())
     };
     let resolved = resolve_affine(state, hint.as_deref(), pin.node.as_deref(), pin.strict, ask.as_ref())
         .await
         .map_err(|e| e.naming_model(hint.as_deref()))?;
     let Resolved { class, candidates: mut cands, affinity: asked } = resolved;
-    let (key, affinity) = match asked {
-        Some((k, o)) => (Some(k), o),
-        None => (None, chat_affinity::Outcome::None),
-    };
-    if key.is_some() {
-        let labels = std::collections::HashMap::from([("result".to_string(), affinity.as_str().to_string())]);
+    let asked = asked.filter(chat_affinity::Applied::active);
+    let affinity = asked.as_ref().map_or(chat_affinity::Note::NONE, |a| a.note);
+    if asked.is_some() {
+        let labels = std::collections::HashMap::from([
+            ("result".to_string(), affinity.outcome.as_str().to_string()),
+            ("key".to_string(), affinity.via.as_str().to_string()),
+        ]);
         state.metrics.inc_counter(chat_affinity::METRIC, Some(&labels), 1).await;
     }
     if let Some((node, backend)) = lane {
@@ -1261,11 +1273,11 @@ pub async fn chat_completions_with(
     .map_err(|e| e.naming_model(hint.as_deref()))?;
     // Served: the next request of this caller is steered to where this one
     // was actually answered, a failover's engine included.
-    if let Some(key) = key {
+    if let Some(applied) = &asked {
         let served = match &outcome {
             Outcome::Json { served, .. } | Outcome::Stream { served, .. } => served,
         };
-        chat_affinity::remember(key, &served.url, &served.backend_type);
+        chat_affinity::remember_served(applied, &served.url, &served.backend_type);
     }
     Ok(outcome)
 }
@@ -1302,6 +1314,12 @@ pub fn prefer_lane_by(cands: &mut [Candidate], node: &str, backend: &str, stand:
     if let Some(j) = cands[..i].iter().position(|c| own(c) && stand(c) >= mine) {
         cands[j..=i].rotate_right(1);
     }
+}
+
+/// Whether the prompt is worth hashing: the class has a choice, that is,
+/// two or more candidates of its own tier.
+pub fn wants_chain(cands: &[Candidate]) -> bool {
+    cands.iter().filter(|c| !c.rank.starts_with("fallback,")).take(2).count() >= 2
 }
 
 /// [`standing`] on the live in-flight and stall registries.
@@ -2887,15 +2905,31 @@ mod affinity_tests {
     }
 
     #[test]
+    fn the_prompt_is_hashed_only_where_the_class_has_a_choice() {
+        let mut c = vec![cand("a", "vllm", 0)];
+        assert!(!wants_chain(&c), "one candidate");
+        c.push(cand("b", "vllm", 1));
+        assert!(wants_chain(&c));
+        c[1].rank = "fallback,rank=vllm".into();
+        assert!(!wants_chain(&c), "a stand-in is not a choice");
+        let code = crate::test_src::own_code(include_str!("raw_chat.rs"));
+        let resolve = crate::test_src::fn_body(&code, "async fn resolve_affine(");
+        assert!(resolve.contains("if wants_chain(&sel.candidates) { a.chain(&sel.class) } else { Vec::new() }"), "{resolve}");
+        let prefix = resolve.find("recall_prefix(").expect("the prefix match");
+        let user = resolve.find("chat_affinity::recall(").expect("the user entry");
+        assert!(prefix < user, "a prefix match wins over the user entry");
+    }
+
+    #[test]
     fn the_wiring_is_where_and_only_where_it_should_be() {
         let code = crate::test_src::own_code(include_str!("raw_chat.rs"));
         let with = crate::test_src::fn_body(&code, "pub async fn chat_completions_with(");
         // The batch gate's exact lane is never asked about affinity.
         assert!(with.contains("let ask = if lane.is_some() {\n        None\n    }"), "{with}");
-        assert!(with.contains("chat_affinity::Input::of(body, &actor, hint.as_deref(), cfg.affinity_ttl_secs(), cfg.affinity_slack())"));
+        assert!(with.contains("chat_affinity::Input::of(body, &actor, hint.as_deref(), cfg.affinity_ttl_secs(), cfg.affinity_slack(), cfg.affinity_min_prefix_bytes())"));
         // Remembered once the request is served, from where it was answered.
         let sent = with.find("send_with_failover_pinned(").expect("the send");
-        let remember = with.find("chat_affinity::remember(key, &served.url, &served.backend_type)").expect("remembered from the served candidate");
+        let remember = with.find("chat_affinity::remember_served(applied, &served.url, &served.backend_type)").expect("remembered from the served candidate");
         assert!(sent < remember, "{with}");
         assert!(with.contains("chat_affinity::METRIC"));
         // Ranked first, moved after, logged last; nothing without an ask.
@@ -2906,10 +2940,10 @@ mod affinity_tests {
         assert!(select < apply && apply < log, "{resolve}");
         assert!(resolve.contains("aff.map(|a| {"), "no ask, no touch");
         // Both log lines carry the result, and neither carries the user.
-        assert!(crate::test_src::fn_body(&code, "fn log_selection(").contains("affinity = affinity.as_str(),"));
+        assert!(crate::test_src::fn_body(&code, "fn log_selection(").contains("affinity = affinity.outcome.as_str(), affinity_key = affinity.via.as_str(),"));
         let pinned = crate::test_src::fn_body(&code, "pub async fn send_with_failover_pinned<F>(");
-        assert!(pinned.contains("rank = %cand.rank, affinity = affinity.as_str(),"), "{pinned}");
-        assert!(crate::test_src::fn_body(&code, "pub async fn send_with_failover<F>(").contains("chat_affinity::Outcome::None"));
+        assert!(pinned.contains("rank = %cand.rank, affinity = affinity.outcome.as_str(), affinity_key = affinity.via.as_str(),"), "{pinned}");
+        assert!(crate::test_src::fn_body(&code, "pub async fn send_with_failover<F>(").contains("chat_affinity::Note::NONE"));
     }
 
     /// A failover answer is what is remembered: the entry follows the

@@ -484,18 +484,35 @@ request that fails over updates the memory to the engine that answered.
 inference:
   affinity_ttl_secs: 600   # 0 turns caller affinity off
   affinity_slack: 1
+  affinity_min_prefix_bytes: 2048
 ```
 
-Both keys are read per request. The memory is per gateway process, so a
+A caller that sends no `user` is followed by the prompt itself: the mesh keeps
+a caller's follow-up request on the engine that already read its prompt, by
+`user` when sent and by the prompt's leading messages otherwise. The gateway
+hashes the caller's identity, class, model, the leading system messages, the
+`tools` and the reasoning settings, then each further message in turn (at most
+64 messages and 256 KiB of content, nothing when the class has one candidate
+of its own tier), and remembers the last two message boundaries against the
+engine that answered; the next round of a tool loop contains the previous
+round's whole request, so it reaches one. The system text and tools alone
+never match, another caller's identical prompt does not, and a match must
+cover `inference.affinity_min_prefix_bytes` (default 2048) of content. The
+same bound, lifetime, slack and pin rules apply, a prompt match wins over a
+`user` entry, and nothing of the prompt is stored or logged, only hashes.
+Log lines carry `affinity_key=user|prefix|none`.
+
+All three keys are read per request. The memory is per gateway process, so a
 restart, or a second gateway, starts empty; it holds at most 50,000 callers
 (the oldest goes first) and forgets a caller after the TTL. The key is the
 caller's identity (service key name or account, never a secret) with the
 `user` string, the class and the model, kept as a 128-bit keyed hash; the
 `user` value is not logged. Each `raw_chat_candidates` and `raw_chat_served`
 line carries `affinity=hit|moved|none|skipped_standing|skipped_load`, and
-`noo_chat_affinity_total{result}` counts the same. A request without a usable
-`user` (absent, not a string, blank, over 128 bytes) is routed exactly as
-without the feature. Batch items on the service-key lane may carry `user`;
+`noo_chat_affinity_total{result,key}` counts the same. A `user` that is
+absent, not a string, blank or over 128 bytes earns no `user` entry; with
+`inference.affinity_ttl_secs: 0` every request is routed exactly as without the
+feature. Batch items on the service-key lane may carry `user`;
 a signed-in account's batch cannot choose one.
 
 ### Batch chat shares the same backends
