@@ -173,10 +173,14 @@ mod tests {
     fn engine_name_offences(body: &str) -> Vec<String> {
         let mut out = Vec::new();
         for e in ENGINES {
-            for pat in [
-                format!("== \"{e}\""), format!("!= \"{e}\""), format!("\"{e}\" =="), format!("\"{e}\" !="),
-                format!("== Some(\"{e}\")"), format!("!= Some(\"{e}\")"), format!("starts_with(\"{e}"),
-            ] {
+            let mut pats: Vec<String> = Vec::new();
+            for op in ["==", "!="] {
+                pats.push(format!("{op} \"{e}\""));
+                pats.push(format!("\"{e}\" {op}"));
+                pats.push(format!("{op} Some(\"{e}\")"));
+            }
+            pats.push(format!("starts_with(\"{e}"));
+            for pat in pats {
                 if body.contains(&pat) {
                     out.push(format!("compares or prefix-tests an engine name: {pat}"));
                 }
