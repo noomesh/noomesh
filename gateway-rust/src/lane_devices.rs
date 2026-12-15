@@ -379,17 +379,25 @@ fn judge_peers(ask: &Ask, node: &Value, mine: &[String], peers: &[Peer]) -> Resu
     Ok(())
 }
 
-/// Placements for the node agent (`desired-config`), minus the ones a node
-/// whose latest record reports no cards must not be handed: a row that names
-/// cards is withheld (an agent that predates cards would run it on every
-/// card; one that has lost its cards cannot honour it). Nothing is deleted:
-/// the row stays stored and comes back as soon as the record reports cards.
+/// Placements for the node agent (`desired-config`), minus the rows it must
+/// not be handed:
+///
+/// - a named-lane row with no cards (NULL or empty, however it got that way),
+///   because a lane exists only on named cards and a node that started it
+///   would run it unpinned;
+/// - when the node's latest record reports no cards, a row that names cards
+///   (an agent that predates cards would run it on every card; one that has
+///   lost its cards cannot honour it).
+///
+/// Nothing is deleted: a withheld row stays stored and comes back as soon as
+/// it names cards (or the record reports them).
 pub fn rows_for_node(rows: Vec<Value>, node_has_cards: bool) -> Vec<Value> {
-    if node_has_cards {
-        return rows;
-    }
+    let names_cards = |r: &Value| r.get("gpu_devices").and_then(Value::as_array).is_some_and(|d| !d.is_empty());
     rows.into_iter()
-        .filter(|r| r.get("gpu_devices").and_then(Value::as_array).is_none_or(Vec::is_empty))
+        .filter(|r| {
+            let lane_without_cards = r.get("lane").and_then(Value::as_str).is_some_and(|l| !l.is_empty()) && !names_cards(r);
+            !lane_without_cards && (node_has_cards || !names_cards(r))
+        })
         .collect()
 }
 
@@ -623,5 +631,20 @@ mod tests {
         let kept: Vec<_> = rows_for_node(rows.clone(), false).iter().map(|r| r["backend"].as_str().unwrap().to_string()).collect();
         assert_eq!(kept, ["vllm", "ollama"]);
         assert_eq!(rows_for_node(rows.clone(), true), rows, "a node that reports cards gets every row");
+    }
+
+    #[test]
+    fn a_named_lane_row_with_no_cards_is_never_handed_to_a_node() {
+        let rows = vec![
+            json!({"backend": "vllm", "model": "m"}),
+            json!({"backend": "vllm:b", "lane": "b", "model": "m"}),
+            json!({"backend": "vllm:c", "lane": "c", "model": "m", "gpu_devices": []}),
+            json!({"backend": "vllm:d", "lane": "d", "model": "m", "gpu_devices": [A]}),
+        ];
+        for has_cards in [true, false] {
+            let kept: Vec<_> = rows_for_node(rows.clone(), has_cards).iter().map(|r| r["backend"].as_str().unwrap().to_string()).collect();
+            let want: &[&str] = if has_cards { &["vllm", "vllm:d"] } else { &["vllm"] };
+            assert_eq!(kept, want, "has_cards={has_cards}");
+        }
     }
 }

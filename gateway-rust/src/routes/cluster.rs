@@ -4698,11 +4698,16 @@ async fn desired_config_get(
             },
         )
         .collect();
-    // A node whose latest record reports no cards is not handed a row that
-    // names cards: an agent that predates cards would run it on every card.
+    // A node is never handed a named-lane row without cards (it would run
+    // unpinned), nor, when its latest record reports no cards, a row that
+    // names cards (an agent that predates cards would run it on every card).
     // Only the node's own read is filtered; the operator sees every row.
-    let placement_json = if caller_is_node && placement_json.iter().any(|r| r.get("gpu_devices").is_some()) {
-        let has_cards = node_record(&state, &node_id).await.is_some_and(|n| crate::lane_devices::node_has_cards(&n));
+    let placement_json = if caller_is_node {
+        let has_cards = if placement_json.iter().any(|r| r.get("gpu_devices").is_some()) {
+            node_record(&state, &node_id).await.is_some_and(|n| crate::lane_devices::node_has_cards(&n))
+        } else {
+            true
+        };
         crate::lane_devices::rows_for_node(placement_json, has_cards)
     } else {
         placement_json
@@ -12617,7 +12622,13 @@ mod lane_place_tests {
         let from = put.find("let mut gpu_devices: Option<Vec<String>> = None;").expect("the card block");
         let block = &put[from..plan];
         assert!(!block.contains("force"), "the device validation is not bypassable:\n{block}");
-        assert!(put.find("let mut tx = state.db.begin()").unwrap() < set, "inside the transaction");
+        let begin = put.find("let mut tx = state.db.begin()").expect("the transaction");
+        let commit = put.find("tx.commit()").expect("the commit");
+        assert!(begin < upsert && set < commit, "the row and its cards are written in ONE transaction: a reader sees the old pair or the new pair");
+        assert!(put[begin..commit].contains("set_placement_gpu_devices(&mut tx,"), "the card write runs on the transaction's connection");
+        let repo = include_str!("../repo/cluster.rs");
+        let from = repo.find("pub async fn set_placement_gpu_devices(").expect("the repo fn");
+        assert!(repo[from..from + 400].contains("conn: &mut sqlx::PgConnection"), "it takes a connection, never the pool, so it cannot run outside the caller's transaction");
         assert!(put.contains("\"lane\": crate::backend_key::lane_of(&backend),") && put.contains("\"gpu_devices\": gpu_devices,"), "the answer carries both");
     }
 
@@ -12663,7 +12674,8 @@ mod lane_place_tests {
         let own = crate::test_src::own_code(include_str!("cluster.rs"));
         let get = crate::test_src::fn_body(&own, "async fn desired_config_get(");
         assert!(get.contains("let caller_is_node = caller.is_some();"));
-        assert!(get.contains("if caller_is_node && placement_json.iter().any(|r| r.get(\"gpu_devices\").is_some())"), "a node's read, and only when a row names cards");
+        assert!(get.contains("let placement_json = if caller_is_node {"), "a node's own read is filtered, the operator's is not");
+        assert!(get.contains("if placement_json.iter().any(|r| r.get(\"gpu_devices\").is_some())"), "the record is read only when a row names cards");
         assert!(get.contains("crate::lane_devices::rows_for_node(placement_json, has_cards)"));
         assert!(get.contains("node_record(&state, &node_id).await.is_some_and(|n| crate::lane_devices::node_has_cards(&n))"), "the latest record decides; none is no cards");
         assert!(get.contains("gpu_devices FROM") || get.contains("keep_warm, gpu_devices"), "the column is read");
