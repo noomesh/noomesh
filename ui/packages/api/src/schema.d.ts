@@ -11502,7 +11502,7 @@ export interface paths {
         put?: never;
         /**
          * Create batches
-         * @description [native] Submit a batch of chat items (service key, scope `chat`): one call takes an array of items, runs each through the single-chat path under a bound and answers 200 with every item when the batch ends inside `wait` seconds, else 202 with the handle and the items finished so far.
+         * @description [native] Submit a batch of chat items (service key, scope `chat`): one call takes an array of items, runs each through the single-chat path under a bound and answers 200 with every item when the batch ends inside `wait` seconds, else 202 with the handle and the first page of the batch's item list.
          */
         post: operations["batch_submit_external"];
         /**
@@ -11550,7 +11550,7 @@ export interface paths {
         put?: never;
         /**
          * Create batches
-         * @description [native] Submit a batch of chat items (User tier and up): one call takes an array of items, runs each through the single-chat path under a bound and answers 200 with every item when the batch ends inside `wait` seconds, else 202 with the handle and the items finished so far.
+         * @description [native] Submit a batch of chat items (User tier and up): one call takes an array of items, runs each through the single-chat path under a bound and answers 200 with every item when the batch ends inside `wait` seconds, else 202 with the handle and the first page of the batch's item list.
          */
         post: operations["batch_submit_user"];
         delete?: never;

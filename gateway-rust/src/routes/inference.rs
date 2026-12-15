@@ -1801,6 +1801,7 @@ mod identity_tests {
             user: user.map(str::to_string),
             user_scopes: Vec::new(),
             user_role: None,
+            key_id: None,
         }
     }
 
@@ -1931,6 +1932,7 @@ mod responses_route_tests {
             user: None,
             user_scopes: Vec::new(),
             user_role: None,
+            key_id: None,
         };
         assert!(!c.has_scope("chat"));
         let resp = forbidden_v1("chat");

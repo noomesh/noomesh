@@ -2534,18 +2534,22 @@ ALTER TABLE IF EXISTS noo_service_keys ADD COLUMN IF NOT EXISTS context_overflow
     // Owned by `noo_users.user_uuid` (the ops store's rule: a deleted account's
     // batches go with it, and `routes/users.rs::erase_targets` also lists both
     // tables so an erase that KEEPS the account wipes them too). A NULL owner is
-    // an unbound service key, which is then identified by `consumer`.
-    // `defaults` holds settings only, never message content. An item's
-    // `request` (the rendered chat body) is set NULL when the item ends.
+    // an unbound service key, which is then identified by `consumer` AND its
+    // `key_id` (`noo_service_keys.id`), so a key re-created under the same name
+    // sees nothing of the old one's batches.
+    // `defaults` holds the submit's shared settings and content ONCE for the
+    // batch (items carry only their own fields in `request`); it is set to
+    // `'{}'` when the batch ends and again on expiry, like an item's `request`.
     // `runner_instance` + `heartbeat_at` are the restart reconciliation:
     // a batch whose runner is gone is ended `partial` by the boot reconcile or
     // the stale sweep. The unique index on the idempotency key is per owner
-    // (or per consumer for an unbound key) and covers only rows that carry one.
+    // (or per key for an unbound key) and covers only rows that carry one.
     sql: r#"
 CREATE TABLE IF NOT EXISTS noo_inference_batches (
     batch_id         uuid        PRIMARY KEY,
     owner_uuid       uuid        REFERENCES noo_users(user_uuid) ON DELETE CASCADE,
     consumer         text,
+    key_id           uuid,
     status           text        NOT NULL DEFAULT 'queued'
         CHECK (status IN ('queued','running','completed','partial','cancelled','expired')),
     defaults         jsonb       NOT NULL DEFAULT '{}'::jsonb,
@@ -2565,7 +2569,7 @@ CREATE TABLE IF NOT EXISTS noo_inference_batches (
 CREATE INDEX IF NOT EXISTS noo_inference_batches_owner_status ON noo_inference_batches (owner_uuid, status);
 CREATE INDEX IF NOT EXISTS noo_inference_batches_status_expires ON noo_inference_batches (status, expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS noo_inference_batches_idempotency
-    ON noo_inference_batches ((COALESCE(owner_uuid::text, 'c:' || consumer)), idempotency_key)
+    ON noo_inference_batches ((COALESCE(owner_uuid::text, 'c:' || COALESCE(key_id::text, consumer))), idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS noo_inference_batch_items (
     batch_id          uuid    NOT NULL REFERENCES noo_inference_batches(batch_id) ON DELETE CASCADE,
