@@ -613,6 +613,7 @@ pub(crate) fn addon_consumer(claims: &Claims, is_inference_surface: bool) -> Opt
         user: None,
         user_scopes: Vec::new(),
         user_role: None,
+        key_id: None,
     })
 }
 
@@ -2856,7 +2857,7 @@ pub fn requester_allows(requester: &RequesterCtx, method: &axum::http::Method, p
 
 /// `account` is the caller's account: a features add-on route (f99) is
 /// decided per account, every other path by role and scopes.
-fn scope_allows_for(scopes: &[String], role: Role, account: Option<&str>, method: &axum::http::Method, path: &str) -> bool {
+pub(crate) fn scope_allows_for(scopes: &[String], role: Role, account: Option<&str>, method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;
     let has = |s: &str| scopes.iter().any(|x| x == s);
     if role >= Role::Operator {
@@ -6937,6 +6938,7 @@ mod voice_direct_key_tests {
             user: None,
             user_scopes: Vec::new(),
             user_role: None,
+            key_id: None,
         }
     }
 

@@ -606,6 +606,7 @@ mod tests {
             user: user.map(str::to_string),
             user_scopes: Vec::new(),
             user_role: role,
+            key_id: None,
         }
     }
 

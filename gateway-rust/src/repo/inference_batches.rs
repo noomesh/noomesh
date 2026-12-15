@@ -97,9 +97,12 @@ impl ItemRow {
     }
 }
 
-/// `$2` all, `$3` owner, `$4` consumer: the visibility rule. The owner
-/// must match; a batch with no owner is visible to its consumer alone.
-const VISIBLE: &str = "($2::bool OR (owner_uuid IS NOT DISTINCT FROM $3::uuid AND ($3::uuid IS NOT NULL OR consumer = $4::text)))";
+/// `$2` all, `$3` owner, `$4` consumer, `$5` key id: the visibility rule. The
+/// owner must match; a batch with no owner is visible to that service key
+/// alone (its name AND its id, so a key re-created under the same name sees
+/// nothing of the old one's).
+const VISIBLE: &str = "($2::bool OR (owner_uuid IS NOT DISTINCT FROM $3::uuid AND \
+    ($3::uuid IS NOT NULL OR (consumer = $4::text AND key_id IS NOT DISTINCT FROM $5::uuid))))";
 
 /// A batch the caller may see, or `None`: the same `None` whether the id
 /// is another caller's or never existed.
@@ -110,6 +113,7 @@ pub async fn load_visible(db: &PgPool, who: &Who, batch_id: Uuid) -> Result<Opti
         .bind(who.all)
         .bind(who.owner)
         .bind(who.consumer.as_deref())
+        .bind(who.key_id)
         .fetch_optional(db)
         .await?;
     row.as_ref().map(BatchRow::from_row).transpose()
@@ -126,22 +130,11 @@ pub async fn live_counts(db: &PgPool, batch_id: Uuid) -> Result<(i64, i64), sqlx
     Ok((n("queued"), n("running")))
 }
 
-/// A window of a batch's items in submit order, and how many items match.
-pub async fn load_items(db: &PgPool, batch_id: Uuid, finished_only: bool, limit: i64, offset: i64) -> Result<(Vec<ItemRow>, i64), sqlx::Error> {
-    let sql = format!(
-        "SELECT {ITEM_COLS} FROM noo_inference_batch_items WHERE batch_id = $1 \
-         AND ($2::bool = false OR status IN ('done','failed','cancelled')) ORDER BY seq LIMIT $3 OFFSET $4"
-    );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(batch_id).bind(finished_only).bind(limit).bind(offset).fetch_all(db).await?;
-    let total: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM noo_inference_batch_items WHERE batch_id = $1 AND ($2::bool = false OR status IN ('done','failed','cancelled'))",
-    )
-    .bind(batch_id)
-    .bind(finished_only)
-    .fetch_one(db)
-    .await?;
-    let items = rows.iter().map(ItemRow::from_row).collect::<Result<Vec<_>, _>>()?;
-    Ok((items, total))
+/// A window of a batch's items in submit order (`seq`).
+pub async fn load_items(db: &PgPool, batch_id: Uuid, limit: i64, offset: i64) -> Result<Vec<ItemRow>, sqlx::Error> {
+    let sql = format!("SELECT {ITEM_COLS} FROM noo_inference_batch_items WHERE batch_id = $1 ORDER BY seq LIMIT $2 OFFSET $3");
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(batch_id).bind(limit).bind(offset).fetch_all(db).await?;
+    rows.iter().map(ItemRow::from_row).collect()
 }
 
 /// `(status, ended items)` of a batch, for the long poll; `None` when gone.
@@ -161,17 +154,19 @@ pub enum Inserted {
 }
 
 /// The same-owner match for the counting and idempotency queries
-/// (`$1` owner, `$2` consumer).
-const SAME_OWNER: &str = "owner_uuid IS NOT DISTINCT FROM $1::uuid AND ($1::uuid IS NOT NULL OR consumer = $2::text)";
+/// (`$1` owner, `$2` consumer, `$3` key id).
+const SAME_OWNER: &str =
+    "owner_uuid IS NOT DISTINCT FROM $1::uuid AND ($1::uuid IS NOT NULL OR (consumer = $2::text AND key_id IS NOT DISTINCT FROM $3::uuid))";
 
 async fn replay_of(db: &PgPool, caller: &Caller, key: &str) -> Result<Option<Uuid>, sqlx::Error> {
     let sql = format!(
-        "SELECT batch_id FROM noo_inference_batches WHERE {SAME_OWNER} AND idempotency_key = $3 \
+        "SELECT batch_id FROM noo_inference_batches WHERE {SAME_OWNER} AND idempotency_key = $4 \
          AND created_at > now() - interval '24 hours'"
     );
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(caller.owner_uuid)
         .bind(caller.consumer.as_deref())
+        .bind(caller.key_id)
         .bind(key)
         .fetch_optional(db)
         .await
@@ -184,6 +179,11 @@ async fn replay_of(db: &PgPool, caller: &Caller, key: &str) -> Result<Option<Uui
 /// batch it made.
 pub async fn insert_batch(db: &PgPool, caller: &Caller, spec: &SubmitSpec, idem: Option<&str>, instance: &str) -> Result<Inserted, sqlx::Error> {
     let mut tx = db.begin().await?;
+    // The lock an erase of this account holds for its whole transaction: a
+    // submit waits for it, so none slips past an erase that keeps the account.
+    if let Some(owner) = caller.owner_uuid {
+        crate::ops::lock_owner(&mut tx, owner).await?;
+    }
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext($1))")
         .bind(format!("noo:inference-batch:{}", caller.owner_key))
         .fetch_one(&mut *tx)
@@ -196,17 +196,24 @@ pub async fn insert_batch(db: &PgPool, caller: &Caller, spec: &SubmitSpec, idem:
     if let Some(k) = idem {
         // A key older than the window is free again.
         let clear = format!(
-            "UPDATE noo_inference_batches SET idempotency_key = NULL WHERE {SAME_OWNER} AND idempotency_key = $3 \
+            "UPDATE noo_inference_batches SET idempotency_key = NULL WHERE {SAME_OWNER} AND idempotency_key = $4 \
              AND created_at <= now() - interval '24 hours'"
         );
-        sqlx::query(sqlx::AssertSqlSafe(clear)).bind(caller.owner_uuid).bind(caller.consumer.as_deref()).bind(k).execute(&mut *tx).await?;
+        sqlx::query(sqlx::AssertSqlSafe(clear))
+            .bind(caller.owner_uuid)
+            .bind(caller.consumer.as_deref())
+            .bind(caller.key_id)
+            .bind(k)
+            .execute(&mut *tx)
+            .await?;
         let sql = format!(
-            "SELECT batch_id FROM noo_inference_batches WHERE {SAME_OWNER} AND idempotency_key = $3 \
+            "SELECT batch_id FROM noo_inference_batches WHERE {SAME_OWNER} AND idempotency_key = $4 \
              AND created_at > now() - interval '24 hours'"
         );
         let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(caller.owner_uuid)
             .bind(caller.consumer.as_deref())
+            .bind(caller.key_id)
             .bind(k)
             .fetch_optional(&mut *tx)
             .await?;
@@ -218,8 +225,12 @@ pub async fn insert_batch(db: &PgPool, caller: &Caller, spec: &SubmitSpec, idem:
         "SELECT count(*)::bigint, COALESCE(sum(total - done - failed - cancelled), 0)::bigint FROM noo_inference_batches \
          WHERE {SAME_OWNER} AND status IN ('queued','running')"
     );
-    let (live, unended): (i64, i64) =
-        sqlx::query_as(sqlx::AssertSqlSafe(count_sql)).bind(caller.owner_uuid).bind(caller.consumer.as_deref()).fetch_one(&mut *tx).await?;
+    let (live, unended): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(count_sql))
+        .bind(caller.owner_uuid)
+        .bind(caller.consumer.as_deref())
+        .bind(caller.key_id)
+        .fetch_one(&mut *tx)
+        .await?;
     if live >= MAX_LIVE_BATCHES_PER_OWNER {
         return Ok(Inserted::Refused(
             Refusal::new(429, "too_many_batches", format!("{live} batches are already running; at most {MAX_LIVE_BATCHES_PER_OWNER} at once"))
@@ -239,17 +250,18 @@ pub async fn insert_batch(db: &PgPool, caller: &Caller, spec: &SubmitSpec, idem:
     }
     let batch_id = Uuid::new_v4();
     let inserted = sqlx::query(
-        "INSERT INTO noo_inference_batches (batch_id, owner_uuid, consumer, defaults, total, idempotency_key, runner_instance, deadline_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), now() + make_interval(secs => $8) + interval '24 hours')",
+        "INSERT INTO noo_inference_batches (batch_id, owner_uuid, consumer, key_id, defaults, total, idempotency_key, runner_instance, deadline_at, expires_at) \
+         VALUES ($1, $2, $3, $9, $4, $5, $6, $7, now() + make_interval(secs => $8), now() + make_interval(secs => $8) + interval '24 hours')",
     )
     .bind(batch_id)
     .bind(caller.owner_uuid)
     .bind(caller.consumer.as_deref())
-    .bind(&spec.settings)
+    .bind(Value::Object(spec.defaults.clone()))
     .bind(spec.items.len() as i32)
     .bind(idem)
     .bind(instance)
     .bind(spec.deadline_secs as f64)
+    .bind(caller.key_id)
     .execute(&mut *tx)
     .await;
     match inserted {
@@ -262,11 +274,15 @@ pub async fn insert_batch(db: &PgPool, caller: &Caller, spec: &SubmitSpec, idem:
                 None => Inserted::Refused(Refusal::new(409, "idempotency_conflict", "the Idempotency-Key is in use; retry")),
             });
         }
+        // The account was erased while this submit waited for its lock.
+        Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
+            return Ok(Inserted::Refused(Refusal::new(400, "account_not_found", "the account this batch belongs to does not exist")));
+        }
         Err(e) => return Err(e),
     }
     let seqs: Vec<i32> = (0..spec.items.len() as i32).collect();
     let ids: Vec<String> = spec.items.iter().map(|i| i.id.clone()).collect();
-    let reqs: Vec<String> = spec.items.iter().map(|i| i.body.to_string()).collect();
+    let reqs: Vec<String> = spec.items.iter().map(|i| i.own.to_string()).collect();
     sqlx::query(
         "INSERT INTO noo_inference_batch_items (batch_id, seq, item_id, request) \
          SELECT $1, t.seq, t.item_id, t.req::jsonb FROM unnest($2::int4[], $3::text[], $4::text[]) AS t(seq, item_id, req)",
@@ -312,8 +328,8 @@ pub async fn requeue_item(db: &PgPool, batch_id: Uuid, seq: i32) -> Result<bool,
 }
 
 const FINALIZE: &str = "UPDATE noo_inference_batches SET \
-    status = CASE WHEN cancel_requested THEN 'cancelled' WHEN failed = 0 AND cancelled = 0 THEN 'completed' ELSE 'partial' END, \
-    finished_at = now(), expires_at = now() + make_interval(secs => $2) \
+    status = CASE WHEN cancel_requested AND cancelled > 0 THEN 'cancelled' WHEN failed = 0 AND cancelled = 0 THEN 'completed' ELSE 'partial' END, \
+    defaults = '{}'::jsonb, finished_at = now(), expires_at = now() + make_interval(secs => $2) \
     WHERE batch_id = $1 AND status IN ('queued','running') AND done + failed + cancelled >= total";
 
 /// Add to the batch's counters and end it when every item has ended.
@@ -473,4 +489,39 @@ pub async fn expire(db: &PgPool) -> Result<(u64, u64), sqlx::Error> {
         .rows_affected();
     tx.commit().await?;
     Ok((ids.len() as u64, purged))
+}
+
+/// Whether the service key is still active, unexpired and holds scope `chat`.
+pub async fn key_may_chat(db: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM noo_service_keys WHERE id = $1 AND active AND (expires_at IS NULL OR expires_at > now()) \
+         AND scopes @> '[\"chat\"]'::jsonb)",
+    )
+    .bind(key_id)
+    .fetch_one(db)
+    .await
+}
+
+/// An account's `(username, role, scopes)` while it is enabled; `None` when it
+/// is gone or disabled.
+pub async fn enabled_account(db: &PgPool, user_uuid: Uuid) -> Result<Option<(String, String, Vec<String>)>, sqlx::Error> {
+    let row: Option<(String, String, Value)> =
+        sqlx::query_as("SELECT username, role, scopes FROM noo_users WHERE user_uuid = $1 AND disabled = false").bind(user_uuid).fetch_optional(db).await?;
+    Ok(row.map(|(u, r, sc)| {
+        let scopes = sc.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        (u, r, scopes)
+    }))
+}
+
+/// Test support: a service key row with `scopes`.
+#[cfg(test)]
+pub async fn insert_test_key(db: &PgPool, id: Uuid, consumer: &str, key_hash: &str, scopes: &[&str]) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO noo_service_keys (id, consumer, key_hash, scopes, active) VALUES ($1, $2, $3, $4, true)")
+        .bind(id)
+        .bind(consumer)
+        .bind(key_hash)
+        .bind(serde_json::json!(scopes))
+        .execute(db)
+        .await?;
+    Ok(())
 }

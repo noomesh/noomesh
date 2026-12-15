@@ -1301,6 +1301,9 @@ pub(crate) async fn erase_account(
     let run_id = uuid::Uuid::new_v4();
     let mut tx = db.begin().await?;
     let owner: Option<uuid::Uuid> = crate::repo::users::uuid_by_username(&mut *tx, &username).await?;
+    // The account's running batches: their tasks are stopped after the commit
+    // (a rolled-back erase leaves them running).
+    let mut batch_ids: Vec<uuid::Uuid> = Vec::new();
     if let Some(owner) = owner {
         // The lock every operation start takes: from here no start for this
         // account can commit until this transaction ends.
@@ -1326,9 +1329,9 @@ pub(crate) async fn erase_account(
         crate::ops::abort_live_for_account(db, &username)
             .await
             .map_err(|e| AppError::Internal(format!("could not stop the account's live operations: {e}")))?;
-        crate::inference_batch::abort_live_for_account(db, &username)
+        batch_ids = crate::inference_batch::live_batches_of_account(db, &username)
             .await
-            .map_err(|e| AppError::Internal(format!("could not stop the account's live batches: {e}")))?;
+            .map_err(|e| AppError::Internal(format!("could not list the account's live batches: {e}")))?;
         crate::ops::clear_erase_pending(&mut tx, owner).await?;
     }
     // The files behind the user's upload rows, read before the rows go.
@@ -1363,6 +1366,7 @@ pub(crate) async fn erase_account(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    crate::inference_batch::forget_batches(&batch_ids);
     // After the commit: a file cannot be rolled back, and a failure to remove
     // one must not undo the erase (it is logged, and the row is already gone).
     let files_removed = super::ui::remove_upload_files(std::path::Path::new(super::ui::UPLOAD_DIR), &orphaned_uploads).await;

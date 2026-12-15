@@ -29,15 +29,24 @@
 //! outside a request), and no bus principal is bound (chat does not publish).
 //!
 //! THE GATE. Per process. At most `inference.batch_slots` items run at once
-//! (all batches together), a batch runs at most its own `concurrency`, owners
-//! with queued items are served in weighted round robin, and an item is
-//! released only while the lanes it could be served by have headroom: a lane's
-//! cap is its reported slots minus one (so one slot stays free for an
+//! (all batches together), a batch runs at most its own `concurrency`, and
+//! owners with queued items are served in weighted round robin. An item goes
+//! to ONE lane: the gate builds the lanes from the item's class's own
+//! candidates (the fallback tier is not a lane), in the order the chat path
+//! tries them, and picks the lane with the most room (ties by that order). A
+//! lane's cap is its reported slots minus one (so one slot stays free for an
 //! interactive caller), one when it has a single slot, and eight (vLLM) or one
-//! (other engines) when the slots are unknown. Items are released one at a
-//! time, waiting for the released item's first backend attempt to show in the
-//! in-flight count (or 250 ms) so simultaneous items do not all resolve to the
-//! same first candidate.
+//! (other engines) when the slots are unknown; room is the cap minus the
+//! busiest of the agent's count, this gateway's live count and the items the
+//! gate itself has put on the lane (counted until the item ends). The item
+//! runs with a non-strict preference for that lane's node, so a failure can
+//! still fail over; nothing is released when no single lane has room. Items
+//! are released one at a time, waiting for the released item's first attempt
+//! to show on its lane (or 250 ms). The class table is loaded once per gate
+//! pass. Each item counts against the caller's own request limit (a key's
+//! `rpm_limit`): a caller at its limit waits. Before releasing, the gate
+//! re-checks (at most every 30 s per batch) that the key or account that
+//! submitted the batch is still allowed; if not the batch is cancelled.
 //!
 //! FINALITY AND RESTARTS. Every terminal write is conditional on the row still
 //! being live, so a late runner cannot overwrite a cancel. A cancel is a row
@@ -50,13 +59,15 @@
 //!
 //! CONTENT RULE. Message content, prompts and result text never appear in a
 //! log line, a trace, a metric or an error string here: only ids, counts,
-//! lengths and codes. An item's `request` is nulled when the item ends, and
-//! the batch's stored `defaults` carry settings only.
+//! lengths and codes. The batch's shared `defaults` are stored once, and each
+//! item stores only its own fields (`request`); both are nulled when they are
+//! no longer needed (an item's when it ends, the batch's when it ends) and are
+//! covered by erase and expiry.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -114,6 +125,19 @@ pub const DEFAULT_BATCH_SLOTS: usize = 8;
 /// How often the sweeper runs and how stale a heartbeat must be (four sweeps).
 pub const SWEEP_INTERVAL_SECS: u64 = 30;
 pub(crate) const STALE_HEARTBEAT_SECS: f64 = (SWEEP_INTERVAL_SECS * 4) as f64;
+/// The most different models one batch may name (each is a class lookup).
+pub const MAX_MODELS_PER_BATCH: usize = 8;
+/// The most the items of one batch render to in all, defaults counted for
+/// each item as it will be sent.
+pub const MAX_RENDERED_BYTES: usize = 8 * 1024 * 1024;
+/// The most the live batches of one gateway process hold in memory; over it a
+/// submit answers 503 with a Retry-After.
+pub const MAX_RESIDENT_BYTES: usize = 256 * 1024 * 1024;
+/// How long a credential check is trusted for a running batch.
+pub const CRED_RECHECK: Duration = Duration::from_secs(30);
+/// The error code of an item cancelled because its submitter's credential
+/// stopped being allowed.
+pub const CALLER_STOPPED: &str = "caller_no_longer_allowed";
 /// The weight every owner has in this slice (the fair-share lane is later).
 pub const DEFAULT_OWNER_WEIGHT: u32 = 1;
 const STRIDE_BASE: u64 = 720_720;
@@ -174,8 +198,23 @@ const TOP_KEYS: [&str; 5] = ["defaults", "items", "concurrency", "deadline_s", "
 const DEFAULT_KEYS: [&str; 8] = ["model", "max_tokens", "temperature", "system", "messages", "response_format", "tools", "reasoning"];
 const ITEM_KEYS: [&str; 12] =
     ["id", "messages", "prompt", "system", "model", "max_tokens", "temperature", "response_format", "tools", "reasoning", "node", "node_strict"];
+/// What a User-tier caller may send on the JWT lane, as `/api/inference`'s raw
+/// branch takes it: text only, no tools, no response format, no reasoning
+/// settings, no node preference.
+const BASIC_ITEM_KEYS: [&str; 7] = ["id", "messages", "prompt", "system", "model", "max_tokens", "temperature"];
+const BASIC_DEFAULT_KEYS: [&str; 5] = ["model", "max_tokens", "temperature", "system", "messages"];
 /// The settings an item inherits from `defaults` and passes to the backend.
 const SETTING_KEYS: [&str; 6] = ["model", "max_tokens", "temperature", "response_format", "tools", "reasoning"];
+
+/// Which fields a caller's tier may send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// Every field (the service-key lane, and Operator or above on the JWT lane).
+    Full,
+    /// A User on the JWT lane: the fields the single route's raw branch takes;
+    /// thinking is turned off the same way it does.
+    Basic,
+}
 
 /// What the gate needs to know about an item: which class it routes through.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -198,11 +237,13 @@ impl GateKey {
     }
 }
 
-/// One item, rendered to an ordinary chat-completions body.
+/// One item: the fields it sent itself (what is stored for it), and the gate
+/// key of the body it will be sent as. The shared `defaults` are not copied
+/// into it.
 #[derive(Clone, Debug)]
 pub struct ItemSpec {
     pub id: String,
-    pub body: Value,
+    pub own: Value,
     pub key: GateKey,
 }
 
@@ -210,11 +251,14 @@ pub struct ItemSpec {
 #[derive(Clone, Debug)]
 pub struct SubmitSpec {
     pub items: Vec<ItemSpec>,
+    /// The batch's shared settings and content, held once.
+    pub defaults: Map<String, Value>,
     pub concurrency: usize,
     pub deadline_secs: u64,
     pub wait_secs: u64,
-    /// What the batch row keeps of `defaults`: settings only, no content.
-    pub settings: Value,
+    /// What the batch holds in memory while it runs (defaults once, every
+    /// item's own fields): counted against [`MAX_RESIDENT_BYTES`].
+    pub resident_bytes: usize,
 }
 
 fn field_list(keys: &[&str]) -> String {
@@ -224,6 +268,10 @@ fn field_list(keys: &[&str]) -> String {
 fn unknown_field(label: &str, key: &str, allowed: &[&str]) -> Refusal {
     let place = if label.is_empty() { String::new() } else { format!("{label}.") };
     bad("unknown_field", format!("'{place}{key}' is not accepted here; allowed: {}", field_list(allowed)))
+}
+
+fn tier_refused(what: &str) -> Refusal {
+    Refusal::new(403, "not_allowed_for_tier", format!("{what} is not available to your account tier on this path"))
 }
 
 /// An integer in `lo..=hi`, or the default when absent.
@@ -289,50 +337,136 @@ fn check_value(label: &str, key: &str, v: &Value) -> Result<(), Refusal> {
     }
 }
 
+/// The Basic tier's messages: user and assistant turns, text only.
+fn check_basic_messages(at: &str, v: &Value) -> Result<(), Refusal> {
+    let ok = v.as_array().is_some_and(|a| {
+        a.iter().all(|m| {
+            m.as_object().is_some_and(|o| {
+                o.keys().all(|k| k == "role" || k == "content")
+                    && matches!(o.get("role").and_then(Value::as_str), Some("user" | "assistant"))
+                    && o.get("content").is_some_and(Value::is_string)
+            })
+        })
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(tier_refused(&format!("'{at}' with a role other than user or assistant, or content that is not a plain string")))
+    }
+}
+
 fn present<'a>(o: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     o.get(key).filter(|v| !v.is_null())
 }
 
-/// What the batch row stores of `defaults`: the settings and which content
-/// fields were present, never a message, a system prompt or a schema.
-fn stored_settings(defaults: &Map<String, Value>, concurrency: usize) -> Value {
-    let mut s = Map::new();
-    for k in ["model", "max_tokens", "temperature", "reasoning"] {
-        if let Some(v) = present(defaults, k) {
-            s.insert(k.to_string(), v.clone());
-        }
+/// Whether any string in `v` (a value, or a key of an object inside it)
+/// holds U+0000, which Postgres text cannot store.
+fn has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(has_nul),
+        Value::Object(o) => o.iter().any(|(k, x)| k.contains('\0') || has_nul(x)),
+        _ => false,
     }
-    for (flag, k) in [("has_system", "system"), ("has_messages", "messages"), ("has_tools", "tools"), ("has_response_format", "response_format")] {
-        if present(defaults, k).is_some() {
-            s.insert(flag.to_string(), json!(true));
-        }
-    }
-    s.insert("concurrency".to_string(), json!(concurrency));
-    Value::Object(s)
 }
 
-/// Validate a submit body and render every item to a chat-completions body.
-/// `max_items` is the caller's cap (64, or 256 for an Operator on the JWT
-/// lane). Nothing outside the listed fields reaches a backend: an unknown
-/// field is a 400 naming it.
-pub fn render(body: &Value, max_items: usize) -> Result<SubmitSpec, Refusal> {
+fn nul_refusal(where_: &str) -> Refusal {
+    bad("nul_character", format!("{where_} contains a NUL character (U+0000), which cannot be stored; remove it"))
+}
+
+/// Refuse a NUL anywhere in the body, naming the item id and the field and
+/// never echoing content. Runs first: nothing is stored or charged for it.
+fn refuse_nul(top: &Map<String, Value>) -> Result<(), Refusal> {
+    if top.keys().any(|k| k.contains('\0')) {
+        return Err(nul_refusal("a top-level field name"));
+    }
+    if let Some(Value::Object(d)) = top.get("defaults") {
+        for (k, v) in d {
+            if k.contains('\0') {
+                return Err(nul_refusal("a field name in 'defaults'"));
+            }
+            if has_nul(v) {
+                return Err(nul_refusal(&format!("'defaults.{k}'")));
+            }
+        }
+    }
+    if let Some(Value::Array(items)) = top.get("items") {
+        for (i, item) in items.iter().enumerate() {
+            let Some(o) = item.as_object() else { continue };
+            let id_ok = o.get("id").and_then(Value::as_str).is_some_and(|s| !s.contains('\0') && !s.chars().any(char::is_control));
+            let who = if id_ok { format!("item '{}'", o["id"].as_str().unwrap_or_default()) } else { format!("items[{i}]") };
+            for (k, v) in o {
+                if k.contains('\0') {
+                    return Err(nul_refusal(&format!("a field name of {who}")));
+                }
+                if has_nul(v) {
+                    return Err(nul_refusal(&format!("{who} field '{k}'")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The chat-completions body of one item: the item's own fields over the
+/// batch's `defaults`, the system message first. Built when the item runs
+/// (and once at submit, to check its size).
+pub fn assemble(defaults: &Map<String, Value>, own: &Map<String, Value>) -> Value {
+    let mut msgs: Vec<Value> = Vec::new();
+    if let Some(sys) = present(own, "system").or_else(|| present(defaults, "system")) {
+        msgs.push(json!({"role": "system", "content": sys}));
+    }
+    if let Some(p) = present(own, "prompt") {
+        msgs.push(json!({"role": "user", "content": p}));
+    } else if let Some(Value::Array(m)) = present(own, "messages").or_else(|| present(defaults, "messages")) {
+        msgs.extend(m.iter().cloned());
+    }
+    let mut chat = Map::new();
+    chat.insert("messages".to_string(), Value::Array(msgs));
+    for k in SETTING_KEYS {
+        if let Some(v) = present(own, k).or_else(|| present(defaults, k)) {
+            chat.insert(k.to_string(), v.clone());
+        }
+    }
+    for k in ["node", "node_strict"] {
+        if let Some(v) = present(own, k) {
+            chat.insert(k.to_string(), v.clone());
+        }
+    }
+    Value::Object(chat)
+}
+
+/// Validate a submit body and check every item renders. `max_items` is the
+/// caller's cap (64, or 256 for an Operator on the JWT lane); `profile` is the
+/// fields the caller's tier may send. Nothing outside the listed fields
+/// reaches a backend: an unknown field is a 400 naming it.
+pub fn render(body: &Value, max_items: usize, profile: Profile) -> Result<SubmitSpec, Refusal> {
     let top = body.as_object().ok_or_else(|| bad("body_not_object", "the body must be a JSON object"))?;
+    refuse_nul(top)?;
     if let Some(k) = top.keys().find(|k| !TOP_KEYS.contains(&k.as_str())) {
         return Err(unknown_field("", k, &TOP_KEYS));
     }
+    let (item_keys, default_keys): (&[&str], &[&str]) =
+        if profile == Profile::Basic { (&BASIC_ITEM_KEYS[..], &BASIC_DEFAULT_KEYS[..]) } else { (&ITEM_KEYS[..], &DEFAULT_KEYS[..]) };
     let concurrency = uint_in(top.get("concurrency"), "concurrency", DEFAULT_CONCURRENCY, 1, MAX_CONCURRENCY, "bad_concurrency")? as usize;
     let deadline_secs = uint_in(top.get("deadline_s"), "deadline_s", DEFAULT_DEADLINE_SECS, 1, MAX_DEADLINE_SECS, "bad_deadline")?;
     let wait_secs = uint_in(top.get("wait"), "wait", DEFAULT_WAIT_SECS, 0, MAX_WAIT_SECS, "bad_wait")?;
     let defaults: Map<String, Value> = match top.get("defaults") {
         None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(o)) => o.clone(),
+        Some(Value::Object(o)) => o.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect(),
         Some(_) => return Err(bad("bad_value", "'defaults' must be an object")),
     };
     if let Some(k) = defaults.keys().find(|k| !DEFAULT_KEYS.contains(&k.as_str())) {
         return Err(unknown_field("defaults", k, &DEFAULT_KEYS));
     }
-    for (k, v) in defaults.iter().filter(|(_, v)| !v.is_null()) {
+    if let Some(k) = defaults.keys().find(|k| !default_keys.contains(&k.as_str())) {
+        return Err(tier_refused(&format!("'defaults.{k}'")));
+    }
+    for (k, v) in &defaults {
         check_value("defaults", k, v)?;
+        if profile == Profile::Basic && k == "messages" {
+            check_basic_messages("defaults.messages", v)?;
+        }
     }
     let raw_items = match top.get("items") {
         Some(Value::Array(a)) => a,
@@ -346,12 +480,18 @@ pub fn render(body: &Value, max_items: usize) -> Result<SubmitSpec, Refusal> {
         return Err(bad("too_many_items", format!("{} items sent; one batch takes at most {max_items}", raw_items.len())));
     }
     let mut seen: HashSet<String> = HashSet::new();
+    let mut models: HashSet<Option<String>> = HashSet::new();
+    let mut rendered_total = 0usize;
+    let mut resident = Value::Object(defaults.clone()).to_string().len();
     let mut items = Vec::with_capacity(raw_items.len());
     for (i, raw) in raw_items.iter().enumerate() {
         let label = format!("items[{i}]");
         let o = raw.as_object().ok_or_else(|| bad("bad_value", format!("'{label}' must be an object")))?;
         if let Some(k) = o.keys().find(|k| !ITEM_KEYS.contains(&k.as_str())) {
             return Err(unknown_field(&label, k, &ITEM_KEYS));
+        }
+        if let Some(k) = o.keys().find(|k| !item_keys.contains(&k.as_str())) {
+            return Err(tier_refused(&format!("'{label}.{k}'")));
         }
         let id = match o.get("id") {
             None | Some(Value::Null) => return Err(bad("missing_item_id", format!("'{label}' has no 'id'"))),
@@ -363,34 +503,18 @@ pub fn render(body: &Value, max_items: usize) -> Result<SubmitSpec, Refusal> {
         }
         for (k, v) in o.iter().filter(|(k, v)| !v.is_null() && k.as_str() != "id") {
             check_value(&label, k, v)?;
+            if profile == Profile::Basic && k == "messages" {
+                check_basic_messages(&format!("{label}.messages"), v)?;
+            }
         }
         if present(o, "messages").is_some() && present(o, "prompt").is_some() {
             return Err(bad("ambiguous_input", format!("'{label}' has both 'messages' and 'prompt': send one")));
         }
-        let mut msgs: Vec<Value> = Vec::new();
-        if let Some(sys) = present(o, "system").or_else(|| present(&defaults, "system")) {
-            msgs.push(json!({"role": "system", "content": sys}));
-        }
-        if let Some(p) = present(o, "prompt") {
-            msgs.push(json!({"role": "user", "content": p}));
-        } else if let Some(Value::Array(m)) = present(o, "messages").or_else(|| present(&defaults, "messages")) {
-            msgs.extend(m.iter().cloned());
-        } else {
+        if present(o, "prompt").is_none() && present(o, "messages").is_none() && present(&defaults, "messages").is_none() {
             return Err(bad("missing_messages", format!("'{label}' has no 'messages' or 'prompt', and 'defaults' has no 'messages'")));
         }
-        let mut chat = Map::new();
-        chat.insert("messages".to_string(), Value::Array(msgs));
-        for k in SETTING_KEYS {
-            if let Some(v) = present(o, k).or_else(|| present(&defaults, k)) {
-                chat.insert(k.to_string(), v.clone());
-            }
-        }
-        for k in ["node", "node_strict"] {
-            if let Some(v) = present(o, k) {
-                chat.insert(k.to_string(), v.clone());
-            }
-        }
-        let chat = Value::Object(chat);
+        let own: Map<String, Value> = o.iter().filter(|(k, v)| !v.is_null() && k.as_str() != "id").map(|(k, v)| (k.clone(), v.clone())).collect();
+        let chat = assemble(&defaults, &own);
         let size = chat.to_string().len();
         if size > MAX_ITEM_REQUEST_BYTES {
             return Err(Refusal::new(
@@ -399,23 +523,47 @@ pub fn render(body: &Value, max_items: usize) -> Result<SubmitSpec, Refusal> {
                 format!("'{label}' renders to {size} bytes; one item may be at most {MAX_ITEM_REQUEST_BYTES}"),
             ));
         }
+        rendered_total += size;
+        if rendered_total > MAX_RENDERED_BYTES {
+            return Err(Refusal::new(
+                413,
+                "batch_too_large",
+                format!("the items render to more than {MAX_RENDERED_BYTES} bytes in all (shared defaults counted for each item); send fewer or smaller items"),
+            ));
+        }
+        models.insert(chat.get("model").and_then(Value::as_str).map(str::to_string));
+        if models.len() > MAX_MODELS_PER_BATCH {
+            return Err(bad("too_many_models", format!("the items name more than {MAX_MODELS_PER_BATCH} different models; one batch takes at most {MAX_MODELS_PER_BATCH}")));
+        }
         let key = GateKey::of(&chat);
-        items.push(ItemSpec { id, body: chat, key });
+        let own = Value::Object(own);
+        resident += own.to_string().len() + id.len();
+        items.push(ItemSpec { id, own, key });
     }
-    Ok(SubmitSpec { items, concurrency, deadline_secs, wait_secs, settings: stored_settings(&defaults, concurrency) })
+    Ok(SubmitSpec { items, defaults, concurrency, deadline_secs, wait_secs, resident_bytes: resident })
 }
 
 // ───────────────────────────── the gate ─────────────────────────────
 
-/// One lane (a node's backend) a class could serve an item from.
+/// One lane (a node's backend) a class serves an item from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lane {
+    pub node: String,
     pub url: String,
     pub backend: String,
     /// The agent's reported slot count; `None` when it reports none.
     pub slots_total: Option<u32>,
     /// The agent's count of open requests, every caller included.
     pub agent_in_flight: u32,
+}
+
+/// A lane's identity in the gate's own bookkeeping.
+pub type LaneId = (String, String);
+
+impl Lane {
+    pub fn id(&self) -> LaneId {
+        (self.url.clone(), self.backend.clone())
+    }
 }
 
 /// How many batch items one lane may carry: its slots minus one (one stays
@@ -430,28 +578,40 @@ pub fn lane_cap(backend: &str, slots_total: Option<u32>) -> u32 {
     }
 }
 
-/// The free room across `lanes`: per lane its cap minus the busier of the
-/// agent's count and this gateway's own (never below zero, so one overfull
-/// lane does not cancel another's room). An item is released only when it is
-/// positive.
-pub fn headroom(lanes: &[Lane], local_in_flight: &dyn Fn(&Lane) -> usize) -> i64 {
-    lanes
-        .iter()
-        .map(|l| {
-            let busy = i64::from(l.agent_in_flight).max(local_in_flight(l) as i64);
-            (i64::from(lane_cap(&l.backend, l.slots_total)) - busy).max(0)
-        })
-        .sum()
+/// The free room of one lane: its cap minus the busiest of the agent's count,
+/// this gateway's live count and the items this gate has put on it (never
+/// below zero).
+pub fn room(lane: &Lane, live_in_flight: usize, assigned: usize) -> i64 {
+    let busy = i64::from(lane.agent_in_flight).max(live_in_flight as i64).max(assigned as i64);
+    (i64::from(lane_cap(&lane.backend, lane.slots_total)) - busy).max(0)
 }
 
-/// The distinct lanes of a selection's candidates.
+/// The lane an item goes to: the one with the most room, the earlier one (the
+/// order the chat path would try them) on a tie. `None` when no single lane
+/// has room.
+pub fn choose_lane(lanes: &[Lane], busy: &dyn Fn(&Lane) -> (usize, usize)) -> Option<usize> {
+    let mut best: Option<(usize, i64)> = None;
+    for (i, l) in lanes.iter().enumerate() {
+        let (live, assigned) = busy(l);
+        let r = room(l, live, assigned);
+        if r > 0 && best.is_none_or(|(_, b)| r > b) {
+            best = Some((i, r));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// The distinct lanes of a selection's OWN candidates, in the order the chat
+/// path tries them. The fallback tier (substituted classes, and what follows
+/// a node preference or the class's own candidates) is not a lane of the gate.
 pub fn lanes_of(cands: &[classes::Candidate]) -> Vec<Lane> {
     let mut out: Vec<Lane> = Vec::new();
-    for c in cands {
+    for c in cands.iter().filter(|c| !c.rank.starts_with("fallback,")) {
         if out.iter().any(|l| l.url == c.url && l.backend == c.backend) {
             continue;
         }
         out.push(Lane {
+            node: c.node_id.clone(),
             url: c.url.clone(),
             backend: c.backend.clone(),
             slots_total: c.slots.map(|s| s.total).filter(|t| *t > 0),
@@ -480,6 +640,9 @@ pub fn charge(pass: &mut HashMap<String, u64>, owner: &str, weight: u32) {
 pub struct ExecJob {
     pub body: Value,
     pub actor: UsageActor,
+    /// Turn thinking off on whichever engine answers, as the single route's
+    /// raw branch does (a User-tier item).
+    pub think_off: bool,
 }
 
 /// Who answered, as the item reports it.
@@ -511,7 +674,18 @@ pub struct ExecErr {
 }
 
 impl ExecErr {
+    /// Reduce a chat-path refusal to what an item keeps, and log it under its
+    /// reference as the single route does: the surface, status, kind and the
+    /// detail's length, never its text.
     fn from_raw(e: &crate::routes::raw_chat::RawChatError) -> ExecErr {
+        tracing::error!(
+            reference = %e.reference,
+            surface = "batch",
+            status = e.status.as_u16(),
+            kind = e.kind,
+            detail_chars = e.detail.chars().count(),
+            "raw_chat_refused"
+        );
         ExecErr {
             kind: e.kind.to_string(),
             status: e.status.as_u16(),
@@ -528,17 +702,49 @@ impl ExecErr {
 
 pub type ExecFuture = Pin<Box<dyn Future<Output = Result<ExecOk, ExecErr>> + Send>>;
 pub type ExecFn = Arc<dyn Fn(ExecJob) -> ExecFuture + Send + Sync>;
-pub type ProbeFuture = Pin<Box<dyn Future<Output = Option<Vec<Lane>>> + Send>>;
-/// The lanes an item with this key could be served from, or `None` when the
-/// class cannot be read or refuses (the item is then released and answered
-/// with the refusal itself).
-pub type ProbeFn = Arc<dyn Fn(GateKey) -> ProbeFuture + Send + Sync>;
+/// The lanes an item with this key is served from (its class's own
+/// candidates in the chat path's order), or `None` when the class cannot be
+/// read or refuses (the item is then released and answered with the refusal
+/// itself).
+pub type LaneLookup = Arc<dyn Fn(&GateKey) -> Option<Vec<Lane>> + Send + Sync>;
+pub type PassFuture = Pin<Box<dyn Future<Output = LaneLookup> + Send>>;
+/// One call per gate pass: loads the class table once and answers every key.
+pub type PassFn = Arc<dyn Fn() -> PassFuture + Send + Sync>;
 pub type InFlightFn = Arc<dyn Fn(&Lane) -> usize + Send + Sync>;
+
+/// Whose request limit an item counts against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmitAs {
+    pub consumer: Option<String>,
+    pub rpm_limit: Option<i64>,
+}
+
+/// The caller's own request limit, charged one unit per item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    Go,
+    /// At the limit: no item of this caller is released for this long.
+    Wait(Duration),
+}
+
+pub type AdmitFuture = Pin<Box<dyn Future<Output = Admit> + Send>>;
+pub type AdmitFn = Arc<dyn Fn(AdmitAs) -> AdmitFuture + Send + Sync>;
+/// `Some(false)`: the credential is no longer allowed; `None`: not readable now.
+pub type AllowedFuture = Pin<Box<dyn Future<Output = Option<bool>> + Send>>;
+pub type AllowedFn = Arc<dyn Fn(Cred) -> AllowedFuture + Send + Sync>;
+pub type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 async fn run_chat(state: &AppState, job: ExecJob) -> Result<ExecOk, ExecErr> {
     use crate::routes::raw_chat::{self, Outcome};
     let mut body = job.body;
-    match raw_chat::chat_completions_with(state, &mut body, "batch", job.actor, &raw_chat::PinHeaders::default(), |_, _| {}).await {
+    let think_off = job.think_off;
+    // As the single route's raw branch: thinking off on whichever engine answers.
+    let pin = move |b: &mut Value, cand: &classes::Candidate| {
+        if think_off {
+            crate::coordinator::thinking::disable_on_wire(b, "openai", &cand.backend, cand.backend.starts_with("cloud-"));
+        }
+    };
+    match raw_chat::chat_completions_with(state, &mut body, "batch", job.actor, &raw_chat::PinHeaders::default(), pin).await {
         Ok(Outcome::Json { data, served }) => Ok(ExecOk {
             data,
             served: ServedInfo {
@@ -556,10 +762,64 @@ async fn run_chat(state: &AppState, job: ExecJob) -> Result<ExecOk, ExecErr> {
     }
 }
 
-async fn probe_lanes(state: &AppState, key: &GateKey) -> Option<Vec<Lane>> {
-    let table = classes::load_table(state).await.ok()?;
-    let sel = classes::select(&table, key.hint.as_deref(), key.node.as_deref(), key.strict, &|_| false).ok()?;
-    Some(lanes_of(&sel.candidates))
+/// One class-table load for a gate pass; every key is a lookup in it.
+async fn load_lookup(state: &AppState) -> LaneLookup {
+    match classes::load_table(state).await {
+        Ok(table) => {
+            let table = Arc::new(table);
+            Arc::new(move |key: &GateKey| {
+                let sel = classes::select(&table, key.hint.as_deref(), key.node.as_deref(), key.strict, &|_| false).ok()?;
+                Some(lanes_of(&sel.candidates))
+            })
+        }
+        Err(_) => Arc::new(|_: &GateKey| None),
+    }
+}
+
+/// Charge one item to the caller's request limit through the limiter the
+/// single route uses (`check_consumer_quota`, the key's `rpm_limit`). Without
+/// a limit, or without the limiter, the item goes, as the single route does.
+async fn admit_item(state: &AppState, who: AdmitAs) -> Admit {
+    let (Some(limit), Some(name), Some(redis)) = (who.rpm_limit, who.consumer.as_deref(), state.redis.as_ref()) else { return Admit::Go };
+    match redis.check_consumer_quota(name, limit).await {
+        Ok(crate::cache::RateResult::Limited { retry_after }) => Admit::Wait(Duration::from_secs(retry_after.max(1) as u64)),
+        _ => Admit::Go,
+    }
+}
+
+/// What the single route checks on a new request: the service key is still
+/// active with scope `chat`; the account is enabled and, on the JWT lane,
+/// still at a tier the route allows.
+async fn credential_allowed(state: &AppState, cred: &Cred) -> Option<bool> {
+    if let Some(key) = cred.key_id {
+        match store::key_may_chat(&state.db, key).await {
+            Ok(true) => {}
+            Ok(false) => return Some(false),
+            Err(e) => {
+                tracing::warn!(error = %e, "inference_batch_credential_check_failed");
+                return None;
+            }
+        }
+    }
+    if let Some(account) = cred.account {
+        match store::enabled_account(&state.db, account).await {
+            Ok(Some((username, role, scopes))) => {
+                if cred.jwt {
+                    let role = role.parse::<crate::auth::Role>().unwrap_or(crate::auth::Role::User);
+                    let ok = crate::auth::scope_allows_for(&scopes, role, Some(&username), &axum::http::Method::POST, "/api/inference/batches");
+                    if !ok {
+                        return Some(false);
+                    }
+                }
+            }
+            Ok(None) => return Some(false),
+            Err(e) => {
+                tracing::warn!(error = %e, "inference_batch_credential_check_failed");
+                return None;
+            }
+        }
+    }
+    Some(true)
 }
 
 // ───────────────────────────── what an item answers with ─────────────────────────────
@@ -575,6 +835,8 @@ pub struct Ended {
     pub completion_tokens: Option<i32>,
     pub served: Option<ServedInfo>,
     pub elapsed_ms: i64,
+    /// The status code the item's request had (the audit row's).
+    pub http_status: u16,
 }
 
 /// The item error shape: `{code, message, retry_safe}` and, when the chat path
@@ -622,6 +884,7 @@ pub fn failed_end(e: &ExecErr, attempts: i32, elapsed_ms: i64) -> Ended {
         completion_tokens: None,
         served: None,
         elapsed_ms,
+        http_status: if is_busy(e) { 503 } else { e.status },
     }
 }
 
@@ -635,6 +898,7 @@ fn plain_failure(code: &str, message: &str, safe: bool) -> Ended {
         completion_tokens: None,
         served: None,
         elapsed_ms: 0,
+        http_status: 502,
     }
 }
 
@@ -685,6 +949,7 @@ pub fn done_end(ok: ExecOk, elapsed_ms: i64) -> Ended {
         completion_tokens: token_count(ok.data.pointer("/usage/completion_tokens")),
         served: Some(ok.served),
         elapsed_ms,
+        http_status: 200,
     }
 }
 
@@ -697,6 +962,20 @@ pub struct Who {
     pub all: bool,
     pub owner: Option<Uuid>,
     pub consumer: Option<String>,
+    /// The service key's own id (an unbound key sees only its own batches).
+    pub key_id: Option<Uuid>,
+}
+
+/// What the gate re-checks before it releases an item: the credential the
+/// batch was submitted with must still be allowed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cred {
+    /// The service key (external lane): active, unexpired, scope `chat`.
+    pub key_id: Option<Uuid>,
+    /// The account behind the credential: enabled.
+    pub account: Option<Uuid>,
+    /// The JWT lane: the account's tier must still be allowed on the route.
+    pub jwt: bool,
 }
 
 /// The submitter, as the core needs them. The adapters build it from the
@@ -707,12 +986,18 @@ pub struct Caller {
     pub owner_uuid: Option<Uuid>,
     /// The key's name (stored for audit; it is also the owner of an unbound key).
     pub consumer: Option<String>,
+    /// The service key's id: with its name, the owner of an unbound key's batches.
+    pub key_id: Option<Uuid>,
     /// A stable text for locks, wait slots and the rate limit.
     pub owner_key: String,
     /// Who usage is charged to: handed to every item.
     pub actor: UsageActor,
     /// The service key whose audit row each item writes (external lane).
     pub audit_consumer: Option<String>,
+    /// The key's per-minute request limit: every item counts against it.
+    pub rpm_limit: Option<i64>,
+    pub cred: Cred,
+    pub profile: Profile,
     pub max_items: usize,
     pub weight: u32,
     pub sees_all: bool,
@@ -720,7 +1005,7 @@ pub struct Caller {
 
 impl Caller {
     pub fn who(&self) -> Who {
-        Who { all: self.sees_all, owner: self.owner_uuid, consumer: self.consumer.clone() }
+        Who { all: self.sees_all, owner: self.owner_uuid, consumer: self.consumer.clone(), key_id: self.key_id }
     }
 }
 
@@ -739,15 +1024,19 @@ enum IState {
 
 struct ItemRun {
     key: GateKey,
-    body: Value,
+    /// The item's own fields; the body is assembled with the batch's defaults
+    /// when the item runs.
+    own: Map<String, Value>,
     state: IState,
     attempts: i32,
     not_before: Option<Instant>,
     abort: Option<AbortHandle>,
+    /// The lane the gate counted this item against while it runs.
+    lane: Option<LaneId>,
 }
 
-/// A batch the runner holds in memory: the rendered items (so a release needs
-/// no read), the submitter's identity and the bounds.
+/// A batch the runner holds in memory: the shared defaults once, the items'
+/// own fields, the submitter's identity and the bounds.
 pub struct BatchRun {
     batch_id: Uuid,
     owner: String,
@@ -757,14 +1046,21 @@ pub struct BatchRun {
     accepted: Instant,
     actor: UsageActor,
     audit_consumer: Option<String>,
+    consumer: Option<String>,
+    rpm_limit: Option<i64>,
+    cred: Cred,
+    cred_checked: Option<Instant>,
+    think_off: bool,
+    defaults: Arc<Map<String, Value>>,
     items: Vec<ItemRun>,
     running: usize,
     marked_running: bool,
+    /// What this batch counts against [`MAX_RESIDENT_BYTES`].
+    bytes: usize,
 }
 
 impl BatchRun {
-    pub fn new(batch_id: Uuid, caller: &Caller, spec: &SubmitSpec) -> BatchRun {
-        let now = Instant::now();
+    pub fn new(batch_id: Uuid, caller: &Caller, spec: &SubmitSpec, now: Instant) -> BatchRun {
         BatchRun {
             batch_id,
             owner: caller.owner_key.clone(),
@@ -774,13 +1070,28 @@ impl BatchRun {
             accepted: now,
             actor: caller.actor.clone(),
             audit_consumer: caller.audit_consumer.clone(),
+            consumer: caller.consumer.clone().filter(|_| caller.rpm_limit.is_some()),
+            rpm_limit: caller.rpm_limit,
+            cred: caller.cred.clone(),
+            cred_checked: Some(now),
+            think_off: caller.profile == Profile::Basic,
+            defaults: Arc::new(spec.defaults.clone()),
             items: spec
                 .items
                 .iter()
-                .map(|i| ItemRun { key: i.key.clone(), body: i.body.clone(), state: IState::Queued, attempts: 0, not_before: None, abort: None })
+                .map(|i| ItemRun {
+                    key: i.key.clone(),
+                    own: i.own.as_object().cloned().unwrap_or_default(),
+                    state: IState::Queued,
+                    attempts: 0,
+                    not_before: None,
+                    abort: None,
+                    lane: None,
+                })
                 .collect(),
             running: 0,
             marked_running: false,
+            bytes: spec.resident_bytes,
         }
     }
 
@@ -800,6 +1111,25 @@ impl BatchRun {
 struct Inner {
     batches: Vec<BatchRun>,
     pass: HashMap<String, u64>,
+    /// Items the gate has put on each lane that have not ended.
+    assigned: HashMap<LaneId, usize>,
+    /// A caller whose request limit said wait: no item of theirs is released
+    /// before the instant.
+    held: HashMap<String, Instant>,
+    /// Bytes the live batches hold (against [`MAX_RESIDENT_BYTES`]).
+    resident: usize,
+}
+
+/// One item left its lane.
+fn free_lane(assigned: &mut HashMap<LaneId, usize>, lane: Option<LaneId>) {
+    if let Some(id) = lane {
+        if let Some(n) = assigned.get_mut(&id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                assigned.remove(&id);
+            }
+        }
+    }
 }
 
 impl Inner {
@@ -807,14 +1137,23 @@ impl Inner {
         self.batches.iter().map(|b| b.running).sum()
     }
 
-    /// Drop a batch from memory; its owner's pass goes with its last batch.
+    /// Drop a batch from memory; its owner's pass goes with its last batch,
+    /// the lanes its running items held and its bytes are given back.
     fn remove(&mut self, batch_id: Uuid) -> Option<BatchRun> {
         let at = self.batches.iter().position(|b| b.batch_id == batch_id)?;
-        let run = self.batches.remove(at);
+        let mut run = self.batches.remove(at);
+        for it in run.items.iter_mut() {
+            free_lane(&mut self.assigned, it.lane.take());
+        }
+        self.resident = self.resident.saturating_sub(run.bytes);
         if !self.batches.iter().any(|b| b.owner == run.owner) {
             self.pass.remove(&run.owner);
         }
         Some(run)
+    }
+
+    fn is_held(&self, b: &BatchRun, now: Instant) -> bool {
+        b.consumer.as_ref().and_then(|c| self.held.get(c)).is_some_and(|t| *t > now)
     }
 }
 
@@ -823,6 +1162,8 @@ struct Pick {
     seq: usize,
     owner: String,
     key: GateKey,
+    consumer: Option<String>,
+    rpm_limit: Option<i64>,
 }
 
 struct Claimed {
@@ -830,7 +1171,6 @@ struct Claimed {
     seq: usize,
     job: ExecJob,
     queued_ms: i64,
-    first: bool,
 }
 
 /// Aborts its task when dropped, so aborting an item's task also stops the
@@ -843,28 +1183,64 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Everything the runner reaches outside itself: the single-chat path, the
+/// class table, the live counts, the caller's request limit, the credential
+/// check and the clock. Production wires the real ones; tests inject theirs.
+#[derive(Clone)]
+pub struct Seams {
+    pub exec: ExecFn,
+    pub pass: PassFn,
+    pub in_flight: InFlightFn,
+    pub admit: AdmitFn,
+    pub allowed: AllowedFn,
+    pub clock: ClockFn,
+}
+
+/// The test hook that holds an item between its task being made and its abort
+/// handle being stored.
+#[cfg(test)]
+pub(crate) struct AttachHook {
+    pub reached: Notify,
+    pub go: Notify,
+}
+
 /// The runner: the gate and the item tasks of this gateway process.
 pub struct Engine {
     db: PgPool,
     instance: String,
     slots: usize,
-    exec: ExecFn,
-    probe: ProbeFn,
-    in_flight: InFlightFn,
+    seams: Seams,
     wake: Notify,
     inner: Mutex<Inner>,
+    #[cfg(test)]
+    attach_hook: Mutex<Option<Arc<AttachHook>>>,
 }
 
-static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
+static ENGINE: std::sync::RwLock<Option<Arc<Engine>>> = std::sync::RwLock::new(None);
 
 /// The process's engine, once [`spawn`] has made it.
-pub fn engine() -> Option<&'static Arc<Engine>> {
-    ENGINE.get()
+pub fn engine() -> Option<Arc<Engine>> {
+    ENGINE.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Test hook: the engine the routes and the erase reach for.
+#[cfg(test)]
+pub(crate) fn install_engine_for_test(eng: Arc<Engine>) {
+    *ENGINE.write().unwrap_or_else(|p| p.into_inner()) = Some(eng);
 }
 
 impl Engine {
-    pub fn new(db: PgPool, instance: String, slots: usize, exec: ExecFn, probe: ProbeFn, in_flight: InFlightFn) -> Arc<Engine> {
-        Arc::new(Engine { db, instance, slots, exec, probe, in_flight, wake: Notify::new(), inner: Mutex::new(Inner::default()) })
+    pub fn new(db: PgPool, instance: String, slots: usize, seams: Seams) -> Arc<Engine> {
+        Arc::new(Engine {
+            db,
+            instance,
+            slots,
+            seams,
+            wake: Notify::new(),
+            inner: Mutex::new(Inner::default()),
+            #[cfg(test)]
+            attach_hook: Mutex::new(None),
+        })
     }
 
     fn production(state: Arc<AppState>) -> Arc<Engine> {
@@ -874,13 +1250,24 @@ impl Engine {
             let st = exec_state.clone();
             Box::pin(async move { run_chat(&st, job).await }) as ExecFuture
         });
-        let probe_state = state.clone();
-        let probe: ProbeFn = Arc::new(move |key: GateKey| {
-            let st = probe_state.clone();
-            Box::pin(async move { probe_lanes(&st, &key).await }) as ProbeFuture
+        let pass_state = state.clone();
+        let pass: PassFn = Arc::new(move || {
+            let st = pass_state.clone();
+            Box::pin(async move { load_lookup(&st).await }) as PassFuture
         });
         let in_flight: InFlightFn = Arc::new(|l: &Lane| classes::in_flight(&l.url, &l.backend));
-        Engine::new(state.db.clone(), crate::ops::instance_id().to_string(), slots, exec, probe, in_flight)
+        let admit_state = state.clone();
+        let admit: AdmitFn = Arc::new(move |who: AdmitAs| {
+            let st = admit_state.clone();
+            Box::pin(async move { admit_item(&st, who).await }) as AdmitFuture
+        });
+        let allowed_state = state.clone();
+        let allowed: AllowedFn = Arc::new(move |cred: Cred| {
+            let st = allowed_state.clone();
+            Box::pin(async move { credential_allowed(&st, &cred).await }) as AllowedFuture
+        });
+        let clock: ClockFn = Arc::new(Instant::now);
+        Engine::new(state.db.clone(), crate::ops::instance_id().to_string(), slots, Seams { exec, pass, in_flight, admit, allowed, clock })
     }
 
     pub fn db(&self) -> &PgPool {
@@ -895,6 +1282,11 @@ impl Engine {
         self.slots
     }
 
+    /// The runner's clock (the injected one in tests).
+    pub fn now(&self) -> Instant {
+        (self.seams.clock)()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -904,7 +1296,30 @@ impl Engine {
         self.wake.notify_one();
     }
 
-    /// Hand a stored batch to the runner.
+    /// Reserve `bytes` of the process-wide resident budget; false when the
+    /// live batches already hold too much.
+    pub fn reserve(&self, bytes: usize) -> bool {
+        let mut inner = self.lock();
+        if inner.resident.saturating_add(bytes) > MAX_RESIDENT_BYTES {
+            return false;
+        }
+        inner.resident += bytes;
+        true
+    }
+
+    /// Give a reservation back (the submit did not become a live batch).
+    pub fn unreserve(&self, bytes: usize) {
+        let mut inner = self.lock();
+        inner.resident = inner.resident.saturating_sub(bytes);
+    }
+
+    /// What the live batches hold.
+    #[cfg(test)]
+    pub fn resident_bytes(&self) -> usize {
+        self.lock().resident
+    }
+
+    /// Hand a stored batch to the runner. Its bytes are already reserved.
     pub fn admit(&self, run: BatchRun) {
         {
             let mut inner = self.lock();
@@ -967,6 +1382,21 @@ impl Engine {
     /// Stop a batch here: abort its running item tasks (dropping their
     /// backend connections and tickets) and end what is left as cancelled.
     pub async fn cancel_local(self: &Arc<Self>, batch_id: Uuid) {
+        let err = error_json("cancelled", "the batch was cancelled before this item finished", false, None);
+        self.end_cancelled(batch_id, err).await;
+    }
+
+    /// The credential that submitted the batch is no longer allowed: cancel it,
+    /// its remaining items ending `cancelled` with that code.
+    async fn stop_batch(self: &Arc<Self>, batch_id: Uuid) {
+        if let Err(e) = store::request_cancel(&self.db, batch_id).await {
+            tracing::warn!(batch = %batch_id, error = %e, "inference_batch_stop_flag_failed");
+        }
+        let err = error_json(CALLER_STOPPED, "the credential that submitted this batch is no longer allowed to run it", false, None);
+        self.end_cancelled(batch_id, err).await;
+    }
+
+    async fn end_cancelled(self: &Arc<Self>, batch_id: Uuid, err: Value) {
         let handles: Vec<AbortHandle> = {
             let mut inner = self.lock();
             match inner.remove(batch_id) {
@@ -977,7 +1407,6 @@ impl Engine {
         for h in handles {
             h.abort();
         }
-        let err = error_json("cancelled", "the batch was cancelled before this item finished", false, None);
         if let Err(e) = store::end_live_items(&self.db, batch_id, "cancelled", &err, None).await {
             tracing::warn!(batch = %batch_id, error = %e, "inference_batch_cancel_write_failed");
         }
@@ -985,6 +1414,7 @@ impl Engine {
     }
 
     /// Stop batches without writing anything (their rows are being erased).
+    /// Idempotent: a batch already gone is skipped.
     pub fn forget(&self, ids: &[Uuid]) {
         let handles: Vec<AbortHandle> = {
             let mut inner = self.lock();
@@ -997,7 +1427,7 @@ impl Engine {
 
     /// Items not started by the batch deadline end `failed {deadline}`.
     async fn apply_deadlines(self: &Arc<Self>) {
-        let now = Instant::now();
+        let now = self.now();
         let due: Vec<(Uuid, Vec<i32>)> = {
             let mut inner = self.lock();
             let mut due = Vec::new();
@@ -1035,68 +1465,94 @@ impl Engine {
     }
 
     /// The next item to release, or `None`: global slots free, an owner by
-    /// weighted round robin, a batch with room under its own bound.
+    /// weighted round robin, a batch with room under its own bound whose
+    /// caller is not held by its request limit.
     fn pick(&self, skipped: &HashSet<(String, GateKey)>) -> Option<Pick> {
-        let now = Instant::now();
+        let now = self.now();
         let inner = self.lock();
         if inner.running_total() >= self.slots {
             return None;
         }
+        let open = |b: &&BatchRun| b.running < b.concurrency && !inner.is_held(b, now);
         let mut ready: BTreeSet<String> = BTreeSet::new();
-        for b in inner.batches.iter().filter(|b| b.running < b.concurrency) {
+        for b in inner.batches.iter().filter(open) {
             if b.first_eligible(now, skipped).is_some() {
                 ready.insert(b.owner.clone());
             }
         }
         let owners: Vec<String> = ready.into_iter().collect();
         let owner = owners.get(pick_owner(&owners, &inner.pass)?)?;
-        for b in inner.batches.iter().filter(|b| &b.owner == owner && b.running < b.concurrency) {
+        for b in inner.batches.iter().filter(open).filter(|b| &b.owner == owner) {
             if let Some(seq) = b.first_eligible(now, skipped) {
-                return Some(Pick { batch_id: b.batch_id, seq, owner: owner.clone(), key: b.items[seq].key.clone() });
+                return Some(Pick {
+                    batch_id: b.batch_id,
+                    seq,
+                    owner: owner.clone(),
+                    key: b.items[seq].key.clone(),
+                    consumer: b.consumer.clone(),
+                    rpm_limit: b.rpm_limit,
+                });
             }
         }
         None
     }
 
-    /// Reserve the picked item: it is `Running` from here, in memory.
-    fn claim(&self, pick: &Pick) -> Option<Claimed> {
+    /// Reserve the picked item on `lane`: it is `Running` from here, in
+    /// memory, and counted against the lane. The body is assembled now, with
+    /// a non-strict preference for the lane's node.
+    fn claim(&self, pick: &Pick, lane: Option<&Lane>) -> Option<Claimed> {
+        let now = self.now();
         let mut inner = self.lock();
         if inner.running_total() >= self.slots {
             return None;
         }
-        let b = inner.batches.iter_mut().find(|b| b.batch_id == pick.batch_id)?;
+        let Inner { batches, pass, assigned, .. } = &mut *inner;
+        let b = batches.iter_mut().find(|b| b.batch_id == pick.batch_id)?;
         if b.running >= b.concurrency || b.items.get(pick.seq)?.state != IState::Queued {
             return None;
         }
-        let first = !b.marked_running;
-        b.marked_running = true;
-        let job = ExecJob { body: b.items[pick.seq].body.clone(), actor: b.actor.clone() };
-        let queued_ms = b.accepted.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        let mut body = assemble(&b.defaults, &b.items[pick.seq].own);
+        if let Some(l) = lane {
+            // Without a model hint the preference would change the class (a
+            // node pin with no model selects that node's whole pool), so such
+            // an item is counted on the lane but placed by the chat path.
+            if pick.key.hint.is_some() && !pick.key.strict {
+                body["node"] = json!(l.node);
+                body["node_strict"] = json!(false);
+            }
+            *assigned.entry(l.id()).or_insert(0) += 1;
+        }
+        let job = ExecJob { body, actor: b.actor.clone(), think_off: b.think_off };
+        let queued_ms = now.saturating_duration_since(b.accepted).as_millis().min(i64::MAX as u128) as i64;
         let it = &mut b.items[pick.seq];
         it.state = IState::Running;
         it.attempts += 1;
         it.not_before = None;
+        it.lane = lane.map(Lane::id);
         b.running += 1;
         let weight = b.weight;
-        charge(&mut inner.pass, &pick.owner, weight);
-        Some(Claimed { batch_id: pick.batch_id, seq: pick.seq, job, queued_ms, first })
+        charge(pass, &pick.owner, weight);
+        Some(Claimed { batch_id: pick.batch_id, seq: pick.seq, job, queued_ms })
     }
 
     /// Put a claimed item back (the database refused or failed the start).
     fn unclaim(&self, batch_id: Uuid, seq: usize, ended: bool) {
+        let now = self.now();
         let mut inner = self.lock();
         let mut drop_batch = false;
-        if let Some(b) = inner.batches.iter_mut().find(|b| b.batch_id == batch_id) {
+        let Inner { batches, assigned, .. } = &mut *inner;
+        if let Some(b) = batches.iter_mut().find(|b| b.batch_id == batch_id) {
             if let Some(it) = b.items.get_mut(seq) {
                 if it.state == IState::Running {
                     b.running = b.running.saturating_sub(1);
                 }
+                free_lane(assigned, it.lane.take());
                 it.attempts -= 1;
                 if ended {
                     it.state = IState::Ended;
                 } else {
                     it.state = IState::Queued;
-                    it.not_before = Some(Instant::now() + TICK);
+                    it.not_before = Some(now + TICK);
                 }
             }
             drop_batch = b.all_ended();
@@ -1106,46 +1562,108 @@ impl Engine {
         }
     }
 
-    /// Release items one at a time while there is room.
-    async fn release(self: &Arc<Self>) {
-        let mut probes: HashMap<GateKey, Option<Vec<Lane>>> = HashMap::new();
-        let mut skipped: HashSet<(String, GateKey)> = HashSet::new();
-        loop {
-            let Some(pick) = self.pick(&skipped) else { return };
-            let lanes = match probes.get(&pick.key) {
-                Some(l) => l.clone(),
-                None => {
-                    let l = (self.probe)(pick.key.clone()).await;
-                    probes.insert(pick.key.clone(), l.clone());
-                    l
-                }
-            };
-            if let Some(l) = &lanes {
-                if headroom(l, &*self.in_flight) <= 0 {
-                    skipped.insert((pick.owner.clone(), pick.key.clone()));
-                    continue;
-                }
+    /// Re-check the credential before releasing an item of the picked batch
+    /// (the answer is kept for [`CRED_RECHECK`]). False when it stopped: the
+    /// batch is cancelled and the caller picks again.
+    async fn credential_ok(self: &Arc<Self>, pick: &Pick) -> bool {
+        let now = self.now();
+        let cred = {
+            let inner = self.lock();
+            let Some(b) = inner.batches.iter().find(|b| b.batch_id == pick.batch_id) else { return false };
+            if b.cred_checked.is_some_and(|t| now.saturating_duration_since(t) < CRED_RECHECK) {
+                return true;
             }
-            let before = lanes.as_ref().map(|l| self.lanes_in_flight(l));
-            let Some(claimed) = self.claim(&pick) else { continue };
-            if !self.start(claimed).await {
-                continue;
+            b.cred.clone()
+        };
+        match (self.seams.allowed)(cred).await {
+            Some(true) => {
+                let mut inner = self.lock();
+                if let Some(b) = inner.batches.iter_mut().find(|b| b.batch_id == pick.batch_id) {
+                    b.cred_checked = Some(now);
+                }
+                true
             }
-            self.pace(lanes.as_deref(), before).await;
+            Some(false) => {
+                self.stop_batch(pick.batch_id).await;
+                false
+            }
+            // Could not be read: not a stop, asked again at the next release.
+            None => true,
         }
     }
 
-    fn lanes_in_flight(&self, lanes: &[Lane]) -> usize {
-        lanes.iter().map(|l| (self.in_flight)(l)).sum()
+    /// Release items one at a time while there is room: each goes to the one
+    /// lane of its class with the most room, counted against it until it ends.
+    async fn release(self: &Arc<Self>) {
+        let mut skipped: HashSet<(String, GateKey)> = HashSet::new();
+        if self.pick(&skipped).is_none() {
+            return;
+        }
+        // One class-table load for the whole pass; each key is a lookup.
+        let lookup = (self.seams.pass)().await;
+        loop {
+            let Some(pick) = self.pick(&skipped) else { return };
+            if !self.credential_ok(&pick).await {
+                continue;
+            }
+            let lanes = lookup(&pick.key).filter(|l| !l.is_empty());
+            let lane: Option<Lane> = match &lanes {
+                None => None,
+                Some(ls) => {
+                    let chosen = {
+                        let inner = self.lock();
+                        choose_lane(ls, &|l| ((self.seams.in_flight)(l), inner.assigned.get(&l.id()).copied().unwrap_or(0)))
+                    };
+                    match chosen {
+                        Some(i) => Some(ls[i].clone()),
+                        None => {
+                            skipped.insert((pick.owner.clone(), pick.key.clone()));
+                            continue;
+                        }
+                    }
+                }
+            };
+            // Every item counts against the caller's own request limit; a
+            // caller at its limit waits, the others go on.
+            if let Admit::Wait(d) = (self.seams.admit)(AdmitAs { consumer: pick.consumer.clone(), rpm_limit: pick.rpm_limit }).await {
+                match &pick.consumer {
+                    Some(c) => {
+                        let until = self.now() + d;
+                        let mut inner = self.lock();
+                        let e = inner.held.entry(c.clone()).or_insert(until);
+                        *e = (*e).max(until);
+                    }
+                    None => {
+                        skipped.insert((pick.owner.clone(), pick.key.clone()));
+                    }
+                }
+                continue;
+            }
+            let before = lane.as_ref().map(|l| (self.seams.in_flight)(l));
+            let Some(claimed) = self.claim(&pick, lane.as_ref()) else { continue };
+            if !self.start(claimed).await {
+                continue;
+            }
+            self.pace(lane.as_ref(), before).await;
+        }
     }
 
-    /// Wait for the released item's first attempt to show in the in-flight
-    /// count of its lanes, or [`RELEASE_PACING`].
-    async fn pace(&self, lanes: Option<&[Lane]>, before: Option<usize>) {
-        let (Some(lanes), Some(before)) = (lanes, before) else { return };
+    /// Wait for the released item's first attempt to show in its lane's
+    /// in-flight count, or [`RELEASE_PACING`].
+    async fn pace(&self, lane: Option<&Lane>, before: Option<usize>) {
+        let (Some(lane), Some(before)) = (lane, before) else { return };
         let until = Instant::now() + RELEASE_PACING;
-        while self.lanes_in_flight(lanes) <= before && Instant::now() < until {
+        while (self.seams.in_flight)(lane) <= before && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(test)]
+    async fn attach_pause(&self) {
+        let hook = self.attach_hook.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(h) = hook {
+            h.reached.notify_one();
+            h.go.notified().await;
         }
     }
 
@@ -1164,7 +1682,12 @@ impl Engine {
                 return false;
             }
         }
-        if c.first {
+        // The batch is `running` once its first item really started.
+        let first = {
+            let mut inner = self.lock();
+            inner.batches.iter_mut().find(|b| b.batch_id == batch_id).is_some_and(|b| !std::mem::replace(&mut b.marked_running, true))
+        };
+        if first {
             if let Err(e) = store::mark_running(&self.db, batch_id).await {
                 tracing::warn!(batch = %batch_id, error = %e, "inference_batch_mark_running_failed");
             }
@@ -1172,8 +1695,14 @@ impl Engine {
         let eng = self.clone();
         let began = Instant::now();
         let job = c.job;
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        // The task waits for its abort handle to be stored before it runs, so
+        // a forget or a cancel always finds a handle for a started item.
         let handle = tokio::spawn(async move {
-            let inner = tokio::spawn((eng.exec)(job));
+            if go_rx.await.is_err() {
+                return;
+            }
+            let inner = tokio::spawn((eng.seams.exec)(job));
             let _guard = AbortOnDrop(inner.abort_handle());
             let res = match inner.await {
                 Ok(r) => r,
@@ -1182,11 +1711,23 @@ impl Engine {
             };
             eng.complete(batch_id, seq, res, began.elapsed()).await;
         });
-        let mut inner = self.lock();
-        if let Some(it) = inner.batches.iter_mut().find(|b| b.batch_id == batch_id).and_then(|b| b.items.get_mut(seq)) {
-            if it.state == IState::Running {
-                it.abort = Some(handle.abort_handle());
+        #[cfg(test)]
+        self.attach_pause().await;
+        let attached = {
+            let mut inner = self.lock();
+            match inner.batches.iter_mut().find(|b| b.batch_id == batch_id).and_then(|b| b.items.get_mut(seq)) {
+                Some(it) if it.state == IState::Running => {
+                    it.abort = Some(handle.abort_handle());
+                    true
+                }
+                _ => false,
             }
+        };
+        if attached {
+            let _ = go_tx.send(());
+        } else {
+            // Erased or cancelled before the handle could be stored.
+            handle.abort();
         }
         true
     }
@@ -1229,8 +1770,9 @@ impl Engine {
     }
 
     /// One external-surface audit row per item that ran a request, as the
-    /// single route writes: model, backend, the usage units and the status,
-    /// with the failure's code and reference (never its detail).
+    /// single route writes: model, backend, the usage units and the item's
+    /// real status code, with the failure's code and reference (never its
+    /// detail).
     fn audit_item(&self, consumer: String, end: &Ended) {
         let ok = end.status == "done";
         let code = end.error.as_ref().and_then(|e| e.get("code")).and_then(Value::as_str).map(str::to_string);
@@ -1244,7 +1786,7 @@ impl Engine {
             end.served.as_ref().map(|s| s.model.clone()),
             end.served.as_ref().map(|s| s.backend.clone()),
             units,
-            if ok { 200 } else { 502 },
+            end.http_status,
             end.elapsed_ms,
             reference,
             code,
@@ -1254,13 +1796,16 @@ impl Engine {
     async fn requeue(self: &Arc<Self>, batch_id: Uuid, seq: usize, delay: Duration) {
         match store::requeue_item(&self.db, batch_id, seq as i32).await {
             Ok(true) => {
+                let now = self.now();
                 let mut inner = self.lock();
-                if let Some(b) = inner.batches.iter_mut().find(|b| b.batch_id == batch_id) {
+                let Inner { batches, assigned, .. } = &mut *inner;
+                if let Some(b) = batches.iter_mut().find(|b| b.batch_id == batch_id) {
                     if let Some(it) = b.items.get_mut(seq) {
                         if it.state == IState::Running {
                             it.state = IState::Queued;
-                            it.not_before = Some(Instant::now() + delay);
+                            it.not_before = Some(now + delay);
                             it.abort = None;
+                            free_lane(assigned, it.lane.take());
                             b.running = b.running.saturating_sub(1);
                         }
                     }
@@ -1292,15 +1837,24 @@ impl Engine {
         self.nudge();
     }
 
+    /// Test hook: pause every item start between its task being made and its
+    /// abort handle being stored.
+    #[cfg(test)]
+    pub(crate) fn set_attach_hook(&self, hook: Option<Arc<AttachHook>>) {
+        *self.attach_hook.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
     /// The item is over in memory; a batch with every item over leaves it.
     fn mark_ended(&self, batch_id: Uuid, seq: usize) {
         let mut inner = self.lock();
         let mut finished = false;
-        if let Some(b) = inner.batches.iter_mut().find(|b| b.batch_id == batch_id) {
+        let Inner { batches, assigned, .. } = &mut *inner;
+        if let Some(b) = batches.iter_mut().find(|b| b.batch_id == batch_id) {
             if let Some(it) = b.items.get_mut(seq) {
                 if it.state == IState::Running {
                     b.running = b.running.saturating_sub(1);
                 }
+                free_lane(assigned, it.lane.take());
                 it.state = IState::Ended;
                 it.abort = None;
             }
@@ -1342,13 +1896,39 @@ pub async fn submit(eng: &Arc<Engine>, caller: &Caller, spec: &SubmitSpec, idem:
             "batch inference is off on this gateway (inference.batch_slots is 0)",
         )));
     }
-    match store::insert_batch(eng.db(), caller, spec, idem, eng.instance()).await? {
-        store::Inserted::New(batch_id) => {
-            eng.admit(BatchRun::new(batch_id, caller, spec));
+    if !eng.reserve(spec.resident_bytes) {
+        return Err(SubmitError::Refused(
+            Refusal::new(503, "batch_memory_full", "this gateway holds as many running batches as it can; retry shortly").with_retry_after(30),
+        ));
+    }
+    match store::insert_batch(eng.db(), caller, spec, idem, eng.instance()).await {
+        Ok(store::Inserted::New(batch_id)) => {
+            eng.admit(BatchRun::new(batch_id, caller, spec, eng.now()));
             Ok(Submitted { batch_id, replay: false })
         }
-        store::Inserted::Replay(batch_id) => Ok(Submitted { batch_id, replay: true }),
-        store::Inserted::Refused(r) => Err(SubmitError::Refused(r)),
+        Ok(store::Inserted::Replay(batch_id)) => {
+            eng.unreserve(spec.resident_bytes);
+            Ok(Submitted { batch_id, replay: true })
+        }
+        Ok(store::Inserted::Refused(r)) => {
+            eng.unreserve(spec.resident_bytes);
+            Err(SubmitError::Refused(r))
+        }
+        Err(e) => {
+            eng.unreserve(spec.resident_bytes);
+            Err(SubmitError::Db(e))
+        }
+    }
+}
+
+/// [`submit`] on its own task: the caller awaits it, but a caller whose
+/// request is dropped mid-commit does not leave a stored batch the runner
+/// never learns of.
+pub async fn submit_detached(eng: Arc<Engine>, caller: Caller, spec: Arc<SubmitSpec>, idem: Option<String>) -> Result<Submitted, SubmitError> {
+    let task = tokio::spawn(async move { submit(&eng, &caller, &spec, idem.as_deref()).await });
+    match task.await {
+        Ok(r) => r,
+        Err(_) => Err(SubmitError::Refused(Refusal::new(500, "internal_error", "the submit did not complete; try again").with_retry_after(5))),
     }
 }
 
@@ -1397,14 +1977,15 @@ fn item_json(r: &store::ItemRow) -> Value {
     })
 }
 
-/// The batch as the API shows it. `base` is the lane's collection path (the
-/// handle is `<base>/<batch_id>`); `finished_only` lists only the items that
-/// ended (the handle a submit answers with).
-pub async fn view(db: &PgPool, row: &store::BatchRow, base: &str, page: Page, finished_only: bool) -> Result<Value, sqlx::Error> {
+/// The batch as the API shows it: one list of every item, in submit order,
+/// paged by `page`. `base` is the lane's collection path (the handle is
+/// `<base>/<batch_id>`). `total` is the batch's item count.
+pub async fn view(db: &PgPool, row: &store::BatchRow, base: &str, page: Page) -> Result<Value, sqlx::Error> {
     let (queued, running) = store::live_counts(db, row.batch_id).await?;
-    let (rows, matching) = store::load_items(db, row.batch_id, finished_only, page.limit, page.offset).await?;
+    let rows = store::load_items(db, row.batch_id, page.limit, page.offset).await?;
     let returned = rows.len() as i64;
-    let truncated = page.offset + returned < matching;
+    let total = i64::from(row.total);
+    let truncated = page.offset + returned < total;
     let mut v = json!({
         "batch_id": row.batch_id,
         "status": row.status,
@@ -1418,11 +1999,10 @@ pub async fn view(db: &PgPool, row: &store::BatchRow, base: &str, page: Page, fi
         "deadline_at": row.deadline_at,
         "finished_at": row.finished_at,
         "expires_at": row.expires_at,
-        "defaults": row.defaults,
         "items": rows.iter().map(item_json).collect::<Vec<_>>(),
         "truncated": truncated,
         "returned": returned,
-        "total": matching,
+        "total": total,
     });
     if truncated {
         v["next"] = json!({"offset": page.offset + returned});
@@ -1436,17 +2016,22 @@ pub async fn visible(db: &PgPool, who: &Who, batch_id: Uuid) -> Result<bool, sql
 }
 
 /// Read a batch the caller may see: whether it has ended, and its view.
+/// `page` of `None` is a submit's answer: every item when the batch has
+/// ended, else the first default page (the `next` of which a GET follows).
 /// `None` when it is not theirs or never existed (the same answer).
-pub async fn read(db: &PgPool, who: &Who, batch_id: Uuid, base: &str, page: Page, finished_only: bool) -> Result<Option<(bool, Value)>, sqlx::Error> {
+pub async fn read(db: &PgPool, who: &Who, batch_id: Uuid, base: &str, page: Option<Page>) -> Result<Option<(bool, Value)>, sqlx::Error> {
     let Some(row) = store::load_visible(db, who, batch_id).await? else { return Ok(None) };
-    let v = view(db, &row, base, page, finished_only).await?;
-    Ok(Some((is_ended(&row.status), v)))
+    let ended = is_ended(&row.status);
+    let page = page.unwrap_or(if ended { Page::all() } else { Page::new(None, None) });
+    let v = view(db, &row, base, page).await?;
+    Ok(Some((ended, v)))
 }
 
 /// Hold the call until the batch ends or, with `after_done`, until more items
 /// than that have ended; at most `secs` (never over [`MAX_WAIT_SECS`]). The
 /// wake is the batch notify; another gateway instance's change is found on
-/// the half-second fallback read.
+/// the half-second fallback read. It decides only when the call returns, not
+/// what it lists.
 pub async fn wait_progress(db: &PgPool, batch_id: Uuid, secs: u64, after_done: Option<i64>) -> Result<(), sqlx::Error> {
     let max = Duration::from_secs(secs.min(MAX_WAIT_SECS));
     let fetch = move || store::progress(db, batch_id);
@@ -1529,14 +2114,19 @@ pub async fn sweep(db: &PgPool, live_here: &[Uuid]) -> Result<SweepReport, sqlx:
     Ok(SweepReport { lost, expired, purged })
 }
 
-/// Stop an erased account's live batches here before their rows go: a
-/// detached task outlives its row.
-pub async fn abort_live_for_account(db: &PgPool, username: &str) -> Result<usize, sqlx::Error> {
-    let ids = store::live_of_account(db, username).await?;
+/// The live batches of an account, read inside an erase's transaction. Their
+/// tasks are stopped with [`forget_batches`] once the erase has committed (a
+/// rolled-back erase leaves them running).
+pub async fn live_batches_of_account(db: &PgPool, username: &str) -> Result<Vec<Uuid>, sqlx::Error> {
+    store::live_of_account(db, username).await
+}
+
+/// Stop batches here whose rows an erase has removed: a detached task
+/// outlives its row. Safe to call twice.
+pub fn forget_batches(ids: &[Uuid]) {
     if let Some(eng) = engine() {
-        eng.forget(&ids);
+        eng.forget(ids);
     }
-    Ok(ids.len())
 }
 
 /// Boot wiring: make the engine, fail this instance's orphans from before
@@ -1544,8 +2134,12 @@ pub async fn abort_live_for_account(db: &PgPool, username: &str) -> Result<usize
 /// pages the operator like every other loop).
 pub fn spawn(state: Arc<AppState>) {
     let eng = Engine::production(state.clone());
-    if ENGINE.set(eng.clone()).is_err() {
-        return;
+    {
+        let mut slot = ENGINE.write().unwrap_or_else(|p| p.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some(eng.clone());
     }
     let booted = chrono::Utc::now();
     let st = state.clone();
@@ -1569,3 +2163,4 @@ pub fn spawn(state: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests;
+

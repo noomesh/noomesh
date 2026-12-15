@@ -428,19 +428,30 @@ What keeps batch work off interactive callers:
 - A batch item is not interactive: it skips chat admission and the expected-wait
   refusal, so it never takes a `chat_slots` place and is never sent an
   expected-wait answer.
-- An item is released only while the backends that could serve it have room
-  under the batch's own cap: a backend that reports its slots gives a batch all
-  but one, so one slot stays free for interactive chat (a single-slot backend
-  gives a batch that one); a backend that reports none counts as 8 for vLLM and
-  1 for Ollama and llama.cpp. Room is the cap minus the busier of the backend's
-  own count of open requests and this gateway's.
+- Each item goes to one lane (a node's backend) of its own class, taken in
+  the order a single chat would try them; the fallback tier is not a lane. The
+  lane with the most room gets the item (ties by that order), and the item runs
+  with a non-strict preference for that node so it can still fail over. Nothing is
+  released when no single lane has room. A lane's cap: a backend that reports its
+  slots gives a batch all but one, so one slot stays free for interactive chat (a
+  single-slot backend gives a batch that one); a backend that reports none counts
+  as 8 for vLLM and 1 for Ollama and llama.cpp. Room is the cap minus the
+  busiest of the backend's own count of open requests, this gateway's, and the
+  items this gate has itself placed on the lane and not yet ended.
+- The gate reads the class table once per pass, and the backend's own count as of
+  that read; within a pass the placed items and this gateway's live count cover the
+  difference.
 - Items are released one at a time, and a released item is given a moment to
-  reach its backend before the next, so a burst does not all land on one node.
+  reach its lane before the next, so a burst does not all land on one node.
 - Each batch runs at most its `concurrency` (default 8, at most 16) items at
   once, and owners with queued items take turns in weighted round robin, so one
   caller's large batch does not hold up another's.
 - A busy or restarting backend sends an item back to the queue (up to 3
   attempts, honouring `Retry-After` up to 30 s).
+- Every item counts against its service key's per-minute request limit when
+  it is released; a key at its limit waits. Before releasing, the gate re-checks at
+  most every 30 seconds that the key or account is still allowed, and cancels the
+  batch (`caller_no_longer_allowed`) when it is not.
 
 A caller has at most 4 live batches and 256 items waiting or running; a batch
 has at most 64 items (256 for an Operator or above on the account path). The
@@ -449,8 +460,10 @@ gateway processes each applies `batch_slots` itself. A gateway that restarts
 ends its batches: the items still queued or running fail with the code
 `gateway_restarted` (safe to resubmit), finished items keep their results and
 the batch ends `partial`. Results are kept for 24 hours after a batch ends.
+A gateway process holds at most 256 MiB of running batches in memory (a submit over
+it is `503` with `Retry-After`); the shared `defaults` of a batch are stored once.
 Message text never reaches a log line, trace or metric; the gateway logs ids,
-counts and codes.
+counts, codes and the reference of a refused item.
 
 ## Routine checks
 

@@ -1791,6 +1791,7 @@ mod admit_order_tests {
             user: user.map(str::to_string),
             user_scopes: vec![],
             user_role: user.map(|_| crate::auth::Role::User),
+            key_id: None,
         }
     }
 

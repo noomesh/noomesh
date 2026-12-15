@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::{account_of, RequesterCtx, Role};
-use crate::inference_batch::{self as ib, Cancelled, Caller, Page, Refusal, SubmitError, Who};
+use crate::inference_batch::{self as ib, Cancelled, Caller, Cred, Page, Profile, Refusal, SubmitError, Who};
 use crate::service_keys::{record_external_request, Consumer};
 use crate::state::AppState;
 
@@ -113,7 +113,7 @@ async fn submit_core(
     }
     let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| Refusal::new(400, "invalid_json", "the body is not valid JSON"))?;
     let idem = idempotency_key(headers)?;
-    let spec = ib::render(&parsed, caller.max_items)?;
+    let spec = ib::render(&parsed, caller.max_items, caller.profile)?;
     let eng = ib::engine().ok_or_else(|| Refusal::new(503, "batch_unavailable", "batch inference has not started on this gateway").with_retry_after(5))?;
     // After validation: a refused body is not charged to the quota. Fail
     // closed, as the job submit does: the quota is what makes this door safe.
@@ -133,7 +133,10 @@ async fn submit_core(
             return Err(Refusal::new(503, "limiter_unavailable", "the submit limiter is unavailable; try again").with_retry_after(5));
         }
     }
-    let submitted = ib::submit(eng, caller, &spec, idem.as_deref()).await.map_err(|e| match e {
+    let wait_secs = spec.wait_secs;
+    // Stored and admitted on a task of its own: a client that drops the call
+    // mid-commit still leaves a batch the runner runs.
+    let submitted = ib::submit_detached(eng.clone(), caller.clone(), Arc::new(spec), idem).await.map_err(|e| match e {
         SubmitError::Refused(r) => r,
         SubmitError::Db(e) => store_error(&e),
     })?;
@@ -141,26 +144,15 @@ async fn submit_core(
     let who = caller.who();
     // The batch is already running, so a caller at its bound on open waits
     // gets the handle at once instead of a refusal.
-    let slot = if spec.wait_secs > 0 { crate::wait::SLOTS.acquire(&caller.owner_key, WAIT_INSTEAD).ok() } else { None };
+    let slot = if wait_secs > 0 { crate::wait::SLOTS.acquire(&caller.owner_key, WAIT_INSTEAD).ok() } else { None };
     if slot.is_some() {
-        ib::wait_progress(db, submitted.batch_id, spec.wait_secs, None).await.map_err(|e| store_error(&e))?;
+        ib::wait_progress(db, submitted.batch_id, wait_secs, None).await.map_err(|e| store_error(&e))?;
     }
     drop(slot);
-    let (ended, mut view) = ib::read(db, &who, submitted.batch_id, base, Page::all(), false)
-        .await
-        .map_err(|e| store_error(&e))?
-        .ok_or_else(ib::not_found)?;
-    let status = if ended {
-        StatusCode::OK
-    } else {
-        // The handle lists only what has ended so far.
-        let (_, partial) = ib::read(db, &who, submitted.batch_id, base, Page::new(None, None), true)
-            .await
-            .map_err(|e| store_error(&e))?
-            .ok_or_else(ib::not_found)?;
-        view = partial;
-        StatusCode::ACCEPTED
-    };
+    // One ordered list of every item: all of them when the batch ended, else
+    // the first page (its `next` is what a GET follows).
+    let (ended, mut view) = ib::read(db, &who, submitted.batch_id, base, None).await.map_err(|e| store_error(&e))?.ok_or_else(ib::not_found)?;
+    let status = if ended { StatusCode::OK } else { StatusCode::ACCEPTED };
     if submitted.replay {
         view["idempotent_replay"] = json!(true);
     }
@@ -183,7 +175,7 @@ async fn get_core(base: &str, owner_key: &str, who: &Who, id: &str, q: &GetQuery
             .map_err(|msg| Refusal::new(429, "too_many_waits", msg).with_retry_after(1))?;
         ib::wait_progress(db, batch_id, secs, q.after_done).await.map_err(|e| store_error(&e))?;
     }
-    let read = ib::read(db, who, batch_id, base, Page::new(q.limit, q.offset), false).await.map_err(|e| store_error(&e))?;
+    let read = ib::read(db, who, batch_id, base, Some(Page::new(q.limit, q.offset))).await.map_err(|e| store_error(&e))?;
     read.map(|(_, v)| v).ok_or_else(ib::not_found)
 }
 
@@ -191,13 +183,13 @@ async fn get_core(base: &str, owner_key: &str, who: &Who, id: &str, q: &GetQuery
 async fn cancel_core(base: &str, who: &Who, id: &str) -> Result<Value, Refusal> {
     let batch_id = parse_id(id)?;
     let eng = ib::engine().ok_or_else(|| Refusal::new(503, "batch_unavailable", "batch inference has not started on this gateway").with_retry_after(5))?;
-    let outcome = ib::cancel(eng, who, batch_id).await.map_err(|e| store_error(&e))?.ok_or_else(ib::not_found)?;
+    let outcome = ib::cancel(&eng, who, batch_id).await.map_err(|e| store_error(&e))?.ok_or_else(ib::not_found)?;
     if outcome == Cancelled::Requested {
         if let Err(e) = ib::wait_progress(eng.db(), batch_id, CANCEL_WAIT_SECS, None).await {
             tracing::warn!(error = %e, "inference_batch_cancel_wait_failed");
         }
     }
-    let read = ib::read(eng.db(), who, batch_id, base, Page::new(None, None), false).await.map_err(|e| store_error(&e))?;
+    let read = ib::read(eng.db(), who, batch_id, base, Some(Page::new(None, None))).await.map_err(|e| store_error(&e))?;
     let (_, mut view) = read.ok_or_else(ib::not_found)?;
     view["cancel"] = json!(if outcome == Cancelled::Requested { "requested" } else { "already_ended" });
     Ok(view)
@@ -244,9 +236,13 @@ async fn external_caller(state: &Arc<AppState>, consumer: &Consumer) -> Result<C
     Ok(Caller {
         owner_uuid,
         consumer: Some(consumer.name.clone()),
+        key_id: consumer.key_id,
         owner_key: owner_uuid.map(|u| u.to_string()).unwrap_or_else(|| format!("consumer:{}", consumer.name)),
         actor,
         audit_consumer: Some(consumer.name.clone()),
+        rpm_limit: consumer.rpm_limit,
+        cred: Cred { key_id: consumer.key_id, account: owner_uuid, jwt: false },
+        profile: Profile::Full,
         max_items: ib::MAX_ITEMS,
         weight: ib::DEFAULT_OWNER_WEIGHT,
         sees_all: false,
@@ -266,7 +262,7 @@ fn missing_scope(state: &Arc<AppState>, consumer: &Consumer, started: Instant) -
 /// Submit a batch of chat items (service key, scope `chat`): one call takes
 /// an array of items, runs each through the single-chat path under a bound
 /// and answers 200 with every item when the batch ends inside `wait`
-/// seconds, else 202 with the handle and the items finished so far.
+/// seconds, else 202 with the handle and the first page of the batch's item list.
 async fn batch_submit_external(
     State(state): State<Arc<AppState>>,
     Extension(consumer): Extension<Consumer>,
@@ -356,9 +352,15 @@ async fn user_caller(state: &Arc<AppState>, ctx: &Option<Extension<RequesterCtx>
     Ok(Caller {
         owner_uuid: Some(owner),
         consumer: None,
+        key_id: None,
         owner_key: owner.to_string(),
         actor,
         audit_consumer: None,
+        rpm_limit: None,
+        cred: Cred { key_id: None, account: Some(owner), jwt: true },
+        // A User gets the fields the single route's raw branch takes, with
+        // thinking off; an Operator or above the full body.
+        profile: if r.role >= Role::Operator { Profile::Full } else { Profile::Basic },
         max_items: if privileged { ib::MAX_ITEMS_OPERATOR } else { ib::MAX_ITEMS },
         weight: ib::DEFAULT_OWNER_WEIGHT,
         sees_all: privileged,
@@ -368,7 +370,7 @@ async fn user_caller(state: &Arc<AppState>, ctx: &Option<Extension<RequesterCtx>
 /// Submit a batch of chat items (User tier and up): one call takes an array
 /// of items, runs each through the single-chat path under a bound and
 /// answers 200 with every item when the batch ends inside `wait` seconds,
-/// else 202 with the handle and the items finished so far.
+/// else 202 with the handle and the first page of the batch's item list.
 async fn batch_submit_user(
     State(state): State<Arc<AppState>>,
     ctx: Option<Extension<RequesterCtx>>,
