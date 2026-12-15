@@ -353,6 +353,7 @@ fn no_log_call_formats_content() {
     for (name, src) in [
         ("inference_batch.rs", include_str!("../inference_batch.rs")),
         ("routes/inference_batch.rs", include_str!("../routes/inference_batch.rs")),
+        ("repo/inference_batches.rs", include_str!("../repo/inference_batches.rs")),
     ] {
         let code = crate::test_src::own_code(src);
         for call in log_calls(&code) {
@@ -377,7 +378,7 @@ fn the_log_scanner_reads_fields_not_literals() {
 /// An item's request is cleared when it ends, in every terminal write.
 #[test]
 fn every_terminal_write_clears_the_request() {
-    let code = crate::test_src::own_code(include_str!("../inference_batch.rs"));
+    let code = crate::test_src::own_code(include_str!("../repo/inference_batches.rs"));
     let finish = crate::test_src::fn_body(&code, "pub async fn finish_item(");
     assert!(finish.contains("request = NULL"));
     let end_live = crate::test_src::fn_body(&code, "pub async fn end_live_items(");

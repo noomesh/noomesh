@@ -93,6 +93,7 @@ pub mod connections;
 pub mod conversations;
 pub mod integration_content;
 pub mod integration_pairing;
+pub mod inference_batches;
 pub mod integrations;
 pub mod graph;
 pub mod heartbeat;
@@ -216,6 +217,7 @@ mod ratchet {
     ("heartbeat_loop.rs", 6),
     ("heartbeat_reconcile.rs", 1),
     ("held_column.rs", 1),
+    ("inference_batch/tests.rs", 9),
     ("mcp_bridge.rs", 5),
     ("mcp_session.rs", 9),
     ("memory/cluster_audit.rs", 14),
