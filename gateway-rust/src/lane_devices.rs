@@ -423,6 +423,14 @@ pub fn held_card_backends(node: &Value) -> Vec<String> {
     out
 }
 
+/// The agent's answer names every card asked as held (`held_cards`): an agent
+/// that took a hold on named cards says so; one that took the ask for the whole
+/// node does not.
+pub fn answer_holds_cards(answer: &Value, cards: &[String]) -> bool {
+    let held = held_cards(answer);
+    cards.iter().all(|c| held.contains(c))
+}
+
 /// The backend keys whose cards (`gpu_contention.backend_cards`) intersect
 /// `cards`, sorted: the engines a hold on those cards yields.
 pub fn engines_on_cards(node: &Value, cards: &[String]) -> Vec<String> {
@@ -459,12 +467,32 @@ pub fn plan_card_hold(gpu: &Value, node: &Value, node_id: &str) -> Result<Vec<St
     Ok(cards)
 }
 
-/// A running vLLM placement is not placed onto a lent card. A placement that
-/// names cards is judged on the cards it newly takes (`stored` are its own
-/// already); one that names none holds its implicit cards `0..N-1` and is
-/// judged only when it is new or was stopped, so a tuning edit of an engine
-/// already running is never refused for a later hold. There is no bypass:
-/// `force` passes fit verdicts, never a card. `Ok(())` when no card is lent.
+/// `plan_card_hold` for a release: a card that is held but no longer on the
+/// node's card list (it left the node) can still be named by its full UUID.
+pub fn plan_card_release(gpu: &Value, node: &Value, node_id: &str) -> Result<Vec<String>, Refusal> {
+    let have: Vec<String> = node_cards(node).into_iter().map(|(_, u)| u).collect();
+    let gone: Vec<String> = held_cards(node).into_iter().filter(|u| !have.contains(u)).collect();
+    if gone.is_empty() {
+        return plan_card_hold(gpu, node, node_id);
+    }
+    let mut n = node.clone();
+    let mut gpus = n.get("gpus").and_then(Value::as_array).cloned().unwrap_or_default();
+    for (i, u) in gone.iter().enumerate() {
+        // An index no real card has: such a card is named by its UUID only.
+        gpus.push(serde_json::json!({"index": u64::MAX - i as u64, "uuid": u}));
+    }
+    n["gpus"] = Value::Array(gpus);
+    plan_card_hold(gpu, &n, node_id)
+}
+
+/// A vLLM placement is not placed onto a lent card. The cards it asks for
+/// are the pinned ones (`planned`) or, unpinned, `0..N-1` for its GPU_COUNT
+/// (`env`); the cards it already occupies are `stored` (or, unpinned,
+/// `prev_env`'s) while it runs, none while it is stopped. Only a card it
+/// newly takes is judged: a stopped placement set running is judged on all of
+/// its cards, a running one on the cards a pin or a raised count adds, and a
+/// tuning edit that takes no new card passes. There is no bypass: `force`
+/// passes fit verdicts, never a card. `Ok(())` when no card is lent.
 #[allow(clippy::too_many_arguments)]
 pub fn held_refusal(
     node: &Value,
@@ -474,6 +502,7 @@ pub fn held_refusal(
     planned: Option<&[String]>,
     stored: &[String],
     env: &Map<String, Value>,
+    prev_env: Option<&Map<String, Value>>,
     was_running: bool,
 ) -> Result<(), Refusal> {
     let held = held_cards(node);
@@ -481,12 +510,20 @@ pub fn held_refusal(
         return Ok(());
     }
     let cards = node_cards(node);
-    let asked: Vec<String> = match planned {
-        Some(p) if !p.is_empty() => p.iter().filter(|u| !stored.contains(u)).cloned().collect(),
-        _ if was_running => Vec::new(),
-        _ => (0..implicit_cards(env)).filter_map(|i| cards.iter().find(|(ci, _)| *ci as usize == i).map(|(_, u)| u.clone())).collect(),
+    let implicit = |e: &Map<String, Value>| -> Vec<String> {
+        (0..implicit_cards(e)).filter_map(|i| cards.iter().find(|(ci, _)| *ci as usize == i).map(|(_, u)| u.clone())).collect()
     };
-    if let Some(u) = asked.iter().find(|u| held.contains(u)) {
+    let wants: Vec<String> = match planned {
+        Some(p) if !p.is_empty() => p.to_vec(),
+        _ => implicit(env),
+    };
+    let had: Vec<String> = match (was_running, stored.is_empty()) {
+        (false, _) => Vec::new(),
+        (true, false) => stored.to_vec(),
+        (true, true) => prev_env.map(implicit).unwrap_or_default(),
+    };
+    let asked: Vec<&String> = wants.iter().filter(|u| !had.contains(u)).collect();
+    if let Some(u) = asked.into_iter().find(|u| held.contains(u)) {
         let at = cards.iter().find(|(_, cu)| cu == u).map(|(i, _)| format!(" (index {i})")).unwrap_or_default();
         return refuse(
             GPU_HELD,
@@ -817,25 +854,62 @@ mod tests {
     }
 
     #[test]
+    fn a_held_card_that_left_the_node_is_released_by_its_uuid() {
+        let mut n = lending_node();
+        let gone = "GPU-00000000-0000-0000-0000-0000000000ee";
+        n["gpu_contention"]["held_cards"] = json!([{"uuid": gone, "backends": []}, {"uuid": B, "backends": ["vllm:b"]}]);
+        assert_eq!(plan_card_release(&json!([gone]), &n, "node_a").unwrap(), [gone]);
+        assert_eq!(plan_card_release(&json!([1, gone]), &n, "node_a").unwrap(), [B, gone]);
+        assert_eq!(plan_card_hold(&json!([gone]), &n, "node_a").unwrap_err().code, GPU_NOT_ON_NODE, "a hold still names cards on the node");
+        assert_eq!(plan_card_release(&json!(["GPU-00000000-0000-0000-0000-0000000000dd"]), &n, "node_a").unwrap_err().code, GPU_NOT_ON_NODE, "a card that was never held");
+        assert_eq!(plan_card_release(&json!([5]), &n, "node_a").unwrap_err().code, GPU_NOT_ON_NODE);
+        // Nothing gone: exactly the hold's resolution.
+        assert_eq!(plan_card_release(&json!([0]), &lending_node(), "node_a").unwrap(), [A]);
+    }
+
+    /// A Linux agent with a card source and no holds sends two additive keys
+    /// (`card_hold_capable`, `backend_cards`) and no `held_cards`: the gateway
+    /// reads that as no hold at all.
+    #[test]
+    fn the_additive_keys_of_a_node_with_no_holds_read_as_no_hold() {
+        let mut n = node();
+        n["gpu_contention"] = json!({"state": "free", "paused_backends": [], "gpu_backends": ["vllm", "vllm:b"],
+            "card_hold_capable": true, "backend_cards": {"vllm": [A], "vllm:b": [B]}});
+        assert!(card_hold_capable(&n) && held_cards(&n).is_empty() && held_card_backends(&n).is_empty());
+        let b = [B.to_string()];
+        assert!(held_refusal(&n, "node_a", "vllm:b", true, Some(&b), &[], &Map::new(), None, false).is_ok(), "no card is lent");
+        assert!(crate::coordinator::classes::paused_backends_of(&n).is_empty());
+    }
+
+    #[test]
     fn a_placement_is_refused_onto_a_lent_card_and_only_when_it_would_take_it() {
         let n = lending_node();
         let e = Map::new();
         let held = |planned: Option<&[String]>, stored: &[String], running: bool, was: bool| {
-            held_refusal(&n, "node_a", "vllm:b", running, planned, stored, &e, was).map_err(|r| r.code)
+            held_refusal(&n, "node_a", "vllm:b", running, planned, stored, &e, Some(&e), was).map_err(|r| r.code)
         };
         let b = [B.to_string()];
         let a = [A.to_string()];
         assert_eq!(held(Some(&b), &[], true, false), Err(GPU_HELD), "a pinned placement onto the lent card");
         assert_eq!(held(Some(&a), &[], true, false), Ok(()), "another card is free");
-        assert_eq!(held(Some(&b), &b, true, true), Ok(()), "a card the placement already holds is not newly taken");
-        assert_eq!(held(Some(&b), &[], false, false), Ok(()), "a stopped placement takes nothing");
+        assert_eq!(held(Some(&b), &b, true, true), Ok(()), "a running placement already on the card: a tuning edit takes nothing new");
+        assert_eq!(held(Some(&b), &b, true, false), Err(GPU_HELD), "a STOPPED placement set running on the lent card is judged on all its cards");
+        assert_eq!(held(Some(&b), &[], false, false), Ok(()), "a placement left stopped takes nothing");
+        assert_eq!(held(Some(&a), &b, true, true), Ok(()), "moved off the lent card");
         // Unpinned: card 0 (free). With GPU_COUNT 2 it takes card 1 too.
         assert_eq!(held(None, &[], true, false), Ok(()));
         let two = env(json!({"GPU_COUNT": "2"}));
-        let r = held_refusal(&n, "node_a", "vllm", true, None, &[], &two, false);
+        let r = held_refusal(&n, "node_a", "vllm", true, None, &[], &two, None, false);
         assert_eq!(r.unwrap_err().code, GPU_HELD, "an unpinned engine of count 2 holds cards 0 and 1");
-        assert!(held_refusal(&n, "node_a", "vllm", true, None, &[], &two, true).is_ok(), "an engine already running is not judged again");
-        assert!(held_refusal(&n, "node_a", "ollama", true, None, &[], &two, false).is_ok(), "only vllm names cards");
-        assert!(held_refusal(&node(), "node_a", "vllm:b", true, Some(&b), &[], &e, false).is_ok(), "no card lent");
+        let one = env(json!({"GPU_COUNT": "1"}));
+        assert!(held_refusal(&n, "node_a", "vllm", true, None, &[], &two, Some(&two), true).is_ok(), "count unchanged on a running engine: no new card");
+        assert_eq!(
+            held_refusal(&n, "node_a", "vllm", true, None, &[], &two, Some(&one), true).unwrap_err().code,
+            GPU_HELD,
+            "raising the count of a running unpinned engine onto the lent card"
+        );
+        assert!(held_refusal(&n, "node_a", "vllm", true, None, &[], &one, Some(&two), true).is_ok(), "lowering it is fine");
+        assert!(held_refusal(&n, "node_a", "ollama", true, None, &[], &two, None, false).is_ok(), "only vllm names cards");
+        assert!(held_refusal(&node(), "node_a", "vllm:b", true, Some(&b), &[], &e, None, false).is_ok(), "no card lent");
     }
 }

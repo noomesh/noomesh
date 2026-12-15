@@ -182,7 +182,7 @@ pub fn cluster_gpu_hold(g: &Globals, args: &[String]) -> Result<i32, Unhandled> 
     }
     let resp = match request_status(g, "POST", &gpu_path(&node, "hold", gpu.is_some()), Some(&body), true, timeout + 90) {
         Ok(v) => v,
-        Err((status, text)) => hold_refused(g, &node, "hold", status, &text, gpu.is_some()),
+        Err((status, text)) => hold_refused(g, &node, "hold", status, &text, gpu.as_deref()),
     };
     if g.json {
         println!("{resp}");
@@ -195,14 +195,15 @@ pub fn cluster_gpu_hold(g: &Globals, args: &[String]) -> Result<i32, Unhandled> 
         let paused = if paused.is_empty() { "no engine was on it".to_string() } else { format!("{} paused", paused.join(", ")) };
         ui::done(&format!("{node}: card {} held{} — {paused}; the other cards keep serving",
             gpu_label(cards), reason.map(|r| format!(" ({r})")).unwrap_or_default()));
-        let generation = mine.first().and_then(|c| c["generation"].as_u64()).unwrap_or(0);
-        println!("{}", ui::muted(&format!("lease: operation {operation}, generation {generation}{}",
+        println!("{}", ui::muted(&format!("lease: operation {operation}{}",
             if immediate { " (immediate: requests in flight were cut)" } else { ", drained first" })));
-        let release = format!("noo cluster gpu release {node} --gpu {} --operation {operation} --generation {generation}", gpu_label(cards));
-        ui::guide(&[
-            (release.as_str(), "ends the hold on those cards: an engine resumes once none of its cards is held and the GPU has stayed free (add --now to resume at once)"),
-            ("noo cluster gpu status <node>", "each card with its lane, holder and expiry"),
-        ]);
+        // Cards held by one operation can carry different generations (a
+        // repeat hold that added a card): one release line per generation.
+        let lines = release_lines(&node, &operation, &mine, cards);
+        let why = "ends the hold on those cards: an engine resumes once none of its cards is held and the GPU has stayed free (add --now to resume at once)";
+        let mut guide: Vec<(&str, &str)> = lines.iter().map(|l| (l.as_str(), why)).collect();
+        guide.push(("noo cluster gpu status <node>", "each card with its lane, holder and expiry"));
+        ui::guide(&guide);
         return Ok(0);
     }
     let paused = paused_list(gc);
@@ -227,6 +228,26 @@ fn cards_of_operation<'a>(gc: &'a Value, operation: &str) -> Vec<&'a Value> {
     gc["held_cards"].as_array().map(|a| a.iter().filter(|c| c["operation_id"].as_str() == Some(operation)).collect()).unwrap_or_default()
 }
 
+/// The release line for each generation among the cards one operation holds:
+/// `--gpu` lists those cards (by index, else UUID) and quotes the operation
+/// and that generation. Only the cards the ask named when it matches any of
+/// the operation's; else all of the operation's. Pure.
+pub(crate) fn release_lines(node: &str, operation: &str, mine: &[&Value], asked: &[Value]) -> Vec<String> {
+    let name = |c: &Value| c["index"].as_u64().map(|i| i.to_string()).or_else(|| c["uuid"].as_str().map(str::to_string)).unwrap_or_default();
+    let asked_names: Vec<String> = asked.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect();
+    let matches_ask = |c: &Value| asked_names.iter().any(|a| *a == name(c) || c["uuid"].as_str() == Some(a.as_str()));
+    let pick: Vec<&&Value> = if mine.iter().any(|c| matches_ask(c)) { mine.iter().filter(|c| matches_ask(c)).collect() } else { mine.iter().collect() };
+    let mut gens: Vec<u64> = pick.iter().map(|c| c["generation"].as_u64().unwrap_or(0)).collect();
+    gens.sort_unstable();
+    gens.dedup();
+    gens.iter()
+        .map(|g| {
+            let cards: Vec<String> = pick.iter().filter(|c| c["generation"].as_u64().unwrap_or(0) == *g).map(|c| name(c)).collect();
+            format!("noo cluster gpu release {node} --gpu {} --operation {operation} --generation {g}", cards.join(","))
+        })
+        .collect()
+}
+
 /// `noo cluster gpu release <node> [--gpu <index|UUID>[,..]] [--operation <id> --generation <n>] [--force] [--now]`
 pub fn cluster_gpu_release(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let GpuArgs::Release { node, operation, generation, force, resume_now, gpu } = parse_gpu_release(args)? else {
@@ -235,7 +256,7 @@ pub fn cluster_gpu_release(g: &Globals, args: &[String]) -> Result<i32, Unhandle
     let body = release_body(operation.as_deref(), generation, force, resume_now, gpu.as_deref());
     let resp = match request_status(g, "POST", &gpu_path(&node, "release", gpu.is_some()), Some(&body), true, 90) {
         Ok(v) => v,
-        Err((status, text)) => hold_refused(g, &node, "release", status, &text, gpu.is_some()),
+        Err((status, text)) => hold_refused(g, &node, "release", status, &text, gpu.as_deref()),
     };
     if g.json {
         println!("{resp}");
@@ -355,7 +376,8 @@ pub fn cluster_gpu_status(g: &Globals, args: &[String]) -> Result<i32, Unhandled
 
 /// Render the gateway's 409 for a hold or release: whose lease it is, what
 /// still runs, or that another transition is in progress.
-fn hold_refused(g: &Globals, node: &str, op: &str, status: u16, text: &str, cards: bool) -> ! {
+fn hold_refused(g: &Globals, node: &str, op: &str, status: u16, text: &str, gpu: Option<&[Value]>) -> ! {
+    let cards = gpu.is_some();
     let body = serde_json::from_str::<Value>(text).ok();
     let msg = body.as_ref()
         .and_then(|v| v["error"].as_str().map(str::to_string))
@@ -378,7 +400,8 @@ fn hold_refused(g: &Globals, node: &str, op: &str, status: u16, text: &str, card
     if status != 409 {
         fail(g.json, ExitCode::RemoteError, "remote_error", &format!("gateway returned {status} for the GPU {op} on {node}: {msg}"), None);
     }
-    let (kind, hint) = refusal_hint(node, op, &msg);
+    let label = gpu.map(gpu_label);
+    let (kind, hint) = refusal_hint_for(node, op, &msg, label.as_deref());
     let msg = format!("{msg}{}", lease_note(text, unix_secs()).map(|n| format!(" — {n}")).unwrap_or_default());
     fail(g.json, ExitCode::RemoteError, kind, &format!("{node}: GPU {op} refused — {msg}"), Some(&hint))
 }
@@ -456,16 +479,25 @@ pub(crate) fn lease_note(body: &str, now: i64) -> Option<String> {
 
 /// The exit kind and the remedy for a 409's machine-readable code.
 pub(crate) fn refusal_hint(node: &str, op: &str, msg: &str) -> (&'static str, String) {
+    refusal_hint_for(node, op, msg, None)
+}
+
+/// The same for a hold or release that named cards (`cards` is `--gpu` as
+/// typed): every remedy keeps the card form, so a refused card ask never
+/// points at a node-wide command.
+pub(crate) fn refusal_hint_for(node: &str, op: &str, msg: &str, cards: Option<&str>) -> (&'static str, String) {
+    let gpu = cards.map(|c| format!(" --gpu {c}")).unwrap_or_default();
+    let look = if cards.is_some() { format!("noo cluster gpu status {node}") } else { format!("noo cluster verify {node}") };
     if msg.starts_with("held_by_other") {
-        ("gpu_held_by_other", format!("noo cluster gpu {op} {node} --force   # take it over (audited); or quote the lease's --operation and --generation"))
+        ("gpu_held_by_other", format!("noo cluster gpu {op} {node}{gpu} --force   # take it over (audited); or quote the lease's --operation and --generation"))
     } else if msg.starts_with("drain_timeout") {
-        ("gpu_drain_timeout", format!("noo cluster gpu hold {node} --timeout 600   # wait longer; --immediate cuts what runs (emergency)"))
+        ("gpu_drain_timeout", format!("noo cluster gpu hold {node}{gpu} --timeout 600   # wait longer; --immediate cuts what runs (emergency)"))
     } else if msg.starts_with("transition_in_progress") || msg.contains("already in progress") {
-        ("gpu_transition_in_progress", format!("noo cluster verify {node}   # wait for the running hold or release to finish"))
+        ("gpu_transition_in_progress", format!("{look}   # wait for the running hold or release to finish"))
     } else if msg.starts_with("not_held") {
-        ("gpu_not_held", format!("noo cluster verify {node}   # the gpu row shows the node's state"))
+        ("gpu_not_held", format!("{look}   # the {} shows what is held", if cards.is_some() { "card list" } else { "gpu row" }))
     } else {
-        ("gpu_hold_refused", format!("noo cluster verify {node}"))
+        ("gpu_hold_refused", look)
     }
 }
 
@@ -605,6 +637,46 @@ mod tests {
         assert_eq!(refusal_hint("host3", "hold", "transition_in_progress: ...").0, "gpu_transition_in_progress");
         assert_eq!(refusal_hint("host3", "hold", "a GPU hold or release on host3 is already in progress").0, "gpu_transition_in_progress");
         assert_eq!(refusal_hint("host3", "release", "not_held: the node's GPU is not held").0, "gpu_not_held");
+    }
+
+    #[test]
+    fn a_refused_card_ask_keeps_the_card_form_in_every_remedy() {
+        let (k, h) = refusal_hint_for("host3", "release", "held_by_other: held by a (operation op-1, generation 2)", Some("1"));
+        assert_eq!(k, "gpu_held_by_other");
+        assert!(h.starts_with("noo cluster gpu release host3 --gpu 1 --force"), "{h}");
+        let (_, h) = refusal_hint_for("host3", "hold", "held_by_other: x", Some("0,GPU-abc"));
+        assert!(h.starts_with("noo cluster gpu hold host3 --gpu 0,GPU-abc --force"), "{h}");
+        let (k, h) = refusal_hint_for("host3", "hold", "drain_timeout: still in flight after 2m0s (vllm:b: 1)", Some("1"));
+        assert_eq!(k, "gpu_drain_timeout");
+        assert!(h.starts_with("noo cluster gpu hold host3 --gpu 1 --timeout 600") && h.contains("--immediate"), "{h}");
+        for msg in ["transition_in_progress: x", "not_held: the card is not held", "something else"] {
+            let (_, h) = refusal_hint_for("host3", "release", msg, Some("1"));
+            assert!(h.starts_with("noo cluster gpu status host3"), "{h}");
+        }
+        // No card named: the node-wide remedies, as they were.
+        assert_eq!(refusal_hint_for("host3", "hold", "drain_timeout: x", None), refusal_hint("host3", "hold", "drain_timeout: x"));
+        // Every remedy of the card path goes through the card hint.
+        let own = crate::test_src::own_code(include_str!("cluster_gpu.rs"));
+        let f = crate::test_src::fn_body(&own, "fn hold_refused(");
+        assert!(f.contains("refusal_hint_for(node, op, &msg, label.as_deref())") && !f.contains("refusal_hint(node"), "{f}");
+    }
+
+    #[test]
+    fn a_repeat_hold_that_added_a_card_prints_one_release_line_per_generation() {
+        let c0 = serde_json::json!({"index": 0, "uuid": CARD_A, "generation": 1});
+        let c1 = serde_json::json!({"index": 1, "uuid": "GPU-b", "generation": 2});
+        let mine = vec![&c0, &c1];
+        let both = vec![serde_json::json!(0), serde_json::json!(1)];
+        assert_eq!(release_lines("n", "op-1", &mine, &both), [
+            "noo cluster gpu release n --gpu 0 --operation op-1 --generation 1",
+            "noo cluster gpu release n --gpu 1 --operation op-1 --generation 2",
+        ]);
+        // Only the cards the ask named (by index or UUID).
+        let one = vec![serde_json::json!(CARD_A)];
+        assert_eq!(release_lines("n", "op-1", &mine, &one), ["noo cluster gpu release n --gpu 0 --operation op-1 --generation 1"]);
+        // One generation: one line listing the cards.
+        let c2 = serde_json::json!({"index": 1, "uuid": "GPU-b", "generation": 1});
+        assert_eq!(release_lines("n", "op-1", &[&c0, &c2], &both), ["noo cluster gpu release n --gpu 0,1 --operation op-1 --generation 1"]);
     }
 
     #[test]

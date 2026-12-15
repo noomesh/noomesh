@@ -434,14 +434,19 @@ stopped the way a node-wide hold stops it, with the same lease, expiry and
 refusal when a request is still running at the drain timeout; an engine on
 another card keeps serving and keeps taking traffic, and only the lanes the
 agent reports yielded leave routing. An engine started with no cards named
-holds cards `0..N-1` for `GPU_COUNT` N (default one), so lending card 0
-yields it and lending card 1 of a node whose only engine is that single-card
-one yields nothing: the hold still succeeds, and the card is marked held, so a
+sits on cards `0..N-1` for `GPU_COUNT` N (default one), or on every card when
+its GPU count is `all` (llama.cpp; ollama by default), so lending card 0
+yields a count-one engine and lending card 1 of a node whose only engine is
+that single-card one yields nothing: an engine that uses no GPU is never
+held, and the hold still succeeds, and the card is marked held, so a
 lane naming it does not start (`gpu_device_held`) and `noo cluster place` onto
 it is refused (`gpu_held`). `noo cluster gpu release <node> --gpu 1` ends one
 card's hold; a bare `release` (a force) ends everything held on the node. An
 engine resumes only when none of its cards is held, and never while the whole
-node is. `noo cluster gpu status <node>` lists every card with its lane and
+node is. While a card is lent the automatic yield judges the other cards
+only, so a borrower on the lent card never stops an engine on another one,
+and a card released without `--now` waits on its own memory before its
+engines start and never moves the node to yielded. `noo cluster gpu status <node>` lists every card with its lane and
 holder. The whole-node `gpu mode` stays per node. A node whose agent
 predates single-card holds is refused (`gpu_card_hold_unsupported`), and a
 gateway that predates them answers 404; neither widens the ask to the whole
