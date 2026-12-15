@@ -234,7 +234,7 @@ pub use at_rest_seal::{at_rest_finalize, at_rest_seal};
 pub use cluster_host_telemetry::{cluster_host_telemetry_apply, cluster_host_telemetry_usage};
 pub use cluster_vendor::{cluster_vendor_install, cluster_vendor_stage, cluster_vendor_status, cluster_vendor_usage};
 pub use cluster_push_secrets::cluster_push_secrets;
-pub use cluster_gpu::{cluster_gpu_hold, cluster_gpu_release};
+pub use cluster_gpu::{cluster_gpu_hold, cluster_gpu_release, cluster_gpu_status};
 pub use cluster_gpu_mode::cluster_gpu_mode;
 pub use cluster_reserve::{cluster_release, cluster_reservations, cluster_reserve, cluster_workloads};
 pub use cluster_node_workloads::{cluster_workloads_place, cluster_workloads_retry, cluster_workloads_show, cluster_workloads_unplace};

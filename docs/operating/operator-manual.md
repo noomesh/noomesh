@@ -426,6 +426,28 @@ stalled lane stands behind its sibling for five minutes. `noo cluster class list
 predates this routes only the default lane, and an agent that predates lanes
 reports none, so nothing changes until both are current.
 
+### Lending one card of a node
+
+A GPU hold can name cards: `noo cluster gpu hold <node> --gpu 1` lends card 1
+and nothing else. Every engine whose cards touch the lent set is drained and
+stopped the way a node-wide hold stops it, with the same lease, expiry and
+refusal when a request is still running at the drain timeout; an engine on
+another card keeps serving and keeps taking traffic, and only the lanes the
+agent reports yielded leave routing. An engine started with no cards named
+holds cards `0..N-1` for `GPU_COUNT` N (default one), so lending card 0
+yields it and lending card 1 of a node whose only engine is that single-card
+one yields nothing: the hold still succeeds, and the card is marked held, so a
+lane naming it does not start (`gpu_device_held`) and `noo cluster place` onto
+it is refused (`gpu_held`). `noo cluster gpu release <node> --gpu 1` ends one
+card's hold; a bare `release` (a force) ends everything held on the node. An
+engine resumes only when none of its cards is held, and never while the whole
+node is. `noo cluster gpu status <node>` lists every card with its lane and
+holder. The whole-node `gpu mode` stays per node. A node whose agent
+predates single-card holds is refused (`gpu_card_hold_unsupported`), and a
+gateway that predates them answers 404; neither widens the ask to the whole
+node. Declared classes are unchanged: they rely on the held node's own
+refusal and the next candidate.
+
 ### Batch chat shares the same backends
 
 `POST /api/inference/batches` (and `/api/external/inference/batches`) runs an
