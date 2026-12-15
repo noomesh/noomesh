@@ -138,7 +138,7 @@ fn a_refusal_body_is_machine_readable() {
 // ───────────────────────────── the gate ─────────────────────────────
 
 fn lane(backend: &str, total: Option<u32>, agent: u32) -> Lane {
-    Lane { url: format!("https://{backend}.example:8081"), backend: backend.to_string(), slots_total: total, agent_in_flight: agent }
+    Lane { url: format!("https://{backend}.example"), backend: backend.to_string(), slots_total: total, agent_in_flight: agent }
 }
 
 #[test]
