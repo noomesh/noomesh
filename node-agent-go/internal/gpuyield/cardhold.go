@@ -12,10 +12,14 @@ package gpuyield
 // and an engine on other cards keeps serving. A node-wide hold is all cards:
 // the two compose, and an engine resumes only when none of its cards is held.
 //
-// An engine's cards are, in order: the cards its container was started on
-// (the noo.gpu.devices label), the cards its placement is pinned to, else the
-// implicit ones: card indices 0..N-1 for GPU_COUNT N (default 1), the same
-// assumption the lane rules make (reconcile/lane_rules.go implicitCards).
+// An engine that does not use the GPU sits on no card, and is never held,
+// gated or refused by a card hold. A GPU engine's cards are, in order: the
+// cards its container was started on (the noo.gpu.devices label), the cards
+// its placement is pinned to, else the implicit ones: every card for an
+// engine whose GPU count is "all" (llama.cpp, and ollama unless
+// NOO_OLLAMA_GPU_COUNT says a number), card indices 0..N-1 for a count of N
+// (vLLM's GPU_COUNT, default 1), the assumption the lane rules make
+// (reconcile/lane_rules.go implicitCards).
 // Holding a card no engine sits on yields nothing and succeeds; the card is
 // still marked held, so a lane naming it is refused to start.
 //
@@ -38,12 +42,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	"github.com/noomesh/noomesh/node-agent-go/internal/docker"
 	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
 )
@@ -91,12 +97,48 @@ func (c *Controller) cardCapableLocked() bool {
 	return c.cards != nil && goos != "darwin"
 }
 
-// engineCardsLocked is the card UUIDs a GPU engine holds (see the file doc).
+// implicitCardCount is how many cards an engine with no cards named is asked
+// for: -1 for all of them, else N (cards 0..N-1). It follows the spec's own
+// GPU count (docker/backends.go): vLLM's GPU_COUNT (default 1); llama.cpp
+// "all"; ollama's NOO_OLLAMA_GPU_COUNT (default "all", 0 = CPU); the rest 1.
+func implicitCardCount(backend string, env map[string]string) int {
+	switch {
+	case backendkey.IsKind(backend, "vllm"):
+		if n, err := strconv.Atoi(strings.TrimSpace(env["GPU_COUNT"])); err == nil && n > 1 {
+			return n
+		}
+		return 1
+	case backendkey.IsKind(backend, "llamacpp"):
+		return -1
+	case backendkey.IsKind(backend, "ollama"):
+		v := strings.ToLower(strings.TrimSpace(os.Getenv("NOO_OLLAMA_GPU_COUNT")))
+		if v == "" || v == "all" {
+			return -1
+		}
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+		return -1
+	}
+	return 1
+}
+
+// cardEngineLocked: the backend uses the GPU (running on it, or placed on it),
+// or a previous run said it did and this one has not looked yet.
+func (c *Controller) cardEngineLocked(backend string) bool {
+	return c.isGPUBackendLocked(backend) || len(c.restored[backend]) > 0
+}
+
+// engineCardsLocked is the card UUIDs a GPU engine holds (see the file doc);
+// none for an engine that does not use the GPU.
 func (c *Controller) engineCardsLocked(backend string) []string {
+	if !c.cardEngineLocked(backend) {
+		return nil
+	}
 	if u := c.labelCards[backend]; len(u) > 0 {
 		return u
 	}
-	n := 1
+	var env map[string]string
 	for _, p := range c.placed {
 		if p.Backend != backend {
 			continue
@@ -104,20 +146,33 @@ func (c *Controller) engineCardsLocked(backend string) []string {
 		if len(p.GPUDevices) > 0 {
 			return p.GPUDevices
 		}
-		if v, err := strconv.Atoi(strings.TrimSpace(p.Env["GPU_COUNT"])); err == nil && v > 1 {
-			n = v
-		}
+		env = p.Env
 		break
 	}
-	byIndex := map[int]string{}
-	for _, card := range c.cardList {
-		byIndex[card.Index] = card.UUID
-	}
+	n := implicitCardCount(backend, env)
 	var out []string
-	for i := 0; i < n; i++ {
-		if u, ok := byIndex[i]; ok {
-			out = append(out, u)
+	if n != 0 {
+		byIndex := map[int]string{}
+		var order []int
+		for _, card := range c.cardList {
+			byIndex[card.Index] = card.UUID
+			order = append(order, card.Index)
 		}
+		sort.Ints(order)
+		if n < 0 {
+			for _, i := range order {
+				out = append(out, byIndex[i])
+			}
+		} else {
+			for i := 0; i < n; i++ {
+				if u, ok := byIndex[i]; ok {
+					out = append(out, u)
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return c.restored[backend]
 	}
 	return out
 }
@@ -141,7 +196,7 @@ func (c *Controller) cardHeldLocked(backend string) string {
 func (c *Controller) HeldCardOf(backend string, devices []string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.cardLeases) == 0 {
+	if len(c.cardLeases) == 0 || !c.cardEngineLocked(backend) {
 		return ""
 	}
 	for _, u := range devices {
@@ -173,7 +228,7 @@ func (c *Controller) heldCardsLocked() []string {
 // pausedWithCardsLocked is the node's paused backends plus the engines a
 // held card keeps down.
 func (c *Controller) pausedWithCardsLocked() []string {
-	if len(c.cardLeases) == 0 {
+	if len(c.cardLeases) == 0 && len(c.cardWait) == 0 {
 		return sortedKeys(c.paused)
 	}
 	set := map[string]bool{}
@@ -186,6 +241,9 @@ func (c *Controller) pausedWithCardsLocked() []string {
 		if c.cardHeldLocked(b) != "" {
 			set[b] = true
 		}
+	}
+	for b := range c.cardWait {
+		set[b] = true
 	}
 	return sortedKeys(set)
 }
@@ -252,7 +310,41 @@ func (c *Controller) persistableCardsLocked() (map[string]*Lease, map[string]str
 	return leases, stopped
 }
 
+// persistableCardWaitLocked: the engines waiting to resume, and each GPU
+// engine's cards while any card is held (so a restart knows them at once).
+// Both empty, so nothing is written, with no card in play.
+func (c *Controller) persistableCardWaitLocked() (map[string]string, map[string][]string) {
+	var wait map[string]string
+	if len(c.cardWait) > 0 {
+		wait = map[string]string{}
+		for k, v := range c.cardWait {
+			wait[k] = v
+		}
+	}
+	var engines map[string][]string
+	if len(c.cardLeases) > 0 || len(c.cardWait) > 0 {
+		engines = map[string][]string{}
+		for b := range c.gpuSet {
+			if u := c.engineCardsLocked(b); len(u) > 0 {
+				engines[b] = append([]string(nil), u...)
+			}
+		}
+		for b, u := range c.restored {
+			if _, ok := engines[b]; !ok {
+				engines[b] = u
+			}
+		}
+	}
+	return wait, engines
+}
+
 func (c *Controller) restoreCardsLocked(p persisted) {
+	for k, v := range p.CardWait {
+		c.cardWait[k] = v
+	}
+	if len(p.CardBackends) > 0 {
+		c.restored = p.CardBackends
+	}
 	for u, l := range p.CardLeases {
 		if l != nil {
 			c.cardLeases[u] = l
@@ -284,7 +376,7 @@ func (c *Controller) dropCardLeasesLocked(cards []string) map[string]string {
 }
 
 // moveFreedCardsLocked hands freed engines to the node's own pause: they stay
-// down until the automatic policy (or a resume) starts them.
+// down until the node's policy (or a resume) starts them.
 func (c *Controller) moveFreedCardsLocked(freed map[string]string) {
 	for b, id := range freed {
 		c.stopped[b] = id
@@ -292,24 +384,38 @@ func (c *Controller) moveFreedCardsLocked(freed map[string]string) {
 	}
 }
 
-// settleFreedLocked is the tail of a per-card release or expiry: the freed
-// engines resume at once (resumeNow, and the node is not held as a whole), or
-// go back to the automatic policy, which starts them once the GPU stays free.
+// forgetEngineLocked drops every pause record of an engine that is no longer
+// placed: placing it again starts it, and the heartbeat stops listing it.
+func (c *Controller) forgetEngineLocked(b string) {
+	delete(c.stopped, b)
+	delete(c.paused, b)
+	delete(c.cardStopped, b)
+	delete(c.cardWait, b)
+	delete(c.cardClear, b)
+}
+
+// settleFreedLocked is the tail of a per-card release or expiry. A freed
+// engine that is no longer placed is forgotten. The rest resume at once
+// (resumeNow, and the node is not held as a whole); or, on a node that is
+// itself yielded or held, join the node's own pause; or else wait on their
+// own cards alone, for the same window a yielded node waits (cardWaitLocked).
+// The node's state is never moved by a card.
 func (c *Controller) settleFreedLocked(freed map[string]string, resumeNow bool, why string) (act actions) {
+	for b := range freed {
+		if !c.stillPlacedLocked(b) {
+			c.forgetEngineLocked(b)
+			delete(freed, b)
+		}
+	}
 	if len(freed) == 0 {
 		c.saveLocked()
 		return act
 	}
-	c.moveFreedCardsLocked(freed)
 	if resumeNow && c.state != StateHeld && c.state != StateDraining {
 		act.start = map[string]string{}
 		for b, id := range freed {
-			if !c.stillPlacedLocked(b) {
-				continue
-			}
 			act.start[b] = id
-			delete(c.stopped, b)
-			delete(c.paused, b)
+			c.forgetEngineLocked(b)
 		}
 		c.startWarmLocked(c.now())
 		act.resumed = true
@@ -317,11 +423,13 @@ func (c *Controller) settleFreedLocked(freed map[string]string, resumeNow bool, 
 		c.saveLocked()
 		return act
 	}
-	if c.state == StateFree || c.state == StateShared {
-		c.state = StateYielded
-		c.since = c.now()
-		c.reason = "hold released; resuming when the GPU is free"
-		c.clearAt = time.Time{}
+	if c.state == StateYielded || c.state == StateHeld || c.state == StateDraining {
+		c.moveFreedCardsLocked(freed)
+	} else {
+		for b, id := range freed {
+			c.cardWait[b] = id
+			delete(c.cardClear, b)
+		}
 	}
 	c.saveLocked()
 	return act
@@ -365,11 +473,11 @@ func (c *Controller) expireCardLeasesLocked() {
 // a node-wide pause. Not while a hold or release is in progress: the drain
 // has its own say about when an engine stops.
 func (c *Controller) enforceCardsLocked(act *actions, backends []docker.GPUBackend) {
-	if len(c.cardLeases) == 0 || c.transition {
+	if (len(c.cardLeases) == 0 && len(c.cardWait) == 0) || c.transition {
 		return
 	}
 	for _, b := range backends {
-		if !b.Running || c.cardHeldLocked(b.Backend) == "" {
+		if !b.Running || (c.cardHeldLocked(b.Backend) == "" && c.cardWait[b.Backend] == "") {
 			continue
 		}
 		dup := false
@@ -382,7 +490,11 @@ func (c *Controller) enforceCardsLocked(act *actions, backends []docker.GPUBacke
 			continue
 		}
 		act.stop = append(act.stop, b)
-		c.cardStopped[b.Backend] = b.ID
+		if c.cardWait[b.Backend] != "" {
+			c.cardWait[b.Backend] = b.ID
+		} else {
+			c.cardStopped[b.Backend] = b.ID
+		}
 		if act.why == "" {
 			act.why = "GPU card held"
 		}
@@ -390,17 +502,18 @@ func (c *Controller) enforceCardsLocked(act *actions, backends []docker.GPUBacke
 }
 
 // validCardsLocked judges a hold or release's cards against the node's own
-// card list: every UUID named once and on this node.
-func (c *Controller) validCardsLocked(cards []string) error {
+// card list: every UUID named once and on this node. A release may also name
+// a card that is held but no longer listed (it left the node), by its UUID.
+func (c *Controller) validCardsLocked(cards []string, release bool) error {
 	if c.cards == nil || goos == "darwin" {
 		return fmt.Errorf("this agent has no GPU card list; a hold on named cards is not available here")
-	}
-	if len(c.cardList) == 0 {
-		return fmt.Errorf("this node's GPU cards could not be listed; no card can be named")
 	}
 	live := map[string]bool{}
 	for _, card := range c.cardList {
 		live[card.UUID] = true
+	}
+	if len(live) == 0 && !(release && len(c.cardLeases) > 0) {
+		return fmt.Errorf("this node's GPU cards could not be listed; no card can be named")
 	}
 	seen := map[string]bool{}
 	for _, u := range cards {
@@ -411,7 +524,7 @@ func (c *Controller) validCardsLocked(cards []string) error {
 			return fmt.Errorf("gpu_devices names %s twice", u)
 		}
 		seen[u] = true
-		if !live[u] {
+		if !live[u] && !(release && c.cardLeases[u] != nil) {
 			return fmt.Errorf("%s is not a card on this node", u)
 		}
 	}
@@ -472,7 +585,7 @@ func (c *Controller) holdCards(ctx context.Context, req HoldRequest) (Contention
 		c.mu.Unlock()
 		return c.Report(), ErrTransition
 	}
-	if err := c.validCardsLocked(req.Cards); err != nil {
+	if err := c.validCardsLocked(req.Cards, false); err != nil {
 		c.mu.Unlock()
 		return c.Report(), err
 	}
@@ -615,7 +728,7 @@ func (c *Controller) releaseCards(ctx context.Context, req ReleaseRequest) (Cont
 		c.mu.Unlock()
 		return c.Report(), ErrTransition
 	}
-	if err := c.validCardsLocked(req.Cards); err != nil {
+	if err := c.validCardsLocked(req.Cards, true); err != nil {
 		c.mu.Unlock()
 		return c.Report(), err
 	}
@@ -645,4 +758,184 @@ func (c *Controller) releaseCards(ctx context.Context, req ReleaseRequest) (Cont
 	c.mu.Unlock()
 	c.execute(ctx, act)
 	return c.Report(), nil
+}
+
+// pruneCardsLocked forgets a card-stopped engine that no longer sits on any
+// held card (placed again on other cards, say): a later release of the old
+// card must neither stop nor pause it.
+func (c *Controller) pruneCardsLocked() {
+	if len(c.cardStopped) == 0 || (len(c.cardList) == 0 && len(c.restored) == 0) {
+		return
+	}
+	for b := range c.cardStopped {
+		if c.cardHeldLocked(b) == "" {
+			delete(c.cardStopped, b)
+		}
+	}
+}
+
+// excludedCardsLocked is the cards the automatic policy leaves out of its
+// judgement: the lent ones, and the cards of an engine waiting to resume
+// after its card was handed back (they are judged for that engine alone).
+// nil while there are none.
+func (c *Controller) excludedCardsLocked() map[string]bool {
+	if len(c.cardLeases) == 0 && len(c.cardWait) == 0 {
+		return nil
+	}
+	ex := map[string]bool{}
+	for u := range c.cardLeases {
+		ex[u] = true
+	}
+	for b := range c.cardWait {
+		for _, u := range c.engineCardsLocked(b) {
+			ex[u] = true
+		}
+	}
+	return ex
+}
+
+// cardViewLocked narrows a reading to the cards want accepts, by each card's
+// own memory (Reading.PerCard) and the compute apps that named their card.
+// ok is false when the cards cannot be read one by one: no per-card figures,
+// or they do not line up with the node's card list. Apps that did not name
+// their card make the view unresolved, so it is judged by accounting.
+func (c *Controller) cardViewLocked(r Reading, want func(uuid string) bool) (v Reading, in map[string]bool, ok bool) {
+	if !r.Measured || len(r.PerCard) == 0 || len(r.PerCard) != len(c.cardList) {
+		return r, nil, false
+	}
+	byIndex := map[int]string{}
+	for _, card := range c.cardList {
+		byIndex[card.Index] = card.UUID
+	}
+	in = map[string]bool{}
+	v = Reading{Measured: true, AppsResolved: r.AppsResolved}
+	for _, pc := range r.PerCard {
+		u, known := byIndex[pc.Index]
+		if !known {
+			return r, nil, false
+		}
+		if want(u) {
+			in[u] = true
+			v.TotalMB += pc.TotalMB
+			v.UsedMB += pc.UsedMB
+			v.Cards++
+		}
+	}
+	if r.AppsResolved {
+		for _, a := range r.Apps {
+			if a.UUID == "" {
+				v.AppsResolved, v.Apps = false, nil
+				break
+			}
+			if in[a.UUID] {
+				v.Apps = append(v.Apps, a)
+			}
+		}
+	}
+	return v, in, true
+}
+
+// viewBackendsLocked are the backends a card view judges: those that are not
+// kept down for a card and sit on a card of the view (or on none known).
+func (c *Controller) viewBackendsLocked(backends []docker.GPUBackend, in map[string]bool) []docker.GPUBackend {
+	var out []docker.GPUBackend
+	for _, b := range backends {
+		if c.cardHeldLocked(b.Backend) != "" || c.cardWait[b.Backend] != "" {
+			continue
+		}
+		cards := c.engineCardsLocked(b.Backend)
+		if len(cards) == 0 {
+			out = append(out, b)
+			continue
+		}
+		for _, u := range cards {
+			if in[u] {
+				out = append(out, b)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// cardSuspendLocked is the automatic policy while a card is lent and the
+// cards cannot be read one by one: it judges nothing (a node-wide sum would
+// count the borrower on the lent card against the engines on the others). A
+// pause already in force stays.
+func (c *Controller) cardSuspendLocked(backends []docker.GPUBackend) (act actions) {
+	c.pressureAt, c.clearAt = time.Time{}, time.Time{}
+	c.foreignMB, c.needMB = 0, 0
+	return c.enforceLocked(backends)
+}
+
+// cardWaitLocked finishes a tick for the engines a released card handed back:
+// each starts once its own cards have stayed clear of foreign use for the
+// resume window (NOO_GPU_RESUME_AFTER_S), judged on those cards alone, as a
+// yielded node is judged on the whole GPU. A node that has since yielded or
+// been held takes them into its own pause.
+func (c *Controller) cardWaitLocked(act actions, r Reading, backends []docker.GPUBackend) actions {
+	if len(c.cardWait) == 0 {
+		return act
+	}
+	if c.state != StateFree && c.state != StateShared {
+		c.moveFreedCardsLocked(c.cardWait)
+		c.cardWait, c.cardClear = map[string]string{}, map[string]time.Time{}
+		c.saveLocked()
+		return act
+	}
+	if !r.Measured && c.cfg.Enabled {
+		return act // freeness cannot be confirmed: stay down
+	}
+	now := c.now()
+	names := make([]string, 0, len(c.cardWait))
+	for b := range c.cardWait {
+		names = append(names, b)
+	}
+	sort.Strings(names)
+	started := false
+	for _, b := range names {
+		if !c.stillPlacedLocked(b) {
+			continue // as a node's own pause: left down
+		}
+		if c.cfg.Enabled {
+			cards := map[string]bool{}
+			for _, u := range c.engineCardsLocked(b) {
+				cards[u] = true
+			}
+			v, in, ok := c.cardViewLocked(r, func(u string) bool { return cards[u] })
+			if !ok || v.Cards == 0 {
+				delete(c.cardClear, b)
+				continue
+			}
+			c.judgeCards = v.Cards
+			att := c.attribute(v, c.viewBackendsLocked(backends, in))
+			need := c.needForLocked(b, v.TotalMB)
+			if att.foreignMB > c.cfg.ForeignMB || att.unknownMB > 0 || (need > 0 && v.TotalMB-att.foreignMB < need) {
+				delete(c.cardClear, b)
+				continue
+			}
+			if c.cardClear[b].IsZero() {
+				c.cardClear[b] = now
+			}
+			if now.Sub(c.cardClear[b]) < c.cfg.ResumeAfter {
+				continue
+			}
+		}
+		if act.start == nil {
+			act.start = map[string]string{}
+		}
+		act.start[b] = c.cardWait[b]
+		c.forgetEngineLocked(b)
+		started = true
+	}
+	c.judgeCards = 0
+	if started {
+		c.startWarmLocked(now)
+		act.resumed = true
+		if act.why == "" {
+			act.why = fmt.Sprintf("card clear for %s", c.cfg.ResumeAfter)
+		}
+		c.saveLocked()
+	}
+	return act
 }

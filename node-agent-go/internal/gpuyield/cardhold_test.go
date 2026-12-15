@@ -30,8 +30,10 @@ func twoCards() ([]hardware.GPUCard, error) {
 // `vllm:b` is pinned to card B (running, the label says so).
 func cardRig(t *testing.T) (*Controller, *fakeDocker, *clock, *fakeDrainer) {
 	t.Helper()
-	c, p, d, clk := rig(t, nil)
-	p.r = pidReading(8000, 0)
+	c, _, d, clk := rig(t, nil)
+	sp := &scopeProbe{d: d, cards: 2, foreign: map[int]int{}}
+	c.probe = sp
+	c.cgroupOf = sp.cgroup
 	d.ctrs = append(d.ctrs, docker.GPUBackend{Backend: "vllm:b", ID: laneID, Name: "noo-vllm-b", Running: true, Cards: []string{cardB}})
 	c.SetPlacements([]Placed{
 		{Backend: "vllm", Env: map[string]string{"GPU_MEMORY_UTILIZATION": "0.5"}},
@@ -127,10 +129,11 @@ func TestHoldingACardNoEngineSitsOnSucceedsAndMarksIt(t *testing.T) {
 	if len(r.HeldCards) != 1 || len(r.HeldCards[0].Backends) != 0 || len(r.PausedBackends) != 0 {
 		t.Fatalf("the card is held with no engine on it: %+v", r)
 	}
+	c.SetPlacements([]Placed{{Backend: "vllm", Env: map[string]string{"GPU_MEMORY_UTILIZATION": "0.5"}}, {Backend: "vllm:c", GPUDevices: []string{cardB}}})
 	if got := c.HeldCardOf("vllm:c", []string{cardB}); got != cardB {
 		t.Fatalf("a new lane naming the card sees it held: %q", got)
 	}
-	if got := c.HeldCardOf("vllm:c", []string{cardA}); got != "" {
+	if got := c.HeldCardOf("vllm", []string{cardA}); got != "" {
 		t.Fatalf("a free card is free: %q", got)
 	}
 }
@@ -138,6 +141,7 @@ func TestHoldingACardNoEngineSitsOnSucceedsAndMarksIt(t *testing.T) {
 func TestACardHoldIsRefusedToStartANewLaneWithItsToken(t *testing.T) {
 	// The reconciler's refusal text leads with gpu_device_held (reconcile).
 	c, _, _, _ := cardRig(t)
+	c.SetPlacements([]Placed{{Backend: "vllm:c", GPUDevices: []string{cardB}}})
 	hold(t, c, "op-1", cardB)
 	SetDefault(c)
 	defer SetDefault(nil)
@@ -202,13 +206,13 @@ func TestAReleasedCardHandsBackToTheAutomaticPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.State != StateYielded || len(d.starts) != 0 {
-		t.Fatalf("not resumed at once: %+v starts=%v", r, d.starts)
+	if r.State != StateFree || len(d.starts) != 0 || !c.Holds("vllm:b") {
+		t.Fatalf("not resumed at once, and the node is not yielded by a card: %+v starts=%v", r, d.starts)
 	}
-	// The GPU stays clear for the resume window, then the engine starts.
+	// The card stays clear for the resume window, then the engine starts.
 	tickFor(c, clk, 3*time.Minute)
-	if !reflect.DeepEqual(d.starts, []string{laneID}) {
-		t.Fatalf("resumed by the automatic policy: %v", d.starts)
+	if !reflect.DeepEqual(d.starts, []string{laneID}) || c.Holds("vllm:b") || c.Report().State != StateFree {
+		t.Fatalf("resumed by the card's own wait: %v", d.starts)
 	}
 }
 
@@ -267,7 +271,7 @@ func TestACardHoldExpiresPerCard(t *testing.T) {
 	if len(r.HeldCards) != 1 || r.HeldCards[0].UUID != cardA {
 		t.Fatalf("card B expired, card A stays: %+v", r.HeldCards)
 	}
-	if r.State != StateYielded || !c.Holds("vllm:b") || len(d.starts) != 0 {
+	if r.State != StateFree || !c.Holds("vllm:b") || len(d.starts) != 0 {
 		t.Fatalf("the expired card's engine goes to the automatic policy, never resumed at once: %+v", r)
 	}
 }
@@ -397,5 +401,81 @@ func TestNodeWideHoldAndReleaseAreUnchangedByCardSupport(t *testing.T) {
 	}
 	if _, err := c.Release(context.Background(), ReleaseRequest{OperationID: "op-1", Generation: 1, ResumeNow: true}); err != nil || len(d.starts) != 2 {
 		t.Fatalf("node-wide release: %v %v", err, d.starts)
+	}
+}
+
+// scopeProbe reads like nvidia-smi on a node with `cards` cards: the engines
+// the fake docker runs hold 8000 MiB each on their own card (vllm card 0,
+// vllm:b card 1, vllm:c card 2), and `foreign` is another program's use per
+// card index.
+type scopeProbe struct {
+	d         *fakeDocker
+	cards     int
+	foreign   map[int]int
+	noPerCard bool
+}
+
+const laneC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+const cardC = "GPU-00000000-0000-0000-0000-00000000000c"
+
+var scopeUUIDs = []string{cardA, cardB, cardC}
+
+func (p *scopeProbe) cgroup(pid int) string {
+	switch pid {
+	case 100:
+		return "0::/system.slice/docker-" + vllmID + ".scope\n"
+	case 101:
+		return "0::/system.slice/docker-" + laneID + ".scope\n"
+	case 102:
+		return "0::/system.slice/docker-" + laneC + ".scope\n"
+	}
+	return "0::/user.slice\n"
+}
+
+func (p *scopeProbe) Read(context.Context) Reading {
+	used := make([]int, p.cards)
+	var apps []ComputeApp
+	for _, b := range p.d.ctrs {
+		if !b.Running {
+			continue
+		}
+		pid, card := 100, 0
+		switch b.ID {
+		case laneID:
+			pid = 101
+		case laneC:
+			pid = 102
+		}
+		for i, u := range scopeUUIDs { // the engine runs on the card its container was started on
+			if len(b.Cards) > 0 && b.Cards[0] == u {
+				card = i
+			}
+		}
+		apps = append(apps, ComputeApp{PID: pid, UsedMB: 8000, UUID: scopeUUIDs[card]})
+		used[card] += 8000
+	}
+	for i, mb := range p.foreign {
+		if mb > 0 {
+			apps = append(apps, ComputeApp{PID: 200 + i, UsedMB: mb, UUID: scopeUUIDs[i]})
+			used[i] += mb
+		}
+	}
+	r := Reading{Measured: true, TotalMB: p.cards * 16384, Cards: p.cards, Apps: apps, AppsResolved: true}
+	for i, u := range used {
+		r.UsedMB += u
+		if !p.noPerCard {
+			r.PerCard = append(r.PerCard, CardMem{Index: i, UsedMB: u, TotalMB: 16384})
+		}
+	}
+	return r
+}
+
+func cardsOf(n int) func() ([]hardware.GPUCard, error) {
+	return func() ([]hardware.GPUCard, error) {
+		var out []hardware.GPUCard
+		for i := 0; i < n; i++ {
+			out = append(out, hardware.GPUCard{Index: i, UUID: scopeUUIDs[i], Name: "T"})
+		}
+		return out, nil
 	}
 }

@@ -20,6 +20,17 @@ import (
 type ComputeApp struct {
 	PID    int
 	UsedMB int
+	// UUID is the card the process runs on, when nvidia-smi named it ("" when
+	// it did not: the per-card judgement then reads memory by accounting).
+	UUID string
+}
+
+// CardMem is one card's memory, in the order nvidia-smi lists the cards
+// (their index).
+type CardMem struct {
+	Index   int
+	UsedMB  int
+	TotalMB int
 }
 
 // Reading is one sample of the GPU's memory.
@@ -35,6 +46,10 @@ type Reading struct {
 	// already holds util x TotalMB; Cards is what lets a placement that
 	// holds only some of them be scaled down to its share.
 	Cards int
+	// PerCard is each card's own memory, from the same call that gave
+	// TotalMB and UsedMB (no extra process). While a card is lent the
+	// automatic policy judges the other cards by it.
+	PerCard []CardMem
 	// Apps are the compute processes, when nvidia-smi could name them.
 	Apps []ComputeApp
 	// AppsResolved is true only when EVERY compute-app row carried a real
@@ -148,8 +163,13 @@ func (p *SMIProbe) Read(ctx context.Context) Reading {
 		_, detail := classifyUnmeasured(out, nil)
 		return Reading{Unmeasured: UnmeasuredDriverLost, UnmeasuredDetail: detail}
 	}
-	r := Reading{Measured: true, TotalMB: total, UsedMB: used, Cards: countGPURows(out)}
-	apps, aerr := p.run("--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits")
+	r := Reading{Measured: true, TotalMB: total, UsedMB: used, Cards: countGPURows(out), PerCard: parseCardMemory(out)}
+	// The card each process runs on rides the same call; a driver that does
+	// not know the column is asked again without it.
+	apps, aerr := p.run("--query-compute-apps=pid,used_memory,gpu_uuid", "--format=csv,noheader,nounits")
+	if aerr != nil {
+		apps, aerr = p.run("--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits")
+	}
 	if aerr == nil {
 		r.Apps, r.AppsResolved = parseComputeApps(apps)
 	}
@@ -173,6 +193,24 @@ func parseGPUMemory(out string) (used, total int, ok bool) {
 		ok = true
 	}
 	return used, total, ok && total > 0
+}
+
+// parseCardMemory is each `used, total` row as one card, in listing order.
+func parseCardMemory(out string) []CardMem {
+	var cards []CardMem
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		parts := strings.Split(line, ",")
+		if len(parts) < 2 {
+			continue
+		}
+		u, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		t, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		cards = append(cards, CardMem{Index: len(cards), UsedMB: u, TotalMB: t})
+	}
+	return cards
 }
 
 // countGPURows is the number of `used, total` rows parseGPUMemory counted:
@@ -217,7 +255,11 @@ func parseComputeApps(out string) ([]ComputeApp, bool) {
 			resolved = false
 			continue
 		}
-		apps = append(apps, ComputeApp{PID: pid, UsedMB: mb})
+		app := ComputeApp{PID: pid, UsedMB: mb}
+		if len(parts) >= 3 {
+			app.UUID = strings.TrimSpace(parts[2])
+		}
+		apps = append(apps, app)
 	}
 	return apps, resolved
 }

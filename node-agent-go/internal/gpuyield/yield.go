@@ -238,6 +238,12 @@ type persisted struct {
 	// older agent reading this file ignores them.
 	CardLeases  map[string]*Lease `json:"card_leases,omitempty"`
 	CardStopped map[string]string `json:"card_stopped,omitempty"`
+	// CardWait are the engines a released card handed back to the automatic
+	// policy, still waiting for their own cards to stay clear; CardBackends is
+	// each GPU engine's cards at save time, so a restarted agent knows which
+	// engines a held card keeps down before its first look at docker.
+	CardWait     map[string]string   `json:"card_wait,omitempty"`
+	CardBackends map[string][]string `json:"card_backends,omitempty"`
 }
 
 // Controller runs the policy.
@@ -321,6 +327,17 @@ type Controller struct {
 	cardLeases  map[string]*Lease                  // card UUID -> its hold
 	cardStopped map[string]string                  // backend -> container stopped for a card hold
 	labelCards  map[string][]string                // backend -> cards its container was started on
+	// cardWait: engines a released or expired card handed back, waiting (as a
+	// yielded node waits) for the GPU to stay clear on their own cards
+	// (backend -> container id); cardClear is when each clear run began.
+	cardWait  map[string]string
+	cardClear map[string]time.Time
+	// restored is each engine's cards as the last run saved them, used only
+	// until the first tick has read the live ones.
+	restored map[string][]string
+	// judgeCards, when above zero, is how many cards the reading being judged
+	// spans (the cards the card-scoped policy looks at).
+	judgeCards int
 }
 
 // New builds a controller. stateDir may be "" (no persistence).
@@ -330,6 +347,7 @@ func New(cfg Config, probe Probe, d Docker, stateDir string) *Controller {
 		state: StateFree, method: MethodNotMeasured,
 		stopped: map[string]string{}, paused: map[string]bool{},
 		cardLeases: map[string]*Lease{}, cardStopped: map[string]string{}, labelCards: map[string][]string{},
+		cardWait: map[string]string{}, cardClear: map[string]time.Time{},
 		gpuSet: map[string]bool{}, measured: map[string]int{},
 		drainTimeout: DefaultDrainTimeout, probeDeadline: ProbeDeadline,
 		gpuList:   listLog{what: "GPU backend containers"},
@@ -378,7 +396,7 @@ func (c *Controller) Holds(backend string) bool {
 	if c.paused[backend] {
 		return true
 	}
-	if c.cardHeldLocked(backend) != "" {
+	if c.cardWait[backend] != "" || c.cardHeldLocked(backend) != "" {
 		return true
 	}
 	if !c.isGPUBackendLocked(backend) {
@@ -620,13 +638,23 @@ type actions struct {
 	why     string
 }
 
-func (c *Controller) decideLocked(r Reading, backends []docker.GPUBackend) (act actions) {
+func (c *Controller) decideLocked(r Reading, backends []docker.GPUBackend) actions {
+	act := c.decideNodeLocked(r, backends)
+	return c.cardWaitLocked(act, r, backends)
+}
+
+func (c *Controller) decideNodeLocked(r Reading, backends []docker.GPUBackend) (act actions) {
 	now := c.now()
 	c.last = r
+	c.judgeCards = 0
 	c.refreshGPUSetLocked(backends)
+	if len(c.cardList) > 0 {
+		c.restored = nil // the live cards are known now
+	}
 	c.noteStartsLocked(now, backends)
 	c.expireLeaseLocked() // a timed user hold ends here, measured or not
 	c.expireCardLeasesLocked()
+	c.pruneCardsLocked()
 
 	if !r.Measured {
 		// Nothing to judge by, with one exception below. Never pause on no
@@ -664,6 +692,18 @@ func (c *Controller) decideLocked(r Reading, backends []docker.GPUBackend) (act 
 	c.lastNoMeter = false
 	c.unmeasured, c.unmeasuredDetail = "", ""
 
+	// While a card is lent (or its engine waits to resume), the automatic
+	// policy judges the other cards only: a borrower on the lent card must not
+	// stop an engine on another one, and the engines stopped for the hold are
+	// not part of the need. Without per-card figures it does not judge at all.
+	if ex := c.excludedCardsLocked(); ex != nil {
+		v, in, ok := c.cardViewLocked(r, func(u string) bool { return !ex[u] })
+		if !ok || v.Cards == 0 {
+			return c.cardSuspendLocked(backends)
+		}
+		r, backends = v, c.viewBackendsLocked(backends, in)
+		c.judgeCards = v.Cards
+	}
 	att := c.attribute(r, backends)
 	c.foreignMB, c.method = att.foreignMB, att.method
 	c.noomeshMB, c.unknownMB, c.orphans, c.unknownNote = att.noomeshMB, att.unknownMB, att.orphans, att.note
@@ -992,6 +1032,9 @@ func (c *Controller) expectedLocked(backend string, totalMB int) int {
 func (c *Controller) needLocked(totalMB int) int {
 	need := 0
 	for b := range c.gpuSet {
+		if c.cardHeldLocked(b) != "" || c.cardWait[b] != "" {
+			continue // not running, and not asking for room, while its card is lent
+		}
 		n := c.needForLocked(b, totalMB)
 		if n == 0 {
 			n = c.measured[b]
@@ -1030,11 +1073,15 @@ func (c *Controller) needForLocked(backend string, totalMB int) int {
 // every card, so a vLLM spread over all of them is not left with a card the
 // agent would read as foreign use.
 func (c *Controller) vllmCardShareLocked(env map[string]string) float64 {
+	cards := c.last.Cards
+	if c.judgeCards > 0 {
+		cards = c.judgeCards
+	}
 	n, err := strconv.Atoi(strings.TrimSpace(env["GPU_COUNT"]))
-	if err != nil || n < 1 || c.last.Cards < 1 || n >= c.last.Cards {
+	if err != nil || n < 1 || cards < 1 || n >= cards {
 		return 1
 	}
-	return float64(n) / float64(c.last.Cards)
+	return float64(n) / float64(cards)
 }
 
 func (c *Controller) setStateLocked(s, reason string) {
@@ -1119,6 +1166,7 @@ func (c *Controller) saveLocked() {
 	p := persisted{State: c.state, Since: c.since, Reason: c.reason, Stopped: c.stopped, Paused: sortedKeys(c.paused),
 		Generation: c.generation, Lease: c.lease}
 	p.CardLeases, p.CardStopped = c.persistableCardsLocked()
+	p.CardWait, p.CardBackends = c.persistableCardWaitLocked()
 	b, _ := json.Marshal(p)
 	tmp := c.path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {

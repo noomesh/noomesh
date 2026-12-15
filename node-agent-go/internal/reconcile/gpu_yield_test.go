@@ -75,6 +75,8 @@ func TestHeldCardRefusalLeadsWithGPUDeviceHeld(t *testing.T) {
 	gpuyield.SetDefault(c)
 	defer gpuyield.SetDefault(nil)
 	p := placement{Backend: "vllm:c", GPUDevices: []string{cardB}}
+	// The reconciler publishes the placements before it asks (reconcile.go).
+	c.SetPlacements([]gpuyield.Placed{{Backend: "vllm:c", GPUDevices: []string{cardB}}, {Backend: "vllm:d", GPUDevices: []string{cardA}}, {Backend: "ollama", Target: "cpu", GPUDevices: []string{cardB}}})
 	if got := heldCardRefusal(p); got != "" {
 		t.Fatalf("no card is lent: %q", got)
 	}
@@ -84,7 +86,11 @@ func TestHeldCardRefusalLeadsWithGPUDeviceHeld(t *testing.T) {
 	if got := heldCardRefusal(p); !strings.HasPrefix(got, "gpu_device_held: card "+cardB) {
 		t.Fatalf("a lane naming the lent card is refused: %q", got)
 	}
-	if got := heldCardRefusal(placement{Backend: "vllm:c", GPUDevices: []string{cardA}}); got != "" {
+	if got := heldCardRefusal(placement{Backend: "vllm:d", GPUDevices: []string{cardA}}); got != "" {
 		t.Fatalf("a free card is not refused: %q", got)
+	}
+	// An engine that uses no GPU is never refused, whatever its devices say.
+	if got := heldCardRefusal(placement{Backend: "ollama", Target: "cpu", GPUDevices: []string{cardB}}); got != "" {
+		t.Fatalf("a CPU engine is never refused by a lent card: %q", got)
 	}
 }
