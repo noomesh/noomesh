@@ -60,4 +60,19 @@ func clearUnplacedVllmRefusals(ps []placement) {
 			refusals.Clear("backend_start", b)
 		}
 	}
+	// Likewise each named lane (the default and secondary are cleared above).
+	for _, ref := range refusals.List() {
+		if ref.Scope != "backend_start" || backendkey.LaneOf(ref.Target) == "" || !backendkey.IsKind(ref.Target, "vllm") {
+			continue
+		}
+		wanted := false
+		for _, p := range ps {
+			if p.Backend == ref.Target && p.DesiredState == "running" {
+				wanted = true
+			}
+		}
+		if !wanted {
+			refusals.Clear("backend_start", ref.Target)
+		}
+	}
 }

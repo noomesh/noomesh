@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	"github.com/noomesh/noomesh/node-agent-go/internal/harnessprofile"
 	"github.com/noomesh/noomesh/node-agent-go/internal/keepwarm"
 	"github.com/noomesh/noomesh/node-agent-go/internal/lanes"
@@ -76,7 +77,7 @@ func profileContext(backend string, env map[string]string, prof *harnessprofile.
 	if prof == nil || prof.Context <= 0 {
 		return "", ""
 	}
-	k, ok := contextKeys[backend]
+	k, ok := contextKeys[backendkey.KindOf(backend)]
 	if !ok {
 		return "", ""
 	}

@@ -43,7 +43,7 @@ func doorChildren(ctrs []container.Summary) (map[string]string, []container.Summ
 		if !strings.HasPrefix(ctr.HostConfig.NetworkMode, "container:") {
 			continue
 		}
-		if key := backendKeyFromName(strings.TrimPrefix(ctr.Names[0], "/")); key != "" && SidecarFor(key) != "" {
+		if key := backendKeyOf(ctr); key != "" && SidecarFor(key) != "" {
 			continue // judged by readDeclaredTLS, healed with the engines
 		}
 		children = append(children, ctr)
