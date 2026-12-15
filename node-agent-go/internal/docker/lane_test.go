@@ -13,6 +13,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
+	"github.com/noomesh/noomesh/node-agent-go/internal/refusals"
 )
 
 const (
@@ -112,8 +113,37 @@ func TestLaneNames(t *testing.T) {
 	if BackendPort("vllm:b") != 8000 || BackendPort("ollama:b") != 11434 || BackendPort("nope") != 0 {
 		t.Error("BackendPort follows the kind")
 	}
-	if ServingProbeKey("noo-vllm-b") != "vllm:b" || ServingProbeKey("noo-vllm") != "vllm" || ServingProbeKey("noo-llamacpp") != "llamacpp" {
-		t.Error("ServingProbeKey")
+}
+
+// The watchdog's probe key follows recognition: a lane engine only with its
+// labels; anything else is probed at its own name as before.
+func TestServingProbeKeyFollowsRecognition(t *testing.T) {
+	mk := func(name string, labels map[string]any) map[string]any {
+		m := inspectJSON("id-"+name, name, "bridge", nil)
+		m["Config"] = map[string]any{"Labels": labels}
+		return m
+	}
+	f := &fakeDaemon{containers: map[string]map[string]any{
+		"noo-vllm-b": mk("noo-vllm-b", map[string]any{"noo.managed-by": "node-agent-go", "noo.backend": "vllm:b"}),
+		"noo-vllm-x": mk("noo-vllm-x", map[string]any{}),
+		"noo-vllm-y": mk("noo-vllm-y", map[string]any{"noo.managed-by": "node-agent-go", "noo.backend": "vllm:b"}),
+	}}
+	c := f.client(t)
+	ctx := context.Background()
+	for name, want := range map[string]string{
+		"noo-vllm-b":    "vllm:b",    // the agent's lane engine
+		"noo-vllm-x":    "vllm-x",    // named like a lane, not the agent's
+		"noo-vllm-y":    "vllm-y",    // another key's labels
+		"noo-vllm-gone": "vllm-gone", // not inspectable
+		"noo-vllm":      "vllm",      // the default engine, as ever
+		"noo-llamacpp":  "llamacpp",
+	} {
+		if got := c.ServingProbeKey(ctx, name); got != want {
+			t.Errorf("ServingProbeKey(%s) = %q, want %q", name, got, want)
+		}
+	}
+	if got := (*Client)(nil).ServingProbeKey(ctx, "noo-vllm-b"); got != "vllm-b" {
+		t.Errorf("with no daemon: %q", got)
 	}
 }
 
@@ -470,53 +500,185 @@ func TestPinnedStartRefusals(t *testing.T) {
 	}
 }
 
-// StartBackendSDK asks for the pinned cards by name, asserts their visibility
-// after every env override, and never reaches the container for a refusal.
-func TestStartBackendWiresTheDevices(t *testing.T) {
-	src := readSource(t, "backends.go")
-	start := strings.Index(src, "func (c *Client) StartBackendSDK(")
-	end := strings.Index(src, "func (c *Client) StopBackendSDK(")
-	if start < 0 || end < start {
-		t.Fatal("StartBackendSDK not found")
-	}
-	fn := src[start:end]
-	order := []string{
-		"CheckBackendKey(backend)",
-		"c.checkPinnedDevices(ctx, backend, overrides)",
-		"ensureImageFn(ctx, c, img)",
-		"envOverrides[k] = v",
-		"applyTarget(backend",
-		"assertVLLMDeviceEnv(envOverrides, overrides.GPUDevices)",
-		"buildEnvList(spec.Env, envOverrides)",
-		"gpuDeviceRequestsFor(overrides.GPUDevices)",
-		"c.docker.ContainerStop(ctx, spec.ContainerName",
-	}
-	last := -1
-	for _, needle := range order {
-		i := strings.Index(fn, needle)
-		if i < 0 {
-			t.Fatalf("StartBackendSDK lacks %q", needle)
+// laneStartFixture is everything a StartBackendSDK needs short of a daemon:
+// the image is "pulled", the node has an NVIDIA runtime and two cards, the
+// door has a name to certify.
+func laneStartFixture(t *testing.T, f *fakeDaemon) *Client {
+	t.Helper()
+	clearImageEnv(t)
+	t.Setenv("STUNNEL_IMAGE", "registry.example/stunnel:test")
+	t.Setenv("NOO_PKI_DIR", writePKIDir(t, "controller"))
+	t.Setenv("HF_CACHE_DIR", t.TempDir())
+	prevEnsure, prevName, prevProbe, prevGPU := ensureImageFn, doorSelfName, probeGPUCards, nvidiaGPUDetected
+	ensureImageFn = func(context.Context, *Client, string) error { return nil }
+	doorSelfName = func() (string, error) { return "node-a", nil }
+	probeGPUCards = func() ([]hardware.GPUCard, error) { return liveCards(), nil }
+	nvidiaGPUDetected = true
+	liveCardsKnown = false
+	t.Cleanup(func() {
+		ensureImageFn, doorSelfName, probeGPUCards, nvidiaGPUDetected = prevEnsure, prevName, prevProbe, prevGPU
+		liveCardsKnown = false
+	})
+	return f.client(t)
+}
+
+func laneStartImage() StartOverrides {
+	return StartOverrides{Image: "vllm/vllm-openai:v0.25.0" + pinDigest}
+}
+
+func envOf(req map[string]any) map[string]string {
+	out := map[string]string{}
+	list, _ := req["Env"].([]any) // the create body carries the container config inline
+	for _, e := range list {
+		if k, v, ok := strings.Cut(e.(string), "="); ok {
+			out[k] = v
 		}
-		if i < last {
-			t.Errorf("%q comes before an earlier step of the order %v", needle, order)
-		}
-		last = i
 	}
-	if !strings.Contains(fn, "len(overrides.GPUDevices) == 0 {\n\t\tr, err := applyVLLMGPUAsk") {
-		t.Error("a pinned start still reads GPU_COUNT through applyVLLMGPUAsk")
+	return out
+}
+
+// A pinned start asks Docker for the cards by UUID, never by count, sets the
+// visibility the agent decided (a placement's own attempt does not survive),
+// and sizes tensor parallelism from the list.
+func TestAPinnedStartCreatesTheEngineWithTheCardsByUUID(t *testing.T) {
+	f := &fakeDaemon{containers: map[string]map[string]any{}}
+	c := laneStartFixture(t, f)
+	o := laneStartImage()
+	o.GPUDevices = []string{cardA, cardB}
+	o.ExtraEnv = map[string]string{"NVIDIA_VISIBLE_DEVICES": "all", "CUDA_VISIBLE_DEVICES": "0", "GPU_MEMORY_UTILIZATION": "0.4"}
+	if err := c.StartBackendSDK(context.Background(), "vllm:b", "org/model", 0, o); err != nil {
+		t.Fatal(err)
+	}
+	var engine map[string]any
+	for _, req := range f.created {
+		if req["Name"] == "noo-vllm-b" {
+			engine = req
+		}
+	}
+	if engine == nil {
+		t.Fatalf("no engine created; created %d", len(f.created))
+	}
+	hc, _ := engine["HostConfig"].(map[string]any)
+	reqs, _ := hc["DeviceRequests"].([]any)
+	if len(reqs) != 1 {
+		t.Fatalf("DeviceRequests = %v", hc["DeviceRequests"])
+	}
+	dr := reqs[0].(map[string]any)
+	ids, _ := dr["DeviceIDs"].([]any)
+	if len(ids) != 2 || ids[0] != cardA || ids[1] != cardB {
+		t.Errorf("DeviceIDs = %v, want the two UUIDs", dr["DeviceIDs"])
+	}
+	if n, _ := dr["Count"].(float64); n != 0 {
+		t.Errorf("Count = %v alongside DeviceIDs", dr["Count"])
+	}
+	env := envOf(engine)
+	if env["NVIDIA_VISIBLE_DEVICES"] != cardA+","+cardB {
+		t.Errorf("NVIDIA_VISIBLE_DEVICES = %q, want the agent's own", env["NVIDIA_VISIBLE_DEVICES"])
+	}
+	if _, ok := env["CUDA_VISIBLE_DEVICES"]; ok {
+		t.Errorf("CUDA_VISIBLE_DEVICES = %q survived", env["CUDA_VISIBLE_DEVICES"])
+	}
+	if env["TENSOR_PARALLEL_SIZE"] != "2" || env["GPU_COUNT"] != "2" {
+		t.Errorf("TENSOR_PARALLEL_SIZE=%q GPU_COUNT=%q, want 2 from the list", env["TENSOR_PARALLEL_SIZE"], env["GPU_COUNT"])
+	}
+	if env["GPU_MEMORY_UTILIZATION"] != "0.4" {
+		t.Errorf("GPU_MEMORY_UTILIZATION = %q", env["GPU_MEMORY_UTILIZATION"])
 	}
 }
 
-// The placement env allow-list is not where device visibility comes from. (The
-// reconcile package pins the list itself; this one pins what the agent asserts.)
-func TestVisibilityEnvIsNotAPlacementKnob(t *testing.T) {
-	for _, k := range []string{"NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"} {
-		if IsTelemetrySwitch(k) {
-			t.Errorf("%s is a telemetry switch?", k)
-		}
+// With no gpu_devices the device request is today's count and the agent
+// writes no visibility of its own.
+func TestAStartWithNoDevicesRequestsByCount(t *testing.T) {
+	f := &fakeDaemon{containers: map[string]map[string]any{}}
+	c := laneStartFixture(t, f)
+	if err := c.StartBackendSDK(context.Background(), "vllm", "org/model", 0, laneStartImage()); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := vllmDeviceEnv([]string{cardA})["CUDA_VISIBLE_DEVICES"]; ok {
-		t.Error("the agent sets CUDA_VISIBLE_DEVICES")
+	for _, req := range f.created {
+		if req["Name"] != "noo-vllm" {
+			continue
+		}
+		hc, _ := req["HostConfig"].(map[string]any)
+		reqs, _ := hc["DeviceRequests"].([]any)
+		if len(reqs) != 1 {
+			t.Fatalf("DeviceRequests = %v", hc["DeviceRequests"])
+		}
+		dr := reqs[0].(map[string]any)
+		if ids, _ := dr["DeviceIDs"].([]any); len(ids) != 0 {
+			t.Errorf("DeviceIDs = %v with no gpu_devices", ids)
+		}
+		if n, _ := dr["Count"].(float64); n != 1 {
+			t.Errorf("Count = %v, want 1", dr["Count"])
+		}
+		if v, ok := envOf(req)["NVIDIA_VISIBLE_DEVICES"]; ok && strings.HasPrefix(v, "GPU-") {
+			t.Errorf("a default start pins visibility to %q", v)
+		}
+		return
+	}
+	t.Fatal("no default engine created")
+}
+
+// A pinned start is refused before a running container is touched.
+func TestARefusedPinnedStartTouchesNothing(t *testing.T) {
+	f := &fakeDaemon{containers: map[string]map[string]any{}}
+	c := laneStartFixture(t, f)
+	o := laneStartImage()
+	o.GPUDevices = []string{cardC} // not on this node
+	err := c.StartBackendSDK(context.Background(), "vllm:b", "org/model", 0, o)
+	if err == nil || !strings.HasPrefix(err.Error(), "gpu_device_refused: ") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.created) != 0 || len(f.stopsOrRemoves()) != 0 {
+		t.Fatalf("created %d, stop/remove %v for a refused start", len(f.created), f.stopsOrRemoves())
+	}
+}
+
+// A container already holding a lane's derived name that this agent did not
+// create is never stopped or removed: the start is refused and says so.
+func TestAForeignContainerOnALaneNameSurvivesTheStart(t *testing.T) {
+	ours := func(name string, labels map[string]any) map[string]any {
+		m := inspectJSON("id-"+name, name, "bridge", nil)
+		m["Config"] = map[string]any{"Labels": labels}
+		return m
+	}
+	for name, tc := range map[string]struct {
+		taken  string
+		labels map[string]any
+	}{
+		"foreign engine, no labels":    {"noo-vllm-x", map[string]any{}},
+		"foreign engine, another key":  {"noo-vllm-x", map[string]any{"noo.managed-by": "node-agent-go", "noo.backend": "vllm:y"}},
+		"foreign engine, other owner":  {"noo-vllm-x", map[string]any{"noo.managed-by": "someone-else", "noo.backend": "vllm:x"}},
+		"foreign door, no labels":      {"noo-door-vllm-x", map[string]any{}},
+		"foreign door, another key":    {"noo-door-vllm-x", map[string]any{"noo.managed-by": "node-agent-go", "noo.sidecar-for": "vllm:y"}},
+		"foreign door, engine's label": {"noo-door-vllm-x", map[string]any{"noo.managed-by": "node-agent-go", "noo.backend": "vllm:x"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeDaemon{containers: map[string]map[string]any{tc.taken: ours(tc.taken, tc.labels)}}
+			c := laneStartFixture(t, f)
+			err := c.StartBackendSDK(context.Background(), "vllm:x", "org/model", 0, laneStartImage())
+			if err == nil || !strings.HasPrefix(err.Error(), "backend_lane_refused: ") || !strings.Contains(err.Error(), "did not create") || !strings.Contains(err.Error(), tc.taken) {
+				t.Fatalf("err = %v", err)
+			}
+			if len(f.created) != 0 || len(f.stopsOrRemoves()) != 0 {
+				t.Fatalf("created %d, stop/remove %v: a container this agent did not create was touched", len(f.created), f.stopsOrRemoves())
+			}
+			// Stopping the key leaves it alone too.
+			if err := c.StopBackendSDK(context.Background(), "vllm:x"); err == nil || len(f.stopsOrRemoves()) != 0 {
+				t.Fatalf("stop: err %v, stop/remove %v", err, f.stopsOrRemoves())
+			}
+		})
+	}
+	// The agent's own engine and door under the right labels are replaced.
+	f := &fakeDaemon{containers: map[string]map[string]any{
+		"noo-vllm-x":      ours("noo-vllm-x", map[string]any{"noo.managed-by": "node-agent-go", "noo.backend": "vllm:x"}),
+		"noo-door-vllm-x": ours("noo-door-vllm-x", map[string]any{"noo.managed-by": "node-agent-go", "noo.sidecar-for": "vllm:x"}),
+	}}
+	c := laneStartFixture(t, f)
+	if err := c.StartBackendSDK(context.Background(), "vllm:x", "org/model", 0, laneStartImage()); err != nil {
+		t.Fatalf("the agent's own lane was not replaced: %v", err)
+	}
+	if len(f.stopsOrRemoves()) == 0 {
+		t.Error("the agent's own previous engine was not removed")
 	}
 }
 
@@ -590,5 +752,48 @@ func TestDeclaredDoorsIncludeANamedLane(t *testing.T) {
 	got = c.readDeclaredTLS(t.Context())
 	if got.stranded["vllm:b"] != "bbb" {
 		t.Fatalf("stranded = %v, want the lane's engine", got.stranded)
+	}
+}
+
+// A lane's backend_door row is cleared once the lane's engine is gone
+// (stopped, reaped or unplaced), though nothing lists the engine any longer.
+func TestALaneDoorRowIsClearedWhenTheLaneGoes(t *testing.T) {
+	refusals.Reset()
+	t.Cleanup(refusals.Reset)
+	d := &listFakeDaemon{
+		listStatus: 200,
+		listBody: `[
+ {"Id":"bbb","Names":["/noo-vllm-b"],"Labels":{"noo.managed-by":"node-agent-go","noo.backend":"vllm:b"},"HostConfig":{"NetworkMode":"noo-cluster"}},
+ {"Id":"ddd","Names":["/noo-door-vllm-b"],"Labels":{"noo.managed-by":"node-agent-go","noo.sidecar-for":"vllm:b"},"HostConfig":{"NetworkMode":"noo-cluster"}}
+]`,
+		inspectBody: map[string]string{
+			"bbb": `{"Id":"bbb","Config":{},"State":{"StartedAt":"2026-12-14T10:00:05Z"}}`,
+			"ddd": `{"Id":"ddd","Config":{},"State":{"StartedAt":"2026-12-14T10:00:00Z"}}`,
+		},
+	}
+	c := newFakeDaemon(t, d)
+	rows := func() int {
+		n := 0
+		for _, r := range refusals.List() {
+			if r.Scope == "backend_door" && r.Target == "vllm:b" {
+				n++
+			}
+		}
+		return n
+	}
+	c.readDeclaredTLS(t.Context())
+	if rows() != 1 {
+		t.Fatalf("a lane engine on the bridge beside its door left %d rows, want 1", rows())
+	}
+	d.listBody = `[]`
+	c.readDeclaredTLS(t.Context())
+	if rows() != 0 {
+		t.Fatalf("the row of a lane that is gone stands (%d)", rows())
+	}
+	// And a row for a key that is not a lane is not this function's to clear.
+	refusals.Record("backend_door", "ollama:zz", "x")
+	c.readDeclaredTLS(t.Context())
+	if len(refusals.List()) != 1 {
+		t.Errorf("rows = %v", refusals.List())
 	}
 }

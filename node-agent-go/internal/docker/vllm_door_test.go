@@ -23,13 +23,35 @@ import (
 type fakeDaemon struct {
 	containers map[string]map[string]any
 	created    []map[string]any
+	// calls is every request the daemon saw, "METHOD path".
+	calls []string
+}
+
+// stopsOrRemoves is the calls that stop, kill or delete a container.
+func (f *fakeDaemon) stopsOrRemoves() []string {
+	var out []string
+	for _, c := range f.calls {
+		if (strings.HasPrefix(c, "POST ") && (strings.HasSuffix(c, "/stop") || strings.HasSuffix(c, "/kill"))) || strings.HasPrefix(c, "DELETE ") {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (f *fakeDaemon) client(t *testing.T) *Client {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		f.calls = append(f.calls, r.Method+" "+path)
 		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(path, "/info"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Runtimes":{"nvidia":{"path":"nvidia-container-runtime"}}}`))
+		case r.Method == http.MethodGet && strings.Contains(path, "/networks/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Name":"noo-cluster","Id":"net1"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(path, "/stop"), r.Method == http.MethodDelete && strings.Contains(path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && strings.HasSuffix(path, "/containers/create"):
 			body, _ := io.ReadAll(r.Body)
 			var req map[string]any

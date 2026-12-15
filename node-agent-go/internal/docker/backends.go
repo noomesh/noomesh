@@ -724,6 +724,11 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 	if !ok {
 		return fmt.Errorf("unknown backend: %s", backend)
 	}
+	// A lane's derived container names may be held by something this agent
+	// did not create: refused, nothing stopped or removed.
+	if err := c.checkLaneNamesAreOurs(ctx, backend); err != nil {
+		return err
+	}
 	// A pinned device list is judged before the image is resolved or pulled
 	// and before the running container is touched: a refusal costs nothing
 	// that runs today.
@@ -1185,6 +1190,9 @@ func (c *Client) StopBackendSDK(ctx context.Context, backend string) error {
 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if err := c.checkLaneNamesAreOurs(ctx, backend); err != nil {
+		return err
+	}
 
 	timeout := 10
 	if _, err := c.docker.ContainerStop(ctx, spec.ContainerName, client.ContainerStopOptions{Timeout: &timeout}); err != nil {

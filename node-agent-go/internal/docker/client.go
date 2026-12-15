@@ -343,15 +343,28 @@ func (c *Client) readDeclaredTLS(ctx context.Context) *declaredTLS {
 }
 
 // doorKeysToJudge is every backend key whose door readDeclaredTLS judges: the
-// door table's, and each named lane whose engine runs.
+// door table's, each named lane whose engine runs, and each named lane that
+// has a backend_door row recorded: a lane that was stopped, reaped or
+// unplaced is judged once more (not known, so its row is cleared) rather
+// than left standing because nothing lists its engine any longer.
 func doorKeysToJudge(d *declaredTLS) []string {
 	keys := make([]string, 0, len(backendDoors)+len(d.known))
 	for key := range backendDoors {
 		keys = append(keys, key)
 	}
-	for key := range d.known {
-		if _, ok := vllmLane(key); ok {
+	seen := map[string]bool{}
+	add := func(key string) {
+		if _, ok := vllmLane(key); ok && !seen[key] {
+			seen[key] = true
 			keys = append(keys, key)
+		}
+	}
+	for key := range d.known {
+		add(key)
+	}
+	for _, r := range refusals.List() {
+		if r.Scope == "backend_door" {
+			add(r.Target)
 		}
 	}
 	return keys
