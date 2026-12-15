@@ -11,6 +11,7 @@ import (
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/docker"
 	"github.com/noomesh/noomesh/node-agent-go/internal/gpuyield"
+	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
 )
 
 type heldProbe struct{}
@@ -63,5 +64,27 @@ func TestReconcileDoesNotStartAPausedGPUBackend(t *testing.T) {
 	start := strings.Index(running, "r.docker.StartBackend(")
 	if hold < 0 || start < 0 || hold > start {
 		t.Fatal("the running branch must check gpuHeld before StartBackend")
+	}
+}
+
+// A placement a lent card keeps down is refused with gpu_device_held leading
+// the text; a placement on a free card, or no card lent at all, is not.
+func TestHeldCardRefusalLeadsWithGPUDeviceHeld(t *testing.T) {
+	c := gpuyield.New(gpuyield.Config{Enabled: true}, heldProbe{}, &heldDocker{}, "")
+	c.SetCards(func() ([]hardware.GPUCard, error) { return twoCards(), nil })
+	gpuyield.SetDefault(c)
+	defer gpuyield.SetDefault(nil)
+	p := placement{Backend: "vllm:c", GPUDevices: []string{cardB}}
+	if got := heldCardRefusal(p); got != "" {
+		t.Fatalf("no card is lent: %q", got)
+	}
+	if _, err := c.Hold(context.Background(), gpuyield.HoldRequest{OperationID: "op-1", Mode: "immediate", Cards: []string{cardB}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := heldCardRefusal(p); !strings.HasPrefix(got, "gpu_device_held: card "+cardB) {
+		t.Fatalf("a lane naming the lent card is refused: %q", got)
+	}
+	if got := heldCardRefusal(placement{Backend: "vllm:c", GPUDevices: []string{cardA}}); got != "" {
+		t.Fatalf("a free card is not refused: %q", got)
 	}
 }

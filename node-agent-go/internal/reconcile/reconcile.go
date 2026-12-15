@@ -1139,6 +1139,11 @@ func (r *Reconciler) convergeContainer(ctx context.Context, t *tick, p placement
 		// container is stopped ON PURPOSE. Starting it here would fight
 		// the yield every tick; the yield resumes it itself.
 		if gpuHeld(p) {
+			if why := heldCardRefusal(p); why != "" {
+				// Not the node's pause but a lent card: said as a start
+				// refusal, in the style of gpu_device_busy.
+				refusals.Record("backend_start", p.Backend, why)
+			}
 			slog.Info("reconcile.backend_paused",
 				"backend", p.Backend, "paused", gpuyield.PauseReason,
 				"detail", "GPU in use by other work; not starting until the GPU frees (or `noo cluster gpu release`)")
@@ -1415,6 +1420,18 @@ func (r *Reconciler) reportAndCleanup(ctx context.Context, t *tick) bool {
 // so the reconciler must not start it.
 func gpuHeld(p placement) bool { return gpuyield.HoldsStart(p.Backend) }
 
+// heldCardRefusal is the start refusal of a placement a lent card keeps down
+// ("" when none of its cards is lent): `gpu_device_held: <uuid>` leads it, as
+// gpu_device_busy leads the lane rules' refusals. Pure but for the yield's
+// own table of lent cards.
+func heldCardRefusal(p placement) string {
+	u := gpuyield.HeldCardOf(p.Backend, p.GPUDevices)
+	if u == "" {
+		return ""
+	}
+	return fmt.Sprintf("gpu_device_held: card %s is lent (noo cluster gpu hold --gpu); %s is not started on it until the hold ends", u, p.Backend)
+}
+
 // gpuPlacements is what the shared-GPU yield needs to know of the
 // placements: the running ones, and how big they are.
 func gpuPlacements(ps []placement) []gpuyield.Placed {
@@ -1423,7 +1440,7 @@ func gpuPlacements(ps []placement) []gpuyield.Placed {
 		if p.DesiredState != "running" || p.Backend == "harness" {
 			continue
 		}
-		out = append(out, gpuyield.Placed{Backend: p.Backend, Target: p.Target, Env: p.Env, MemoryLimitBytes: p.MemoryLimitBytes})
+		out = append(out, gpuyield.Placed{Backend: p.Backend, Target: p.Target, Env: p.Env, MemoryLimitBytes: p.MemoryLimitBytes, GPUDevices: p.GPUDevices})
 	}
 	return out
 }

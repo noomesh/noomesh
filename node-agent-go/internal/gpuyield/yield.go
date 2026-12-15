@@ -58,6 +58,7 @@ import (
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	"github.com/noomesh/noomesh/node-agent-go/internal/docker"
+	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
 )
 
 // States reported in gpu_contention.state.
@@ -164,6 +165,9 @@ type Placed struct {
 	Target           string // "gpu" | "cpu" | ""
 	Env              map[string]string
 	MemoryLimitBytes int64
+	// GPUDevices are the card UUIDs the placement is pinned to (empty: its
+	// cards are implicit, see cardhold.go).
+	GPUDevices []string
 }
 
 // Contention is the heartbeat's `gpu_contention`. Field names are a
@@ -209,6 +213,15 @@ type Contention struct {
 	// it): what a hold pauses. The gateway takes exactly these lanes out of
 	// routing while a hold drains, leaving the node's CPU lanes serving.
 	GPUBackends []string `json:"gpu_backends"`
+	// CardHoldCapable: this agent takes a hold on named cards (cardhold.go).
+	// Omitted by an agent that does not, and by one with no card list (macOS).
+	CardHoldCapable bool `json:"card_hold_capable,omitempty"`
+	// HeldCards are the cards lent one by one, each with its lease and the
+	// backends it keeps paused. Omitted while none is.
+	HeldCards []HeldCard `json:"held_cards,omitempty"`
+	// BackendCards maps each GPU backend to the card UUIDs it holds (named,
+	// or the implicit ones). Omitted when the cards are unknown.
+	BackendCards map[string][]string `json:"backend_cards,omitempty"`
 }
 
 // persisted is what survives an agent restart, so a restarted agent does
@@ -221,6 +234,10 @@ type persisted struct {
 	Paused     []string          `json:"paused"`
 	Generation uint64            `json:"generation"`
 	Lease      *Lease            `json:"lease,omitempty"`
+	// CardLeases and CardStopped are the per-card holds (cardhold.go); an
+	// older agent reading this file ignores them.
+	CardLeases  map[string]*Lease `json:"card_leases,omitempty"`
+	CardStopped map[string]string `json:"card_stopped,omitempty"`
 }
 
 // Controller runs the policy.
@@ -297,6 +314,13 @@ type Controller struct {
 	drainer Drainer
 	// drainTimeout bounds a drain whose request named none.
 	drainTimeout time.Duration
+
+	// Per-card holds (cardhold.go).
+	cards       func() ([]hardware.GPUCard, error) // nil: no card list, no card holds
+	cardList    []hardware.GPUCard                 // the last list the card source gave
+	cardLeases  map[string]*Lease                  // card UUID -> its hold
+	cardStopped map[string]string                  // backend -> container stopped for a card hold
+	labelCards  map[string][]string                // backend -> cards its container was started on
 }
 
 // New builds a controller. stateDir may be "" (no persistence).
@@ -305,6 +329,7 @@ func New(cfg Config, probe Probe, d Docker, stateDir string) *Controller {
 		cfg: cfg, probe: probe, docker: d, now: time.Now, cgroupOf: procCgroup,
 		state: StateFree, method: MethodNotMeasured,
 		stopped: map[string]string{}, paused: map[string]bool{},
+		cardLeases: map[string]*Lease{}, cardStopped: map[string]string{}, labelCards: map[string][]string{},
 		gpuSet: map[string]bool{}, measured: map[string]int{},
 		drainTimeout: DefaultDrainTimeout, probeDeadline: ProbeDeadline,
 		gpuList:   listLog{what: "GPU backend containers"},
@@ -351,6 +376,9 @@ func (c *Controller) Holds(backend string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.paused[backend] {
+		return true
+	}
+	if c.cardHeldLocked(backend) != "" {
 		return true
 	}
 	if !c.isGPUBackendLocked(backend) {
@@ -406,8 +434,12 @@ func (c *Controller) startWarmLocked(now time.Time) {
 // containers and placements (an unplaced backend drops out of the need).
 func (c *Controller) refreshGPUSetLocked(backends []docker.GPUBackend) {
 	c.gpuSet = map[string]bool{}
+	c.labelCards = map[string][]string{}
 	for _, b := range backends {
 		c.gpuSet[b.Backend] = true
+		if len(b.Cards) > 0 {
+			c.labelCards[b.Backend] = b.Cards
+		}
 	}
 	for _, p := range c.placed {
 		if placedOnGPU(p) {
@@ -441,10 +473,11 @@ func (c *Controller) Report() Contention {
 		State: c.state, ForeignMB: c.foreignMB, NoomeshMB: c.noomeshMB, UnknownMB: c.unknownMB,
 		Orphan: append([]string(nil), c.orphans...), TotalMB: c.last.TotalMB,
 		Method: c.method, Since: c.since.UTC().Format(time.RFC3339),
-		PausedBackends: sortedKeys(c.paused), NeedMB: c.needMB, Reason: c.reason, Policy: "auto",
+		PausedBackends: c.pausedWithCardsLocked(), NeedMB: c.needMB, Reason: c.reason, Policy: "auto",
 		Generation: c.generation, Lease: c.lease.clone(), GPUBackends: sortedKeys(c.gpuSet),
 		Unmeasured: c.unmeasured, UnmeasuredDetail: c.unmeasuredDetail,
 	}
+	r.CardHoldCapable, r.HeldCards, r.BackendCards = c.cardReportLocked()
 	if c.unmeasured != "" && !c.unmeasuredAt.IsZero() {
 		if d := c.now().Sub(c.unmeasuredAt); d > 0 {
 			r.UnmeasuredForS = int(d / time.Second)
@@ -527,9 +560,11 @@ func (c *Controller) Tick(ctx context.Context) {
 	ocancel()
 	c.noteListErrs(err, oerr)
 
+	c.refreshCards()
 	c.mu.Lock()
 	c.owned, c.ownedErr = owned, oerr
 	act := c.decideLocked(r, backends)
+	c.enforceCardsLocked(&act, backends)
 	c.mu.Unlock()
 	c.execute(ctx, act)
 }
@@ -591,6 +626,7 @@ func (c *Controller) decideLocked(r Reading, backends []docker.GPUBackend) (act 
 	c.refreshGPUSetLocked(backends)
 	c.noteStartsLocked(now, backends)
 	c.expireLeaseLocked() // a timed user hold ends here, measured or not
+	c.expireCardLeasesLocked()
 
 	if !r.Measured {
 		// Nothing to judge by, with one exception below. Never pause on no
@@ -1037,6 +1073,12 @@ func (c *Controller) pauseLocked(backends []docker.GPUBackend, state, reason str
 func (c *Controller) resumeLocked(why string) (act actions) {
 	act.start = map[string]string{}
 	for backend, id := range c.stopped {
+		if c.cardHeldLocked(backend) != "" {
+			// A card this backend sits on is still lent: it starts when
+			// that hold ends, not with the node's.
+			c.cardStopped[backend] = id
+			continue
+		}
 		if !c.stillPlacedLocked(backend) {
 			// Unplaced (or set to stopped) while paused: leave it down.
 			slog.Info("gpuyield: paused backend no longer placed; not restarting", "backend", backend)
@@ -1076,6 +1118,7 @@ func (c *Controller) saveLocked() {
 	}
 	p := persisted{State: c.state, Since: c.since, Reason: c.reason, Stopped: c.stopped, Paused: sortedKeys(c.paused),
 		Generation: c.generation, Lease: c.lease}
+	p.CardLeases, p.CardStopped = c.persistableCardsLocked()
 	b, _ := json.Marshal(p)
 	tmp := c.path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
@@ -1097,6 +1140,7 @@ func (c *Controller) load() {
 	// The generation outlives every state: a release quoting a hold from
 	// before the restart must still be told apart from a fresh one.
 	c.generation = p.Generation
+	c.restoreCardsLocked(p)
 	if p.State == StateDraining {
 		// A drain that the restart cut short: nothing was stopped, so
 		// nothing is restored; the caller saw its hold fail or time out.

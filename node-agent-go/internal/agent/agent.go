@@ -395,6 +395,7 @@ func (a *Agent) Run() error {
 	gpuyield.SetDefault(gy)
 	a.hb.SetGPUContention(func() any { return gy.Report() })
 	gy.SetDrainer(occupancyDrainer{})
+	gy.SetCards(dockerpkg.LiveGPUCards)
 	a.server.SetGPUHold(gy.Hold, gy.Release)
 	// The node-held tunnel (followup i131 phase 2): dial the controller
 	// outbound so streaming and bulk calls need no inbound connection.
