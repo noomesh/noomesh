@@ -118,6 +118,7 @@ pub static SLOTS: LazyLock<WaitSlots> = LazyLock::new(|| WaitSlots::new(MAX_WAIT
 static JOB_FINISHED: Notify = Notify::const_new();
 static OP_FINISHED: Notify = Notify::const_new();
 static TASK_CHANGED: Notify = Notify::const_new();
+static BATCH_CHANGED: Notify = Notify::const_new();
 
 /// Woken when a job reaches a terminal state on this instance.
 pub fn job_finished() -> &'static Notify {
@@ -132,6 +133,12 @@ pub fn op_finished() -> &'static Notify {
 /// Woken when a task's state changes.
 pub fn task_changed() -> &'static Notify {
     &TASK_CHANGED
+}
+
+/// Woken when an item of an inference batch ends or a batch ends, is
+/// cancelled or is failed by the sweep on this instance.
+pub fn batch_changed() -> &'static Notify {
+    &BATCH_CHANGED
 }
 
 #[cfg(test)]

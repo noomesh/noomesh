@@ -888,6 +888,129 @@ From a terminal: `noo ops`, `noo ops show <id> --wait`, `noo ops cancel <id>`;
 `noo_op_start`, `noo_op_status` (long-poll with `wait`), `noo_op_cancel`,
 `noo_op_list`; the long tools themselves return the result or the handle.
 
+## Batch chat inference (`routes/inference_batch.rs`)
+
+One call takes an array of chat items. Each item runs through the same path as
+a single `POST /api/external/chat/completions` (routing, failover, the node pin,
+usage accounting), concurrently under a bound. The call answers with a result
+per item when they finish inside `wait` seconds, else with a handle to poll.
+
+| Lane | Method | Path | Who |
+|---|---|---|---|
+| service key, scope `chat` | POST | `/api/external/inference/batches` | the key's bound account, else the key's own name |
+| service key, scope `chat` | GET, DELETE | `/api/external/inference/batches/{batch_id}` | the same owner |
+| JWT, User tier and up | POST | `/api/inference/batches` | the account |
+| JWT, User tier and up | GET, DELETE | `/api/inference/batches/{batch_id}` | the account; an Operator or above reads and cancels any batch |
+
+A batch is visible to its owner only. A batch that is not yours, never existed
+or has a malformed id is `404` (never `403`). A key bound to an account and
+that account's JWT see the same batches; an unbound key sees only its own.
+
+**Submit body** (unknown fields are `400` and name the field):
+
+```json
+{
+  "defaults": {"model": "...", "max_tokens": 256, "temperature": 0.2,
+               "system": "...", "messages": [], "response_format": {}, "tools": [],
+               "reasoning": {}},
+  "items": [
+    {"id": "a", "prompt": "one user message"},
+    {"id": "b", "messages": [{"role": "user", "content": "..."}], "max_tokens": 64,
+     "node": "node_a", "node_strict": true}
+  ],
+  "concurrency": 8, "deadline_s": 1800, "wait": 20
+}
+```
+
+- `items[].id` is required and unique in the batch. An item gives `messages` or
+  `prompt` (not both); an item with neither inherits `defaults.messages`.
+  `system` (the item's, else the default) is prepended as a system message.
+  `prompt` is one user message. An item may override `model`, `max_tokens`,
+  `temperature`, `response_format`, `tools`, `reasoning` and may pin a `node`
+  (`node_strict` as on a single chat). Each item renders to an ordinary chat
+  completions body with `stream` unset.
+- `concurrency` (default 8, 1-16) is how many of this batch's items run at once.
+  `deadline_s` (default 1800, 1-7200): items not started by then end `failed`
+  with the code `deadline`. `wait` (default 20, 0-25 seconds; `0` answers with the
+  handle at once) is how long the submit holds the call, and takes one of the
+  account's open-wait slots (the handle is returned instead when none is free).
+- The `Idempotency-Key` header (1-200 visible ASCII characters): the same key
+  from the same owner within 24 hours returns the same batch with
+  `"idempotent_replay": true` and starts nothing.
+
+**Answer.** `200` with every item when the batch ended inside `wait`, else `202`
+with the handle: `batch_id`, `path` (poll it), `status`, `counts`
+(`total`, `done`, `failed`, `cancelled`, `queued`, `running`), the dates
+(`created_at`, `deadline_at`, `finished_at`, `expires_at`) and the items finished so
+far. `status` is `queued`, `running`, `completed`, `partial` (some item failed
+or was cancelled), `cancelled` or `expired`; one item failing never fails the
+batch. Each item:
+
+```json
+{"id": "a", "state": "done", "text": "...", "tool_calls": null, "finish_reason": "stop",
+ "usage": {"prompt_tokens": 12, "completion_tokens": 40},
+ "served": {"node": "node_a", "backend": "vllm", "model": "...", "class": "chat-default", "fallback": false},
+ "queued_ms": 120, "elapsed_ms": 3400, "attempts": 1,
+ "error": null}
+```
+
+`state` is `queued`, `running`, `done`, `failed` or `cancelled`. A failed item
+carries `error: {code, message, retry_safe}` (and `ref` when the chat path gave one).
+Codes include the chat path's own (for example `backend_error`, `model_not_found`), `deadline`,
+`retries_exhausted` (the mesh answered busy or restarting three times),
+`result_too_large`, `cancelled` and `gateway_restarted`.
+
+**Poll.** `GET .../{batch_id}[?wait=<0-25>][&after_done=<n>][&limit=<=200>][&offset=<n>]`.
+With `wait` the call holds until the batch ends, or with `after_done` until more
+than `n` items (done, failed or cancelled) have ended. The items come in
+submit order, `limit` default 50. The answer carries `truncated`, `returned`, `total`
+and, when truncated, `next: {"offset": n}`.
+
+**Cancel.** `DELETE .../{batch_id}` sets a flag that any gateway instance can
+set and the running one acts on within a second: it aborts the running items,
+ends the rest `cancelled` and keeps the finished results. A finished batch
+answers `200` with `cancel: "already_ended"`.
+
+**Limits** (each a `4xx` with a machine-readable `code` in `error.code`):
+
+| Limit | Value | Code |
+|---|---|---|
+| items per batch | 64 (256 for an Operator or above on the JWT lane) | `too_many_items` |
+| one item's rendered request | 256 KiB | `item_too_large` (`413`) |
+| the submit body | 2 MiB | `body_too_large` (`413`) |
+| one stored result | 256 KiB | the item fails `result_too_large` |
+| live batches per owner | 4 | `too_many_batches` (`429`) |
+| items waiting or running per owner | 256 | `too_many_queued_items` (`429`) |
+| submits per account | 60 per hour | `submit_rate_limited` (`429`) |
+| `concurrency`, `deadline_s`, `wait` | 1-16, 1-7200, 0-25 | `bad_concurrency`, `bad_deadline`, `bad_wait` |
+
+Other `400` codes: `unknown_field`, `missing_items`, `no_items`, `missing_item_id`,
+`bad_item_id`, `duplicate_item_id`, `missing_messages`, `ambiguous_input`,
+`bad_value`, `invalid_json`, `bad_idempotency_key`. A key without scope `chat` is
+`403 missing_scope`. `503 batch_disabled` means `inference.batch_slots` is `0`.
+
+**Sharing capacity.** A batch item is not interactive: it takes no chat slot
+and is never sent an expected-wait answer. A gate holds items back until the
+backends that could serve them have room under a batch cap that leaves one slot
+for interactive callers; see
+[Sharing interactive chat capacity](../operating/operator-manual.md#sharing-interactive-chat-capacity)
+and the `inference.batch_slots` setting. A busy or restarting backend sends an
+item back to the queue (3 attempts, `Retry-After` honoured up to 30 s).
+
+**Identity and what is recorded.** Each item charges usage to the batch owner,
+as a single chat does (source `batch`). The service-key lane writes one audit
+row per submit and one per item that ran, with the usage units. An item runs
+detached, outside the submitting request, so no request-trace row is written for
+it (a later slice); message text, prompts and answers are never written to a log,
+trace or metric. Stored requests are cleared when an item ends, and results are
+kept 24 hours after the batch ends, then cleared (`status: expired`) and removed a
+day later. Right-to-be-forgotten erases a user's batches.
+
+**Restarts.** A gateway restart ends its running items. At boot, and by a sweep for an
+instance that stopped reporting (30 s), the batch's queued and running items become
+`failed` with `gateway_restarted` and `retry_safe: true`; finished items keep their
+results and the batch ends `partial`. Resuming a batch is a later slice.
+
 ## Memory and conversations (`routes/memory.rs`)
 
 | Method | Path | Purpose |

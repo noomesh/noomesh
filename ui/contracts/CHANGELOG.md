@@ -1,5 +1,13 @@
 # Contract changes
 
+## 2026-12-14
+
+Added batch chat inference: `POST /api/inference/batches` and
+`GET`, `DELETE /api/inference/batches/{batch_id}` (User tier and up), and the
+service-key (scope `chat`) twins under `/api/external/inference/batches`. One
+call takes an array of chat items; the answer is `200` with every item when
+they finish inside `wait` seconds, else `202` with a handle to poll. Additive.
+
 ## 2026-11-26
 
 Added `GET /api/v1/docs/{doc_id}/pages/{page_no}`: the full text of one page

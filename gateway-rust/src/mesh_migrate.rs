@@ -2523,6 +2523,74 @@ END $$
     sql: r#"
 ALTER TABLE IF EXISTS noo_service_keys ADD COLUMN IF NOT EXISTS context_overflow text NOT NULL DEFAULT 'flag' CHECK (context_overflow IN ('flag', 'refuse'))
 "#,
+}, Migration {
+    revision: INFERENCE_BATCHES_REVISION,
+    down_revision: Some(SERVICE_KEY_CONTEXT_OVERFLOW_REVISION),
+    // Batch chat inference (`inference_batch.rs`): one call takes an array of
+    // chat items, the gateway runs each through the single-chat path and keeps
+    // a row per item. Two new tables and nothing else, so a 0.6.35 gateway
+    // that never reads them is unaffected and a rollback leaves them unread.
+    //
+    // Owned by `noo_users.user_uuid` (the ops store's rule: a deleted account's
+    // batches go with it, and `routes/users.rs::erase_targets` also lists both
+    // tables so an erase that KEEPS the account wipes them too). A NULL owner is
+    // an unbound service key, which is then identified by `consumer`.
+    // `defaults` holds settings only, never message content. An item's
+    // `request` (the rendered chat body) is set NULL when the item ends.
+    // `runner_instance` + `heartbeat_at` are the restart reconciliation:
+    // a batch whose runner is gone is ended `partial` by the boot reconcile or
+    // the stale sweep. The unique index on the idempotency key is per owner
+    // (or per consumer for an unbound key) and covers only rows that carry one.
+    sql: r#"
+CREATE TABLE IF NOT EXISTS noo_inference_batches (
+    batch_id         uuid        PRIMARY KEY,
+    owner_uuid       uuid        REFERENCES noo_users(user_uuid) ON DELETE CASCADE,
+    consumer         text,
+    status           text        NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued','running','completed','partial','cancelled','expired')),
+    defaults         jsonb       NOT NULL DEFAULT '{}'::jsonb,
+    total            integer     NOT NULL,
+    done             integer     NOT NULL DEFAULT 0,
+    failed           integer     NOT NULL DEFAULT 0,
+    cancelled        integer     NOT NULL DEFAULT 0,
+    idempotency_key  text,
+    cancel_requested boolean     NOT NULL DEFAULT false,
+    runner_instance  text        NOT NULL,
+    heartbeat_at     timestamptz NOT NULL DEFAULT now(),
+    deadline_at      timestamptz NOT NULL,
+    expires_at       timestamptz NOT NULL,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    finished_at      timestamptz
+);
+CREATE INDEX IF NOT EXISTS noo_inference_batches_owner_status ON noo_inference_batches (owner_uuid, status);
+CREATE INDEX IF NOT EXISTS noo_inference_batches_status_expires ON noo_inference_batches (status, expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS noo_inference_batches_idempotency
+    ON noo_inference_batches ((COALESCE(owner_uuid::text, 'c:' || consumer)), idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+CREATE TABLE IF NOT EXISTS noo_inference_batch_items (
+    batch_id          uuid    NOT NULL REFERENCES noo_inference_batches(batch_id) ON DELETE CASCADE,
+    seq               integer NOT NULL,
+    item_id           text    NOT NULL,
+    status            text    NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued','running','done','failed','cancelled')),
+    request           jsonb,
+    result            jsonb,
+    error             jsonb,
+    finish_reason     text,
+    prompt_tokens     integer,
+    completion_tokens integer,
+    node_id           text,
+    backend           text,
+    model             text,
+    class             text,
+    fallback          boolean NOT NULL DEFAULT false,
+    attempts          integer NOT NULL DEFAULT 0,
+    queued_ms         bigint,
+    elapsed_ms        bigint,
+    PRIMARY KEY (batch_id, seq),
+    UNIQUE (batch_id, item_id)
+)
+"#,
 }];
 
 /// Add-on feature settings and the super-admin flag (f99). A constant so a
@@ -2594,6 +2662,11 @@ pub const NODE_WORKLOAD_HOLDER_REVISION: &str = "124_node_workload_holder";
 /// A service key's context-overflow mode, 'flag' or 'refuse' (i802), on
 /// 124: numbered at rebase against dev's real head.
 pub const SERVICE_KEY_CONTEXT_OVERFLOW_REVISION: &str = "125_service_key_context_overflow";
+
+/// Batch chat inference: `noo_inference_batches` and its items, on 125:
+/// numbered at rebase against dev's real head. A constant so a renumber at
+/// rebase is one line.
+pub const INFERENCE_BATCHES_REVISION: &str = "126_inference_batches";
 
 /// Creates the `pg_stat_statements` view the preloaded library feeds. A
 /// constant so a renumber at rebase is one line.
@@ -4366,20 +4439,40 @@ mod request_trace_ttft_migration_tests {
         }
     }
 
-    /// The context-overflow mode: the chain head, on the holder (124); one
+    /// The context-overflow mode, on the holder (124); one
     /// column, 'flag' for every existing key, and the CHECK that keeps it to
     /// the two words the gateway reads.
     #[test]
-    fn service_key_context_overflow_is_the_head_and_defaults_every_key_to_flag() {
+    fn service_key_context_overflow_defaults_every_key_to_flag() {
         let m = MIGRATIONS.iter().find(|m| m.revision == SERVICE_KEY_CONTEXT_OVERFLOW_REVISION).expect("in the chain");
         assert_eq!(m.revision, "125_service_key_context_overflow");
         assert!(m.revision.len() <= 32);
         assert_eq!(m.down_revision, Some(NODE_WORKLOAD_HOLDER_REVISION));
-        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(SERVICE_KEY_CONTEXT_OVERFLOW_REVISION), "the chain head");
+        assert_eq!(MIGRATIONS.iter().find(|n| n.down_revision == Some(SERVICE_KEY_CONTEXT_OVERFLOW_REVISION)).map(|n| n.revision), Some(INFERENCE_BATCHES_REVISION));
         assert_eq!(
             m.sql.trim(),
             "ALTER TABLE IF EXISTS noo_service_keys ADD COLUMN IF NOT EXISTS context_overflow text NOT NULL DEFAULT 'flag' CHECK (context_overflow IN ('flag', 'refuse'))"
         );
+    }
+
+    /// Batch chat inference: the chain head, on the context-overflow mode
+    /// (125); two new tables and nothing else, each guarded with IF NOT
+    /// EXISTS, owned by the account with a cascade, and the items keyed by
+    /// (batch, seq) with the caller's id unique per batch.
+    #[test]
+    fn inference_batches_is_the_head_and_only_adds_two_tables() {
+        let m = MIGRATIONS.iter().find(|m| m.revision == INFERENCE_BATCHES_REVISION).expect("in the chain");
+        assert_eq!(m.revision, "126_inference_batches");
+        assert!(m.revision.len() <= VERSION_COLUMN_LEN);
+        assert_eq!(m.down_revision, Some(SERVICE_KEY_CONTEXT_OVERFLOW_REVISION));
+        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(INFERENCE_BATCHES_REVISION), "the chain head");
+        assert_eq!(m.sql.matches("CREATE TABLE").count(), 2, "two tables");
+        assert_eq!(m.sql.matches("CREATE TABLE IF NOT EXISTS").count(), 2, "each guarded");
+        assert!(m.sql.contains("owner_uuid       uuid        REFERENCES noo_users(user_uuid) ON DELETE CASCADE"));
+        assert!(m.sql.contains("PRIMARY KEY (batch_id, seq)") && m.sql.contains("UNIQUE (batch_id, item_id)"));
+        for banned in ["DROP", "DELETE FROM", "UPDATE ", "ALTER TABLE"] {
+            assert!(!m.sql.contains(banned), "{banned}: the batch tables only add");
+        }
     }
 
     /// The release script (`scripts/mesh-migration-head.sh`) takes the

@@ -178,6 +178,10 @@ inference:
   # Shares under contention, keyed by authenticated kind/subject (1..8).
   # chat_weights:
   #   "user/example": 2
+  # Batch chat items (POST /api/inference/batches) that may run at once on this
+  # gateway, all batches together. Default 8; zero turns batch inference off.
+  # Not an env switch; read at startup.
+  # batch_slots: 8
   vllm_max_model_len: 16384   # env VLLM_MAX_MODEL_LEN
   vllm_max_tokens: 4096       # env VLLM_MAX_TOKENS — output reserve; keep ≥256 for thinking models
 
