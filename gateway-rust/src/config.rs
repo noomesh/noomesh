@@ -333,9 +333,10 @@ pub struct InferenceConfig {
     /// 8; zero turns batch inference off. Read at startup.
     #[serde(default)]
     pub batch_slots: Option<u16>,
-    /// How long, in seconds, a caller's `user` stays tied to the engine that
-    /// last served it (chat caller affinity). Unset is 600; zero turns the
-    /// feature off. Read per request.
+    /// How long, in seconds, a caller (by its `user`, else by its prompt's
+    /// leading messages) stays tied to the engine that last served it (chat
+    /// caller affinity). Unset is 600; zero turns the feature off. Read per
+    /// request.
     #[serde(default)]
     pub affinity_ttl_secs: Option<u64>,
     /// How many more requests in flight than the first candidate the

@@ -26,18 +26,21 @@
 //! are hashed, nothing of the prompt is stored, and the hashes are not logged.
 //!
 //! What it keeps:
-//! - The key is a 128-bit keyed hash (two independent SipHash keys drawn at
-//!   process start) of the caller's identity as the gateway knows it (the
-//!   account name and the service key's consumer name, never a secret), the
-//!   `user` string, the resolved class and the requested model. The `user`
-//!   value is not logged and not stored in clear.
-//! - The map is bounded ([`MAX_ENTRIES`], the oldest entry goes first) and
+//! - The `user` key is a 128-bit keyed hash (two independent SipHash keys
+//!   drawn at process start) of the caller's identity as the gateway knows
+//!   it (the account name and the service key's consumer name, never a
+//!   secret), the `user` string, the resolved class and the requested model.
+//!   The `user` value is not logged and not stored in clear.
+//! - The map is bounded ([`MAX_ENTRIES`] entries, up to three per served
+//!   request: its `user` key and two prompt boundaries; the oldest entry goes
+//!   first, across all callers) and
 //!   each entry expires `inference.affinity_ttl_secs` after it was served
 //!   (default [`DEFAULT_TTL_SECS`]; `0` turns the feature off). Per gateway
 //!   process: a restart, or another gateway, starts empty.
 //! - One short lock, taken and released inside a call; nothing awaits while
-//!   it is held. A request without a usable `user` takes none and allocates
-//!   nothing here.
+//!   it is held. A request is hashed (a bounded chain, no copy of the prompt)
+//!   and remembered when the feature is on and its class has two or more
+//!   candidates of its own tier; a `user` adds its own key.
 
 use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::{BTreeMap, HashMap};
@@ -50,7 +53,8 @@ use serde_json::Value;
 
 use crate::usage::UsageActor;
 
-/// The counter: requests that carried a usable `user`, by what affinity did.
+/// The counter: served requests that carried a `user` or whose prompt was
+/// hashed, by what affinity did and which key found the engine.
 pub const METRIC: &str = "noo_chat_affinity_total";
 
 /// `inference.affinity_ttl_secs` when the config does not say.
@@ -98,10 +102,23 @@ impl Via {
 pub struct Note {
     pub outcome: Outcome,
     pub via: Via,
+    /// A key was taken for the request (a `user`, or a prompt chain): it is
+    /// counted in the metric once served.
+    pub active: bool,
 }
 
 impl Note {
-    pub const NONE: Note = Note { outcome: Outcome::None, via: Via::None };
+    pub const NONE: Note = Note { outcome: Outcome::None, via: Via::None, active: false };
+
+    /// The note as the served line may say it: a move (or a hit) that did
+    /// not decide the engine that answered is `overridden`.
+    pub fn judged(self, engine_decided: bool) -> Note {
+        if !engine_decided && matches!(self.outcome, Outcome::Hit | Outcome::Moved) {
+            Note { outcome: Outcome::Overridden, ..self }
+        } else {
+            self
+        }
+    }
 }
 
 /// What a request asked of the memory and what to remember once it is served.
@@ -136,6 +153,11 @@ pub enum Outcome {
     /// Left in place: the engine has more requests in flight than the first
     /// candidate plus the slack.
     SkippedLoad,
+    /// The order was moved (or already led) toward the remembered engine, but
+    /// another engine answered: a failover, the expected-wait plan or the
+    /// overflow filter decided. Only ever said on the served line and in the
+    /// metric, never at selection.
+    Overridden,
 }
 
 impl Outcome {
@@ -147,6 +169,7 @@ impl Outcome {
             Outcome::Moved => "moved",
             Outcome::SkippedStanding => "skipped_standing",
             Outcome::SkippedLoad => "skipped_load",
+            Outcome::Overridden => "overridden",
         }
     }
 }
@@ -246,12 +269,14 @@ impl Write for Pair {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let room = self.limit.saturating_sub(self.fed);
         let take = buf.len().min(room);
-        if take < buf.len() {
-            self.over = true;
-        }
         self.a.write(&buf[..take]);
         self.b.write(&buf[..take]);
         self.fed += take;
+        if take < buf.len() {
+            // Past the cap: an error stops a serialiser walking the rest.
+            self.over = true;
+            return Err(std::io::Error::other("hash budget spent"));
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -259,16 +284,25 @@ impl Write for Pair {
     }
 }
 
-/// Counts the bytes written to it and keeps none.
-struct Counter(usize);
-
-impl Write for Counter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
+/// A non-text content part's size without serialising it: the byte length of
+/// the strings it holds, in the part and one object level down (an image's
+/// URL or data, an audio clip's data).
+fn part_len(part: &Value) -> usize {
+    fn strings(v: &Value) -> usize {
+        match v {
+            Value::String(s) => s.len(),
+            _ => 0,
+        }
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+    match part {
+        Value::Object(o) => o
+            .values()
+            .map(|v| match v {
+                Value::Object(inner) => inner.values().map(strings).sum(),
+                other => strings(other),
+            })
+            .sum(),
+        other => strings(other),
     }
 }
 
@@ -289,16 +323,17 @@ fn feed_message(p: &mut Pair, m: &Value) {
         }
         Some(Value::Array(parts)) => {
             for part in parts {
+                if p.over {
+                    break;
+                }
                 match (part.get("type").and_then(Value::as_str), part.get("text").and_then(Value::as_str)) {
                     (Some("text"), Some(t)) => {
                         p.sep(3);
                         let _ = p.write_all(t.as_bytes());
                     }
                     _ => {
-                        let mut n = Counter(0);
-                        let _ = serde_json::to_writer(&mut n, part);
                         p.sep(4);
-                        let _ = p.write_all(&n.0.to_le_bytes());
+                        let _ = p.write_all(&part_len(part).to_le_bytes());
                     }
                 }
             }
@@ -348,6 +383,9 @@ pub fn chain_with(h: &Hashers, actor: &UsageActor, class: &str, model: &str, bod
     }
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {
         for t in tools {
+            if p.over {
+                break;
+            }
             p.sep(7);
             let _ = serde_json::to_writer(&mut p, t);
         }
@@ -631,6 +669,16 @@ mod tests {
         assert_ne!(chain(&a, "p", &msg("aaaa")), chain(&a, "p", &msg("aaaaa")));
         let t = |order: [&str; 2]| json!({"messages": [{"role": "user", "content": "q"}], "tools": [{"n": order[0]}, {"n": order[1]}]});
         assert_ne!(chain(&a, "p", &t(["a", "b"])), chain(&a, "p", &t(["b", "a"])));
+    }
+
+    #[test]
+    fn a_non_text_part_is_sized_without_being_serialised() {
+        let img = |u: &str| json!({"type": "image_url", "image_url": {"url": u}});
+        assert_eq!(part_len(&img("abcd")) + 1, part_len(&img("abcde")));
+        assert_eq!(part_len(&json!({"type": "input_audio", "input_audio": {"data": "x".repeat(1000), "format": "wav"}})), 11 + 1000 + 3);
+        // Tools past the cap stop the walk: the chain is empty and returns.
+        let tools: Vec<Value> = (0..2000).map(|i| json!({"type": "function", "function": {"name": format!("t{i}"), "description": "d".repeat(1000)}})).collect();
+        assert!(chain(&actor("svc"), "p", &json!({"messages": [{"role": "user", "content": "x"}], "tools": tools})).is_empty());
     }
 
     #[test]

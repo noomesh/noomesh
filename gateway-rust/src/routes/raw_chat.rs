@@ -437,23 +437,7 @@ async fn resolve_affine(
         Err(r @ classes::Refusal::NoCandidates(_)) => hold_for_first_beat(state, &table, hint, node, strict, r).await?,
         Err(r) => return Err(refusal_error(r)),
     };
-    let affinity = aff.map(|a| {
-        use chat_affinity::Via;
-        let user = a.user_key(&sel.class);
-        // Hashing the prompt is worth it only where there is a choice.
-        let chain = if wants_chain(&sel.candidates) { a.chain(&sel.class) } else { Vec::new() };
-        // A prompt-prefix match wins over the `user` entry when both exist.
-        let (at, via) = match chat_affinity::recall_prefix(&chain, a.ttl, a.min_prefix) {
-            Some(at) => (Some(at), Via::Prefix),
-            None => match user.and_then(|k| chat_affinity::recall(&k, a.ttl)) {
-                Some(at) => (Some(at), Via::User),
-                None => (None, Via::None),
-            },
-        };
-        let outcome = affine_outcome(&mut sel.candidates, at.as_ref(), sel.pool, node.is_some(), a.slack, &live_standing, &|c| classes::in_flight(&c.url, &c.backend));
-        let via = if outcome == chat_affinity::Outcome::None { Via::None } else { via };
-        chat_affinity::Applied { user, chain, note: chat_affinity::Note { outcome, via } }
-    });
+    let affinity = finish_selection(&mut sel, node.is_some(), aff, &live_standing, &|c| classes::in_flight(&c.url, &c.backend));
     log_selection(&sel, node, strict, affinity.as_ref().map_or(chat_affinity::Note::NONE, |a| a.note));
     Ok(Resolved { class: sel.class, candidates: sel.candidates, affinity })
 }
@@ -1019,6 +1003,11 @@ where
 {
     use coordinator::expected_wait::{self, Plan};
     let mut build = build;
+    // The engine affinity put first, to tell at the served line whether it
+    // decided the answer.
+    let affine_first = matches!(affinity.outcome, chat_affinity::Outcome::Hit | chat_affinity::Outcome::Moved)
+        .then(|| candidates.first().map(|c| (c.url.clone(), c.backend.clone())))
+        .flatten();
     // Before anything is planned or sent: a content part that names a
     // remote media URL (the model server would fetch it, from its own
     // network) or inline media that is not allowed is refused here, where
@@ -1146,6 +1135,19 @@ where
         attempts: ok.attempts,
         truncated: None,
     };
+    // A move that did not decide the engine (a failover, the expected-wait
+    // plan, the overflow filter) is not claimed; counted once served.
+    let affinity = affinity.judged(match &affine_first {
+        Some((u, b)) => u == &cand.url && b == &cand.backend,
+        None => true,
+    });
+    if affinity.active {
+        let labels = std::collections::HashMap::from([
+            ("result".to_string(), affinity.outcome.as_str().to_string()),
+            ("key".to_string(), affinity.via.as_str().to_string()),
+        ]);
+        state.metrics.inc_counter(chat_affinity::METRIC, Some(&labels), 1).await;
+    }
     let label = if cand.class_label.is_empty() { class } else { cand.class_label.as_str() };
     tracing::info!(
         class = %label, node = %cand.node_id, backend = %cand.backend, model = %cand.model,
@@ -1230,31 +1232,19 @@ pub async fn chat_completions_with(
     budget_fits_thinking(body)?;
     let pin = node_pin(body, pin)?;
     let hint = coordinator::model_hint(body.get("model").and_then(Value::as_str)).map(str::to_string);
-    // Caller affinity (see `chat_affinity`): asked only when the request
-    // carries a usable `user` and the feature is on, and never when the
-    // batch gate steers the item to an exact lane (that choice is the
-    // gate's). A node pin is honoured by keeping the move on the pinned
-    // node's own candidates (`prefer_affine`); a model pin selects the
-    // class, and affinity moves only within the class's own candidates.
-    let ask = if lane.is_some() {
-        None
-    } else {
-        let cfg = &state.config.inference;
-        chat_affinity::Input::of(body, &actor, hint.as_deref(), cfg.affinity_ttl_secs(), cfg.affinity_slack(), cfg.affinity_min_prefix_bytes())
-    };
+    // Caller affinity (see `chat_affinity`): asked when the feature is on,
+    // and never when the batch gate steers the item to an exact lane (that
+    // choice is the gate's). A node pin is honoured by keeping the move on
+    // the pinned node's own candidates (`prefer_affine`); a model pin
+    // selects the class, and affinity moves only within the class's own
+    // candidates.
+    let ask = affinity_ask(lane, body, &actor, hint.as_deref(), &state.config.inference);
     let resolved = resolve_affine(state, hint.as_deref(), pin.node.as_deref(), pin.strict, ask.as_ref())
         .await
         .map_err(|e| e.naming_model(hint.as_deref()))?;
     let Resolved { class, candidates: mut cands, affinity: asked } = resolved;
     let asked = asked.filter(chat_affinity::Applied::active);
     let affinity = asked.as_ref().map_or(chat_affinity::Note::NONE, |a| a.note);
-    if asked.is_some() {
-        let labels = std::collections::HashMap::from([
-            ("result".to_string(), affinity.outcome.as_str().to_string()),
-            ("key".to_string(), affinity.via.as_str().to_string()),
-        ]);
-        state.metrics.inc_counter(chat_affinity::METRIC, Some(&labels), 1).await;
-    }
     if let Some((node, backend)) = lane {
         prefer_lane(&mut cands, node, backend);
     }
@@ -1282,13 +1272,16 @@ pub async fn chat_completions_with(
     Ok(outcome)
 }
 
-/// How well a candidate stands to start a request now, lowest best: not
-/// degraded, healthy, lane state, then [`classes::availability_key`]
-/// (not stalled, not thermally hot, a free slot).
-type Standing = (u8, u8, u8, (u8, u8, u32));
+/// How well a candidate stands to start a request now, lowest best: the
+/// leading part of the ranking keys themselves ([`classes::standing_key`]:
+/// not degraded, healthy, availability (not stalled, not thermally hot, a
+/// free slot), lane state, GPU not shared), so a move judged by it never
+/// lifts a candidate the ranking puts behind for any reason but its
+/// in-flight count, load or speed.
+type Standing = classes::StandingKey;
 
 fn standing(c: &Candidate, busy: usize, stalled: bool) -> Standing {
-    (u8::from(c.degraded), u8::from(!c.healthy), c.lane_rank(), classes::availability_key(c, busy, stalled))
+    classes::standing_key(c, busy, stalled)
 }
 
 /// Move the candidate on `(node, backend)` (the full backend key: `vllm:b`)
@@ -1316,6 +1309,51 @@ pub fn prefer_lane_by(cands: &mut [Candidate], node: &str, backend: &str, stand:
     }
 }
 
+/// Caller affinity on a selection: take the request's keys, find what is
+/// remembered (a prompt-prefix match wins over the `user` entry), and move
+/// that engine ahead as [`prefer_affine`] allows. `None` when the request
+/// asked for nothing (the feature is off); then the selection is untouched.
+pub fn finish_selection(
+    sel: &mut classes::Selection,
+    node_pinned: bool,
+    aff: Option<&chat_affinity::Input<'_>>,
+    stand: &dyn Fn(&Candidate) -> Standing,
+    busy: &dyn Fn(&Candidate) -> usize,
+) -> Option<chat_affinity::Applied> {
+    use chat_affinity::Via;
+    let a = aff?;
+    let user = a.user_key(&sel.class);
+    // Hashing the prompt is worth it only where there is a choice.
+    let chain = if wants_chain(&sel.candidates) { a.chain(&sel.class) } else { Vec::new() };
+    let (at, via) = match chat_affinity::recall_prefix(&chain, a.ttl, a.min_prefix) {
+        Some(at) => (Some(at), Via::Prefix),
+        None => match user.and_then(|k| chat_affinity::recall(&k, a.ttl)) {
+            Some(at) => (Some(at), Via::User),
+            None => (None, Via::None),
+        },
+    };
+    let outcome = affine_outcome(&mut sel.candidates, at.as_ref(), sel.pool, node_pinned, a.slack, stand, busy);
+    let via = if outcome == chat_affinity::Outcome::None { Via::None } else { via };
+    let active = user.is_some() || !chain.is_empty();
+    Some(chat_affinity::Applied { user, chain, note: chat_affinity::Note { outcome, via, active } })
+}
+
+/// The affinity input of a request, or `None` when the feature is off
+/// (`inference.affinity_ttl_secs: 0`) or the batch gate steers the item to an
+/// exact lane (that choice is the gate's).
+pub fn affinity_ask<'a>(
+    lane: Option<(&str, &str)>,
+    body: &'a Value,
+    actor: &'a UsageActor,
+    hint: Option<&'a str>,
+    cfg: &crate::config::InferenceConfig,
+) -> Option<chat_affinity::Input<'a>> {
+    if lane.is_some() {
+        return None;
+    }
+    chat_affinity::Input::of(body, actor, hint, cfg.affinity_ttl_secs(), cfg.affinity_slack(), cfg.affinity_min_prefix_bytes())
+}
+
 /// Whether the prompt is worth hashing: the class has a choice, that is,
 /// two or more candidates of its own tier.
 pub fn wants_chain(cands: &[Candidate]) -> bool {
@@ -1341,7 +1379,9 @@ fn live_standing(c: &Candidate) -> Standing {
 ///   pool, it moves only ahead of a candidate of its own node and position
 ///   (lanes of one declared candidate). Under a node pin it moves only
 ///   within the first candidate's node, so the pin still decides the node.
-/// - Its in-flight count is at most the first's plus `slack`.
+/// - Its in-flight count is at most the first's plus `slack`, where the
+///   slack applies only to an engine that takes concurrent requests (vLLM, or
+///   one reporting a free slot); any other engine must be no busier.
 ///
 /// Where the ranking's quicker-replica order and the affinity engine
 /// differ, affinity wins only within that slack. The candidates behind the
@@ -1369,7 +1409,13 @@ pub fn prefer_affine(
     if declared_order_holds {
         return Outcome::SkippedStanding;
     }
-    if busy(mine) > busy(first).saturating_add(slack) {
+    // More requests in flight than the first candidate are allowed (within
+    // the slack) only on an engine known to take concurrent requests: one
+    // that reports a free slot, or vLLM (continuous batching). Any other
+    // engine moves only when it is no busier than the first.
+    let (mine_busy, first_busy) = (busy(mine), busy(first));
+    let concurrent = crate::backend_key::is_vllm(&mine.backend) || mine.slots.is_some_and(|s| s.total as usize > (s.in_flight as usize).max(mine_busy));
+    if mine_busy > first_busy.saturating_add(if concurrent { slack } else { 0 }) {
         return Outcome::SkippedLoad;
     }
     cands[..=i].rotate_right(1);
@@ -2865,8 +2911,8 @@ mod affinity_tests {
         let stalled = |c: &Candidate| standing(c, 0, c.node_id == "b");
         assert_eq!(affine_outcome(&mut c, at("b", "vllm").as_ref(), true, false, 8, &stalled, &load(&[])), Outcome::SkippedStanding, "stalled");
         let held = |c: &Candidate| {
-            let (d, h, _, av) = standing(c, 0, false);
-            (d, h, u8::from(c.node_id == "b"), av)
+            let (d, h, av, _, g) = standing(c, 0, false);
+            (d, h, av, u8::from(c.node_id == "b"), g)
         };
         assert_eq!(affine_outcome(&mut c, at("b", "vllm").as_ref(), true, false, 8, &held, &load(&[])), Outcome::SkippedStanding, "held / not serving");
         assert_eq!(names(&c), ["a/vllm", "b/vllm"]);
@@ -2913,7 +2959,7 @@ mod affinity_tests {
         c[1].rank = "fallback,rank=vllm".into();
         assert!(!wants_chain(&c), "a stand-in is not a choice");
         let code = crate::test_src::own_code(include_str!("raw_chat.rs"));
-        let resolve = crate::test_src::fn_body(&code, "async fn resolve_affine(");
+        let resolve = crate::test_src::fn_body(&code, "pub fn finish_selection(");
         assert!(resolve.contains("if wants_chain(&sel.candidates) { a.chain(&sel.class) } else { Vec::new() }"), "{resolve}");
         let prefix = resolve.find("recall_prefix(").expect("the prefix match");
         let user = resolve.find("chat_affinity::recall(").expect("the user entry");
@@ -2925,20 +2971,26 @@ mod affinity_tests {
         let code = crate::test_src::own_code(include_str!("raw_chat.rs"));
         let with = crate::test_src::fn_body(&code, "pub async fn chat_completions_with(");
         // The batch gate's exact lane is never asked about affinity.
-        assert!(with.contains("let ask = if lane.is_some() {\n        None\n    }"), "{with}");
-        assert!(with.contains("chat_affinity::Input::of(body, &actor, hint.as_deref(), cfg.affinity_ttl_secs(), cfg.affinity_slack(), cfg.affinity_min_prefix_bytes())"));
+        assert!(with.contains("affinity_ask(lane, body, &actor, hint.as_deref(), &state.config.inference)"), "{with}");
+        let ask = crate::test_src::fn_body(&code, "pub fn affinity_ask<");
+        assert!(ask.contains("if lane.is_some() {\n        return None;\n    }"), "{ask}");
+        assert!(ask.contains("chat_affinity::Input::of(body, actor, hint, cfg.affinity_ttl_secs(), cfg.affinity_slack(), cfg.affinity_min_prefix_bytes())"));
         // Remembered once the request is served, from where it was answered.
         let sent = with.find("send_with_failover_pinned(").expect("the send");
         let remember = with.find("chat_affinity::remember_served(applied, &served.url, &served.backend_type)").expect("remembered from the served candidate");
         assert!(sent < remember, "{with}");
-        assert!(with.contains("chat_affinity::METRIC"));
+        // Counted once served, with the verdict the served line gives.
+        let pinned_fn = crate::test_src::fn_body(&code, "pub async fn send_with_failover_pinned<F>(");
+        let judged = pinned_fn.find("affinity.judged(").expect("judged against the engine that answered");
+        let counted = pinned_fn.find("chat_affinity::METRIC").expect("counted");
+        let logged = pinned_fn.find("\"raw_chat_served\"").expect("logged");
+        assert!(judged < counted && counted < logged, "{pinned_fn}");
         // Ranked first, moved after, logged last; nothing without an ask.
         let resolve = crate::test_src::fn_body(&code, "async fn resolve_affine(");
         let select = resolve.find("classes::select(").expect("selected");
-        let apply = resolve.find("affine_outcome(").expect("applied");
+        let apply = resolve.find("finish_selection(&mut sel, node.is_some(), aff,").expect("applied with the node pin and the ask");
         let log = resolve.find("log_selection(").expect("logged");
         assert!(select < apply && apply < log, "{resolve}");
-        assert!(resolve.contains("aff.map(|a| {"), "no ask, no touch");
         // Both log lines carry the result, and neither carries the user.
         assert!(crate::test_src::fn_body(&code, "fn log_selection(").contains("affinity = affinity.outcome.as_str(), affinity_key = affinity.via.as_str(),"));
         let pinned = crate::test_src::fn_body(&code, "pub async fn send_with_failover_pinned<F>(");
@@ -2955,5 +3007,221 @@ mod affinity_tests {
         chat_affinity::remember(key, "https://b.example", "vllm:b");
         let ttl = Duration::from_secs(600);
         assert_eq!(chat_affinity::recall(&key, ttl), Some(("https://b.example".into(), "vllm:b".into())));
+    }
+}
+
+#[cfg(test)]
+mod affinity_behaviour_tests {
+    use super::*;
+    use crate::chat_affinity::{Applied, Input, Outcome, Via};
+    use crate::usage::UsageActor;
+    use serde_json::json;
+
+    fn cand(node: &str, backend: &str, position: usize) -> Candidate {
+        let mut c = Candidate::synthetic(node.into(), backend.into(), "m".into(), format!("https://{node}.example"));
+        c.rank = "rank=x".into();
+        c.position = position;
+        c
+    }
+
+    fn names(c: &[Candidate]) -> Vec<String> {
+        c.iter().map(|c| format!("{}/{}", c.node_id, c.backend)).collect()
+    }
+
+    fn at(node: &str, backend: &str) -> Option<(String, String)> {
+        Some((format!("https://{node}.example"), backend.to_string()))
+    }
+
+    fn sel(pool: bool, cands: Vec<Candidate>) -> classes::Selection {
+        classes::Selection { class: "c".into(), label: "c".into(), candidates: cands, skipped: vec![], last_resort: false, pool }
+    }
+
+    fn idle(_: &Candidate) -> usize {
+        0
+    }
+
+    fn calm(c: &Candidate) -> Standing {
+        standing(c, 0, false)
+    }
+
+    /// Each test its own caller: the memory is process-wide.
+    fn who(name: &str) -> UsageActor {
+        UsageActor::consumer(format!("affinity-test-{name}"))
+    }
+
+    fn prompt(extra: &[Value]) -> Value {
+        let mut m = vec![json!({"role": "system", "content": "s".repeat(3000)}), json!({"role": "user", "content": "task"})];
+        m.extend(extra.iter().cloned());
+        json!({"messages": m})
+    }
+
+    fn served_by(applied: &Applied, c: &Candidate) {
+        chat_affinity::remember_served(applied, &c.url, &c.backend);
+    }
+
+    #[test]
+    fn a_serving_engine_that_stalled_is_not_lifted_above_a_free_on_demand_one() {
+        // Dev ranks availability before lane state: the first candidate is an
+        // on-demand lane that is free; the remembered one serves but stalled.
+        let mut first = cand("a", "vllm", 0);
+        first.set_lane_rank(1);
+        let mut c = vec![first.clone(), cand("b", "vllm", 1)];
+        let stalled_b = |c: &Candidate| standing(c, 0, c.node_id == "b");
+        assert_eq!(affine_outcome(&mut c, at("b", "vllm").as_ref(), true, false, 8, &stalled_b, &idle), Outcome::SkippedStanding);
+        assert_eq!(names(&c), ["a/vllm", "b/vllm"]);
+        // Equally available, the serving lane does stand better and is moved.
+        assert_eq!(affine_outcome(&mut c, at("b", "vllm").as_ref(), true, false, 8, &calm, &idle), Outcome::Moved);
+        assert_eq!(names(&c), ["b/vllm", "a/vllm"]);
+    }
+
+    #[test]
+    fn a_gpu_shared_engine_is_not_lifted_above_an_unshared_one() {
+        let mut shared = cand("b", "vllm", 1);
+        shared.gpu_shared = true;
+        let mut c = vec![cand("a", "vllm", 0), shared];
+        assert_eq!(affine_outcome(&mut c, at("b", "vllm").as_ref(), true, false, 8, &calm, &idle), Outcome::SkippedStanding);
+        assert_eq!(names(&c), ["a/vllm", "b/vllm"]);
+    }
+
+    #[test]
+    fn the_slack_applies_only_to_an_engine_that_takes_concurrent_requests() {
+        let busy = |c: &Candidate| usize::from(c.node_id == "b");
+        let slots = |total, in_flight| Some(classes::Slots { in_flight, total, queued: 0 });
+        let run = |backend: &str, sl: Option<classes::Slots>, slack: usize| {
+            let mut mine = cand("b", backend, 1);
+            mine.slots = sl;
+            let mut c = vec![cand("a", "ollama", 0), mine];
+            affine_outcome(&mut c, at("b", backend).as_ref(), true, false, slack, &calm, &busy)
+        };
+        assert_eq!(run("ollama", None, 1), Outcome::SkippedLoad, "slots unknown, one in flight: it would queue behind it");
+        assert_eq!(run("ollama", slots(4, 1), 1), Outcome::Moved, "a free slot is reported");
+        assert_eq!(run("ollama", slots(1, 1), 1), Outcome::SkippedStanding, "no free slot (and it stands behind)");
+        assert_eq!(run("vllm", None, 1), Outcome::Moved, "continuous batching");
+        assert_eq!(run("vllm:b", None, 1), Outcome::Moved, "a vLLM lane");
+        assert_eq!(run("vllm", None, 0), Outcome::SkippedLoad, "slack 0: equal in flight only");
+        // Equal in flight needs no slack on any engine.
+        let mut c = vec![cand("a", "ollama", 0), cand("b", "ollama", 1)];
+        assert_eq!(affine_outcome(&mut c, at("b", "ollama").as_ref(), true, false, 0, &calm, &idle), Outcome::Moved);
+    }
+
+    fn user_body(user: &str) -> Value {
+        json!({"user": user, "messages": [{"role": "user", "content": "hi"}]})
+    }
+
+    #[test]
+    fn the_class_pool_flag_reaches_the_move() {
+        let actor = who("pool");
+        let body = user_body("u");
+        let ask = Input::of(&body, &actor, None, 600, 1, 2048).unwrap();
+        for (pool, want) in [(true, Outcome::Moved), (false, Outcome::SkippedStanding)] {
+            let mut first = sel(pool, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+            let applied = finish_selection(&mut first, false, Some(&ask), &calm, &idle).unwrap();
+            served_by(&applied, &cand("b", "vllm", 1));
+            let mut again = sel(pool, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+            let note = finish_selection(&mut again, false, Some(&ask), &calm, &idle).unwrap().note;
+            assert_eq!((note.outcome, note.via), (want, Via::User), "pool={pool}");
+            assert_eq!(names(&again.candidates)[0] == "b/vllm", pool);
+        }
+    }
+
+    #[test]
+    fn the_node_pin_flag_reaches_the_move() {
+        let actor = who("pin");
+        let body = user_body("u");
+        let ask = Input::of(&body, &actor, None, 600, 1, 2048).unwrap();
+        let mut first = sel(true, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+        let applied = finish_selection(&mut first, false, Some(&ask), &calm, &idle).unwrap();
+        served_by(&applied, &cand("b", "vllm", 1));
+        for (pinned, want) in [(false, Outcome::Moved), (true, Outcome::SkippedStanding)] {
+            let mut again = sel(true, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+            let note = finish_selection(&mut again, pinned, Some(&ask), &calm, &idle).unwrap().note;
+            assert_eq!(note.outcome, want, "pinned={pinned}");
+        }
+    }
+
+    #[test]
+    fn the_slack_reaches_the_move() {
+        let actor = who("slack");
+        let busy = |c: &Candidate| usize::from(c.node_id == "b");
+        for (slack, want) in [(0, Outcome::SkippedLoad), (1, Outcome::Moved)] {
+            let body = user_body("u");
+            let ask = Input::of(&body, &actor, None, 600, slack, 2048).unwrap();
+            let mut first = sel(true, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+            let applied = finish_selection(&mut first, false, Some(&ask), &calm, &idle).unwrap();
+            served_by(&applied, &cand("b", "vllm", 1));
+            let mut again = sel(true, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+            let note = finish_selection(&mut again, false, Some(&ask), &calm, &busy).unwrap().note;
+            assert_eq!(note.outcome, want, "slack={slack}");
+        }
+    }
+
+    #[test]
+    fn the_minimum_prefix_reaches_the_match_and_request_two_follows_request_one() {
+        let actor = who("prefix");
+        let one = prompt(&[]);
+        let two = prompt(&[json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1"}]}), json!({"role": "tool", "tool_call_id": "c1", "content": "ok"})]);
+        // Request one: no user, two candidates; the second answers.
+        let ask1 = Input::of(&one, &actor, None, 600, 1, 2048).unwrap();
+        let mut s1 = sel(true, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+        let applied = finish_selection(&mut s1, false, Some(&ask1), &calm, &idle).unwrap();
+        assert_eq!((applied.note.outcome, applied.note.via, applied.note.active), (Outcome::None, Via::None, true));
+        served_by(&applied, &cand("b", "vllm", 1));
+        // Request two reaches request one's boundary and goes to b first.
+        let ask2 = Input::of(&two, &actor, None, 600, 1, 2048).unwrap();
+        let mut s2 = sel(true, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+        let note = finish_selection(&mut s2, false, Some(&ask2), &calm, &idle).unwrap().note;
+        assert_eq!((note.outcome, note.via), (Outcome::Moved, Via::Prefix));
+        assert_eq!(names(&s2.candidates), ["b/vllm", "a/vllm"]);
+        // The match must cover the minimum: a larger one finds nothing.
+        let ask3 = Input::of(&two, &actor, None, 600, 1, 1_000_000).unwrap();
+        let mut s3 = sel(true, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+        let note = finish_selection(&mut s3, false, Some(&ask3), &calm, &idle).unwrap().note;
+        assert_eq!((note.outcome, note.via), (Outcome::None, Via::None));
+        assert_eq!(names(&s3.candidates), ["a/vllm", "b/vllm"]);
+        // Another caller with the same prompt does not follow.
+        let other = who("prefix-other");
+        let ask4 = Input::of(&two, &other, None, 600, 1, 2048).unwrap();
+        let mut s4 = sel(true, vec![cand("a", "vllm", 0), cand("b", "vllm", 1)]);
+        assert_eq!(finish_selection(&mut s4, false, Some(&ask4), &calm, &idle).unwrap().note.outcome, Outcome::None);
+        // One candidate of its own tier: nothing is hashed, nothing is chained.
+        let mut s5 = sel(true, vec![cand("a", "vllm", 0)]);
+        assert!(finish_selection(&mut s5, false, Some(&ask2), &calm, &idle).unwrap().chain.is_empty());
+    }
+
+    #[test]
+    fn a_ttl_of_zero_through_the_route_gives_the_rankings_order() {
+        let actor = who("off");
+        let body = user_body("u");
+        let mut cfg = crate::config::InferenceConfig::default();
+        let before = vec![cand("a", "vllm", 0), cand("b", "vllm", 1)];
+        // On: remember b, so a later request would be moved.
+        let on = affinity_ask(None, &body, &actor, None, &cfg).expect("on by default");
+        let mut s = sel(true, before.clone());
+        let applied = finish_selection(&mut s, false, Some(&on), &calm, &idle).unwrap();
+        served_by(&applied, &cand("b", "vllm", 1));
+        let mut moved = sel(true, before.clone());
+        assert_eq!(finish_selection(&mut moved, false, Some(&on), &calm, &idle).unwrap().note.outcome, Outcome::Moved);
+        // Off: no ask, no change, whatever is remembered.
+        cfg.affinity_ttl_secs = Some(0);
+        assert!(affinity_ask(None, &body, &actor, None, &cfg).is_none());
+        let mut off = sel(true, before.clone());
+        assert!(finish_selection(&mut off, false, None, &calm, &idle).is_none());
+        assert_eq!(off.candidates, before);
+        // An item the batch gate steers to an exact lane is never asked.
+        cfg.affinity_ttl_secs = None;
+        assert!(affinity_ask(Some(("a", "vllm")), &body, &actor, None, &cfg).is_none());
+    }
+
+    #[test]
+    fn a_move_that_did_not_decide_the_engine_is_not_claimed() {
+        let note = |outcome| chat_affinity::Note { outcome, via: Via::User, active: true };
+        for o in [Outcome::Hit, Outcome::Moved] {
+            assert_eq!(note(o).judged(true).outcome, o);
+            assert_eq!(note(o).judged(false).outcome, Outcome::Overridden);
+        }
+        for o in [Outcome::None, Outcome::SkippedLoad, Outcome::SkippedStanding] {
+            assert_eq!(note(o).judged(false).outcome, o, "only a claimed move can be overridden");
+        }
+        assert_eq!(Outcome::Overridden.as_str(), "overridden");
     }
 }

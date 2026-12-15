@@ -491,6 +491,13 @@ impl Candidate {
         }
     }
 
+    /// Set the lane rank, for tests outside this module that need a lane in
+    /// a given state.
+    #[cfg(test)]
+    pub fn set_lane_rank(&mut self, rank: u8) {
+        self.lane_rank = rank;
+    }
+
     /// The lane state's rank (0 serving, then on demand, then unconfirmed):
     /// the key [`rank_key`] and [`pool_key`] order on.
     pub fn lane_rank(&self) -> u8 {
@@ -685,6 +692,25 @@ pub fn full_rank(c: &Candidate, in_flight: usize) -> u32 {
 /// cannot order these differently.
 pub fn availability_key(c: &Candidate, in_flight: usize, stalled: bool) -> (u8, u8, u32) {
     (if stalled { 1 } else { 0 }, thermal_rank(c.thermal.as_deref()), full_rank(c, in_flight))
+}
+
+/// How well a candidate stands to start a request now, lowest best: the
+/// leading components of [`pool_key`] and [`rank_key`], in their order and
+/// before any in-flight, load, speed, engine or position tie-break:
+/// not degraded, healthy, [`availability_key`], lane state, GPU not shared.
+/// Caller affinity and the batch gate's lane steering may move a candidate
+/// ahead of another only when it stands no worse by this key; a test holds
+/// it to be exactly the leading part of both keys.
+pub type StandingKey = (u8, u8, (u8, u8, u32), u8, u8);
+
+pub fn standing_key(c: &Candidate, in_flight: usize, stalled: bool) -> StandingKey {
+    (
+        if c.degraded { 1 } else { 0 },
+        if c.healthy { 0 } else { 1 },
+        availability_key(c, in_flight, stalled),
+        c.lane_rank,
+        if c.gpu_shared { 1 } else { 0 },
+    )
 }
 
 /// The dynamic default's routing order, lowest first: non-degraded,
@@ -2865,6 +2891,67 @@ mod tests {
 
     fn ids(t: &ClassTable) -> Vec<String> {
         catalogue(t).iter().map(|v| v["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// The standing key is the leading part of both ranking keys, whatever the
+    /// candidate's state: affinity and lane steering cannot judge "stands no
+    /// worse" by anything else than dev's own order does.
+    #[test]
+    fn the_standing_key_is_the_leading_part_of_the_pool_and_dynamic_keys() {
+        let slots = |total, in_flight| Some(Slots { in_flight, total, queued: 1 });
+        for degraded in [false, true] {
+            for healthy in [true, false] {
+                for lane_rank in [0u8, 1, 2] {
+                    for shared in [false, true] {
+                        for (sl, busy, stalled, thermal) in [(None, 0, false, None), (slots(2, 2), 0, false, None), (None, 3, true, None), (None, 1, false, Some("serious"))] {
+                            let mut c = Candidate::synthetic("n".into(), "vllm".into(), "m".into(), "https://n.example".into());
+                            c.degraded = degraded;
+                            c.healthy = healthy;
+                            c.lane_rank = lane_rank;
+                            c.gpu_shared = shared;
+                            c.slots = sl;
+                            c.thermal = thermal.map(str::to_string);
+                            let s = standing_key(&c, busy, stalled);
+                            let p = pool_key(&c, busy, stalled);
+                            assert_eq!((p.0, p.1, p.2, p.3, p.4), s);
+                            let r = rank_key(&c, busy, stalled);
+                            assert_eq!((r.0, r.1, r.2, r.3, r.4), s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A serving lane that has just stalled stands behind a free on-demand
+    /// one (availability comes before lane state), and a GPU shared with a
+    /// foreign workload stands behind an unshared one.
+    #[test]
+    fn availability_outranks_lane_state_and_a_shared_gpu_stands_behind() {
+        let mk = || Candidate::synthetic("n".into(), "vllm".into(), "m".into(), "https://n.example".into());
+        let (serving, mut on_demand) = (mk(), mk());
+        on_demand.lane_rank = 1;
+        assert!(standing_key(&serving, 0, true) > standing_key(&on_demand, 0, false), "a stalled serving lane stands behind a free on-demand one");
+        assert!(standing_key(&serving, 0, false) < standing_key(&on_demand, 0, false), "equally available: serving first");
+        let mut shared = mk();
+        shared.gpu_shared = true;
+        assert!(standing_key(&shared, 0, false) > standing_key(&mk(), 0, false));
+    }
+
+    /// The class's pool flag reaches the selection that affinity reads.
+    #[test]
+    fn the_selection_carries_the_classes_pool_flag() {
+        let nodes = vec![
+            node("a", "10.0.0.1", &[("vllm", MIXED)], &[], true, 1, 0.1),
+            node("b", "10.0.0.2", &[("vllm", MIXED)], &[], true, 1, 0.1),
+        ];
+        for pool in [true, false] {
+            let decl = decl_of("duo", pool, vec![dc("a", Some(MIXED)), dc("b", Some(MIXED))]);
+            let t = build_table(&nodes, &[], &decl);
+            let sel = select_with(&t, Some("duo"), None, false, &|_| false, &|_| 0, &|_| false).unwrap();
+            assert_eq!(sel.pool, pool);
+            assert_eq!(sel.pool, t.class("duo").unwrap().pool);
+        }
     }
 
     /// A pool stored lowercase whose nodes serve a mixed-case id is

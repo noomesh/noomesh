@@ -331,16 +331,24 @@ The key is the caller's identity (the service key's name or the account,
 never a secret), the `user` string, the class and the requested model, kept
 only as a 128-bit keyed hash: the `user` value is not logged or stored in
 clear. The memory is per gateway process (another gateway, or a restart,
-starts empty), holds at most 50,000 callers (the oldest goes first) and
-forgets a caller after `inference.affinity_ttl_secs` (default 600; `0` turns
+starts empty), holds at most 50,000 entries (a served request leaves up to
+three: its `user` key and two prompt boundaries; the oldest goes first,
+across all callers) and forgets a caller after `inference.affinity_ttl_secs` (default 600; `0` turns
 the feature off). `inference.affinity_slack` (default 1, 0 to 8) is how many
 more requests in flight than the first candidate the remembered engine may
-carry and still be moved ahead of it. Where a pool's quicker-replica order
+carry and still be moved ahead of it; the slack applies only to an engine that
+takes concurrent requests (vLLM, or one reporting a free slot), any other
+engine moves only when it is no busier than the first. Where a pool's quicker-replica order
 and the remembered engine differ, affinity wins only within that slack. The
 `raw_chat_candidates` and `raw_chat_served` log lines carry
 `affinity=hit|moved|none|skipped_standing|skipped_load`, and
-`noo_chat_affinity_total{result}` counts the same results for requests that
-carried a usable `user`. `/v1/responses` does not use affinity.
+`noo_chat_affinity_total{result,key}` counts the same results for served
+requests that carried a `user` or whose prompt was hashed; `overridden` marks
+a request whose order led to the remembered engine but another one answered
+(a failover, the expected-wait plan or the context filter). The `fallback` flag
+of an answer is judged against the order the request was sent in, so an
+affinity move onto an engine that then answers is not a fallback.
+`/v1/responses` does not use affinity.
 
 A caller that sends no `user` is followed by its prompt instead: the mesh
 keeps a caller's follow-up request on the engine that already read its
