@@ -22970,6 +22970,74 @@
           }
         }
       }
+    },
+    "/api/cluster/nodes/{node_id}/gpu/cards/hold": {
+      "post": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Create hold",
+        "description": "[native] POST /api/cluster/nodes/{node_id}/gpu/cards/hold: the same hold, for the cards the body's `gpu` names (a list of card indices and `GPU-...` UUIDs, the grammar of `noo cluster place --gpu`; required). The node's engines on those cards yield as a node-wide hold yields them (drain first, the same lease, expiry and refusals); engines on other cards keep serving and keep taking traffic. The cards are resolved to UUIDs here and sent to the agent as `gpu_devices`. A node whose agent does not advertise per-card holds is refused (`gpu_card_hold_unsupported`), never widened to the whole node. A gateway that predates per-card holds has no such route, so an older one answers 404 and nothing is held. Operator only; audited as `node_gpu_hold`.",
+        "operationId": "gpu_cards_hold",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/nodes/{node_id}/gpu/cards/release": {
+      "post": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Create release",
+        "description": "[native] POST /api/cluster/nodes/{node_id}/gpu/cards/release: ends the hold on the cards the body's `gpu` names (required; the grammar of a hold's), with the release's own `{operation_id?, generation?, force?, resume?: \"now\"}`: the ids must match each card's lease unless forced, and a body with no `operation_id` is a force of those cards. Each engine resumes when none of its cards is held any more. Operator only; audited as `node_gpu_release`.",
+        "operationId": "gpu_cards_release",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

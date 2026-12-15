@@ -1190,6 +1190,7 @@ pub(crate) const LANE_REFUSAL_CODES: &[&str] = &[
     "gpu_in_use",
     "gpu_unpinned_multi",
     "backend_key_invalid",
+    "gpu_held",
 ];
 
 /// `--gpu` values as the body's `gpu` list: each value is one entry or a comma
@@ -1674,6 +1675,7 @@ pub(crate) fn lane_refusal_hint(code: &str, node: &str) -> String {
     match code {
         "gpu_in_use" | "gpu_unpinned_multi" => format!("noo cluster show {node}"),
         "node_reports_no_cards" | "gpu_not_on_node" | "gpu_duplicate" | "gpu_selector_invalid" => format!("noo cluster show {node}"),
+        "gpu_held" => format!("noo cluster gpu status {node}"),
         _ => "noo cluster place --help".to_string(),
     }
 }
@@ -5072,7 +5074,7 @@ mod lane_tests {
             let err = format!("HTTP 400: {}", json!({"error": format!("because {code}"), "code": code}));
             assert_eq!(lane_refusal_body(&err), Some((code.to_string(), format!("because {code}"))), "{code}");
         }
-        assert_eq!(LANE_REFUSAL_CODES.len(), 12, "the twelve codes of the gateway's lane_devices::CODES");
+        assert_eq!(LANE_REFUSAL_CODES.len(), 13, "the thirteen codes of the gateway's lane_devices::CODES");
         let gateway = include_str!("../../../gateway-rust/src/lane_devices.rs");
         for code in LANE_REFUSAL_CODES {
             assert!(gateway.contains(&format!("= \"{code}\";")), "{code} is a gateway code");

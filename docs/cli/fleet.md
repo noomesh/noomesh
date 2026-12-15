@@ -998,6 +998,48 @@ for the GPU to stay clear for `NOO_GPU_RESUME_AFTER_S`.
 An older CLI's bare `hold` (no operation id) still works for an operator:
 it is immediate and a force, and the audit row says `legacy`.
 
+**Lend one card, not the node.** On a node with several cards, `--gpu` (the
+selectors of `noo cluster place --gpu`: card indices or `GPU-...` UUIDs, a
+comma list or repeated) lends only those cards:
+
+```bash
+noo cluster gpu hold node-a --gpu 1 --reason render   # drains and stops only the engines on card 1
+#   ✓ node-a: card 1 held (render) — vllm:b paused; the other cards keep serving
+#   lease: operation 7c1e…, generation 4, drained first
+noo cluster gpu status node-a                         # each card: index, short uuid, name, lane(s), held or free
+noo cluster gpu release node-a --gpu 1                # ends card 1's hold; vllm:b resumes once none of its cards is held
+noo cluster gpu release node-a                        # a force release ends everything held on the node
+```
+
+Every engine whose cards touch the held set yields exactly as a node-wide
+hold yields it (drain first unless `--immediate`, the same stop, the same
+lease, the same `held_by_other`, `drain_timeout` and `transition_in_progress`
+refusals); an engine on other cards keeps serving and keeps taking traffic,
+and the gateway takes only the lanes the agent reports yielded out of
+routing. An engine started with no cards named holds cards `0..N-1` for
+`GPU_COUNT` N (default one): holding card 0 yields it, and holding card 1 of
+a node whose only engine is that one-card engine yields nothing and still
+succeeds. A held card is marked held, so a lane naming it is refused to start
+(`gpu_device_held: <uuid>`, a start refusal like `gpu_device_busy`) and
+`noo cluster place` onto it is refused (`gpu_held`, no bypass: `--force` never
+passes a card). A node-wide hold and per-card holds compose (the node-wide hold
+is all cards); an engine resumes only when none of its cards is held, and
+never while the node-wide hold is. Holding a card the same operation already
+holds keeps the lease, and moves the expiry of a user hold, as a node-wide
+hold does; another operation needs `--force`. A card's lease expires on its
+own (per card) to the automatic policy. `release --gpu` quotes `--operation`
+and `--generation` like a node-wide release, or is a force without them;
+`--now` resumes at once. `noo cluster status` reads `1 of 2 GPU cards held`
+for a node whose cards are lent one by one; `gpu mode` stays per node and has no
+`--gpu`.
+
+Refusals: `gpu_not_on_node`, `node_reports_no_cards`, `gpu_selector_invalid`
+and `gpu_duplicate` (as for `place --gpu`, 400), and `gpu_card_hold_unsupported`
+(409) when the node's agent does not advertise single-card holds (an older
+agent, and every Mac): the ask is never widened to the whole node. A gateway
+that predates single-card holds has no `/gpu/cards/hold` route, answers 404, and
+holds nothing.
+
 **One verb for who has the GPU: `gpu mode`.** On a one-GPU node,
 `noo cluster gpu mode <node> [user|mesh]` switches between your own use of
 the GPU and the mesh's, without lease ids to copy:
@@ -1260,9 +1302,10 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo cluster logs` | `[<node>] [<service>] [-b\|--backend <backend>] [-n\|--tail <n>]` | Tail logs for a noo-* container or host service (harness, agent) on one node or all |
 | `noo cluster restart-agent` | `<node>` | Ask the gateway to restart a node's node-agent |
 | `noo cluster maintenance` | `<node> on --reason <text> [--until <duration>] \| <node> off \| list` | Mute a known-down node's operator alerts (operator-only); the daily summary still lists it |
-| `noo cluster gpu hold` | `<node> [--reason <text>] [--operation <id>] [--timeout <secs>] [--immediate] [--force]` | Drain, then pause a node's GPU backends, held as an owned lease until released (operator) |
+| `noo cluster gpu hold` | `<node> [--gpu <index\|UUID>[,..]] [--reason <text>] [--operation <id>] [--timeout <secs>] [--immediate] [--force]` | Drain, then pause a node's GPU backends (or only those on --gpu cards), held as an owned lease until released (operator) |
 | `noo cluster gpu mode` | `<node> [user\|mesh] [--timeout <secs>] [--immediate] [--for <time>] [--wait <secs>] [--no-wait]` | Show a node's GPU mode, or switch it: user (GPU yours; --for times it) or mesh (vLLM back) |
-| `noo cluster gpu release` | `<node> [--operation <id> --generation <n>] [--force] [--now]` | End a GPU hold by its lease (or any with --force); backends resume when free, or now |
+| `noo cluster gpu release` | `<node> [--gpu <index\|UUID>[,..]] [--operation <id> --generation <n>] [--force] [--now]` | End a GPU hold by its lease (or any with --force), of the node or only of --gpu cards; backends resume when free, or now |
+| `noo cluster gpu status` | `<node>` | Show each GPU card of a node with its lane, and whether it is held, by whom and until when |
 | `noo cluster reserve` | `<addon>/<workload> [--node <node>] [--hand-over <reservation-id>] [--timeout <secs>]` | Reserve a GPU for an add-on workload: drain the pool there, pause it, start the workload |
 | `noo cluster reservations` | — | List the GPU reservations the nodes hold: id, workload, holder, node, state |
 | `noo cluster release` | `<reservation-id> [--force]` | Release a reservation: drain and stop the workload, give the GPU back (holder or --force) |

@@ -317,6 +317,7 @@ mod tests {
             row(&["cluster", "workloads", "place"], |a| { let _ = cluster_node_workloads::parse_place_with(a); }),
             row(&["cluster", "gpu", "hold"], |a| { let _ = cluster_gpu::parse_gpu_hold_with(a); }),
             row(&["cluster", "gpu", "release"], |a| { let _ = cluster_gpu::parse_gpu_release_with(a); }),
+            row(&["cluster", "gpu", "status"], |a| { let _ = cluster_gpu::parse_gpu_status_with(a); }),
             row(&["cluster", "vendor", "stage"], |a| { let _ = cluster_vendor::parse_stage_with(a); }),
             // `jobs_list` runs `ui::take_watch` (`-w|--watch [SECS]`) before its
             // parser; the probe asks for it in the same order.

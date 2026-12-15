@@ -331,6 +331,7 @@ const NATIVE: &[(&[&str], Handler)] = &[
     (&["cluster", "maintenance"], commands::cluster_maintenance),
     (&["cluster", "gpu", "hold"], commands::cluster_gpu_hold),
     (&["cluster", "gpu", "release"], commands::cluster_gpu_release),
+    (&["cluster", "gpu", "status"], commands::cluster_gpu_status),
     (&["cluster", "gpu", "mode"], commands::cluster_gpu_mode),
     // Reservations: an add-on's declared workload takes a GPU out of the
     // pool (drain, owned hold, start) and gives it back (drain, stop,
