@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
 )
@@ -142,6 +144,46 @@ type SMIProbe struct {
 	run func(args ...string) (string, error)
 	// goos is runtime.GOOS; darwin is never measured.
 	goos string
+	// perCard is set by the controller while a card is lent or its engines
+	// wait: only then the compute-apps query also asks for the card column.
+	perCard atomic.Bool
+	// noUUID remembers (for the life of the process) a driver that rejected
+	// the gpu_uuid column: the old query is used from then on.
+	noUUID atomic.Bool
+}
+
+// errColumnRejected stands for a zero-exit answer in the wrong shape.
+var errColumnRejected = errors.New("nvidia-smi did not answer the gpu_uuid column")
+
+// queryBudget is hardware.NvidiaSMI's own deadline for one call.
+const queryBudget = 5 * time.Second
+
+// SetPerCard says whether a card is lent (the controller sets it each tick).
+func (p *SMIProbe) SetPerCard(on bool) { p.perCard.Store(on) }
+
+// fitsAnotherQuery is true when one more nvidia-smi call (at most queryBudget)
+// ends inside the probe's deadline. Worst cases, all within ProbeDeadline:
+// node-wide form 2 x 5 s = 10 s; per-card form 5 s + 5 s with no retry after
+// a timeout, or 5 s + a quick rejection + a 5 s retry only when 5 s are left
+// (so at most 12 s, once per process).
+func (p *SMIProbe) fitsAnotherQuery(ctx context.Context) bool {
+	dl, ok := ctx.Deadline()
+	return !ok || time.Until(dl) >= queryBudget
+}
+
+// threeColumns: an answer with rows is the shape asked for only when every
+// row has three fields; an empty listing is fine.
+func threeColumns(out string) bool {
+	out = strings.TrimSpace(out)
+	if out == "" || strings.HasPrefix(out, "No running") {
+		return true
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if len(strings.Split(line, ",")) != 3 {
+			return false
+		}
+	}
+	return true
 }
 
 // NewSMIProbe is the production probe.
@@ -164,14 +206,38 @@ func (p *SMIProbe) Read(ctx context.Context) Reading {
 		return Reading{Unmeasured: UnmeasuredDriverLost, UnmeasuredDetail: detail}
 	}
 	r := Reading{Measured: true, TotalMB: total, UsedMB: used, Cards: countGPURows(out), PerCard: parseCardMemory(out)}
-	// The card each process runs on rides the same call; a driver that does
-	// not know the column is asked again without it.
-	apps, aerr := p.run("--query-compute-apps=pid,used_memory,gpu_uuid", "--format=csv,noheader,nounits")
-	if aerr != nil {
-		apps, aerr = p.run("--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits")
+	if !p.perCard.Load() || p.noUUID.Load() {
+		// No card is lent (or this driver does not know the column): exactly
+		// the node-wide probe, one query for the compute processes.
+		apps, aerr := p.run("--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits")
+		if aerr == nil {
+			r.Apps, r.AppsResolved = parseComputeApps(apps)
+		}
+		return r
 	}
-	if aerr == nil {
+	// Only while a card is lent or its engines wait: the card each process
+	// runs on rides the compute-apps query as a third column.
+	apps, aerr := p.run("--query-compute-apps=pid,used_memory,gpu_uuid", "--format=csv,noheader,nounits")
+	if aerr == nil && !threeColumns(apps) {
+		// Exit 0 but not the columns asked for: the column is not understood.
+		p.noUUID.Store(true)
+		aerr = errColumnRejected
+	} else if aerr != nil && !errors.Is(aerr, context.DeadlineExceeded) {
+		p.noUUID.Store(true)
+	}
+	switch {
+	case aerr == nil:
 		r.Apps, r.AppsResolved = parseComputeApps(apps)
+	case errors.Is(aerr, context.DeadlineExceeded):
+		// A missed deadline is the answer, as in the node-wide probe: no
+		// second query, no compute processes this tick.
+	case p.fitsAnotherQuery(ctx):
+		// The column was rejected (once per process: it is remembered, and
+		// every later probe uses the old form). Asked again without it only
+		// if another query still fits the probe deadline.
+		if apps, err := p.run("--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"); err == nil {
+			r.Apps, r.AppsResolved = parseComputeApps(apps)
+		}
 	}
 	return r
 }

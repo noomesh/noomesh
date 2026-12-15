@@ -1580,6 +1580,44 @@ pub fn set_lanes_paused(node_id: &str, backends: &[String]) {
     }
 }
 
+/// Replace the node's marks with `new` only when they are still exactly
+/// `expected` (what the caller judged them by): a hold call that set marks
+/// meanwhile is never overwritten. True when replaced.
+pub fn replace_lanes_if(node_id: &str, expected: &[String], new: &[String]) -> bool {
+    let m = GPU_PAUSED_LANES.get_or_init(Default::default);
+    let Ok(mut g) = m.lock() else { return false };
+    let mut cur = g.get(node_id).cloned().unwrap_or_default();
+    cur.sort();
+    let mut want = expected.to_vec();
+    want.sort();
+    if cur != want {
+        return false;
+    }
+    if new.is_empty() {
+        g.remove(node_id);
+    } else {
+        g.insert(node_id.to_string(), new.to_vec());
+    }
+    true
+}
+
+static GPU_HOLD_GENERATION: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+/// Remember the `gpu_contention.generation` a hold or release answer returned
+/// for the node (the highest seen): the marks that call set belong to it.
+pub fn note_hold_generation(node_id: &str, generation: u64) {
+    let m = GPU_HOLD_GENERATION.get_or_init(Default::default);
+    if let Ok(mut g) = m.lock() {
+        let e = g.entry(node_id.to_string()).or_insert(0);
+        *e = (*e).max(generation);
+    }
+}
+
+/// The generation [`note_hold_generation`] last kept for the node, if any.
+pub fn hold_generation(node_id: &str) -> Option<u64> {
+    GPU_HOLD_GENERATION.get().and_then(|m| m.lock().ok()).and_then(|g| g.get(node_id).copied())
+}
+
 /// The lanes the gateway itself has marked paused on a node (what a hold call
 /// set), sorted; not the heartbeat's own list.
 pub fn lanes_marked(node_id: &str) -> Vec<String> {

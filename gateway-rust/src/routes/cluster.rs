@@ -3425,6 +3425,12 @@ impl GpuTransition {
         }
         Ok(Self(node_id.to_string()))
     }
+
+    /// Is a hold or release in flight on the node? Looks only: the slot is
+    /// not taken, so nothing that asks can make a call answer 409.
+    pub(crate) fn in_flight(node_id: &str) -> bool {
+        GPU_TRANSITIONS.get().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).contains(node_id))
+    }
 }
 
 impl Drop for GpuTransition {
@@ -3522,6 +3528,13 @@ pub(crate) async fn gpu_hold_op(
     // The gateway's own marks before this call (not the heartbeat's list): a
     // card hold adds to them and a failed one leaves them as they were.
     let own_marks: Vec<String> = crate::coordinator::classes::lanes_marked(node_id);
+    // A node-wide lease with this operation id already in force before the call:
+    // a card hold that reuses its id is never taken to have created it.
+    let had_node_lease = if op == "hold" && cards.is_some() {
+        node_record(state, node_id).await.is_some_and(|r| node_lease_has_op(&r, payload["operation_id"].as_str().unwrap_or("")))
+    } else {
+        false
+    };
     if let (true, Some(cards)) = (draining, cards.as_deref()) {
         let record = node_record(state, node_id).await;
         drain_lanes = card_drain_lanes(record.as_ref(), cards, &own_marks);
@@ -3540,7 +3553,18 @@ pub(crate) async fn gpu_hold_op(
             crate::coordinator::classes::set_lanes_paused(node_id, &drain_lanes);
         }
     }
-    let link = crate::node_link::NodeLink::for_node(state, node_id).await?;
+    let link = match crate::node_link::NodeLink::for_node(state, node_id).await {
+        Ok(link) => link,
+        Err(e) => {
+            // The agent was never asked: a card route leaves the marks as they
+            // were before this call. (A node-wide route keeps its drain marks
+            // here, as it always has.)
+            if cards.is_some() {
+                crate::coordinator::classes::set_lanes_paused(node_id, &own_marks);
+            }
+            return Err(e);
+        }
+    };
     let req = link.request(reqwest::Method::POST, &format!("/gpu/{op}")).json(&payload).timeout(wait);
     let outcome = req.send().await;
     let (mut ok, mut result) = match outcome {
@@ -3574,7 +3598,7 @@ pub(crate) async fn gpu_hold_op(
     if let (true, "hold", Some(cs), Ok(ans)) = (ok, op, cards.as_deref(), result.as_ref()) {
         if !crate::lane_devices::answer_holds_cards(ans, cs) {
             widened = true;
-            let undone = end_widened_hold(&link, ans, &payload).await;
+            let undone = !had_node_lease && end_widened_hold(&link, ans, &payload).await;
             ok = false;
             result = Err(AppError::ConflictNext {
                 code: crate::lane_devices::GPU_CARD_HOLD_UNSUPPORTED,
@@ -3588,6 +3612,13 @@ pub(crate) async fn gpu_hold_op(
                 ),
                 next: json!([super::bootstrap::next_cmd("noo upgrade --all", &[])]),
             });
+        }
+    }
+    // The marks this call sets belong to the generation its answer returned:
+    // a heartbeat older than it never ends them.
+    if ok && !widened {
+        if let Some(g) = result.as_ref().ok().and_then(|v| v.pointer("/gpu_contention/generation")).and_then(Value::as_u64) {
+            crate::coordinator::classes::note_hold_generation(node_id, g);
         }
     }
     let marks = match cards.as_deref() {
@@ -3731,6 +3762,11 @@ pub(crate) fn card_hold_marks(op: &str, ok: bool, body: Option<&Value>, cards: &
     }
 }
 
+/// Does the node's record show a node-wide lease carrying this operation id?
+pub(crate) fn node_lease_has_op(record: &Value, op: &str) -> bool {
+    !op.is_empty() && record.pointer("/gpu_contention/lease/operation_id").and_then(Value::as_str) == Some(op)
+}
+
 /// Clear the gateway's marks for lanes a heartbeat says are no longer held:
 /// the agent's lease or card hold ended by itself (an expiry), so the lane
 /// returns to routing without a release. Nothing is touched while a hold or
@@ -3738,24 +3774,35 @@ pub(crate) fn card_hold_marks(op: &str, ok: bool, body: Option<&Value>, cards: &
 /// the node-wide lease, the held card or the lane paused.
 pub(crate) fn end_marks_of_finished_holds(node_id: &str, beat: &Value) {
     let own = crate::coordinator::classes::lanes_marked(node_id);
-    if own.is_empty() {
+    if own.is_empty() || GpuTransition::in_flight(node_id) {
+        // A hold or release call is in flight: its answer sets the marks. The
+        // beat only looks at the slot; it never takes it, so it can never make
+        // a hold or release answer "already in progress".
         return;
     }
-    let Ok(_slot) = GpuTransition::take(node_id) else { return };
-    // Read again under the slot: a call that finished meanwhile set them.
-    let own = crate::coordinator::classes::lanes_marked(node_id);
-    if let Some(keep) = marks_after_beat(&own, beat) {
-        tracing::info!(node_id, kept = ?keep, ended = ?own.iter().filter(|l| !keep.contains(l)).collect::<Vec<_>>(), "gpu_hold_marks_ended_by_heartbeat");
-        crate::coordinator::classes::set_lanes_paused(node_id, &keep);
+    let noted = crate::coordinator::classes::hold_generation(node_id);
+    if let Some(keep) = marks_after_beat(&own, beat, noted) {
+        // Replaced only if the marks are still what this beat judged: a hold
+        // that set them meanwhile is not overwritten.
+        if crate::coordinator::classes::replace_lanes_if(node_id, &own, &keep) {
+            tracing::info!(node_id, kept = ?keep, ended = ?own.iter().filter(|l| !keep.contains(l)).collect::<Vec<_>>(), "gpu_hold_marks_ended_by_heartbeat");
+        }
     }
 }
 
 /// The marks a heartbeat leaves: `None` when it changes nothing. A heartbeat
-/// with no `gpu_contention` (an older agent) or one that shows the node-wide
-/// lease changes nothing; otherwise a mark stays only while the agent still
-/// lists the lane paused or a held card keeps it. Pure.
-pub(crate) fn marks_after_beat(marks: &[String], beat: &Value) -> Option<Vec<String>> {
+/// with no `gpu_contention` (an older agent), one that carries no
+/// `generation`, one OLDER than the last hold or release answer (its
+/// generation is below the one that answer returned: it was taken before the
+/// hold) or one that shows the node-wide lease changes nothing; otherwise a
+/// mark stays only while the agent still lists the lane paused or a held card
+/// keeps it. Pure.
+pub(crate) fn marks_after_beat(marks: &[String], beat: &Value, noted_generation: Option<u64>) -> Option<Vec<String>> {
     let gc = beat.get("gpu_contention").filter(|v| v.is_object())?;
+    let generation = gc.get("generation").and_then(Value::as_u64)?;
+    if noted_generation.is_some_and(|n| generation < n) {
+        return None;
+    }
     if matches!(gc.get("state").and_then(Value::as_str), Some("held" | "draining")) || gc.get("lease").is_some_and(|l| !l.is_null()) {
         return None;
     }
@@ -9513,29 +9560,107 @@ mod heartbeat_carry_tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         let marks = s(&["vllm", "vllm:b"]);
         // A card hold that expired: nothing held, nothing paused, no lease.
-        let expired = json!({"gpu_contention": {"state": "free", "paused_backends": [], "held_cards": []}});
-        assert_eq!(marks_after_beat(&marks, &expired), Some(vec![]), "a lease expiry returns the lanes to routing without a release");
+        let expired = json!({"gpu_contention": {"generation": 5, "state": "free", "paused_backends": [], "held_cards": []}});
+        assert_eq!(marks_after_beat(&marks, &expired, Some(5)), Some(vec![]), "a lease expiry returns the lanes to routing without a release");
+        assert_eq!(marks_after_beat(&marks, &expired, Some(4)), Some(vec![]), "a newer generation too");
+        assert_eq!(marks_after_beat(&marks, &expired, None), Some(vec![]), "no hold answer was kept for the node");
+        // A heartbeat older than the hold's answer (lower generation, state free) changes nothing.
+        assert_eq!(marks_after_beat(&marks, &expired, Some(6)), None, "a beat taken before the hold never clears its marks");
+        // A beat that carries no generation clears nothing.
+        let no_gen = json!({"gpu_contention": {"state": "free", "paused_backends": [], "held_cards": []}});
+        assert_eq!(marks_after_beat(&marks, &no_gen, None), None);
+        assert_eq!(marks_after_beat(&marks, &no_gen, Some(1)), None);
         // A node-wide timed hold that expired: the same function.
-        let node_expired = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["vllm"]}});
-        assert_eq!(marks_after_beat(&marks, &node_expired), Some(s(&["vllm"])), "only what the agent still pauses stays marked");
+        let node_expired = json!({"gpu_contention": {"generation": 7, "state": "yielded", "paused_backends": ["vllm"]}});
+        assert_eq!(marks_after_beat(&marks, &node_expired, Some(7)), Some(s(&["vllm"])), "only what the agent still pauses stays marked");
         // Still held: the card, the lane, or the node-wide lease keeps every mark.
-        let card_still = json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm:b"],
+        let card_still = json!({"gpu_contention": {"generation": 9, "state": "free", "paused_backends": ["vllm:b"],
             "held_cards": [{"uuid": "GPU-b", "backends": ["vllm:b", "vllm"]}]}});
-        assert_eq!(marks_after_beat(&marks, &card_still), None, "a held card keeps its lanes marked");
-        let lease_still = json!({"gpu_contention": {"state": "held", "paused_backends": [], "lease": {"operation_id": "op-1"}}});
-        assert_eq!(marks_after_beat(&marks, &lease_still), None, "the node-wide lease in force touches nothing");
-        let draining = json!({"gpu_contention": {"state": "draining", "paused_backends": []}});
-        assert_eq!(marks_after_beat(&marks, &draining), None);
+        assert_eq!(marks_after_beat(&marks, &card_still, Some(9)), None, "a held card keeps its lanes marked");
+        let lease_still = json!({"gpu_contention": {"generation": 9, "state": "held", "paused_backends": [], "lease": {"operation_id": "op-1"}}});
+        assert_eq!(marks_after_beat(&marks, &lease_still, Some(9)), None, "the node-wide lease in force touches nothing");
+        let draining = json!({"gpu_contention": {"generation": 9, "state": "draining", "paused_backends": []}});
+        assert_eq!(marks_after_beat(&marks, &draining, Some(9)), None);
         // An older agent sends no gpu_contention: nothing is touched.
-        assert_eq!(marks_after_beat(&marks, &json!({"load": 0.1})), None);
+        assert_eq!(marks_after_beat(&marks, &json!({"load": 0.1}), Some(1)), None);
         // Nothing to clear.
-        assert_eq!(marks_after_beat(&s(&["vllm"]), &json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm"]}})), None);
+        assert_eq!(marks_after_beat(&s(&["vllm"]), &json!({"gpu_contention": {"generation": 3, "state": "free", "paused_backends": ["vllm"]}}), Some(3)), None);
         // Source: the heartbeat route calls it, and it holds back while a hold or release call is in flight.
         let src = crate::test_src::own_code(include_str!("cluster.rs"));
         assert!(crate::test_src::fn_body(&src, "async fn node_heartbeat(").contains("end_marks_of_finished_holds(&node_id, &body)"));
         let end = crate::test_src::fn_body(&src, "pub(crate) fn end_marks_of_finished_holds(");
-        let slot = end.find("GpuTransition::take(node_id)").expect("the in-flight guard");
-        assert!(slot < end.find("set_lanes_paused").expect("the mark"), "the in-flight guard comes before any mark is touched");
+        assert!(end.contains("GpuTransition::in_flight(node_id)") && !end.contains("GpuTransition::take"), "the beat only looks at the slot:\n{end}");
+        assert!(end.contains("replace_lanes_if("), "the marks are replaced only if still what the beat judged");
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
+        assert!(op.contains("note_hold_generation(node_id, g)"), "the answer's generation is kept with the marks");
+    }
+
+    #[test]
+    fn a_beat_never_takes_the_transition_slot_and_never_overwrites_a_call_in_flight() {
+        use crate::coordinator::classes::{lanes_marked, replace_lanes_if, set_lanes_paused};
+        let node = "n-beat-slot";
+        let marks = vec!["vllm:b".to_string()];
+        let stale_free = json!({"gpu_contention": {"generation": 9, "state": "free", "paused_backends": []}});
+        // A hold in flight: the beat leaves the marks alone.
+        set_lanes_paused(node, &marks);
+        let Ok(slot) = GpuTransition::take(node) else { panic!("the slot is free") };
+        assert!(GpuTransition::in_flight(node));
+        end_marks_of_finished_holds(node, &stale_free);
+        assert_eq!(lanes_marked(node), marks, "never touched during a hold call");
+        drop(slot);
+        assert!(!GpuTransition::in_flight(node));
+        // No call in flight: the beat clears, and took no slot, so a hold that arrives is not refused.
+        end_marks_of_finished_holds(node, &stale_free);
+        assert!(lanes_marked(node).is_empty());
+        let again = GpuTransition::take(node);
+        assert!(again.is_ok(), "a hold arriving during a beat is not refused");
+        drop(again);
+        // The replacement is a compare-and-set on what the beat judged.
+        set_lanes_paused(node, &marks);
+        assert!(!replace_lanes_if(node, &["other".to_string()], &[]));
+        assert_eq!(lanes_marked(node), marks);
+        assert!(replace_lanes_if(node, &marks, &[]));
+        assert!(lanes_marked(node).is_empty());
+    }
+
+    #[test]
+    fn a_stale_beat_after_a_node_wide_hold_keeps_the_marks_and_a_current_one_ends_them() {
+        use crate::coordinator::classes::{lanes_marked, note_hold_generation, set_lanes_paused};
+        let node = "n-stale-beat";
+        set_lanes_paused(node, &["vllm".to_string()]);
+        note_hold_generation(node, 8); // the hold's answer returned generation 8
+        let stale = json!({"gpu_contention": {"generation": 7, "state": "free", "paused_backends": []}});
+        end_marks_of_finished_holds(node, &stale);
+        assert_eq!(lanes_marked(node), ["vllm"], "a beat taken before the hold changes nothing");
+        let current = json!({"gpu_contention": {"generation": 8, "state": "free", "paused_backends": []}});
+        end_marks_of_finished_holds(node, &current);
+        assert!(lanes_marked(node).is_empty(), "equal generation with the lane resumed ends the mark");
+        // The highest generation is the one kept.
+        note_hold_generation(node, 3);
+        assert_eq!(crate::coordinator::classes::hold_generation(node), Some(8));
+    }
+
+    #[test]
+    fn a_widened_answer_never_ends_a_node_wide_hold_that_was_there_before_the_call() {
+        let rec = json!({"gpu_contention": {"state": "held", "lease": {"operation_id": "op-1", "generation": 2}}});
+        assert!(node_lease_has_op(&rec, "op-1"), "the id of a hold in force");
+        assert!(!node_lease_has_op(&rec, "op-2"));
+        assert!(!node_lease_has_op(&rec, ""));
+        assert!(!node_lease_has_op(&json!({"gpu_contention": {"state": "free"}}), "op-1"));
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
+        assert!(op.contains("let undone = !had_node_lease && end_widened_hold("), "ended only when this call created it");
+        assert!(op.find("had_node_lease =").unwrap() < op.find("NodeLink::for_node(").unwrap(), "judged from the record before the call");
+    }
+
+    #[test]
+    fn an_early_error_before_the_agent_is_asked_leaves_a_card_routes_marks_as_they_were() {
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
+        let at = op.find("NodeLink::for_node(state, node_id).await").unwrap();
+        let early = &op[at..op.find("let req = link.request").unwrap()];
+        assert!(early.contains("if cards.is_some()") && early.contains("set_lanes_paused(node_id, &own_marks)") && early.contains("return Err(e)"), "{early}");
+        assert!(!early.contains("set_node_draining"), "a node-wide route keeps its drain marks here, as it always has");
     }
 
     #[test]

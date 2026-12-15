@@ -423,6 +423,12 @@ func (r *Reporter) SetLogShipState(f func() map[string]any) { r.logShipState = f
 // registration and every heartbeat as `gpu_contention`.
 func (r *Reporter) SetGPUContention(f func() any) { r.gpuContention = f }
 
+// CachedGPUCards is the card list the beat last reported, read without
+// probing: nil until a beat has probed it, and after it has failed for longer
+// than the cache holds a list. The shared-GPU yield takes its cards from here,
+// so there is one card query on the node and nothing in the yield spawns one.
+func (r *Reporter) CachedGPUCards() []hardware.GPUCard { return r.gpuCards.peek() }
+
 func (r *Reporter) gpuContentionReport() any {
 	if r.gpuContention == nil {
 		return nil

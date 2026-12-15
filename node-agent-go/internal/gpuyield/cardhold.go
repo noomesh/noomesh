@@ -67,7 +67,9 @@ type HeldCard struct {
 }
 
 // SetCards installs the node's card list source (nil: no card holds). The
-// agent wires docker.LiveGPUCards, which caches for a minute.
+// source must never block on a card query: the agent wires the heartbeat's own
+// cached list (heartbeat.CachedGPUCards), so Tick and the hold calls read a
+// cache and spawn nothing.
 func (c *Controller) SetCards(f func() ([]hardware.GPUCard, error)) {
 	c.mu.Lock()
 	c.cards = f
@@ -892,10 +894,23 @@ func (c *Controller) cardWaitLocked(act actions, r Reading, backends []docker.GP
 		names = append(names, b)
 	}
 	sort.Strings(names)
-	started := false
+	started, changed := false, false
 	for _, b := range names {
 		if !c.stillPlacedLocked(b) {
-			continue // as a node's own pause: left down
+			// Unplaced or set to stopped while it waited: forgotten, as a
+			// node's own pause forgets it on resume.
+			c.forgetEngineLocked(b)
+			changed = true
+			continue
+		}
+		if c.cardHeldLocked(b) != "" {
+			// A card it sits on is lent again: it goes back under that hold
+			// and starts when that hold ends.
+			c.cardStopped[b] = c.cardWait[b]
+			delete(c.cardWait, b)
+			delete(c.cardClear, b)
+			changed = true
+			continue
 		}
 		if c.cfg.Enabled {
 			cards := map[string]bool{}
@@ -903,16 +918,28 @@ func (c *Controller) cardWaitLocked(act actions, r Reading, backends []docker.GP
 				cards[u] = true
 			}
 			v, in, ok := c.cardViewLocked(r, func(u string) bool { return cards[u] })
-			if !ok || v.Cards == 0 {
-				delete(c.cardClear, b)
-				continue
-			}
-			c.judgeCards = v.Cards
-			att := c.attribute(v, c.viewBackendsLocked(backends, in))
-			need := c.needForLocked(b, v.TotalMB)
-			if att.foreignMB > c.cfg.ForeignMB || att.unknownMB > 0 || (need > 0 && v.TotalMB-att.foreignMB < need) {
-				delete(c.cardClear, b)
-				continue
+			var att attribution
+			var need int
+			if ok && v.Cards > 0 {
+				c.judgeCards = v.Cards
+				att = c.attribute(v, c.viewBackendsLocked(backends, in))
+				need = c.needForLocked(b, v.TotalMB)
+				if att.foreignMB > c.cfg.ForeignMB || att.unknownMB > 0 || (need > 0 && v.TotalMB-att.foreignMB < need) {
+					delete(c.cardClear, b)
+					continue
+				}
+			} else {
+				// The cards cannot be read one by one: the ordinary resume
+				// window, judged on the whole node as a node without card
+				// support is, so neither the wait nor the suspended
+				// automatic policy outlives the hold.
+				c.judgeCards = 0
+				att = c.attribute(r, backends)
+				need = c.needForLocked(b, r.TotalMB)
+				if att.foreignMB > c.cfg.ForeignMB || att.unknownMB > 0 || (need > 0 && r.TotalMB-att.foreignMB < need) {
+					delete(c.cardClear, b)
+					continue
+				}
 			}
 			if c.cardClear[b].IsZero() {
 				c.cardClear[b] = now
@@ -935,6 +962,8 @@ func (c *Controller) cardWaitLocked(act actions, r Reading, backends []docker.GP
 		if act.why == "" {
 			act.why = fmt.Sprintf("card clear for %s", c.cfg.ResumeAfter)
 		}
+	}
+	if started || changed {
 		c.saveLocked()
 	}
 	return act
