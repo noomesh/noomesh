@@ -411,7 +411,7 @@ pub(crate) fn prefer_rows(body: &serde_json::Value) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{alias_rows, chat_default_line, class_source, parse_candidate, prefer_rows, set_body, spelling_note};
+    use super::{alias_rows, candidate_cell, candidate_key_error, chat_default_line, class_source, parse_candidate, prefer_rows, set_body, spelling_note};
 
     #[test]
     fn prefer_rows_say_what_each_purpose_tries_first() {
