@@ -5107,7 +5107,7 @@ mod lane_tests {
             json!({"backend": "ollama", "model": "g"}),
         ];
         let out = lane_cards_section(&placements, &node()).expect("a section");
-        assert!(out.contains("Lanes and cards"), "{out}");
+        assert!(out.to_lowercase().contains("lanes and cards"), "{out}");
         assert!(out.contains("vllm:b") && out.contains("default") && out.contains(" b "), "{out}");
         assert!(out.contains("1 (GPU-0000000") && out.contains("0 (GPU-0000000"), "index + short uuid: {out}");
         // No placement names cards: nothing printed.

@@ -301,7 +301,8 @@ served by a lane is reachable at its own door and is not picked by a class. A
 node is handed a lane row only while its latest heartbeat lists cards; if the
 node goes back to an agent that does not report them, the stored rows stay and
 are withheld from that node until it reports cards again, and `unplace` removes
-them. A CLI placing a lane on a gateway that predates lanes says so and asks for
+them. A lane row that carries no cards is never handed to a node, so a lane never
+starts unpinned. A CLI placing a lane on a gateway that predates lanes says so and asks for
 an upgrade.
 
 `noo cluster fit` budgets each placement against its own pool: a gpu
