@@ -9966,7 +9966,7 @@ mod placement_role_tests {
     fn desired_config_delivers_keep_warm() {
         let own = crate::test_src::own_code(include_str!("cluster.rs"));
         let body = crate::test_src::fn_body(&own, "async fn desired_config_get(");
-        assert!(body.contains("memory_limit_bytes, keep_warm \\"), "the column is read");
+        assert!(body.contains("memory_limit_bytes, keep_warm, gpu_devices \\"), "the column is read");
         assert!(body.contains("\"keep_warm\": keep_warm,"), "and sent");
         let put = crate::test_src::fn_body(&own, "async fn placement_put(");
         assert!(put.contains(".bind(body.keep_warm)"), "the PUT stores the flag as given (None keeps)");
