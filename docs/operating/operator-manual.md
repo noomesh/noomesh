@@ -410,6 +410,48 @@ turns and other inference paths. Each caller can queue 16 requests, up to
 128 total. Overflow or a wait of 15 seconds returns HTTP 429 with
 `Retry-After: 1`. Backend availability checks still apply after admission.
 
+### Batch chat shares the same backends
+
+`POST /api/inference/batches` (and `/api/external/inference/batches`) runs an
+array of chat items through the same path as a single chat. Set
+`inference.batch_slots` (default 8, `0` turns batches off, read at startup) to
+the number of batch items that may run at once **per gateway process**, all
+batches together:
+
+```yaml
+inference:
+  batch_slots: 8
+```
+
+What keeps batch work off interactive callers:
+
+- A batch item is not interactive: it skips chat admission and the expected-wait
+  refusal, so it never takes a `chat_slots` place and is never sent an
+  expected-wait answer.
+- An item is released only while the backends that could serve it have room
+  under the batch's own cap: a backend that reports its slots gives a batch all
+  but one, so one slot stays free for interactive chat (a single-slot backend
+  gives a batch that one); a backend that reports none counts as 8 for vLLM and
+  1 for Ollama and llama.cpp. Room is the cap minus the busier of the backend's
+  own count of open requests and this gateway's.
+- Items are released one at a time, and a released item is given a moment to
+  reach its backend before the next, so a burst does not all land on one node.
+- Each batch runs at most its `concurrency` (default 8, at most 16) items at
+  once, and owners with queued items take turns in weighted round robin, so one
+  caller's large batch does not hold up another's.
+- A busy or restarting backend sends an item back to the queue (up to 3
+  attempts, honouring `Retry-After` up to 30 s).
+
+A caller has at most 4 live batches and 256 items waiting or running; a batch
+has at most 64 items (256 for an Operator or above on the account path). The
+gate counts this gateway's own items and backend counts, so with several
+gateway processes each applies `batch_slots` itself. A gateway that restarts
+ends its batches: the items still queued or running fail with the code
+`gateway_restarted` (safe to resubmit), finished items keep their results and
+the batch ends `partial`. Results are kept for 24 hours after a batch ends.
+Message text never reaches a log line, trace or metric; the gateway logs ids,
+counts and codes.
+
 ## Routine checks
 
 ```sh

@@ -328,6 +328,18 @@ pub struct InferenceConfig {
     pub vllm_max_model_len: Option<u32>,  // env VLLM_MAX_MODEL_LEN
     #[serde(default)]
     pub vllm_max_tokens: Option<u32>,     // env VLLM_MAX_TOKENS (output reserve)
+    /// Batch chat items that may run at once on this gateway, all batches
+    /// together (`POST /api/inference/batches`). Unset is
+    /// 8; zero turns batch inference off. Read at startup.
+    #[serde(default)]
+    pub batch_slots: Option<u16>,
+}
+
+impl InferenceConfig {
+    /// The batch gate's slot count: the configured value, else the default.
+    pub fn batch_slots(&self) -> usize {
+        self.batch_slots.map(usize::from).unwrap_or(crate::inference_batch::DEFAULT_BATCH_SLOTS)
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

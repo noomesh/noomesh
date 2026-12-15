@@ -192,6 +192,7 @@ writes the values that match the deployed profile.
 |---|---|---|---|
 | `vllm_max_model_len` | `VLLM_MAX_MODEL_LEN` | `16384` | context window the loop budgets against |
 | `vllm_max_tokens` | `VLLM_MAX_TOKENS` | `4096` | output reserve; keep ≥ 256 for thinking models |
+| `batch_slots` | — | `8` | batch chat items (`POST /api/inference/batches`) that may run at once on this gateway, all batches together; `0` turns batch inference off. Read at startup; see [Sharing interactive chat capacity](../operating/operator-manual.md#sharing-interactive-chat-capacity) |
 
 ### `coordinator` — the agent loop (gateway)
 

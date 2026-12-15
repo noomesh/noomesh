@@ -207,6 +207,7 @@ mod loop_health;
 mod measured;
 mod redis_or_unavailable;
 mod ops;
+mod inference_batch;
 mod erasure_archive;
 mod agent_roles;
 mod workflows;
@@ -723,6 +724,9 @@ async fn main() -> Result<()> {
     // Asynchronous operations: fail this instance's orphaned runs, then sweep
     // (heartbeats, lost runs, expiry). See ops.rs.
     ops::spawn(state.clone());
+    // Batch chat inference: the gate and runner, this instance's orphans failed
+    // at boot, and the sweeper (heartbeats, lost batches, expiry).
+    inference_batch::spawn(state.clone());
     // The erasure archive keeps an erased user's copy 30 days, then purges it daily.
     erasure_archive::spawn(state.clone());
     // Bounds noo_autonomy_audit (90 days), daily.
