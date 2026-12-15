@@ -1597,12 +1597,12 @@ pub(crate) fn lanes_check_at(n: &Value, now_unix: i64) -> Check {
     };
     let count = |st: &str| chat.iter().filter(|l| text(l, "state") == st).count();
     let unconfirmed: Vec<String> = chat.iter().filter(|l| matches!(text(l, "state").as_str(), "unknown" | "unplaced")).map(|l| label(l)).collect();
-    // A named lane that is down is said once, in its `lane health` row.
     let down: Vec<&&Value> = chat
         .iter()
         .filter(|l| !matches!(text(l, "state").as_str(), "serving" | "on_demand" | "unknown" | "unplaced"))
-        .filter(|l| !(crate::backend_key::is_vllm(&text(l, "backend")) && crate::backend_key::lane_of(&text(l, "backend")).is_some()))
         .collect();
+    // A named lane that is down is warned about once, in its `lane health` row.
+    let named_lane = |l: &Value| crate::backend_key::is_vllm(&text(l, "backend")) && crate::backend_key::lane_of(&text(l, "backend")).is_some();
     // A lane the node paused on purpose (a live GPU reservation or hold) is
     // said as such, never as "down": the `gpu` row carries the hold itself.
     let paused: Vec<String> = down
@@ -1611,7 +1611,7 @@ pub(crate) fn lanes_check_at(n: &Value, now_unix: i64) -> Check {
         .collect();
     let not_routed: Vec<String> = down
         .iter()
-        .filter(|l| paused_on_purpose(n, &text(l, "backend"), now_unix).is_none())
+        .filter(|l| paused_on_purpose(n, &text(l, "backend"), now_unix).is_none() && !named_lane(l))
         .map(|l| label(l))
         .collect();
     let mut detail = format!("{} chat lane(s): {} serving, {} on demand", chat.len(), count("serving"), count("on_demand"));
