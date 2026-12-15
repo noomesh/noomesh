@@ -68,6 +68,11 @@ pub fn kind_of(key: &str) -> &str {
     parse(key).map_or(key, |(kind, _)| kind)
 }
 
+/// The lane of `key`: `None` for the default lane and for a malformed key.
+pub fn lane_of(key: &str) -> Option<&str> {
+    parse(key).ok().and_then(|(_, lane)| lane)
+}
+
 /// Whether `key` is a (well-formed) key of engine kind `kind`, any lane.
 pub fn is_kind(key: &str, kind: &str) -> bool {
     kind_of(key) == kind

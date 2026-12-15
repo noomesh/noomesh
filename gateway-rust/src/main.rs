@@ -158,6 +158,7 @@ mod audit_chain;
 mod audit_head_export;
 mod audit_verify;
 mod backend_key;
+mod lane_devices;
 mod backend_metrics;
 mod audit_context;
 mod audit_spool;

@@ -350,6 +350,33 @@ mod tests {
         assert!(u.iter().all(|x| x.get("desired_state").is_none() && x.get("model").is_none()), "not placement-shaped");
     }
 
+    /// A lane's row and the default lane's row are two backends: removing one
+    /// never removes, tombstones or shadows the other. Every DELETE here
+    /// matches the whole backend string, and a tombstone is held back only by
+    /// a placement of exactly its own key.
+    #[test]
+    fn a_lane_and_the_default_lane_are_removed_and_reaped_apart() {
+        let own = crate::test_src::own_code(include_str!("backend_unplaced.rs"));
+        let del = crate::test_src::fn_body(&own, "pub async fn delete_placements<");
+        assert_eq!(del.matches("DELETE FROM noo_backend_placements WHERE node_id = $1 AND backend = $2").count(), 3, "all three deletes");
+        for banned in ["LIKE", "starts_with", "split_once", "kind_of", "is_kind"] {
+            assert!(!del.contains(banned), "{banned}: a delete is by the whole backend string");
+        }
+        // The default lane stays placed: the lane's tombstone ships.
+        let default_placed = vec![json!({"backend": "vllm", "role": "chat", "desired_state": "running"})];
+        let (u, _) = ship(&[tomb("vllm:b", "chat", NOW - 5)], &default_placed, NOW);
+        assert_eq!(u.len(), 1, "vllm:b is reaped while vllm stays");
+        assert_eq!(u[0]["backend"], "vllm:b");
+        // The lane stays placed: the default lane's tombstone ships.
+        let lane_placed = vec![json!({"backend": "vllm:b", "role": "chat", "desired_state": "running"})];
+        let (u, _) = ship(&[tomb("vllm", "chat", NOW - 5)], &lane_placed, NOW);
+        assert_eq!(u.len(), 1, "vllm is reaped while vllm:b stays");
+        assert_eq!(u[0]["backend"], "vllm");
+        // A lane placed again is held back by its own key only.
+        assert!(ship(&[tomb("vllm:b", "chat", NOW - 5)], &lane_placed, NOW).0.is_empty());
+        assert_ne!(key("node-a", "vllm", "chat"), key("node-a", "vllm:b", "chat"), "two tombstones");
+    }
+
     #[test]
     fn a_heartbeat_ack_names_the_backend_and_its_exact_unplaced_at() {
         let t = tomb("reranker", "rerank", NOW - 100);

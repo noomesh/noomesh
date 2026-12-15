@@ -4618,6 +4618,7 @@ async fn desired_config_get(
     // apply: an admin reading a node's desired config is a legitimate and
     // different act from a node reading its neighbour's. Narrowing that would
     // break the UI and CLI to no security end.
+    let caller_is_node = caller.is_some();
     if let Some(axum::Extension(crate::auth::ClusterNode(caller_node, _))) = caller {
         if caller_node != node_id {
             tracing::warn!(
@@ -4658,8 +4659,9 @@ async fn desired_config_get(
         Option<String>,
         Option<i64>,
         bool,
+        Option<Value>,
     )> = sqlx::query_as(
-        "SELECT backend, model, image, port, tls, env, desired_state, role, target, memory_limit_bytes, keep_warm \
+        "SELECT backend, model, image, port, tls, env, desired_state, role, target, memory_limit_bytes, keep_warm, gpu_devices \
              FROM noo_backend_placements WHERE node_id = $1 ORDER BY backend, role",
     )
     .bind(&node_id)
@@ -4670,9 +4672,9 @@ async fn desired_config_get(
     let placement_json: Vec<Value> = placements
         .into_iter()
         .map(
-            |(backend, model, image, port, tls, env, desired_state, role, target, memory_limit_bytes, keep_warm)| {
+            |(backend, model, image, port, tls, env, desired_state, role, target, memory_limit_bytes, keep_warm, gpu_devices)| {
                 let image = placement_image(&backend, image, &|k: &str| std::env::var(k).ok());
-                json!({
+                let mut row = json!({
                     "backend": backend,
                     "model": model,
                     "image": image,
@@ -4690,10 +4692,21 @@ async fn desired_config_get(
                     // (keep_alive -1 + a preload) on any ollama runtime. An
                     // agent that predates it ignores the key.
                     "keep_warm": keep_warm,
-                })
+                });
+                placement_cards_json(&mut row, &backend, &gpu_devices_of(gpu_devices.as_ref()));
+                row
             },
         )
         .collect();
+    // A node whose latest record reports no cards is not handed a row that
+    // names cards: an agent that predates cards would run it on every card.
+    // Only the node's own read is filtered; the operator sees every row.
+    let placement_json = if caller_is_node && placement_json.iter().any(|r| r.get("gpu_devices").is_some()) {
+        let has_cards = node_record(&state, &node_id).await.is_some_and(|n| crate::lane_devices::node_has_cards(&n));
+        crate::lane_devices::rows_for_node(placement_json, has_cards)
+    } else {
+        placement_json
+    };
 
     // External MCP servers placed on THIS node: the
     // registry row joined to its placement, enabled servers only. The
@@ -5202,6 +5215,12 @@ struct PlacementBody {
     /// stored flag for the same model and clears it on a model change (the
     /// target's rule): warm was declared for THAT model.
     keep_warm: Option<bool>,
+    /// `--gpu`: the cards a vLLM placement is bound to, each a card index or a
+    /// GPU UUID, resolved against the node's reported cards at place time and
+    /// stored as UUIDs (`crate::lane_devices`). Absent keeps the stored cards;
+    /// an empty list clears them (the default lane only: a named lane names
+    /// its cards).
+    gpu: Option<Value>,
 }
 
 /// Which placements may be declared warm: an ollama chat model. vLLM and
@@ -5654,6 +5673,26 @@ pub(crate) const PLACEMENT_UPSERT: &str =
        desired_state = $8, \
        updated_at = NOW()";
 
+/// No env: the peer of a placement whose stored env is not an object.
+static EMPTY_ENV: std::sync::LazyLock<serde_json::Map<String, Value>> = std::sync::LazyLock::new(serde_json::Map::new);
+
+/// A placement row's lane and cards, added to its JSON only when set: an
+/// older agent ignores a key it does not know, and a row with neither is
+/// byte-for-byte what it was.
+pub(crate) fn placement_cards_json(row: &mut Value, backend: &str, devices: &[String]) {
+    if let Some(lane) = crate::backend_key::lane_of(backend) {
+        row["lane"] = json!(lane);
+    }
+    if !devices.is_empty() {
+        row["gpu_devices"] = json!(devices);
+    }
+}
+
+/// A refused card or lane ask as its 400 with the machine-readable code.
+fn lane_refusal(r: crate::lane_devices::Refusal) -> AppError {
+    AppError::BadRequestCode { code: r.code, msg: r.msg }
+}
+
 /// One stored placement, as the fit check needs it.
 #[derive(Clone, Debug)]
 pub(crate) struct StoredPlacement {
@@ -5666,6 +5705,17 @@ pub(crate) struct StoredPlacement {
     pub target: Option<String>,
     /// `--keep-warm`: held resident by the node agent (the fit check marks it).
     pub keep_warm: bool,
+    /// The GPU UUIDs a vLLM placement is bound to (`--gpu`); empty for every
+    /// placement that names no cards.
+    pub gpu_devices: Vec<String>,
+}
+
+/// A stored `gpu_devices` column as the list of UUIDs it holds (NULL, or
+/// anything that is not an array of strings, is none).
+pub(crate) fn gpu_devices_of(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
 }
 
 /// The keep-warm flag a placement would have AFTER the upsert: the given one,
@@ -5727,6 +5777,7 @@ fn spec_of(sp: &StoredPlacement) -> Option<crate::placement_fit::Spec> {
         env: sp.env.as_object().cloned().unwrap_or_default(),
         target: sp.target.clone(),
         keep_warm: sp.keep_warm,
+        gpu_devices: sp.gpu_devices.clone(),
     })
 }
 
@@ -5816,8 +5867,9 @@ async fn harness_kind_fit(
 }
 
 pub(crate) async fn stored_placements(state: &AppState, node_id: &str) -> Result<Vec<StoredPlacement>, AppError> {
-    let rows: Vec<(String, String, Option<String>, Value, String, Option<String>, bool)> = sqlx::query_as(
-        "SELECT backend, role, model, env, desired_state, target, keep_warm FROM noo_backend_placements WHERE node_id = $1 ORDER BY backend, role",
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(String, String, Option<String>, Value, String, Option<String>, bool, Option<Value>)> = sqlx::query_as(
+        "SELECT backend, role, model, env, desired_state, target, keep_warm, gpu_devices FROM noo_backend_placements WHERE node_id = $1 ORDER BY backend, role",
     )
     .bind(node_id)
     .fetch_all(&state.db)
@@ -5825,7 +5877,9 @@ pub(crate) async fn stored_placements(state: &AppState, node_id: &str) -> Result
     .map_err(|e| AppError::Internal(format!("placements query: {e}")))?;
     Ok(rows
         .into_iter()
-        .map(|(backend, role, model, env, desired_state, target, keep_warm)| StoredPlacement { backend, role, model, env, desired_state, target, keep_warm })
+        .map(|(backend, role, model, env, desired_state, target, keep_warm, devices)| StoredPlacement {
+            backend, role, model, env, desired_state, target, keep_warm, gpu_devices: gpu_devices_of(devices.as_ref()),
+        })
         .collect())
 }
 
@@ -6123,7 +6177,10 @@ async fn placement_put(
     Path((node_id, backend)): Path<(String, String)>,
     Json(mut body): Json<PlacementBody>,
 ) -> AppResult {
-    refuse_backend_key_separator(&backend)?;
+    // A key is `<kind>` or `<kind>:<lane>`; only kind vllm takes a lane. The
+    // whole ask (lane, cards, card in use) is judged below by
+    // `lane_devices::plan`; a malformed key is refused before anything is read.
+    crate::lane_devices::check_key(&backend).map_err(lane_refusal)?;
     let desired = body.desired_state.clone().unwrap_or_else(|| "running".into());
     if !matches!(desired.as_str(), "running" | "stopped") {
         return Err(AppError::BadRequest(
@@ -6188,6 +6245,37 @@ async fn placement_put(
     }
 
     let target = body.target.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    // The cards (`gpu`, a lane): index to UUID against the node's reported
+    // cards, the count against the env, and every card against the other
+    // stored vLLM placements. Before the target and fit checks, so a lane or a
+    // card is refused with its own code; `force` is not read here, because it
+    // passes fit verdicts and never a card the node cannot give.
+    let mut gpu_devices: Option<Vec<String>> = None;
+    let mut stored_devices: Vec<String> = Vec::new();
+    if crate::backend_key::is_kind(&backend, "vllm") || backend.contains(crate::backend_key::SEP) || body.gpu.is_some() {
+        let existing = stored_placements(&state, &node_id).await?;
+        let mine = existing.iter().find(|e| same_placement_slot(e, &backend, &role, body.model.as_deref()));
+        stored_devices = mine.map(|m| m.gpu_devices.clone()).unwrap_or_default();
+        let node = node_record(&state, &node_id).await.unwrap_or_else(|| json!({}));
+        let (_, eff_env) = effective_after_upsert(mine, body.model.as_deref(), body.env.as_ref());
+        let eff_env = eff_env.as_object().cloned().unwrap_or_default();
+        let eff_target = effective_target_after_upsert(mine, body.model.as_deref(), target);
+        let peers: Vec<crate::lane_devices::Peer> = existing
+            .iter()
+            .filter(|e| e.desired_state == "running" && e.backend != backend)
+            .map(|e| crate::lane_devices::Peer { backend: &e.backend, env: e.env.as_object().unwrap_or(&EMPTY_ENV), gpu_devices: &e.gpu_devices })
+            .collect();
+        let ask = crate::lane_devices::Ask {
+            node_id: &node_id,
+            backend: &backend,
+            desired_running: desired == "running",
+            gpu: body.gpu.as_ref(),
+            stored: &stored_devices,
+            target: eff_target.as_deref(),
+            env: &eff_env,
+        };
+        gpu_devices = crate::lane_devices::plan(&ask, &node, &peers).map_err(lane_refusal)?;
+    }
     if target.is_some() {
         let node = node_fit_facts(&state, &node_id).await?;
         validate_target(&backend, target, &node).map_err(AppError::BadRequest)?;
@@ -6216,7 +6304,7 @@ async fn placement_put(
         let (model, env) = effective_after_upsert(mine, body.model.as_deref(), body.env.as_ref());
         let ptarget = effective_target_after_upsert(mine, body.model.as_deref(), target);
         let keep_warm = effective_keep_warm_after_upsert(mine, body.model.as_deref(), body.keep_warm);
-        let proposed = StoredPlacement { backend: backend.clone(), role: role.clone(), model, env, desired_state: "running".into(), target: ptarget, keep_warm };
+        let proposed = StoredPlacement { backend: backend.clone(), role: role.clone(), model, env, desired_state: "running".into(), target: ptarget, keep_warm, gpu_devices: gpu_devices.clone().unwrap_or_default() };
         if proposed.model.as_deref().is_some_and(|m| !m.is_empty()) {
             let mut node = node_fit_facts(&state, &node_id).await?;
             with_size_hint(&mut node, proposed.model.as_deref(), body.model_size_bytes);
@@ -6233,6 +6321,14 @@ async fn placement_put(
                 fit_warnings.push(format!("forced past a does-not-fit verdict: {}", after.refusal_message(&node_id)));
             }
             fit_warnings.extend(after.warnings.iter().cloned());
+            // A model larger than the cards it is bound to: the minimal
+            // per-card check (what else sits on each card is the node's rule).
+            if let Some(why) = spec_of(&proposed).and_then(|sp| crate::placement_fit::pinned_cards_refusal(&node, &sp)) {
+                if !body.force {
+                    return Err(AppError::Conflict(format!("{why} (--force places it anyway)")));
+                }
+                fit_warnings.push(format!("forced past a model larger than its cards: {why}"));
+            }
             // The llama.cpp container's memory limit, from this placement's row.
             if backend == "llamacpp" {
                 if let Some(r) = after.rows.iter().find(|r| r.backend == backend && r.role == role && body.model.as_deref().is_none_or(|m| r.model == m)) {
@@ -6381,6 +6477,14 @@ async fn placement_put(
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Internal(format!("placement upsert: {e}")))?;
+    // The cards are written only when they change (never for a placement that
+    // names none, so an existing row and an existing body are untouched).
+    if gpu_devices.clone().unwrap_or_default() != stored_devices {
+        let slot_model = if role == "embed" { body.model.clone().unwrap_or_default() } else { String::new() };
+        crate::repo::cluster::set_placement_gpu_devices(&mut tx, &node_id, &backend, &role, &slot_model, gpu_devices.as_ref().map(|d| json!(d)).as_ref())
+            .await
+            .map_err(|e| AppError::Internal(format!("placement upsert: gpu_devices: {e}")))?;
+    }
     crate::repo::backend_unplaced::kill(&mut *tx, &node_id, &backend, &role)
         .await
         .map_err(|e| AppError::Internal(format!("placement upsert: unplace record: {e}")))?;
@@ -6391,6 +6495,8 @@ async fn placement_put(
     nudge_reconcile(state.clone(), node_id.clone());
     Ok(Json(json!({
         "ok": true, "node_id": node_id, "backend": backend, "role": role,
+        "lane": crate::backend_key::lane_of(&backend),
+        "gpu_devices": gpu_devices,
         "keep_warm": body.keep_warm,
         "fit": fit_json, "warnings": fit_warnings,
         "memory_limit": memory_limit.map(|(b, why)| json!({"bytes": b, "why": why})),
@@ -6538,7 +6644,7 @@ async fn placement_fit_post(
             let target = effective_target_after_upsert(mine, Some(&w.model), target);
             with_size_hint(&mut node, Some(&w.model), w.model_size_bytes);
             let keep_warm = effective_keep_warm_after_upsert(mine, Some(&w.model), None);
-            (Some((w.backend.clone(), role.clone(), Some(w.model.clone()))), Some(StoredPlacement { backend: w.backend.clone(), role, model, env, desired_state: "running".into(), target, keep_warm }))
+            (Some((w.backend.clone(), role.clone(), Some(w.model.clone()))), Some(StoredPlacement { backend: w.backend.clone(), role, model, env, desired_state: "running".into(), target, keep_warm, gpu_devices: mine.map(|m| m.gpu_devices.clone()).unwrap_or_default() }))
         }
         None => (None, None),
     };
@@ -8016,7 +8122,7 @@ native process)".into());
                     let (model, env) = effective_after_upsert(mine, w["model"].as_str(), w.get("env").filter(|e| e.is_object()));
                     let target = effective_target_after_upsert(mine, w["model"].as_str(), w["target"].as_str());
                     let keep_warm = effective_keep_warm_after_upsert(mine, w["model"].as_str(), None);
-                    Some(StoredPlacement { backend, role, model, env, desired_state: "running".into(), target, keep_warm })
+                    Some(StoredPlacement { backend, role, model, env, desired_state: "running".into(), target, keep_warm, gpu_devices: mine.map(|m| m.gpu_devices.clone()).unwrap_or_default() })
                 }
                 None => None,
             };
@@ -9787,7 +9893,7 @@ mod placement_role_tests {
     use super::*;
 
     fn stored(backend: &str, role: &str, model: &str, env: Value) -> StoredPlacement {
-        StoredPlacement { backend: backend.into(), role: role.into(), model: Some(model.into()), env, desired_state: "running".into(), target: None, keep_warm: false }
+        StoredPlacement { backend: backend.into(), role: role.into(), model: Some(model.into()), env, desired_state: "running".into(), target: None, keep_warm: false, gpu_devices: Vec::new() }
     }
 
     #[test]
@@ -11958,14 +12064,19 @@ mod ollama_tag_check_tests {
         assert_eq!(BACKEND_NAME_IS_A_KIND, "backend_name_is_a_kind", "the code clients read");
     }
 
-    /// The write routes that take a backend name from the operator ask first;
-    /// the removal routes do not.
+    /// The routes that start or pull by a backend name ask first (a lane is
+    /// started and stopped by placing and unplacing it: those routes carry no
+    /// cards); `placement_put` judges the whole key instead; the removal
+    /// routes do not ask.
     #[test]
     fn the_routes_that_store_or_start_a_backend_refuse_the_separator() {
         let own = crate::test_src::own_code(include_str!("cluster.rs"));
-        for marker in ["async fn placement_put(", "async fn backends_start(", "pub(crate) async fn models_pull("] {
+        for marker in ["async fn backends_start(", "pub(crate) async fn models_pull("] {
             assert!(crate::test_src::fn_body(&own, marker).contains("refuse_backend_key_separator(&backend)?;"), "{marker}");
         }
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        assert!(!put.contains("refuse_backend_key_separator"), "a lane key is placed, judged by lane_devices");
+        assert!(put.contains("crate::lane_devices::check_key(&backend).map_err(lane_refusal)?;"), "the key is validated first");
         for marker in ["async fn placement_delete(", "pub(crate) async fn backends_stop("] {
             assert!(!crate::test_src::fn_body(&own, marker).contains("refuse_backend_key_separator"), "{marker} stays permissive");
         }
@@ -12469,5 +12580,104 @@ mod reconcile_refusal_alert_text_tests {
         ];
         let t = reconcile_refusal_alert_text("node-a", &items);
         assert!(t.contains("refused 2 ") && t.contains("noo enroll --resume") && t.contains("widen"), "{t}");
+    }
+}
+
+#[cfg(test)]
+mod lane_place_tests {
+    //! A vLLM lane bound to named cards: the route's wiring (`placement_put`,
+    //! the desired config, the stored columns). The rules themselves are
+    //! `lane_devices`' tests.
+    use super::*;
+
+    const A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+
+    #[tokio::test]
+    async fn a_refused_lane_ask_is_a_400_with_its_code_and_message() {
+        use axum::response::IntoResponse;
+        let r = lane_refusal(crate::lane_devices::Refusal { code: crate::lane_devices::GPU_IN_USE, msg: "card x is already used by vllm".into() }).into_response();
+        assert_eq!(r.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("the body reads");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body, json!({"error": "card x is already used by vllm", "code": "gpu_in_use"}));
+    }
+
+    #[test]
+    fn placement_put_judges_the_key_and_the_cards_before_any_write_and_force_cannot_pass_them() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        let key = put.find("crate::lane_devices::check_key(&backend)").expect("the key check");
+        let plan = put.find("crate::lane_devices::plan(&ask, &node, &peers).map_err(lane_refusal)?").expect("the card check");
+        let target = put.find("validate_target(&backend, target, &node)").expect("the target check");
+        let upsert = put.find("(PLACEMENT_UPSERT)").expect("the write");
+        let set = put.find("repo::cluster::set_placement_gpu_devices(").expect("the card write");
+        assert!(key < plan && plan < target, "the code of a cpu target or a lane is the card check's");
+        assert!(plan < upsert && upsert < set, "cards are written after the row, in its transaction");
+        // The card block never reads `force`: --force passes fit verdicts, not cards.
+        let from = put.find("let mut gpu_devices: Option<Vec<String>> = None;").expect("the card block");
+        let block = &put[from..plan];
+        assert!(!block.contains("force"), "the device validation is not bypassable:\n{block}");
+        assert!(put.find("let mut tx = state.db.begin()").unwrap() < set, "inside the transaction");
+        assert!(put.contains("\"lane\": crate::backend_key::lane_of(&backend),") && put.contains("\"gpu_devices\": gpu_devices,"), "the answer carries both");
+    }
+
+    #[test]
+    fn the_card_write_is_a_separate_statement_so_every_existing_row_and_body_is_untouched() {
+        let repo = include_str!("../repo/cluster.rs");
+        assert!(repo.contains("UPDATE noo_backend_placements SET gpu_devices = $5 \\\n         WHERE node_id = $1 AND backend = $2 AND role = $3"), "one statement, keyed like the row");
+        assert!(!PLACEMENT_UPSERT.contains("gpu_devices"), "the upsert's binds and text are as they were");
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        assert!(put.contains("if gpu_devices.clone().unwrap_or_default() != stored_devices {"), "written only when they change");
+    }
+
+    #[test]
+    fn stored_cards_read_back_as_uuids_and_anything_else_is_none() {
+        assert_eq!(gpu_devices_of(Some(&json!([A, "GPU-b"]))), vec![A.to_string(), "GPU-b".to_string()]);
+        assert!(gpu_devices_of(None).is_empty(), "a row from before the column");
+        assert!(gpu_devices_of(Some(&Value::Null)).is_empty());
+        assert!(gpu_devices_of(Some(&json!("x"))).is_empty());
+    }
+
+    /// The agent reads `gpu_devices` (node-agent-go/internal/reconcile/reconcile.go,
+    /// `GPUDevices []string json:"gpu_devices"`); `lane` is for readers.
+    #[test]
+    fn the_desired_config_row_carries_the_cards_only_when_set() {
+        let plain = json!({"backend": "vllm", "model": "m"});
+        let mut row = plain.clone();
+        placement_cards_json(&mut row, "vllm", &[]);
+        assert_eq!(row, plain, "an unpinned default lane row is byte for byte what it was");
+        let mut ollama = json!({"backend": "ollama"});
+        placement_cards_json(&mut ollama, "ollama", &[]);
+        assert_eq!(ollama, json!({"backend": "ollama"}));
+        let mut pinned = json!({"backend": "vllm"});
+        placement_cards_json(&mut pinned, "vllm", &[A.to_string()]);
+        assert_eq!(pinned, json!({"backend": "vllm", "gpu_devices": [A]}), "a pinned default lane has cards and no lane");
+        let mut lane = json!({"backend": "vllm:b"});
+        placement_cards_json(&mut lane, "vllm:b", &[A.to_string()]);
+        assert_eq!(lane, json!({"backend": "vllm:b", "lane": "b", "gpu_devices": [A]}));
+    }
+
+    #[test]
+    fn the_desired_config_filters_only_the_nodes_own_read_by_its_latest_record() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let get = crate::test_src::fn_body(&own, "async fn desired_config_get(");
+        assert!(get.contains("let caller_is_node = caller.is_some();"));
+        assert!(get.contains("if caller_is_node && placement_json.iter().any(|r| r.get(\"gpu_devices\").is_some())"), "a node's read, and only when a row names cards");
+        assert!(get.contains("crate::lane_devices::rows_for_node(placement_json, has_cards)"));
+        assert!(get.contains("node_record(&state, &node_id).await.is_some_and(|n| crate::lane_devices::node_has_cards(&n))"), "the latest record decides; none is no cards");
+        assert!(get.contains("gpu_devices FROM") || get.contains("keep_warm, gpu_devices"), "the column is read");
+    }
+
+    #[test]
+    fn a_lane_and_the_default_lane_are_two_slots() {
+        let default_lane = StoredPlacement { backend: "vllm".into(), role: "chat".into(), model: Some("m".into()), env: json!({}), desired_state: "running".into(), target: None, keep_warm: false, gpu_devices: vec![] };
+        assert!(same_placement_slot(&default_lane, "vllm", "chat", Some("m")));
+        assert!(!same_placement_slot(&default_lane, "vllm:b", "chat", Some("m")), "placing vllm:b never replaces vllm");
+        let lane = StoredPlacement { backend: "vllm:b".into(), gpu_devices: vec![A.into()], ..default_lane.clone() };
+        assert!(!same_placement_slot(&lane, "vllm", "chat", Some("m")), "placing vllm never replaces vllm:b");
+        let specs = fit_specs(&[default_lane, lane], None, None);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.iter().find(|s| s.backend == "vllm:b").map(|s| s.gpu_devices.clone()), Some(vec![A.to_string()]), "the fit sees the cards");
     }
 }

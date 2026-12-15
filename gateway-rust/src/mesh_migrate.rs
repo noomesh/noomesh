@@ -2595,7 +2595,28 @@ CREATE TABLE IF NOT EXISTS noo_inference_batch_items (
     UNIQUE (batch_id, item_id)
 )
 "#,
+}, Migration {
+    revision: PLACEMENT_GPU_DEVICES_REVISION,
+    down_revision: Some(INFERENCE_BATCHES_REVISION),
+    // The cards a vLLM placement is bound to (`noo cluster place <node> vllm
+    // <model> --lane b --gpu 1`): a jsonb array of GPU UUID strings, NULL for
+    // every existing row (no rewrite: a nullable column with no default is a
+    // catalog-only change). A gateway that predates it never reads the column.
+    // Guarded by to_regclass like 087/088/123.
+    sql: r#"
+DO $$
+BEGIN
+    IF to_regclass('noo_backend_placements') IS NOT NULL THEN
+        ALTER TABLE noo_backend_placements ADD COLUMN IF NOT EXISTS gpu_devices jsonb;
+    END IF;
+END $$
+"#,
 }];
+
+/// The cards a placement is bound to (`gpu_devices`), on the batch tables
+/// (126). THE ONE PLACE this id is written: a renumber at rebase is this
+/// line and the number in `placement_gpu_devices_is_the_head` below.
+pub const PLACEMENT_GPU_DEVICES_REVISION: &str = "127_placement_gpu_devices";
 
 /// Add-on feature settings and the super-admin flag (f99). A constant so a
 /// renumber at rebase is one line.
@@ -4459,7 +4480,7 @@ mod request_trace_ttft_migration_tests {
         );
     }
 
-    /// Batch chat inference: the chain head, on the context-overflow mode
+    /// Batch chat inference, on the context-overflow mode
     /// (125); two new tables and nothing else, each guarded with IF NOT
     /// EXISTS, owned by the account with a cascade, and the items keyed by
     /// (batch, seq) with the caller's id unique per batch.
@@ -4469,13 +4490,31 @@ mod request_trace_ttft_migration_tests {
         assert_eq!(m.revision, "126_inference_batches");
         assert!(m.revision.len() <= VERSION_COLUMN_LEN);
         assert_eq!(m.down_revision, Some(SERVICE_KEY_CONTEXT_OVERFLOW_REVISION));
-        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(INFERENCE_BATCHES_REVISION), "the chain head");
+        assert_eq!(MIGRATIONS.iter().find(|n| n.down_revision == Some(INFERENCE_BATCHES_REVISION)).map(|n| n.revision), Some(PLACEMENT_GPU_DEVICES_REVISION));
         assert_eq!(m.sql.matches("CREATE TABLE").count(), 2, "two tables");
         assert_eq!(m.sql.matches("CREATE TABLE IF NOT EXISTS").count(), 2, "each guarded");
         assert!(m.sql.contains("owner_uuid       uuid        REFERENCES noo_users(user_uuid) ON DELETE CASCADE"));
         assert!(m.sql.contains("PRIMARY KEY (batch_id, seq)") && m.sql.contains("UNIQUE (batch_id, item_id)"));
         for banned in ["DROP", "DELETE FROM", "UPDATE ", "ALTER TABLE"] {
             assert!(!m.sql.contains(banned), "{banned}: the batch tables only add");
+        }
+    }
+
+    /// The placement card list: the chain head, on the batch tables
+    /// (126); one nullable jsonb column, NULL for every existing row, no
+    /// rewrite.
+    #[test]
+    fn placement_gpu_devices_is_the_head_and_only_adds_a_nullable_column() {
+        let m = MIGRATIONS.iter().find(|m| m.revision == PLACEMENT_GPU_DEVICES_REVISION).expect("in the chain");
+        assert_eq!(m.revision, "127_placement_gpu_devices");
+        assert!(m.revision.len() <= VERSION_COLUMN_LEN);
+        assert_eq!(m.down_revision, Some(INFERENCE_BATCHES_REVISION));
+        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(PLACEMENT_GPU_DEVICES_REVISION), "the chain head");
+        assert!(m.sql.contains("ALTER TABLE noo_backend_placements ADD COLUMN IF NOT EXISTS gpu_devices jsonb;"));
+        assert!(m.sql.contains("to_regclass('noo_backend_placements') IS NOT NULL"));
+        assert_eq!(m.sql.matches("ADD COLUMN").count(), 1, "one column");
+        for banned in ["DEFAULT", "NOT NULL DEFAULT", "DROP", "DELETE", "UPDATE"] {
+            assert!(!m.sql.contains(banned), "{banned}: a nullable column, no row rewritten");
         }
     }
 

@@ -156,6 +156,33 @@ pub async fn normalise_reranker_rows(conn: &mut sqlx::PgConnection, node_id: &st
     Ok(())
 }
 
+/// Set one placement slot's cards (`gpu_devices`: a JSON array of GPU UUIDs, or
+/// NULL for none). `placement_put` runs this after the upsert, in its
+/// transaction, and only when the cards change, so a placement that names none
+/// never touches the column. `slot_model` is the model of an embed row (a
+/// node may hold several) and empty for every other role.
+pub async fn set_placement_gpu_devices(
+    conn: &mut sqlx::PgConnection,
+    node_id: &str,
+    backend: &str,
+    role: &str,
+    slot_model: &str,
+    devices: Option<&serde_json::Value>,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE noo_backend_placements SET gpu_devices = $5 \
+         WHERE node_id = $1 AND backend = $2 AND role = $3 AND (CASE WHEN role = 'embed' THEN COALESCE(model, '') ELSE '' END) = $4",
+    )
+    .bind(node_id)
+    .bind(backend)
+    .bind(role)
+    .bind(slot_model)
+    .bind(devices)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected())
+}
+
 /// Does `node_id` have a RUNNING placement declared for `role`?
 ///
 /// The gateway's own answer to "is this node an embedder", independent of what

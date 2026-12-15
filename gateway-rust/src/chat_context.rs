@@ -138,7 +138,7 @@ pub fn fit_inputs(node: &Value, env: &Value, model: &str, specs: &[crate::placem
         }
         None => {
             specs.push(crate::placement_fit::Spec {
-                backend: "ollama".into(), role: "chat".into(), model: model.to_string(), env: env_map, target: None, keep_warm: false,
+                backend: "ollama".into(), role: "chat".into(), model: model.to_string(), env: env_map, target: None, keep_warm: false, gpu_devices: Vec::new(),
             });
             model.to_string()
         }
@@ -912,7 +912,7 @@ mod tests {
     fn one_box_specs() -> Vec<crate::placement_fit::Spec> {
         vec![crate::placement_fit::Spec {
             backend: "ollama".into(), role: "chat".into(), model: "gemma4:e2b".into(),
-            env: json!({"OLLAMA_CONTEXT_LENGTH": "32768", "OLLAMA_NUM_PARALLEL": "1"}).as_object().cloned().unwrap(), target: None, keep_warm: false,
+            env: json!({"OLLAMA_CONTEXT_LENGTH": "32768", "OLLAMA_NUM_PARALLEL": "1"}).as_object().cloned().unwrap(), target: None, keep_warm: false, gpu_devices: Vec::new(),
         }]
     }
 
@@ -1094,6 +1094,7 @@ mod tests {
             desired_state: state.into(),
             target: None,
             keep_warm: false,
+            gpu_devices: Vec::new(),
         };
         let rows = vec![
             p("vllm", "chat", Some("gemma4"), "1", "running"),
@@ -1198,6 +1199,7 @@ mod tests {
             desired_state: state.into(),
             target: None,
             keep_warm: false,
+            gpu_devices: Vec::new(),
         };
         let rows = vec![
             p("ollama", "chat", Some("gemma4"), "1", "running"),
