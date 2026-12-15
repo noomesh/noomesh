@@ -13,6 +13,7 @@ import (
 	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	dockerpkg "github.com/noomesh/noomesh/node-agent-go/internal/docker"
 	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
+	"github.com/noomesh/noomesh/node-agent-go/internal/modelname"
 	"github.com/noomesh/noomesh/node-agent-go/internal/nodewl"
 )
 
@@ -54,6 +55,9 @@ type laneFacts struct {
 	cardsErr error
 	// pinned maps a card INDEX a node workload is pinned to, to that workload.
 	pinned map[int]string
+	// incumbent: backend keys whose container runs now with this placement's
+	// spec. They are never refused for cards.
+	incumbent map[string]bool
 }
 
 // wantsDevices reports whether any running vLLM placement names cards: the
@@ -108,8 +112,30 @@ func asksMultiGPU(p placement) bool {
 	return false
 }
 
+// implicitCards is the number of cards an unpinned vLLM placement is asked to
+// use: GPU_COUNT when it is a whole number of 1 or more, else the one card of
+// the vllm spec's ${GPU_COUNT:-1}.
+func implicitCards(p placement) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(p.Env["GPU_COUNT"])); err == nil && n > 1 {
+		return n
+	}
+	return 1
+}
+
 // laneRefusals maps a backend key to why this node will not start it now.
 // Pure. Placements that are not wanted running are not judged.
+//
+// A placement whose container already runs with the same spec (f.incumbent)
+// is never refused for cards: what runs keeps its cards, and the NEW arrival
+// is the one refused, whatever the order (a transient card-list error does
+// not stop a running engine either; it only refuses starts).
+//
+// ASSUMPTION: a placement with no gpu_devices runs with a Docker device
+// request of Count N (GPU_COUNT, default 1), and this treats that as holding
+// card indices 0..N-1, the same assumption workloadGPUPins makes for node
+// workloads. Docker/the NVIDIA runtime picks the cards for a Count request;
+// the node does not verify which, so this is the rule's model of it, not a
+// guarantee.
 func laneRefusals(ps []placement, f laneFacts) map[string]string {
 	out := map[string]string{}
 	// Keys the node refuses outright, whatever the kind.
@@ -121,26 +147,58 @@ func laneRefusals(ps []placement, f laneFacts) map[string]string {
 			out[p.Backend] = err.Error()
 		}
 	}
+	ordered := laneOrder(ps)
 	anyPinned := false
-	for _, p := range laneOrder(ps) {
+	for _, p := range ordered {
 		if out[p.Backend] == "" && len(p.GPUDevices) > 0 {
 			anyPinned = true
 		}
 	}
 	held := map[string][]placement{} // card UUID -> placements that took it
 	index := map[string]int{}
+	byIndex := map[int]string{}
 	for _, c := range f.cards {
 		index[c.UUID] = c.Index
+		byIndex[c.Index] = c.UUID
 	}
-	for _, p := range laneOrder(ps) {
-		if out[p.Backend] != "" {
+	take := func(p placement) {
+		if len(p.GPUDevices) > 0 {
+			for _, u := range p.GPUDevices {
+				held[u] = append(held[u], p)
+			}
+			return
+		}
+		for i := 0; i < implicitCards(p); i++ {
+			if u, ok := byIndex[i]; ok {
+				held[u] = append(held[u], p)
+			}
+		}
+	}
+	// What runs keeps its cards: incumbents take them first.
+	incumbentImplicitMulti := false
+	for _, p := range ordered {
+		if out[p.Backend] == "" && f.incumbent[p.Backend] {
+			take(p)
+			if len(p.GPUDevices) == 0 && implicitCards(p) > 1 {
+				incumbentImplicitMulti = true
+			}
+		}
+	}
+	for _, p := range ordered {
+		if out[p.Backend] != "" || f.incumbent[p.Backend] {
 			continue
 		}
 		if len(p.GPUDevices) == 0 {
 			if anyPinned && asksMultiGPU(p) {
 				out[p.Backend] = fmt.Sprintf("gpu_device_busy: %s asks for more than one GPU with no gpu_devices while another vLLM placement is pinned to named cards; "+
 					"its cards would be implicit and could overlap the pinned ones. Name its cards with gpu_devices", p.Backend)
+				continue
 			}
+			if why := cardBusy(p, implicitUUIDs(p, byIndex), held); why != "" {
+				out[p.Backend] = why
+				continue
+			}
+			take(p)
 			continue
 		}
 		if f.cardsErr != nil {
@@ -155,12 +213,25 @@ func laneRefusals(ps []placement, f laneFacts) map[string]string {
 			out[p.Backend] = why
 			continue
 		}
-		if why := cardBusy(p, held); why != "" {
+		if incumbentImplicitMulti {
+			out[p.Backend] = fmt.Sprintf("gpu_device_busy: a running vLLM placement with no gpu_devices uses more than one GPU, so its cards are implicit and %s is not started on named cards beside it", p.Backend)
+			continue
+		}
+		if why := cardBusy(p, p.GPUDevices, held); why != "" {
 			out[p.Backend] = why
 			continue
 		}
-		for _, u := range p.GPUDevices {
-			held[u] = append(held[u], p)
+		take(p)
+	}
+	return out
+}
+
+// implicitUUIDs are the cards an unpinned placement is taken to hold.
+func implicitUUIDs(p placement, byIndex map[int]string) []string {
+	var out []string
+	for i := 0; i < implicitCards(p); i++ {
+		if u, ok := byIndex[i]; ok {
+			out = append(out, u)
 		}
 	}
 	return out
@@ -179,9 +250,9 @@ func pinnedByWorkload(p placement, index map[string]int, pinned map[int]string) 
 
 // cardBusy refuses a placement that shares a card with one that already took
 // it, unless both set GPU_MEMORY_UTILIZATION and the values sum to at most 1.0.
-func cardBusy(p placement, held map[string][]placement) string {
+func cardBusy(p placement, cards []string, held map[string][]placement) string {
 	mine, mineSet := memUtil(p)
-	for _, u := range p.GPUDevices {
+	for _, u := range cards {
 		for _, q := range held[u] {
 			theirs, theirsSet := memUtil(q)
 			if mineSet && theirsSet && mine+theirs <= 1.0+memUtilSlack {
@@ -227,10 +298,28 @@ func withoutRefused(ps []placement, refused map[string]string) []placement {
 	return out
 }
 
+// withoutRefusedUnlessRunning is ps minus the refused placements whose
+// container is not running: a refused placement that still runs keeps its
+// yield and admission state (declared slots, resume after a hold).
+func withoutRefusedUnlessRunning(ps []placement, refused map[string]string, running map[string]string) []placement {
+	if len(refused) == 0 {
+		return ps
+	}
+	var out []placement
+	for _, p := range ps {
+		if _, up := running[p.Backend]; p.DesiredState == "running" && refused[p.Backend] != "" && !up {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // planLaneRefusals judges this pass's effective placements. It reads the
 // node's cards and workload pins only when a placement names cards.
 func (r *Reconciler) planLaneRefusals(ctx context.Context, t *tick) map[string]string {
 	var f laneFacts
+	f.incumbent = r.incumbents(ctx, t)
 	if wantsDevices(t.effective) {
 		cards := r.gpuCards
 		if cards == nil {
@@ -247,4 +336,24 @@ func (r *Reconciler) planLaneRefusals(ctx context.Context, t *tick) map[string]s
 		}
 	}
 	return laneRefusals(t.effective, f)
+}
+
+// incumbents are the vLLM keys whose container runs now, with the model and
+// spec hash this placement asks for (what convergeContainer calls converged).
+func (r *Reconciler) incumbents(ctx context.Context, t *tick) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range t.effective {
+		if p.DesiredState != "running" || !backendkey.IsKind(p.Backend, "vllm") {
+			continue
+		}
+		cur, up := t.running[p.Backend]
+		if !up || !modelname.Matches(cur, p.Model) {
+			continue
+		}
+		h, known := specHashWith(p, func(ref string) (string, bool) { return dockerpkg.ContentKey(ctx, ref) })
+		if !known || t.specLabels[p.Backend] == h || t.specLabels[p.Backend] == specHash(p) {
+			out[p.Backend] = true
+		}
+	}
+	return out
 }

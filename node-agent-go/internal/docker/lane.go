@@ -4,10 +4,13 @@
 package docker
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 )
@@ -167,13 +170,27 @@ func doorKey(backend string) string {
 // has none): a lane serves on its kind's port inside its own door.
 func BackendPort(backend string) int { return BackendPorts[backendkey.KindOf(backend)] }
 
-// ServingProbeKey is the backend key a GPU container name is probed as: the
-// name `noo-<backend>` of a default engine, the lane key of a lane engine.
-func ServingProbeKey(containerName string) string {
-	if lane, ok := laneOfEngineName(containerName); ok {
-		return LaneKey(lane)
+// ServingProbeKey is the backend key the GPU container containerName is
+// probed as. A default engine is its name without the noo- prefix, as it has
+// always been. A lane engine is its lane key only when the container passes
+// the same test recognition applies (its exact derived name AND the agent's
+// labels for that key); any other container, however it is named, is probed
+// at the address its own name gives, as before.
+func (c *Client) ServingProbeKey(ctx context.Context, containerName string) string {
+	plain := strings.TrimPrefix(containerName, "noo-")
+	lane, ok := laneOfEngineName(containerName)
+	if !ok || c == nil || c.docker == nil {
+		return plain
 	}
-	return strings.TrimPrefix(containerName, "noo-")
+	res, err := c.docker.ContainerInspect(ctx, containerName, client.ContainerInspectOptions{})
+	if err != nil || res.Container.Config == nil {
+		return plain
+	}
+	key := LaneKey(lane)
+	if backendKeyOf(container.Summary{Names: []string{"/" + containerName}, Labels: res.Container.Config.Labels}) == key {
+		return key
+	}
+	return plain
 }
 
 // backendKeyOf is the backend key a listed container runs as, "" for any
@@ -221,4 +238,40 @@ func sidecarBackendOf(ctr container.Summary) string {
 		return ""
 	}
 	return key
+}
+
+// checkLaneNamesAreOurs refuses to act on a container this agent did not
+// create. A named lane's engine and door names are derived from the key, so
+// something else (an operator's container, another tool's) may already hold
+// one. If a container of either name exists and does not carry the agent's
+// labels for this exact key (the predicate backendKeyOf / sidecarBackendOf
+// recognise a lane by), the start is refused and nothing is stopped or
+// removed. The default lane is not judged here: its names are the agent's
+// historical ones and are handled as they always were.
+func (c *Client) checkLaneNamesAreOurs(ctx context.Context, backend string) error {
+	lane, ok := vllmLane(backend)
+	if !ok {
+		return nil
+	}
+	for _, n := range []struct {
+		name string
+		ours func(container.Summary) string
+	}{{LaneEngineName(lane), backendKeyOf}, {LaneDoorName(lane), sidecarBackendOf}} {
+		res, err := c.docker.ContainerInspect(ctx, n.name, client.ContainerInspectOptions{})
+		if err != nil {
+			if cerrdefs.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("cannot tell whether container %s is this agent's (%w); %s not started", n.name, err, backend)
+		}
+		var labels map[string]string
+		if res.Container.Config != nil {
+			labels = res.Container.Config.Labels
+		}
+		if n.ours(container.Summary{Names: []string{"/" + n.name}, Labels: labels}) != backend {
+			return &LaneRefusedError{Detail: fmt.Sprintf("%q: the container name %s is taken by a container this agent did not create; it is left as it is and %s is not started",
+				backend, n.name, backend)}
+		}
+	}
+	return nil
 }

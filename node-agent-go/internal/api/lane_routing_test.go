@@ -4,6 +4,7 @@
 package api
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/config"
@@ -95,7 +96,23 @@ func TestADoorsCertificateNameFollowsTheDoor(t *testing.T) {
 	if tr := s.inferenceTransport("https", 0); tr.TLSClientConfig.ServerName != "" {
 		t.Errorf("inferenceTransport pins %q", tr.TLSClientConfig.ServerName)
 	}
-	if c := s.backendClient("https://noo-door-vllm-b:8000", 0); c.Transport.(interface{}) == nil {
-		t.Error("no client")
+	// The client the proxy builds for a lane door verifies the door's
+	// certificate as noo-vllm, with verification on; a default door's client
+	// verifies the name it dials.
+	lane, ok := s.backendClient("https://noo-door-vllm-b:8000", 0).Transport.(*http.Transport)
+	if !ok || lane.TLSClientConfig == nil {
+		t.Fatalf("lane client transport = %T", s.backendClient("https://noo-door-vllm-b:8000", 0).Transport)
+	}
+	if lane.TLSClientConfig.ServerName != "noo-vllm" || lane.TLSClientConfig.InsecureSkipVerify {
+		t.Errorf("lane client: ServerName %q, InsecureSkipVerify %v; want noo-vllm with verification on", lane.TLSClientConfig.ServerName, lane.TLSClientConfig.InsecureSkipVerify)
+	}
+	def, ok := s.backendClient("https://noo-vllm:8000", 0).Transport.(*http.Transport)
+	if !ok || def.TLSClientConfig == nil || def.TLSClientConfig.ServerName != "" || def.TLSClientConfig.InsecureSkipVerify {
+		t.Errorf("default client TLS config = %+v", def.TLSClientConfig)
+	}
+	for _, tr := range []*http.Transport{lane, def} {
+		if tr.TLSClientConfig.InsecureSkipVerify {
+			t.Error("a backend transport skips verification")
+		}
 	}
 }

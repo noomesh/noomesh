@@ -13,8 +13,10 @@ import (
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/config"
 	dockerpkg "github.com/noomesh/noomesh/node-agent-go/internal/docker"
+	"github.com/noomesh/noomesh/node-agent-go/internal/gpuyield"
 	"github.com/noomesh/noomesh/node-agent-go/internal/hardware"
 	"github.com/noomesh/noomesh/node-agent-go/internal/nodewl"
+	"github.com/noomesh/noomesh/node-agent-go/internal/occupancy"
 	"github.com/noomesh/noomesh/node-agent-go/internal/refusals"
 )
 
@@ -112,7 +114,11 @@ func TestLaneRefusalMatrix(t *testing.T) {
 		{"unpinned multi-GPU beside a pinned lane", []placement{withEnv(vllmP("vllm", nil, ""), "GPU_COUNT", "2"), vllmP("vllm:b", []string{cardA}, "")}, two, map[string]string{"vllm": "gpu_device_busy"}},
 		{"unpinned tensor-parallel beside a pinned lane", []placement{withEnv(vllmP("vllm", nil, ""), "TENSOR_PARALLEL_SIZE", "2"), vllmP("vllm:b", []string{cardA}, "")}, two, map[string]string{"vllm": "gpu_device_busy"}},
 		{"unpinned multi-GPU with no pinned lane", []placement{withEnv(vllmP("vllm", nil, ""), "GPU_COUNT", "2")}, two, nil},
-		{"unpinned single GPU beside a pinned lane", []placement{vllmP("vllm", nil, ""), vllmP("vllm:b", []string{cardA}, "")}, two, nil},
+		// An unpinned engine runs with Count 1, taken to hold card index 0 (ASSUMPTION in laneRefusals).
+		{"pinned on the unpinned engine's card", []placement{vllmP("vllm", nil, ""), vllmP("vllm:b", []string{cardA}, "")}, two, map[string]string{"vllm:b": "gpu_device_busy"}},
+		{"pinned on another card than the unpinned engine's", []placement{vllmP("vllm", nil, ""), vllmP("vllm:b", []string{cardB}, "")}, two, nil},
+		{"pinned on the unpinned engine's card, memory sums fit", []placement{vllmP("vllm", nil, "0.4"), vllmP("vllm:b", []string{cardA}, "0.5")}, two, nil},
+		{"unpinned GPU_COUNT=2 holds both indices", []placement{withEnv(vllmP("vllm:a", nil, ""), "GPU_COUNT", "2")}, two, nil},
 		{"non-vllm lane", []placement{{Backend: "ollama:b", DesiredState: "running"}}, two, map[string]string{"ollama:b": "backend_lane_refused"}},
 		{"malformed key", []placement{{Backend: "vllm:", DesiredState: "running"}, {Backend: "vllm:secondary", DesiredState: "running"}}, two, map[string]string{"vllm:": "backend_lane_refused", "vllm:secondary": "backend_lane_refused"}},
 		{"a stopped placement is not judged", []placement{{Backend: "ollama:b", DesiredState: "stopped"}, {Backend: "vllm:b", DesiredState: "stopped", GPUDevices: []string{cardC}}}, two, nil},
@@ -131,6 +137,14 @@ func TestLaneRefusalMatrix(t *testing.T) {
 			}
 		}
 	}
+}
+
+func running(keys ...string) map[string]bool {
+	m := map[string]bool{}
+	for _, k := range keys {
+		m[k] = true
+	}
+	return m
 }
 
 func withEnv(p placement, k, v string) placement {
@@ -233,11 +247,11 @@ func laneTick(r *Reconciler, ctx context.Context, ps []placement, converged ...p
 		floating:   map[string]string{},
 	}
 	tk.effective, _ = effectivePlacements(ps)
-	tk.laneRefused = r.planLaneRefusals(ctx, tk)
 	for _, p := range converged {
 		tk.running[p.Backend] = p.Model
 		tk.specLabels[p.Backend] = specHash(p)
 	}
+	tk.laneRefused = r.planLaneRefusals(ctx, tk)
 	return tk
 }
 
@@ -453,5 +467,187 @@ func TestReapingALaneByItsExactName(t *testing.T) {
 	d.Placements = []placement{{Backend: "vllm:b", DesiredState: "stopped"}}
 	if acts, _ := plan(d, []unplacedTombstone{tb}, lane); len(acts) != 0 {
 		t.Errorf("a placed lane was reaped: %+v", acts)
+	}
+}
+
+// What runs keeps its cards: the NEW arrival is refused, whichever way round.
+func TestARunningEngineKeepsItsCardsAndTheNewArrivalIsRefused(t *testing.T) {
+	// A default vllm with GPU_COUNT=2 runs (a refusal would apply to it today
+	// under the unpinned-multi-GPU rule); a pinned lane arrives later.
+	def := withEnv(vllmP("vllm", nil, ""), "GPU_COUNT", "2")
+	lane := vllmP("vllm:b", []string{cardB}, "")
+	got := laneRefusals([]placement{def, lane}, laneFacts{cards: twoCards(), incumbent: running("vllm")})
+	if got["vllm"] != "" || !hasToken(got["vllm:b"], "gpu_device_busy") {
+		t.Fatalf("refusals %v: want the running default kept and the new lane refused", got)
+	}
+	// The same rows with nothing running: the unpinned multi-GPU placement is the one refused.
+	got = laneRefusals([]placement{def, lane}, laneFacts{cards: twoCards()})
+	if !hasToken(got["vllm"], "gpu_device_busy") || got["vllm:b"] != "" {
+		t.Fatalf("refusals %v: want the cold-start rule unchanged", got)
+	}
+	// A running pinned lane keeps its card against a default that now shares it.
+	b := vllmP("vllm:b", []string{cardA}, "")
+	got = laneRefusals([]placement{vllmP("vllm", nil, ""), b}, laneFacts{cards: twoCards(), incumbent: running("vllm:b")})
+	if got["vllm:b"] != "" || !hasToken(got["vllm"], "gpu_device_busy") {
+		t.Fatalf("refusals %v: want the running lane kept and the new default refused", got)
+	}
+	// A transient card-list error refuses starts, never what runs.
+	got = laneRefusals([]placement{b, vllmP("vllm:c", []string{cardB}, "")}, laneFacts{cardsErr: errors.New("timeout"), incumbent: running("vllm:b")})
+	if got["vllm:b"] != "" || !hasToken(got["vllm:c"], "gpu_device_refused") {
+		t.Fatalf("refusals %v: want only the start refused during a probe error", got)
+	}
+}
+
+// A refused placement that still runs keeps its declared slots and its place
+// in the yield's placement list; a refused one that does not run loses both.
+func TestARefusedPlacementThatStillRunsKeepsYieldAndSlots(t *testing.T) {
+	def, b := withEnv(vllmP("vllm", nil, ""), "VLLM_MAX_NUM_SEQS", "4"), withEnv(vllmP("vllm:b", []string{cardC}, ""), "VLLM_MAX_NUM_SEQS", "8")
+	refused := map[string]string{"vllm": "x", "vllm:b": "y"}
+	got := withoutRefusedUnlessRunning([]placement{def, b}, refused, map[string]string{"vllm": "m"})
+	if len(got) != 1 || got[0].Backend != "vllm" {
+		t.Fatalf("kept %v, want only the one that runs", names(got))
+	}
+}
+
+// Both states end to end: a hold then a release resumes the running engine
+// with its slots.
+func TestAHeldRunningEngineIsKeptAcrossARefusalPass(t *testing.T) {
+	// default GPU_COUNT=2 runs; a pinned lane arrives: the lane is refused,
+	// the default still publishes its placement and slots.
+	var rec laneRec
+	r := laneFixture(t, &rec)
+	def := withEnv(withEnv(vllmP("vllm", nil, ""), "GPU_COUNT", "2"), "VLLM_MAX_NUM_SEQS", "6")
+	lane := vllmP("vllm:b", []string{cardB}, "")
+	tk := laneTick(r, context.Background(), []placement{def, lane}, def)
+	if tk.laneRefused["vllm"] != "" || !hasToken(tk.laneRefused["vllm:b"], "gpu_device_busy") {
+		t.Fatalf("refused %v", tk.laneRefused)
+	}
+	kept := withoutRefusedUnlessRunning(tk.effective, tk.laneRefused, tk.running)
+	if got := backendSlots(kept); got["vllm"] != 6 {
+		t.Fatalf("slots %v: the running default lost its declared slots", got)
+	}
+	if got := gpuPlacements(kept); len(got) != 1 || got[0].Backend != "vllm" {
+		t.Fatalf("yield placements %v", got)
+	}
+	// A pinned engine runs and the card probe errors for one pass.
+	pin := withEnv(vllmP("vllm:b", []string{cardA}, ""), "VLLM_MAX_NUM_SEQS", "3")
+	r.gpuCards = func() ([]hardware.GPUCard, error) { return nil, errors.New("timeout") }
+	tk = laneTick(r, context.Background(), []placement{pin}, pin)
+	if tk.laneRefused["vllm:b"] != "" {
+		t.Fatalf("a running pinned engine was refused on a probe error: %v", tk.laneRefused)
+	}
+	converge(r, tk, pin)
+	if len(rec.starts) != 0 || len(rec.stops) != 0 {
+		t.Fatalf("starts %v stops %v", rec.starts, rec.stops)
+	}
+	if got := backendSlots(withoutRefusedUnlessRunning(tk.effective, tk.laneRefused, tk.running)); got["vllm:b"] != 3 {
+		t.Fatalf("slots %v", got)
+	}
+}
+
+type yieldProbe struct{}
+
+func (yieldProbe) Read(context.Context) gpuyield.Reading {
+	return gpuyield.Reading{Measured: true, TotalMB: 16384, UsedMB: 0}
+}
+
+type yieldDocker struct {
+	ctrs   []dockerpkg.GPUBackend
+	starts []string
+}
+
+func (d *yieldDocker) GPUBackendContainers(context.Context) ([]dockerpkg.GPUBackend, error) {
+	return append([]dockerpkg.GPUBackend(nil), d.ctrs...), nil
+}
+func (d *yieldDocker) NoomeshContainers(context.Context) ([]dockerpkg.NoomeshContainer, error) {
+	var out []dockerpkg.NoomeshContainer
+	for _, c := range d.ctrs {
+		out = append(out, dockerpkg.NoomeshContainer{ID: c.ID, Name: c.Name, Running: c.Running, GPU: true})
+	}
+	return out, nil
+}
+func (d *yieldDocker) StopContainerGraceful(_ context.Context, id string, _ int) error {
+	for i := range d.ctrs {
+		if d.ctrs[i].ID == id {
+			d.ctrs[i].Running = false
+		}
+	}
+	return nil
+}
+func (d *yieldDocker) StartContainer(_ context.Context, id string) error {
+	d.starts = append(d.starts, id)
+	for i := range d.ctrs {
+		if d.ctrs[i].ID == id {
+			d.ctrs[i].Running = true
+		}
+	}
+	return nil
+}
+
+// A hold then a release, over the placements the reconciler publishes while a
+// refusal stands: the running engine is stopped by the hold and comes back.
+func TestARunningEngineUnderARefusalResumesAfterAHoldAndKeepsItsSlots(t *testing.T) {
+	cases := map[string]struct {
+		ps        []placement
+		running   []placement
+		cards     func() ([]hardware.GPUCard, error)
+		key       string
+		wantSlots int
+		refused   bool // the placement is refused this pass (its container runs the previous spec)
+	}{
+		"default GPU_COUNT=2 runs, a pinned lane arrives": {
+			ps:      []placement{withEnv(withEnv(vllmP("vllm", nil, ""), "GPU_COUNT", "2"), "VLLM_MAX_NUM_SEQS", "6"), vllmP("vllm:b", []string{cardB}, "")},
+			running: []placement{withEnv(withEnv(vllmP("vllm", nil, ""), "GPU_COUNT", "2"), "VLLM_MAX_NUM_SEQS", "6")},
+			cards:   func() ([]hardware.GPUCard, error) { return twoCards(), nil }, key: "vllm", wantSlots: 6,
+		},
+		"a running engine whose edited placement is now refused": {
+			ps:      []placement{withEnv(vllmP("vllm:b", []string{cardC}, ""), "VLLM_MAX_NUM_SEQS", "5")},
+			running: []placement{withEnv(vllmP("vllm:b", []string{cardA}, ""), "VLLM_MAX_NUM_SEQS", "5")},
+			cards:   func() ([]hardware.GPUCard, error) { return twoCards(), nil }, key: "vllm:b", wantSlots: 5, refused: true,
+		},
+		"a pinned engine runs and the card probe errors": {
+			ps:      []placement{withEnv(vllmP("vllm:b", []string{cardA}, ""), "VLLM_MAX_NUM_SEQS", "3")},
+			running: []placement{withEnv(vllmP("vllm:b", []string{cardA}, ""), "VLLM_MAX_NUM_SEQS", "3")},
+			cards:   func() ([]hardware.GPUCard, error) { return nil, errors.New("timeout") }, key: "vllm:b", wantSlots: 3,
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			var rec laneRec
+			r := laneFixture(t, &rec)
+			r.gpuCards = c.cards
+			d := &yieldDocker{ctrs: []dockerpkg.GPUBackend{{Backend: c.key, ID: "id-" + c.key, Name: dockerpkg.ContainerNameFor(c.key), Running: true}}}
+			ctl := gpuyield.New(gpuyield.ConfigFromEnv(func(k string) string {
+				if k == "NOO_GPU_RESUME_AFTER_S" {
+					return "0"
+				}
+				return ""
+			}), yieldProbe{}, d, "")
+			gpuyield.SetDefault(ctl)
+			t.Cleanup(func() { gpuyield.SetDefault(nil); occupancy.SetSlots(nil) })
+			tk := laneTick(r, context.Background(), c.ps, c.running...)
+			if (tk.laneRefused[c.key] != "") != c.refused {
+				t.Fatalf("refused = %v for %s, want refused=%v", tk.laneRefused, c.key, c.refused)
+			}
+			r.sizeGpuYield(context.Background(), tk)
+			if _, err := ctl.Hold(context.Background(), gpuyield.HoldRequest{Reason: "lend", OperationID: "op"}); err != nil {
+				t.Fatal(err)
+			}
+			if d.ctrs[0].Running {
+				t.Fatal("the hold did not stop the engine")
+			}
+			// A pass while held publishes again, with the refusal still standing.
+			r.sizeGpuYield(context.Background(), tk)
+			ctl.Release(context.Background(), gpuyield.ReleaseRequest{OperationID: "op", Generation: 1})
+			for i := 0; i < 20 && len(d.starts) == 0; i++ {
+				ctl.Tick(context.Background())
+			}
+			if len(d.starts) != 1 || d.starts[0] != "id-"+c.key {
+				t.Fatalf("starts %v: the running engine did not come back", d.starts)
+			}
+			if got := backendSlots(withoutRefusedUnlessRunning(tk.effective, tk.laneRefused, tk.running))[c.key]; got != c.wantSlots {
+				t.Fatalf("slots for %s = %d, want %d", c.key, got, c.wantSlots)
+			}
+		})
 	}
 }

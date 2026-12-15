@@ -993,9 +993,9 @@ func (r *Reconciler) sizeGpuYield(ctx context.Context, t *tick) bool {
 		r.docker.RefreshGPUFacts(ctx)
 	}
 	// The shared-GPU yield sizes what the GPU backends need from these.
-	// A placement this node refuses (a lane rule) is not running here and
-	// claims no GPU or slots.
-	startable := withoutRefused(t.effective, t.laneRefused)
+	// A placement this node refuses (a lane rule) and that is not running
+	// claims no GPU or slots; one that still runs keeps both.
+	startable := withoutRefusedUnlessRunning(t.effective, t.laneRefused, t.running)
 	gpuyield.PublishPlacements(gpuPlacements(startable))
 	// The proxy's admission counts requests against these (occupancy).
 	occupancy.SetSlots(backendSlots(startable))

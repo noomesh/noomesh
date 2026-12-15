@@ -411,7 +411,7 @@ func (a *Agent) Run() error {
 		// The container name is `noo-<backend>`, which is the same mapping
 		// the inference proxy uses to address it.
 		wd.SetServingProbe(func(ctx context.Context, container string) bool {
-			backend := dockerpkg.ServingProbeKey(container)
+			backend := a.docker.ServingProbeKey(ctx, container)
 			base := a.docker.BackendDialURL(ctx, backend)
 			if base == "" {
 				return false
