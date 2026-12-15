@@ -5029,26 +5029,26 @@ mod lane_tests {
 
     #[test]
     fn the_flag_refusals_say_what_to_do() {
-        let e = parse(&["n1", "vllm", "m", "--gpus", "2", "--gpu", "1"]).unwrap_err();
+        let e = parse(&["n1", "vllm", "m", "--gpus", "2", "--gpu", "1"]).err().expect("refused");
         assert!(e.contains("COUNT") && e.contains("NAMES"), "the difference is explained: {e}");
-        let e = parse(&["n1", "vllm", "m", "--lane", "b"]).unwrap_err();
+        let e = parse(&["n1", "vllm", "m", "--lane", "b"]).err().expect("refused");
         assert!(e.contains("names no cards") && e.contains("--gpu"), "{e}");
         for bad in ["B", "secondary", "thirteenchars1", "a-b", "a:b", ""] {
-            let e = parse(&["n1", "vllm", "m", "--lane", bad, "--gpu", "1"]).unwrap_err();
+            let e = parse(&["n1", "vllm", "m", "--lane", bad, "--gpu", "1"]).err().expect("refused");
             assert!(e.contains("--lane"), "{bad}: {e}");
         }
-        assert!(parse(&["n1", "ollama", "m", "--lane", "b", "--gpu", "1"]).unwrap_err().contains("vllm only"));
-        assert!(parse(&["n1", "ollama:b", "m", "--gpu", "1"]).unwrap_err().contains("vllm only"));
-        assert!(parse(&["n1", "vllm-secondary", "m", "--lane", "b", "--gpu", "1"]).unwrap_err().contains("vllm only"));
-        assert!(parse(&["n1", "ollama", "m", "--gpu", "1"]).unwrap_err().contains("vllm placement"));
-        assert!(parse(&["n1", "vllm:b", "m", "--lane", "c", "--gpu", "1"]).unwrap_err().contains("say it once"));
-        assert!(parse(&["n1", "vllm:B", "m", "--gpu", "1"]).unwrap_err().contains("not a backend"));
-        assert!(parse(&["n1", "vllm", "m", "--gpu", "1", "--on", "cpu"]).unwrap_err().contains("--on cpu"));
+        assert!(parse(&["n1", "ollama", "m", "--lane", "b", "--gpu", "1"]).err().expect("refused").contains("vllm only"));
+        assert!(parse(&["n1", "ollama:b", "m", "--gpu", "1"]).err().expect("refused").contains("vllm only"));
+        assert!(parse(&["n1", "vllm-secondary", "m", "--lane", "b", "--gpu", "1"]).err().expect("refused").contains("vllm only"));
+        assert!(parse(&["n1", "ollama", "m", "--gpu", "1"]).err().expect("refused").contains("vllm placement"));
+        assert!(parse(&["n1", "vllm:b", "m", "--lane", "c", "--gpu", "1"]).err().expect("refused").contains("say it once"));
+        assert!(parse(&["n1", "vllm:B", "m", "--gpu", "1"]).err().expect("refused").contains("not a backend"));
+        assert!(parse(&["n1", "vllm", "m", "--gpu", "1", "--on", "cpu"]).err().expect("refused").contains("--on cpu"));
         for (bad, why) in [("x", "indices"), ("1,,2", "empty"), ("1,1", "twice"), ("-1", "indices"), ("GPU-", "indices")] {
-            let e = parse(&["n1", "vllm", "m", "--gpu", bad]).unwrap_err();
+            let e = parse(&["n1", "vllm", "m", "--gpu", bad]).err().expect("refused");
             assert!(e.contains(why), "{bad}: {e}");
         }
-        assert!(parse(&["n1", "vllm", "m", "--gpu", A, "--gpu", A]).unwrap_err().contains("twice"));
+        assert!(parse(&["n1", "vllm", "m", "--gpu", A, "--gpu", A]).err().expect("refused").contains("twice"));
     }
 
     #[test]
