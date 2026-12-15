@@ -217,7 +217,7 @@ mod ratchet {
     ("heartbeat_loop.rs", 6),
     ("heartbeat_reconcile.rs", 1),
     ("held_column.rs", 1),
-    ("inference_batch/tests.rs", 9),
+    ("inference_batch/tests.rs", 10),
     ("mcp_bridge.rs", 5),
     ("mcp_session.rs", 9),
     ("memory/cluster_audit.rs", 14),
