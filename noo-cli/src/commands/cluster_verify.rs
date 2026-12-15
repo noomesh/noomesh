@@ -19424,7 +19424,9 @@ mod reservation_pause_tests {
         // An expired card hold excuses nothing.
         let past = lent_node(Some("2020-01-01T00:00:00Z"));
         assert_eq!(paused_on_purpose(&past, "vllm:b", now), None);
-        assert_eq!(lanes_check_at(&past, now).verdict, Verdict::Warn);
+        // The named lane that is down is warned about once, in its own row.
+        assert_eq!(lanes_check_at(&past, now).verdict, Verdict::Ok);
+        assert_eq!(lane_health_checks(&past, now)[0].verdict, Verdict::Warn);
     }
 
     #[test]
