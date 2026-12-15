@@ -143,6 +143,20 @@ type GPUBackend struct {
 	ID      string // full container id (cgroup attribution matches on it)
 	Name    string
 	Running bool
+	// Cards are the GPU UUIDs the container was started on (the
+	// noo.gpu.devices label); nil for an engine started unpinned.
+	Cards []string
+}
+
+// GPUDeviceLabelCards reads a noo.gpu.devices label value as its UUIDs.
+func GPUDeviceLabelCards(v string) []string {
+	var out []string
+	for _, u := range strings.Split(v, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 // GPUBackendContainers lists the agent's own backend containers that request
@@ -179,7 +193,7 @@ func (c *Client) GPUBackendContainers(ctx context.Context) ([]GPUBackend, error)
 			continue
 		}
 		running := res.Container.State != nil && res.Container.State.Running
-		out = append(out, GPUBackend{Backend: key, ID: ctr.ID, Name: name, Running: running})
+		out = append(out, GPUBackend{Backend: key, ID: ctr.ID, Name: name, Running: running, Cards: GPUDeviceLabelCards(ctr.Labels[GPUDevicesLabel])})
 	}
 	return out, nil
 }

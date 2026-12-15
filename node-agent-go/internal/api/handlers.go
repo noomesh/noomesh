@@ -645,6 +645,9 @@ func (s *Server) handleGPUHold(w http.ResponseWriter, r *http.Request) {
 		Mode        string `json:"mode"`
 		TimeoutSecs int    `json:"timeout_secs"`
 		Force       bool   `json:"force"`
+		// GPUDevices lends only these cards (UUIDs); absent is the
+		// node-wide hold, whose request carries no such key.
+		GPUDevices []string `json:"gpu_devices"`
 	}
 	if !decodeBodyOr400(w, r, 4096, &body) {
 		return
@@ -659,6 +662,7 @@ func (s *Server) handleGPUHold(w http.ResponseWriter, r *http.Request) {
 		Mode:        strings.TrimSpace(body.Mode),
 		Timeout:     time.Duration(body.TimeoutSecs) * time.Second,
 		Force:       body.Force,
+		Cards:       body.GPUDevices,
 	}
 	gc, err := s.gpuHold(r.Context(), req)
 	if err != nil {
@@ -682,6 +686,8 @@ func (s *Server) handleGPURelease(w http.ResponseWriter, r *http.Request) {
 		Generation  uint64 `json:"generation"`
 		Force       bool   `json:"force"`
 		Resume      string `json:"resume"`
+		// GPUDevices ends the hold on these cards only (UUIDs).
+		GPUDevices []string `json:"gpu_devices"`
 	}
 	if !decodeBodyOr400(w, r, 4096, &body) {
 		return
@@ -691,6 +697,7 @@ func (s *Server) handleGPURelease(w http.ResponseWriter, r *http.Request) {
 		Generation:  body.Generation,
 		Force:       body.Force || strings.TrimSpace(body.OperationID) == "",
 		ResumeNow:   strings.EqualFold(strings.TrimSpace(body.Resume), "now"),
+		Cards:       body.GPUDevices,
 	}
 	gc, err := s.gpuRelease(r.Context(), req)
 	if err != nil {
