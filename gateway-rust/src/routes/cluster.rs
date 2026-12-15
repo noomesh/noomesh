@@ -3339,13 +3339,30 @@ pub(crate) async fn node_record(state: &AppState, node_id: &str) -> Option<Value
 /// The lanes a hold will pause, as the node last reported them
 /// (`gpu_contention.gpu_backends`, agents from 0.6.10); empty when unknown.
 pub(crate) async fn reported_gpu_lanes(state: &AppState, node_id: &str) -> Vec<String> {
-    node_record(state, node_id)
-        .await
-        .as_ref()
+    drain_lane_set(node_record(state, node_id).await.as_ref())
+}
+
+/// The lanes a drain takes out of routing: the node's reported GPU lanes
+/// (full backend keys: `vllm`, `vllm:b`) and, whenever it reports any, every
+/// vLLM lane its record lists as running, so a lane the report has not caught
+/// up with yet does not keep taking traffic through the drain. A node that
+/// reports none is drained whole by the caller. Pure.
+pub(crate) fn drain_lane_set(record: Option<&Value>) -> Vec<String> {
+    let mut lanes: Vec<String> = record
         .and_then(|r| r.pointer("/gpu_contention/gpu_backends"))
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if lanes.is_empty() {
+        return lanes;
+    }
+    let running = record.and_then(|r| r.get("running_backends")).and_then(Value::as_object);
+    for key in running.into_iter().flat_map(|m| m.keys()) {
+        if crate::backend_key::is_vllm(key) && !lanes.iter().any(|l| l == key) {
+            lanes.push(key.clone());
+        }
+    }
+    lanes
 }
 
 /// The node record with the agent's `gpu_contention` in place of the one the
@@ -6709,12 +6726,20 @@ async fn model_classes_get(State(state): State<Arc<AppState>>) -> AppResult {
                     let stalled = crate::coordinator::classes::recently_stalled(&x.url, &x.backend);
                     json!({
                         "node_id": x.node_id, "backend": x.backend, "model": x.model,
-                        "gpu": x.gpu || x.backend.starts_with("vllm"),
+                        "gpu": x.gpu || crate::backend_key::is_vllm(&x.backend),
                         "reason": crate::coordinator::classes::rank_reason(x, busy, stalled),
                     })
                 })
                 .collect();
             let skipped: Vec<Value> = ranked.skipped.iter().map(|(x, why)| json!({"node_id": x.node_id, "backend": x.backend, "reason": why})).collect();
+            // Each candidate (a lane of a node's engine is its own) with the
+            // requests this gateway has open to it right now.
+            let mut candidates = serde_json::to_value(&c.candidates).unwrap_or(Value::Null);
+            if let Some(list) = candidates.as_array_mut() {
+                for (row, x) in list.iter_mut().zip(&c.candidates) {
+                    row["in_flight"] = json!(crate::coordinator::classes::in_flight(&x.url, &x.backend));
+                }
+            }
             json!({
                 "name": c.name,
                 "declared": c.declared,
@@ -6722,7 +6747,7 @@ async fn model_classes_get(State(state): State<Arc<AppState>>) -> AppResult {
                 "dynamic": c.dynamic,
                 "routable": c.routable_count(),
                 "healthy": c.healthy_count(),
-                "candidates": c.candidates,
+                "candidates": candidates,
                 "routing_order": order,
                 "skipped": skipped,
                 "last_resort": ranked.last_resort,
@@ -6752,6 +6777,22 @@ pub(crate) struct ModelClassBody {
     /// (`noo cluster class set … --pool`).
     #[serde(default)]
     pub pool: bool,
+}
+
+/// The machine-readable code of a class candidate whose backend key is
+/// malformed (it leads the 400's message).
+pub(crate) const CLASS_BACKEND_KEY_INVALID: &str = "class_backend_key_invalid";
+
+/// The engine kinds a class candidate may name, with or without a lane.
+const CLASS_BACKEND_KINDS: [&str; 4] = ["vllm", "vllm-secondary", "ollama", "llamacpp"];
+
+/// A validation message as its 400: a message that leads with
+/// [`CLASS_BACKEND_KEY_INVALID`] carries that code.
+fn class_refusal(msg: String) -> AppError {
+    match msg.strip_prefix(&format!("{CLASS_BACKEND_KEY_INVALID}: ")) {
+        Some(rest) => AppError::BadRequestCode { code: CLASS_BACKEND_KEY_INVALID, msg: rest.to_string() },
+        None => AppError::BadRequest(msg),
+    }
 }
 
 /// Validate a class declaration. Pure, so the rules are tested: a valid
@@ -6801,8 +6842,16 @@ pub(crate) fn validate_model_class(
         if node.is_empty() || backend.is_empty() {
             return Err(format!("candidate {i}: node and backend are required"));
         }
-        if !matches!(backend, "vllm" | "vllm-secondary" | "ollama" | "llamacpp") {
-            return Err(format!("candidate {i}: backend must be vllm, vllm-secondary, ollama or llamacpp (got '{backend}')"));
+        // `<kind>` (every running lane of the kind) or `<kind>:<lane>`: the
+        // key must be well formed and of an inference kind. The lane need
+        // not be running now, as for a plain backend.
+        if let Err(e) = crate::backend_key::parse(backend) {
+            return Err(format!(
+                "{CLASS_BACKEND_KEY_INVALID}: candidate {i}: backend '{backend}' is not <kind> or <kind>:<lane> ({e:?}); a lane name is 1-12 lowercase letters or digits and not 'secondary'"
+            ));
+        }
+        if !CLASS_BACKEND_KINDS.contains(&crate::backend_key::kind_of(backend)) {
+            return Err(format!("candidate {i}: backend must be vllm, vllm-secondary, ollama or llamacpp, optionally with a :<lane> (got '{backend}')"));
         }
         if !seen.insert((node.to_string(), backend.to_string())) {
             return Err(format!("candidate {i}: {node}/{backend} is listed twice"));
@@ -6875,7 +6924,7 @@ async fn model_class_put(
         .map_err(|e| AppError::Unavailable(format!("model classes unavailable: {e}")))?;
     let others: Vec<String> = table.classes.iter().map(|c| c.name.clone()).filter(|n| !n.eq_ignore_ascii_case(&class)).collect();
     let served_by = |node: &str, backend: &str| served_model_in(&table, node, backend);
-    let declared = validate_model_class(&class, &body, &others, &decl.aliases, &served_by).map_err(AppError::BadRequest)?;
+    let declared = validate_model_class(&class, &body, &others, &decl.aliases, &served_by).map_err(class_refusal)?;
     let aliases: Vec<String> = body.aliases.iter().map(|a| a.trim().to_string()).collect();
     classes::save_class(&state.db, &declared, &aliases)
         .await
@@ -12552,6 +12601,81 @@ mod listing_backends_tests {
         let body = crate::test_src::fn_body(&own, "pub(crate) async fn collect_cluster_nodes(");
         assert!(body.contains("merge_gossip_backends("), "the listing merges");
         assert!(!body.contains("data[\"running_backends\"] = Value::Object("), "no wholesale replacement");
+    }
+}
+
+#[cfg(test)]
+mod lane_class_tests {
+    use super::*;
+
+    fn cand(node: &str, backend: &str, model: Option<&str>) -> ModelClassCandidateBody {
+        ModelClassCandidateBody { node: node.into(), backend: backend.into(), model: model.map(String::from), degraded: false }
+    }
+
+    fn declare(cands: Vec<ModelClassCandidateBody>) -> Result<crate::coordinator::classes::DeclaredClass, String> {
+        let body = ModelClassBody { candidates: cands, aliases: vec![], pool: false };
+        validate_model_class("fast", &body, &[], &[], &|_: &str, _: &str| None)
+    }
+
+    #[test]
+    fn a_lane_key_is_a_valid_candidate_backend_running_or_not() {
+        let d = declare(vec![cand("node_a", "vllm", None), cand("node_a", "vllm:b", Some("org/m")), cand("node_b", "vllm:gpu2", None)]).expect("valid");
+        assert_eq!(d.candidates.iter().map(|c| c.backend.as_str()).collect::<Vec<_>>(), ["vllm", "vllm:b", "vllm:gpu2"]);
+        // The same node may name two lanes; only the whole key is a duplicate.
+        assert!(declare(vec![cand("node_a", "vllm:b", None), cand("node_a", "vllm:b", None)]).unwrap_err().contains("listed twice"));
+    }
+
+    #[test]
+    fn a_malformed_key_is_refused_with_its_code() {
+        for bad in ["vllm:", ":b", "vllm:B", "vllm:b:c", "vllm:secondary", "vllm:thirteenchars1", "vllm:b-c"] {
+            let e = declare(vec![cand("node_a", bad, None)]).unwrap_err();
+            assert!(e.starts_with(&format!("{CLASS_BACKEND_KEY_INVALID}: ")), "{bad}: {e}");
+            match class_refusal(e) {
+                AppError::BadRequestCode { code, msg } => {
+                    assert_eq!(code, "class_backend_key_invalid");
+                    assert!(msg.contains(bad) && !msg.starts_with("class_backend_key_invalid"), "{msg}");
+                }
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        // A well-formed key of no inference kind keeps its own message.
+        let e = declare(vec![cand("node_a", "harness:b", None)]).unwrap_err();
+        assert!(e.contains("backend must be") && !e.starts_with(CLASS_BACKEND_KEY_INVALID), "{e}");
+        assert!(matches!(class_refusal(e), AppError::BadRequest(_)));
+    }
+
+    #[test]
+    fn a_lane_key_survives_the_gossip_merge() {
+        let now = 1_000_000.0;
+        let mut n = json!({"id": "node_a", "tier": 2, "last_heartbeat": now - 5.0,
+            "running_backends": {"vllm": "org/m", "vllm:b": "org/m"}});
+        merge_gossip_backends(&mut n, vec![("vllm".to_string(), "org/m2".to_string())], now);
+        let rb = n["running_backends"].as_object().unwrap();
+        assert_eq!(rb.get("vllm:b"), Some(&json!("org/m")), "{n}");
+        assert_eq!(rb.get("vllm"), Some(&json!("org/m2")), "gossip's model wins for the key it carries");
+    }
+
+    #[test]
+    fn a_drain_covers_every_vllm_lane_of_the_node() {
+        // The agent reports the default lane only; its record also runs lane b.
+        let rec = json!({"gpu_contention": {"gpu_backends": ["vllm"]},
+            "running_backends": {"vllm": "org/m", "vllm:b": "org/m", "ollama": "gemma4:12b", "vllm-secondary": "s"}});
+        let lanes = drain_lane_set(Some(&rec));
+        assert!(lanes.contains(&"vllm".to_string()) && lanes.contains(&"vllm:b".to_string()) && lanes.contains(&"vllm-secondary".to_string()), "{lanes:?}");
+        assert!(!lanes.contains(&"ollama".to_string()), "a CPU-capable engine is not added: {lanes:?}");
+        // Every key the agent reports is kept, lanes included, once.
+        let rec = json!({"gpu_contention": {"gpu_backends": ["vllm", "vllm:b", "llamacpp"]}, "running_backends": {"vllm:b": "m"}});
+        assert_eq!(drain_lane_set(Some(&rec)), ["vllm", "vllm:b", "llamacpp"]);
+        // Nothing reported: the caller drains the whole node.
+        assert!(drain_lane_set(Some(&json!({"running_backends": {"vllm:b": "m"}}))).is_empty());
+        assert!(drain_lane_set(None).is_empty());
+        // What the agent answers for a node-wide hold is every lane, and the
+        // marks the hold leaves are exactly that list.
+        let answer = json!({"gpu_contention": {"paused_backends": ["vllm", "vllm:b"]}});
+        assert_eq!(
+            hold_marks("hold", true, Some(&answer), true, &lanes).lanes,
+            Some(vec!["vllm".to_string(), "vllm:b".to_string()])
+        );
     }
 }
 

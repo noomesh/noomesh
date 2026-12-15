@@ -24,6 +24,12 @@ import (
 //
 //   - a lane key is only for vllm, is well formed, and is not on a host that
 //     cannot give a lane its own door (docker.CheckBackendKey);
+//   - a NAMED lane names its cards: a lane key with an empty gpu_devices is
+//     refused, never started unpinned (the default lane without devices is
+//     unchanged). The refusal never stops a container already running: what
+//     runs keeps running on the cards it started with (its spec no longer
+//     matches the row, so it is no incumbent for card sharing, and nothing
+//     restarts it unpinned);
 //   - every UUID in a placement's gpu_devices is on this node's own live card
 //     list (never the gateway's word), names a card once, and is not a card a
 //     node workload is pinned to;
@@ -145,6 +151,10 @@ func laneRefusals(ps []placement, f laneFacts) map[string]string {
 		}
 		if err := dockerpkg.CheckBackendKey(p.Backend); err != nil {
 			out[p.Backend] = err.Error()
+			continue
+		}
+		if backendkey.LaneOf(p.Backend) != "" && len(p.GPUDevices) == 0 {
+			out[p.Backend] = (&dockerpkg.LaneRefusedError{Detail: "a named lane names its cards"}).Error()
 		}
 	}
 	ordered := laneOrder(ps)

@@ -40,6 +40,28 @@ pub(crate) fn parse_candidate(word: &str) -> Option<(String, String, Option<Stri
     Some((node.to_string(), backend.to_string(), model))
 }
 
+/// Why `backend` cannot be a class candidate's backend key: `<kind>` (the
+/// default lane, and every running lane of the kind) or `<kind>:<lane>`, a
+/// lane being 1-12 lowercase letters or digits and never `secondary`.
+pub(crate) fn candidate_key_error(backend: &str) -> Option<String> {
+    crate::backend_key::parse(backend).err().map(|e| {
+        format!(
+            "'{backend}' is not <kind> or <kind>:<lane> ({e:?}); a lane is 1-12 lowercase letters or digits and not 'secondary' (e.g. host6/vllm:b)"
+        )
+    })
+}
+
+/// A candidate as `class list` shows it: `node/backend=model`, the lane
+/// inside the backend (`host6/vllm:b=...`), and the requests the gateway has
+/// open to it when there are any.
+pub(crate) fn candidate_cell(node: &str, backend: &str, model: &str, in_flight: u64) -> String {
+    if in_flight > 0 {
+        format!("{node}/{backend}={model} ({in_flight} in flight)")
+    } else {
+        format!("{node}/{backend}={model}")
+    }
+}
+
 /// The PUT body for `class set`: positional candidates first (non-degraded,
 /// in order), then every `--degraded` one, then the aliases.
 pub(crate) fn set_body(
@@ -98,6 +120,7 @@ pub fn cluster_class_list(g: &Globals, args: &[String]) -> Result<i32, Unhandled
             let healthy = cand["healthy"].as_bool().unwrap_or(false);
             let health = cand["health"].as_str().unwrap_or("");
             let degraded = cand["degraded"].as_bool().unwrap_or(false);
+            let busy = cand["in_flight"].as_u64().unwrap_or(0);
             if status == "unplaced" {
                 unplaced.push((name.into(), node.into(), backend.into(), model.into()));
             }
@@ -117,7 +140,7 @@ pub fn cluster_class_list(g: &Globals, args: &[String]) -> Result<i32, Unhandled
                 if i == 0 { name.to_string() } else { String::new() },
                 if i == 0 { source.to_string() } else { String::new() },
                 format!("{i}{}", if degraded { " (degraded)" } else { "" }),
-                format!("{node}/{backend}={model}"),
+                candidate_cell(node, backend, model, busy),
                 status_cell,
                 health_cell,
             ]);
@@ -199,6 +222,9 @@ pub(crate) fn parse_class_set_with(a: &mut Args) -> Result<ClassSetArgs, ArgErro
 }
 
 /// `noo cluster class set <class> <node>/<backend>[=<model>]... [--degraded ...]... [--alias <name>]... [--pool]`
+///
+/// `<backend>` is an engine kind or `<kind>:<lane>`: `host6/vllm` covers every
+/// vLLM lane running on `host6`, `host6/vllm:b` names that lane alone.
 pub fn cluster_class_set(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let ClassSetArgs { class, words, degraded_words, aliases, pool } = parse_class_set_with(&mut Args::new(args))?;
     let (class, words) = (&class, &words[..]);
@@ -209,10 +235,14 @@ pub fn cluster_class_set(g: &Globals, args: &[String]) -> Result<i32, Unhandled>
     let parse_all = |ws: &[String]| -> Vec<(String, String, Option<String>)> {
         ws.iter()
             .map(|w| {
-                parse_candidate(w).unwrap_or_else(|| {
+                let parsed = parse_candidate(w).unwrap_or_else(|| {
                     fail(g.json, ExitCode::Usage, "bad_candidate",
                         &format!("'{w}' is not <node>/<backend>[=<model>] (e.g. host6/ollama=gemma4:12b)"), None)
-                })
+                });
+                if let Some(why) = candidate_key_error(&parsed.1) {
+                    fail(g.json, ExitCode::Usage, "class_backend_key_invalid", &format!("{w}: {why}"), None);
+                }
+                parsed
             })
             .collect()
     };
@@ -489,6 +519,31 @@ mod tests {
         assert_eq!(spelling_note("fast", &other), None);
         assert_eq!(spelling_note("Fast", &serde_json::json!({"advertised_as": "something-else"})), None, "not a case difference");
         assert_eq!(spelling_note("fast", &serde_json::json!({"ok": true})), None, "an older gateway names none");
+    }
+
+    /// A lane key is a candidate's backend: parsed whole, sent whole, shown whole.
+    #[test]
+    fn a_lane_candidate_parses_travels_and_prints_with_its_lane() {
+        assert_eq!(parse_candidate("host6/vllm:b"), Some(("host6".into(), "vllm:b".into(), None)));
+        assert_eq!(
+            parse_candidate("host6/vllm:b=google/gemma-4-12B-it"),
+            Some(("host6".into(), "vllm:b".into(), Some("google/gemma-4-12B-it".into())))
+        );
+        let cands = vec![parse_candidate("host6/vllm").unwrap(), parse_candidate("host6/vllm:b=m").unwrap()];
+        let body = set_body(&cands, &[], &[], true);
+        assert_eq!(body["candidates"][0]["backend"], "vllm");
+        assert_eq!(body["candidates"][1]["backend"], "vllm:b");
+        assert_eq!(body["candidates"][1]["model"], "m");
+        assert_eq!(candidate_key_error("vllm"), None);
+        assert_eq!(candidate_key_error("vllm:b"), None);
+        assert_eq!(candidate_key_error("ollama:gpu2"), None, "the kind is the gateway's to judge");
+        for bad in ["vllm:", ":b", "vllm:B", "vllm:b:c", "vllm:secondary", "vllm:thirteenchars1"] {
+            let why = candidate_key_error(bad).unwrap_or_else(|| panic!("{bad} is malformed"));
+            assert!(why.contains(bad) && why.contains("<kind>:<lane>"), "{why}");
+        }
+        // One row per lane, each with its own count.
+        assert_eq!(candidate_cell("host6", "vllm", "m", 0), "host6/vllm=m");
+        assert_eq!(candidate_cell("host6", "vllm:b", "m", 2), "host6/vllm:b=m (2 in flight)");
     }
 
     /// `--pool` reaches the PUT body; without it the class fails over in order.

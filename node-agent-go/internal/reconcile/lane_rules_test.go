@@ -118,7 +118,12 @@ func TestLaneRefusalMatrix(t *testing.T) {
 		{"pinned on the unpinned engine's card", []placement{vllmP("vllm", nil, ""), vllmP("vllm:b", []string{cardA}, "")}, two, map[string]string{"vllm:b": "gpu_device_busy"}},
 		{"pinned on another card than the unpinned engine's", []placement{vllmP("vllm", nil, ""), vllmP("vllm:b", []string{cardB}, "")}, two, nil},
 		{"pinned on the unpinned engine's card, memory sums fit", []placement{vllmP("vllm", nil, "0.4"), vllmP("vllm:b", []string{cardA}, "0.5")}, two, nil},
-		{"unpinned GPU_COUNT=2 holds both indices", []placement{withEnv(vllmP("vllm:a", nil, ""), "GPU_COUNT", "2")}, two, nil},
+		{"unpinned GPU_COUNT=2 holds both indices", []placement{withEnv(vllmP("vllm", nil, ""), "GPU_COUNT", "2")}, two, nil},
+		{"a named lane with no cards is refused", []placement{vllmP("vllm:a", nil, "")}, two, map[string]string{"vllm:a": "backend_lane_refused"}},
+		{"a named lane with an empty list is refused", []placement{vllmP("vllm:a", []string{}, "")}, two, map[string]string{"vllm:a": "backend_lane_refused"}},
+		{"a named lane that loses its cards is refused beside a pinned default", []placement{vllmP("vllm", []string{cardA}, ""), vllmP("vllm:b", nil, "")}, two, map[string]string{"vllm:b": "backend_lane_refused"}},
+		{"a running named lane without cards is still refused", []placement{vllmP("vllm:b", nil, "")}, laneFacts{cards: twoCards(), incumbent: running("vllm:b")}, map[string]string{"vllm:b": "backend_lane_refused"}},
+		{"the default lane without cards is not", []placement{vllmP("vllm", nil, "")}, two, nil},
 		{"non-vllm lane", []placement{{Backend: "ollama:b", DesiredState: "running"}}, two, map[string]string{"ollama:b": "backend_lane_refused"}},
 		{"malformed key", []placement{{Backend: "vllm:", DesiredState: "running"}, {Backend: "vllm:secondary", DesiredState: "running"}}, two, map[string]string{"vllm:": "backend_lane_refused", "vllm:secondary": "backend_lane_refused"}},
 		{"a stopped placement is not judged", []placement{{Backend: "ollama:b", DesiredState: "stopped"}, {Backend: "vllm:b", DesiredState: "stopped", GPUDevices: []string{cardC}}}, two, nil},
@@ -649,5 +654,35 @@ func TestARunningEngineUnderARefusalResumesAfterAHoldAndKeepsItsSlots(t *testing
 				t.Fatalf("slots for %s = %d, want %d", c.key, got, c.wantSlots)
 			}
 		})
+	}
+}
+
+// The refusal text is exact, and a refused named lane without cards is
+// recorded and never started, whatever else runs beside it.
+func TestANamedLaneWithoutCardsIsRecordedAndNeverStarted(t *testing.T) {
+	want := "backend_lane_refused: a named lane names its cards"
+	got := laneRefusals([]placement{vllmP("vllm:b", nil, "")}, laneFacts{cards: twoCards()})
+	if got["vllm:b"] != want {
+		t.Fatalf("refusal = %q, want %q", got["vllm:b"], want)
+	}
+	var rec laneRec
+	r := laneFixture(t, &rec)
+	def := vllmP("vllm", []string{cardA}, "")
+	bare := vllmP("vllm:b", nil, "")
+	tk := laneTick(r, context.Background(), []placement{def, bare}, def)
+	converge(r, tk, def, bare)
+	for _, s := range rec.starts {
+		if strings.Contains(s, "vllm:b") || strings.Contains(s, "vllm-b") {
+			t.Fatalf("the lane without cards was started: %v", rec.starts)
+		}
+	}
+	found := ""
+	for _, ref := range refusals.List() {
+		if ref.Scope == "backend_start" && ref.Target == "vllm:b" {
+			found = ref.Reason
+		}
+	}
+	if found != want {
+		t.Fatalf("recorded refusal = %q, want %q", found, want)
 	}
 }

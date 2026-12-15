@@ -295,15 +295,19 @@ refuses a placement that overlaps any stored one, so it is never more permissive
 than the node on overlap; it cannot see a node workload pinned to a card, or a
 card list that changed since the last heartbeat, which the node does.
 
-**What routes to a lane in this release: nothing.** A lane runs and reports, but
-class routing still sends traffic only to the default lane (`vllm`); a model
-served by a lane is reachable at its own door and is not picked by a class. A
-node is handed a lane row only while its latest heartbeat lists cards; if the
-node goes back to an agent that does not report them, the stored rows stay and
-are withheld from that node until it reports cards again, and `unplace` removes
-them. A lane row that carries no cards is never handed to a node, so a lane never
-starts unpinned. A CLI placing a lane on a gateway that predates lanes says so and asks for
-an upgrade.
+**Class routing reaches every lane.** A class candidate `node/vllm` covers
+every vLLM lane running on that node, the default lane and the named ones;
+`node/vllm:b` names that one lane (see "Declare what consumers may ask for"
+below). A pool, or a class that already lists the node, spreads over the node's
+second card with no class edit. A node is handed a lane row only while its
+latest heartbeat lists cards; if the node goes back to an agent that does not
+report them, the stored rows stay and are withheld from that node until it
+reports cards again, and `unplace` removes them. A lane row that carries no
+cards is never handed to a node, and the node agent refuses a named lane with
+no cards (`backend_lane_refused: a named lane names its cards`), so a lane never
+starts unpinned; a lane already running when its row loses its cards keeps
+running on the cards it started with and the refusal is recorded. A CLI placing
+a lane on a gateway that predates lanes says so and asks for an upgrade.
 
 `noo cluster fit` budgets each placement against its own pool: a gpu
 placement against GPU memory (`vram`, or the `unified` GPU share on Apple
@@ -376,6 +380,8 @@ noo cluster class list
 noo cluster class set chat-default node-1/vllm mac-1/ollama=gemma4:12b --degraded controller-1/ollama
 noo cluster class set chat-default node-1/vllm mac-1/ollama=gemma4:12b --pool
 noo cluster class unset chat-default
+noo cluster class set chat-default node-1/vllm            # every vLLM lane on node-1
+noo cluster class set chat-default node-1/vllm:b          # that one lane only
 ```
 
 A **model class** is a name a consumer sends as `model` on
@@ -388,7 +394,23 @@ class named after a model is advertised under the spelling its nodes serve
 typed; the first candidate that reports the model decides, else the `=model`
 text, else the name as typed). `class set` prints one note line when the
 advertised spelling differs from the name you gave only by case; requests
-match the name in any case. A class is a preference, not a fence: when none of its candidates can
+match the name in any case. **Lanes.** A candidate backend is an engine kind or `<kind>:<lane>`. `node-1/vllm`
+means every vLLM lane running on `node-1` (the default lane first, then the
+named lanes by name), each one its own candidate with its own placed model,
+slots, stall and hold state; `=model` keeps only the lanes serving that model
+(without `=model` each lane is the model it is placed with). `node-1/vllm:b`
+names exactly that lane, running or not when you declare it; a malformed key
+(`vllm:`, `vllm:B`, `vllm:secondary`) is refused with
+`class_backend_key_invalid`. The lanes of one node share load: in a `--pool`
+class they are peers like any others (fewest requests in flight, then load); in
+a class without `--pool` the lanes one candidate stands for share that
+candidate's place in the order and take requests by fewest in flight, then lane
+order, while different candidates keep the order you declared; in a derived
+class or the dynamic `chat-default`, lanes of one node and model rank equal and
+the same rule breaks the tie. A GPU hold takes every lane of the node out at
+once; a stalled or held lane stands aside while its sibling keeps serving.
+`noo cluster class list` shows each lane as its own row (`node-1/vllm:b=<model>`)
+with the requests the gateway has open to it when there are any. A class is a preference, not a fence: when none of its candidates can
 answer, every other live chat node follows in the dynamic ranking below,
 and a model nothing serves is answered by `chat-default`. With nothing declared, every served model is its own class and
 `chat-default` is **dynamic**: every live chat node in the mesh, whatever
