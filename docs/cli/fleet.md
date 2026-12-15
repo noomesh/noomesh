@@ -1016,10 +1016,12 @@ hold yields it (drain first unless `--immediate`, the same stop, the same
 lease, the same `held_by_other`, `drain_timeout` and `transition_in_progress`
 refusals); an engine on other cards keeps serving and keeps taking traffic,
 and the gateway takes only the lanes the agent reports yielded out of
-routing. An engine started with no cards named holds cards `0..N-1` for
-`GPU_COUNT` N (default one): holding card 0 yields it, and holding card 1 of
-a node whose only engine is that one-card engine yields nothing and still
-succeeds. A held card is marked held, so a lane naming it is refused to start
+routing. An engine that uses no GPU is never held, gated or refused by a card hold.
+A GPU engine started with no cards named sits on cards `0..N-1` for vLLM's
+`GPU_COUNT` N (default one), and on every card when its GPU count is `all`
+(llama.cpp, and ollama unless `NOO_OLLAMA_GPU_COUNT` is a number): holding
+card 0 yields a count-one engine, and holding card 1 of a node whose only
+engine is that one-card engine yields nothing and still succeeds. A held card is marked held, so a lane naming it is refused to start
 (`gpu_device_held: <uuid>`, a start refusal like `gpu_device_busy`) and
 `noo cluster place` onto it is refused (`gpu_held`, no bypass: `--force` never
 passes a card). A node-wide hold and per-card holds compose (the node-wide hold
@@ -1027,9 +1029,19 @@ is all cards); an engine resumes only when none of its cards is held, and
 never while the node-wide hold is. Holding a card the same operation already
 holds keeps the lease, and moves the expiry of a user hold, as a node-wide
 hold does; another operation needs `--force`. A card's lease expires on its
-own (per card) to the automatic policy. `release --gpu` quotes `--operation`
-and `--generation` like a node-wide release, or is a force without them;
-`--now` resumes at once. `noo cluster status` reads `1 of 2 GPU cards held`
+own (per card). While a card is lent, the automatic yield judges the other
+cards only, by each card's own memory: a borrower on the lent card never
+stops an engine on another one (without per-card figures it judges nothing
+until the hold ends). A card released or expired without `--now` does not move the node to
+`yielded`: its engines wait, as a yielded node waits, until that card has
+stayed free of foreign use for `NOO_GPU_RESUME_AFTER_S`, then start. `release --gpu` quotes `--operation`
+and `--generation` like a node-wide release (a repeat hold that added a card
+prints one release line per generation), or is a force without them; a held card
+that has left the node can still be released by its full UUID;
+`--now` resumes at once. A lane paused by a lent card is paused on purpose: `noo cluster verify`
+does not warn that it is not routed, the `gpu` row reads `1 of 2 cards held
+(card 1, until ...)`, and the stuck-placement alert stays quiet until the hold
+expires. `noo cluster status` reads `1 of 2 GPU cards held`
 for a node whose cards are lent one by one; `gpu mode` stays per node and has no
 `--gpu`.
 

@@ -1110,6 +1110,7 @@ async fn node_heartbeat(
     // CLI: {state, foreign_mb, total_mb, free_mb, method, since,
     // paused_backends, need_mb, reason, policy}. An older agent omits it.
     carry_reported(&mut data, &body, "gpu_contention");
+    end_marks_of_finished_holds(&node_id, &body);
     // Per placed backend: does its model server HOLD the placement's model
     // (`crate::model_presence`). Unlike the reports above this
     // is REPLACED every beat and dropped when the beat omits it: a stale
@@ -3226,7 +3227,7 @@ async fn gpu_cards_hold(
     let actor = operator.sub().to_string();
     let b = body.map(|Json(b)| b).unwrap_or_else(|| json!({}));
     let (mut payload, wait) = hold_payload(&b, &actor)?;
-    plan_card_payload(&state, &node_id, b.get("gpu"), &mut payload).await?;
+    plan_card_payload(&state, &node_id, b.get("gpu"), &mut payload, false).await?;
     gpu_hold_op(&state, actor, &node_id, "hold", payload, wait).await
 }
 
@@ -3298,21 +3299,22 @@ fn card_hold_refusal(r: crate::lane_devices::Refusal) -> AppError {
 /// The body's `gpu` as `gpu_devices` (card UUIDs) in the payload for the
 /// agent; required, so a card route never sends the node-wide request. Pure
 /// beside the record read.
-fn card_payload(gpu: Option<&Value>, node: &Value, node_id: &str, payload: &mut Value) -> Result<(), AppError> {
+fn card_payload(gpu: Option<&Value>, node: &Value, node_id: &str, payload: &mut Value, release: bool) -> Result<(), AppError> {
     let Some(gpu) = gpu.filter(|v| !v.is_null()) else {
         return Err(AppError::BadRequestCode {
             code: crate::lane_devices::GPU_SELECTOR_INVALID,
             msg: "gpu names the cards: indices (1) or GPU UUIDs (GPU-...), for example [1]; the whole node is /gpu/hold".into(),
         });
     };
-    let cards = crate::lane_devices::plan_card_hold(gpu, node, node_id).map_err(card_hold_refusal)?;
+    let planned = if release { crate::lane_devices::plan_card_release(gpu, node, node_id) } else { crate::lane_devices::plan_card_hold(gpu, node, node_id) };
+    let cards = planned.map_err(card_hold_refusal)?;
     payload["gpu_devices"] = json!(cards);
     Ok(())
 }
 
-async fn plan_card_payload(state: &AppState, node_id: &str, gpu: Option<&Value>, payload: &mut Value) -> Result<(), AppError> {
+async fn plan_card_payload(state: &AppState, node_id: &str, gpu: Option<&Value>, payload: &mut Value, release: bool) -> Result<(), AppError> {
     let node = node_record(state, node_id).await.unwrap_or_else(|| json!({}));
-    card_payload(gpu, &node, node_id, payload)
+    card_payload(gpu, &node, node_id, payload, release)
 }
 
 /// Seconds a user hold lasts before it hands back to the automatic policy.
@@ -3383,7 +3385,7 @@ async fn gpu_cards_release(
     let actor = operator.sub().to_string();
     let b = body.map(|Json(b)| b).unwrap_or_else(|| json!({}));
     let mut payload = release_payload(&b);
-    plan_card_payload(&state, &node_id, b.get("gpu"), &mut payload).await?;
+    plan_card_payload(&state, &node_id, b.get("gpu"), &mut payload, true).await?;
     gpu_hold_op(&state, actor, &node_id, "release", payload, std::time::Duration::from_secs(90)).await
 }
 
@@ -3517,12 +3519,12 @@ pub(crate) async fn gpu_hold_op(
     // node reported, so its CPU lanes keep serving; a node that reports
     // none (an older agent) loses every lane for the drain.
     let mut drain_lanes: Vec<String> = Vec::new();
-    // The marks as the node last reported them, for a card hold that fails.
-    let mut prior_marks: Vec<String> = Vec::new();
+    // The gateway's own marks before this call (not the heartbeat's list): a
+    // card hold adds to them and a failed one leaves them as they were.
+    let own_marks: Vec<String> = crate::coordinator::classes::lanes_marked(node_id);
     if let (true, Some(cards)) = (draining, cards.as_deref()) {
         let record = node_record(state, node_id).await;
-        prior_marks = record.as_ref().map(crate::coordinator::classes::paused_backends_of).unwrap_or_default();
-        drain_lanes = card_drain_lanes(record.as_ref(), cards);
+        drain_lanes = card_drain_lanes(record.as_ref(), cards, &own_marks);
         // Only the engines on the held cards leave routing; with none on
         // them nothing is marked.
         if !drain_lanes.is_empty() {
@@ -3541,7 +3543,7 @@ pub(crate) async fn gpu_hold_op(
     let link = crate::node_link::NodeLink::for_node(state, node_id).await?;
     let req = link.request(reqwest::Method::POST, &format!("/gpu/{op}")).json(&payload).timeout(wait);
     let outcome = req.send().await;
-    let (ok, result) = match outcome {
+    let (mut ok, mut result) = match outcome {
         Ok(resp) if resp.status().is_success() => {
             // The 2xx says the hold changed; an answer that cannot be read
             // does not undo that, so `ok` stays true and the caller gets the
@@ -3564,8 +3566,33 @@ pub(crate) async fn gpu_hold_op(
         }
         Err(e) => (false, Err(AppError::Upstream(format!("Failed to contact node agent: {e}")))),
     };
-    let marks = match cards {
-        Some(_) => card_hold_marks(op, ok, result.as_ref().ok(), &drain_lanes, &prior_marks),
+    // An agent that took the ask for a hold on the whole node (one rolled back
+    // since its heartbeat said otherwise) answers without the held cards: the
+    // gateway ends exactly that lease at once and says the cards are not
+    // supported; it is never left holding more than was asked.
+    let mut widened = false;
+    if let (true, "hold", Some(cs), Ok(ans)) = (ok, op, cards.as_deref(), result.as_ref()) {
+        if !crate::lane_devices::answer_holds_cards(ans, cs) {
+            widened = true;
+            let undone = end_widened_hold(&link, ans, &payload).await;
+            ok = false;
+            result = Err(AppError::ConflictNext {
+                code: crate::lane_devices::GPU_CARD_HOLD_UNSUPPORTED,
+                msg: format!(
+                    "{node_id}'s agent answered a hold on named cards without holding them; {}",
+                    if undone {
+                        "the hold it took on the whole node was ended at once, and nothing is held"
+                    } else {
+                        "it may be holding the whole node: check `noo cluster gpu status` and release it"
+                    }
+                ),
+                next: json!([super::bootstrap::next_cmd("noo upgrade --all", &[])]),
+            });
+        }
+    }
+    let marks = match cards.as_deref() {
+        Some(_) if widened => HoldMarks { draining: Some(false), lanes: Some(own_marks.clone()) },
+        Some(cs) => card_hold_marks(op, ok, result.as_ref().ok(), cs, &own_marks),
         None => hold_marks(op, ok, result.as_ref().ok(), draining, &drain_lanes),
     };
     if let Some(on) = marks.draining {
@@ -3594,7 +3621,9 @@ pub(crate) async fn gpu_hold_op(
         )
         .outcome(if ok { crate::audit::Outcome::Ok } else { crate::audit::Outcome::Error })
         .details(json!({"node": node_id, "op": op, "request": payload, "lease": lease,
-               "force": payload["force"], "legacy": payload["legacy"]})),
+               "force": payload["force"], "legacy": payload["legacy"],
+               "cards": payload.get("gpu_devices").cloned().unwrap_or(Value::Null),
+               "card_leases": result.as_ref().ok().and_then(|v| v.pointer("/gpu_contention/held_cards").cloned()).unwrap_or(Value::Null)})),
     ).await;
     let mut out = result?;
     out["node"] = json!(node_id);
@@ -3649,31 +3678,109 @@ pub(crate) fn lanes_after_release(body: &Value) -> Vec<String> {
 }
 
 /// The lanes a drain for a hold on `cards` takes out of routing: the engines
-/// on them, kept beside the lanes the node already has marked.
-pub(crate) fn card_drain_lanes(record: Option<&Value>, cards: &[String]) -> Vec<String> {
+/// on them (from the record's `backend_cards`), added to the lanes the
+/// gateway has marked itself (`own`). Empty when no engine sits on them:
+/// nothing is marked. Pure.
+pub(crate) fn card_drain_lanes(record: Option<&Value>, cards: &[String], own: &[String]) -> Vec<String> {
     let on = record.map(|r| crate::lane_devices::engines_on_cards(r, cards)).unwrap_or_default();
     if on.is_empty() {
         return on;
     }
-    let mut lanes = record.map(crate::coordinator::classes::paused_backends_of).unwrap_or_default();
+    let mut lanes = own.to_vec();
     lanes.extend(on);
     lanes.sort();
     lanes.dedup();
     lanes
 }
 
-/// The marks after a hold or release that names cards, pure. The node is not
-/// marked draining: only lanes move. A hold that is on replaces the lanes with
-/// what the agent reports paused (the lent cards' engines and anything the
-/// node already had down); a refused one puts back what was marked before it;
-/// a release keeps exactly what is still held.
-pub(crate) fn card_hold_marks(op: &str, ok: bool, body: Option<&Value>, drain_lanes: &[String], prior: &[String]) -> HoldMarks {
+/// The marks after a hold or release that names `cards`, pure. The node is not
+/// marked draining: only lanes move, and only from `own`, the gateway's own
+/// marks before the call.
+///
+/// - A hold that is on adds exactly the keys whose cards (`backend_cards` of
+///   the answer) intersect the cards just held.
+/// - A hold that failed, was refused or timed out puts `own` back exactly.
+/// - A release removes exactly the keys on the released cards that have no
+///   held card left, and none while the node-wide hold is in force.
+pub(crate) fn card_hold_marks(op: &str, ok: bool, body: Option<&Value>, cards: &[String], own: &[String]) -> HoldMarks {
     let keep = HoldMarks { draining: None, lanes: None };
     match (op, ok) {
-        ("hold", true) => HoldMarks { draining: None, lanes: body.map(crate::coordinator::classes::paused_backends_of) },
-        ("hold", false) if !drain_lanes.is_empty() => HoldMarks { draining: None, lanes: Some(prior.to_vec()) },
-        ("release", true) => HoldMarks { draining: None, lanes: Some(body.map(lanes_after_release).unwrap_or_default()) },
+        // An answer that cannot be read leaves the drain's marks as they are.
+        ("hold", true) => match body {
+            Some(v) => {
+                let mut lanes = own.to_vec();
+                lanes.extend(crate::lane_devices::engines_on_cards(v, cards));
+                lanes.sort();
+                lanes.dedup();
+                HoldMarks { draining: None, lanes: Some(lanes) }
+            }
+            None => keep,
+        },
+        ("hold", false) => HoldMarks { draining: None, lanes: Some(own.to_vec()) },
+        ("release", true) => match body {
+            Some(v) => {
+                let node_wide = matches!(v.pointer("/gpu_contention/state").and_then(Value::as_str), Some("held" | "draining"));
+                let still = crate::lane_devices::held_card_backends(v);
+                let ended = crate::lane_devices::engines_on_cards(v, cards);
+                let lanes = own.iter().filter(|l| node_wide || still.contains(l) || !ended.contains(l)).cloned().collect();
+                HoldMarks { draining: None, lanes: Some(lanes) }
+            }
+            None => keep,
+        },
         _ => keep,
+    }
+}
+
+/// Clear the gateway's marks for lanes a heartbeat says are no longer held:
+/// the agent's lease or card hold ended by itself (an expiry), so the lane
+/// returns to routing without a release. Nothing is touched while a hold or
+/// release call on the node is in flight, nor while the heartbeat still shows
+/// the node-wide lease, the held card or the lane paused.
+pub(crate) fn end_marks_of_finished_holds(node_id: &str, beat: &Value) {
+    let own = crate::coordinator::classes::lanes_marked(node_id);
+    if own.is_empty() {
+        return;
+    }
+    let Ok(_slot) = GpuTransition::take(node_id) else { return };
+    // Read again under the slot: a call that finished meanwhile set them.
+    let own = crate::coordinator::classes::lanes_marked(node_id);
+    if let Some(keep) = marks_after_beat(&own, beat) {
+        tracing::info!(node_id, kept = ?keep, ended = ?own.iter().filter(|l| !keep.contains(l)).collect::<Vec<_>>(), "gpu_hold_marks_ended_by_heartbeat");
+        crate::coordinator::classes::set_lanes_paused(node_id, &keep);
+    }
+}
+
+/// The marks a heartbeat leaves: `None` when it changes nothing. A heartbeat
+/// with no `gpu_contention` (an older agent) or one that shows the node-wide
+/// lease changes nothing; otherwise a mark stays only while the agent still
+/// lists the lane paused or a held card keeps it. Pure.
+pub(crate) fn marks_after_beat(marks: &[String], beat: &Value) -> Option<Vec<String>> {
+    let gc = beat.get("gpu_contention").filter(|v| v.is_object())?;
+    if matches!(gc.get("state").and_then(Value::as_str), Some("held" | "draining")) || gc.get("lease").is_some_and(|l| !l.is_null()) {
+        return None;
+    }
+    let mut still = crate::coordinator::classes::paused_backends_of(beat);
+    still.extend(crate::lane_devices::held_card_backends(beat));
+    let keep: Vec<String> = marks.iter().filter(|m| still.contains(m)).cloned().collect();
+    (keep.len() != marks.len()).then_some(keep)
+}
+
+/// End the hold an agent took on the whole node when it was asked for cards:
+/// release exactly that lease (compare-and-set on the id and generation the
+/// answer names, and only when the id is the one this call sent). True when
+/// the agent accepted the release.
+async fn end_widened_hold(link: &crate::node_link::NodeLink, answer: &Value, sent: &Value) -> bool {
+    let op = sent["operation_id"].as_str().unwrap_or("");
+    let lease = answer.pointer("/gpu_contention/lease");
+    let (Some(lease), false) = (lease, op.is_empty()) else { return false };
+    if lease.get("operation_id").and_then(Value::as_str) != Some(op) {
+        return false;
+    }
+    let body = json!({"operation_id": op, "generation": lease.get("generation").and_then(Value::as_u64).unwrap_or(0),
+        "force": false, "legacy": false, "resume": "now"});
+    match link.request(reqwest::Method::POST, "/gpu/release").json(&body).timeout(std::time::Duration::from_secs(90)).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
     }
 }
 
@@ -6474,6 +6581,7 @@ async fn placement_put(
             gpu_devices.as_deref(),
             &stored_devices,
             &eff_env,
+            mine.map(|m| m.env.as_object().unwrap_or(&EMPTY_ENV)),
             mine.is_some_and(|m| m.desired_state == "running"),
         )
         .map_err(lane_refusal)?;
@@ -9214,6 +9322,17 @@ mod heartbeat_carry_tests {
             let h = src.split(name).nth(1).expect(name).split("\nfn ").next().unwrap();
             assert!(h.contains("\"legacy\": legacy"), "{name}: a legacy call is audited as such");
         }
+        // All four handlers build the agent's request from the payload builders and send it through gpu_hold_op.
+        for (name, build, op_name) in [
+            ("async fn gpu_hold(", "hold_payload(&b", "\"hold\""),
+            ("async fn gpu_cards_hold(", "hold_payload(&b", "\"hold\""),
+            ("async fn gpu_release(", "release_payload(&b)", "\"release\""),
+            ("async fn gpu_cards_release(", "release_payload(&b)", "\"release\""),
+        ] {
+            let h = src.split(name).nth(1).expect(name).split("\nasync fn ").next().unwrap();
+            assert!(h.contains(build), "{name} builds its request with the payload builder");
+            assert!(h.contains(&format!("gpu_hold_op(&state, actor, &node_id, {op_name}")), "{name} goes through gpu_hold_op");
+        }
         let op = src.split("async fn gpu_hold_op(").nth(1).expect("gpu_hold_op")
             .split("\nasync fn ").next().unwrap();
         assert!(op.contains("GpuTransition::take(node_id)?"), "one transition per node at a time");
@@ -9287,7 +9406,7 @@ mod heartbeat_carry_tests {
             assert!(h.contains("no_cards_on_the_node_route(&b)?"), "{name} refuses a body that names cards");
         }
         for name in ["async fn gpu_cards_hold(", "async fn gpu_cards_release("] {
-            assert!(crate::test_src::fn_body(&own, name).contains("plan_card_payload(&state, &node_id, b.get(\"gpu\"), &mut payload).await?"), "{name} plans the cards");
+            assert!(crate::test_src::fn_body(&own, name).contains("plan_card_payload(&state, &node_id, b.get(\"gpu\"), &mut payload, "), "{name} plans the cards");
         }
         assert_eq!(crate::test_src::fn_body(&own, "fn card_payload(").matches("gpu_devices").count(), 1);
         assert_eq!(own.matches("payload[\"gpu_devices\"]").count(), 1, "one place writes the key");
@@ -9303,7 +9422,7 @@ mod heartbeat_carry_tests {
         }
         let node = json!({"gpus": [{"index": 0, "uuid": "GPU-00000000-0000-0000-0000-00000000000a"}], "gpu_contention": {"card_hold_capable": true}});
         for gpu in [None, Some(&Value::Null)] {
-            match card_payload(gpu, &node, "node_a", &mut json!({})).unwrap_err() {
+            match card_payload(gpu, &node, "node_a", &mut json!({}), false).unwrap_err() {
                 AppError::BadRequestCode { code, .. } => assert_eq!(code, "gpu_selector_invalid", "a card route never falls back to the whole node"),
                 other => panic!("{other:?}"),
             }
@@ -9316,9 +9435,9 @@ mod heartbeat_carry_tests {
         let b = "GPU-00000000-0000-0000-0000-00000000000b";
         let node = json!({"gpus": [{"index": 0, "uuid": a}, {"index": 1, "uuid": b}], "gpu_contention": {"card_hold_capable": true}});
         let mut payload = json!({"operation_id": "op-1"});
-        card_payload(Some(&json!([1])), &node, "node_a", &mut payload).unwrap();
+        card_payload(Some(&json!([1])), &node, "node_a", &mut payload, false).unwrap();
         assert_eq!(payload["gpu_devices"], json!([b]));
-        let code = |gpu: Value, n: &Value| match card_payload(Some(&gpu), n, "node_a", &mut json!({})).unwrap_err() {
+        let code = |gpu: Value, n: &Value| match card_payload(Some(&gpu), n, "node_a", &mut json!({}), false).unwrap_err() {
             AppError::BadRequestCode { code, .. } => code.to_string(),
             AppError::ConflictNext { code, next, .. } => {
                 assert_eq!(next[0]["command"], "noo upgrade --all");
@@ -9335,47 +9454,106 @@ mod heartbeat_carry_tests {
     }
 
     #[test]
-    fn a_card_hold_marks_only_the_lanes_the_agent_reports_and_a_release_keeps_what_is_still_held() {
-        let a = "GPU-00000000-0000-0000-0000-00000000000a";
-        let b = "GPU-00000000-0000-0000-0000-00000000000b";
-        let rec = json!({"gpu_contention": {"paused_backends": ["llamacpp"],
-            "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a]}}});
-        // Draining card B marks vllm:b and keeps what was already marked; vllm is untouched.
-        assert_eq!(card_drain_lanes(Some(&rec), &[b.to_string()]), ["llamacpp", "vllm:b"]);
-        assert!(card_drain_lanes(Some(&rec), &["GPU-x".to_string()]).is_empty(), "no engine on the card: nothing marked");
-        assert!(card_drain_lanes(None, &[b.to_string()]).is_empty());
-        let drain = vec!["llamacpp".to_string(), "vllm:b".to_string()];
-        let prior = vec!["llamacpp".to_string()];
-        let answer = json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm:b", "llamacpp"],
-            "held_cards": [{"uuid": b, "backends": ["vllm:b"]}]}});
+    fn a_card_hold_marks_only_the_lanes_on_its_cards_and_a_release_keeps_what_is_still_held() {
+        let a = "GPU-00000000-0000-0000-0000-00000000000a".to_string();
+        let b = "GPU-00000000-0000-0000-0000-00000000000b".to_string();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        // The node yielded by itself: the heartbeat lists x and y, the gateway marked nothing.
+        let rec = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["x", "y"],
+            "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a, b], "x": [a], "y": [b]}}});
+        // Draining card B marks the engines on B beside the gateway's own marks, never the heartbeat's.
+        assert_eq!(card_drain_lanes(Some(&rec), &[b.clone()], &[]), ["llamacpp", "vllm:b", "y"]);
+        assert_eq!(card_drain_lanes(Some(&rec), &[b.clone()], &s(&["z"])), ["llamacpp", "vllm:b", "y", "z"]);
+        assert!(card_drain_lanes(Some(&rec), &["GPU-x".to_string()], &s(&["z"])).is_empty(), "no engine on the card: nothing marked");
+        assert!(card_drain_lanes(None, &[b.clone()], &[]).is_empty());
+        // A refused, failed or timed-out card hold leaves the marks exactly as they were: still empty.
+        assert_eq!(card_hold_marks("hold", false, None, &[b.clone()], &[]), HoldMarks { draining: None, lanes: Some(vec![]) });
+        assert_eq!(card_hold_marks("hold", false, None, &[b.clone()], &s(&["z"])), HoldMarks { draining: None, lanes: Some(s(&["z"])) });
+        // A hold that is on adds only the keys on the cards just held (from the answer's backend_cards).
+        let answer = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["x", "y", "vllm:b", "llamacpp"],
+            "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a, b], "x": [a], "y": [b]},
+            "held_cards": [{"uuid": b, "backends": ["llamacpp", "vllm:b"]}]}});
         assert_eq!(
-            card_hold_marks("hold", true, Some(&answer), &drain, &prior),
-            HoldMarks { draining: None, lanes: Some(vec!["vllm:b".into(), "llamacpp".into()]) },
-            "the node is never marked draining by a card hold; the keys are the agent's"
+            card_hold_marks("hold", true, Some(&answer), &[b.clone()], &[]),
+            HoldMarks { draining: None, lanes: Some(s(&["llamacpp", "vllm:b", "y"])) },
+            "the node is never marked draining by a card hold; x (on card A) is not marked, y is (it sits on B)"
         );
-        assert_eq!(card_hold_marks("hold", true, None, &drain, &prior), HoldMarks { draining: None, lanes: None }, "an unreadable answer keeps the drain's marks");
-        assert_eq!(card_hold_marks("hold", false, None, &drain, &prior), HoldMarks { draining: None, lanes: Some(prior.clone()) }, "a refused drain restores the earlier marks");
-        assert_eq!(card_hold_marks("hold", false, None, &[], &prior), HoldMarks { draining: None, lanes: None });
-        // Release of card B while card A is still held: only A's engine stays marked.
-        let after = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["vllm", "vllm:b"],
-            "held_cards": [{"uuid": a, "backends": ["vllm"]}]}});
-        assert_eq!(card_hold_marks("release", true, Some(&after), &[], &[]).lanes, Some(vec!["vllm".to_string()]));
-        // The last card released: nothing stays marked, as a node-wide release has always done.
-        let none = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["vllm"]}});
-        assert_eq!(card_hold_marks("release", true, Some(&none), &[], &[]).lanes, Some(vec![]));
-        assert_eq!(card_hold_marks("release", true, None, &[], &[]).lanes, Some(vec![]));
-        assert_eq!(card_hold_marks("release", false, None, &[], &[]), HoldMarks { draining: None, lanes: None });
+        assert_eq!(card_hold_marks("hold", true, Some(&answer), &[b.clone()], &s(&["z"])).lanes, Some(s(&["llamacpp", "vllm:b", "y", "z"])));
+        assert_eq!(card_hold_marks("hold", true, None, &[b.clone()], &s(&["z"])), HoldMarks { draining: None, lanes: None }, "an unreadable answer keeps the drain's marks");
+        // Release of card B while card A is still held: only what no held card keeps down leaves.
+        let after = json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm", "llamacpp"],
+            "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a, b]},
+            "held_cards": [{"uuid": a, "backends": ["llamacpp", "vllm"]}]}});
+        let own = s(&["llamacpp", "vllm", "vllm:b"]);
+        assert_eq!(card_hold_marks("release", true, Some(&after), &[b.clone()], &own).lanes, Some(s(&["llamacpp", "vllm"])), "vllm:b is free; llamacpp's other card is held");
+        // The last card released: its engines leave the marks; a lane the gateway marked for another reason stays.
+        let none = json!({"gpu_contention": {"state": "free", "paused_backends": [], "backend_cards": {"vllm": [a], "vllm:b": [b]}}});
+        assert_eq!(card_hold_marks("release", true, Some(&none), &[b.clone()], &s(&["vllm:b", "z"])).lanes, Some(s(&["z"])));
+        // While the node-wide hold is in force a card release removes nothing.
+        let wide = json!({"gpu_contention": {"state": "held", "paused_backends": ["vllm", "vllm:b"], "backend_cards": {"vllm": [a], "vllm:b": [b]}}});
+        assert_eq!(card_hold_marks("release", true, Some(&wide), &[b.clone()], &s(&["vllm", "vllm:b"])).lanes, Some(s(&["vllm", "vllm:b"])));
+        assert_eq!(card_hold_marks("release", true, None, &[b.clone()], &own), HoldMarks { draining: None, lanes: None });
+        assert_eq!(card_hold_marks("release", false, None, &[b.clone()], &own), HoldMarks { draining: None, lanes: None });
         // A node-wide release clears everything unless a lent card still holds a lane;
         // while the node-wide hold is still in force every paused lane stays.
-        assert_eq!(hold_marks("release", true, Some(&after), false, &[]), HoldMarks { draining: Some(false), lanes: Some(vec!["vllm".into()]) });
+        assert_eq!(hold_marks("release", true, Some(&after), false, &[]), HoldMarks { draining: Some(false), lanes: Some(s(&["llamacpp", "vllm"])) });
         let still = json!({"gpu_contention": {"state": "held", "paused_backends": ["vllm", "vllm:b"], "held_cards": []}});
         assert_eq!(lanes_after_release(&still), ["vllm", "vllm:b"]);
-        // Source: a card hold's drain never touches the node-wide mark.
-        let own = crate::test_src::own_code(include_str!("cluster.rs"));
-        let op = crate::test_src::fn_body(&own, "async fn gpu_hold_op(");
+        // Source: a card hold's drain never touches the node-wide mark, and starts from the gateway's own marks.
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
         let card_branch = &op[op.find("if let (true, Some(cards))").expect("the card branch")..op.find("} else if draining {").expect("the node branch")];
         assert!(!card_branch.contains("set_node_draining"), "a card hold never marks the node draining:\n{card_branch}");
-        assert!(op.contains("Some(_) => card_hold_marks("), "the card marks are used for a card hold");
+        assert!(op.contains("lanes_marked(node_id)") && !op.contains("prior_marks"), "the gateway's own marks are the starting point, not the heartbeat's list");
+        assert!(op.contains("Some(cs) => card_hold_marks("), "the card marks are used for a card hold");
+    }
+
+    #[test]
+    fn marks_end_when_a_heartbeat_shows_the_hold_over_and_never_before() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let marks = s(&["vllm", "vllm:b"]);
+        // A card hold that expired: nothing held, nothing paused, no lease.
+        let expired = json!({"gpu_contention": {"state": "free", "paused_backends": [], "held_cards": []}});
+        assert_eq!(marks_after_beat(&marks, &expired), Some(vec![]), "a lease expiry returns the lanes to routing without a release");
+        // A node-wide timed hold that expired: the same function.
+        let node_expired = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["vllm"]}});
+        assert_eq!(marks_after_beat(&marks, &node_expired), Some(s(&["vllm"])), "only what the agent still pauses stays marked");
+        // Still held: the card, the lane, or the node-wide lease keeps every mark.
+        let card_still = json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm:b"],
+            "held_cards": [{"uuid": "GPU-b", "backends": ["vllm:b", "vllm"]}]}});
+        assert_eq!(marks_after_beat(&marks, &card_still), None, "a held card keeps its lanes marked");
+        let lease_still = json!({"gpu_contention": {"state": "held", "paused_backends": [], "lease": {"operation_id": "op-1"}}});
+        assert_eq!(marks_after_beat(&marks, &lease_still), None, "the node-wide lease in force touches nothing");
+        let draining = json!({"gpu_contention": {"state": "draining", "paused_backends": []}});
+        assert_eq!(marks_after_beat(&marks, &draining), None);
+        // An older agent sends no gpu_contention: nothing is touched.
+        assert_eq!(marks_after_beat(&marks, &json!({"load": 0.1})), None);
+        // Nothing to clear.
+        assert_eq!(marks_after_beat(&s(&["vllm"]), &json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm"]}})), None);
+        // Source: the heartbeat route calls it, and it holds back while a hold or release call is in flight.
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        assert!(crate::test_src::fn_body(&src, "async fn node_heartbeat(").contains("end_marks_of_finished_holds(&node_id, &body)"));
+        let end = crate::test_src::fn_body(&src, "pub(crate) fn end_marks_of_finished_holds(");
+        let slot = end.find("GpuTransition::take(node_id)").expect("the in-flight guard");
+        assert!(slot < end.find("set_lanes_paused").expect("the mark"), "the in-flight guard comes before any mark is touched");
+    }
+
+    #[test]
+    fn an_agent_that_widens_a_card_hold_to_the_node_is_refused_and_its_lease_ended() {
+        let b = "GPU-00000000-0000-0000-0000-00000000000b".to_string();
+        let widened = json!({"gpu_contention": {"state": "held", "paused_backends": ["vllm", "vllm:b"], "lease": {"operation_id": "op-1", "generation": 4}}});
+        let carded = json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm:b"], "held_cards": [{"uuid": b, "backends": ["vllm:b"]}]}});
+        assert!(!crate::lane_devices::answer_holds_cards(&widened, &[b.clone()]));
+        assert!(crate::lane_devices::answer_holds_cards(&carded, &[b.clone()]));
+        assert!(!crate::lane_devices::answer_holds_cards(&carded, &[b.clone(), "GPU-c".to_string()]));
+        let src = crate::test_src::own_code(include_str!("cluster.rs"));
+        let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
+        let check = op.find("answer_holds_cards(ans, cs)").expect("the answer is checked");
+        let marks = op.find("let marks = match cards.as_deref()").expect("the marks");
+        assert!(check < marks && op[check..marks].contains("end_widened_hold(") && op[check..marks].contains("GPU_CARD_HOLD_UNSUPPORTED"));
+        let end = crate::test_src::fn_body(&src, "async fn end_widened_hold(");
+        assert!(end.contains("\"force\": false") && end.contains("\"generation\"") && end.contains("lease.get(\"operation_id\")"), "compare-and-set on the lease it was given:\n{end}");
+        assert!(op.contains("\"card_leases\"") && op.contains("\"cards\""), "the audit record carries the cards and their leases");
     }
 
     #[test]

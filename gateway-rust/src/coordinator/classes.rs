@@ -1580,6 +1580,18 @@ pub fn set_lanes_paused(node_id: &str, backends: &[String]) {
     }
 }
 
+/// The lanes the gateway itself has marked paused on a node (what a hold call
+/// set), sorted; not the heartbeat's own list.
+pub fn lanes_marked(node_id: &str) -> Vec<String> {
+    let mut v = GPU_PAUSED_LANES
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(node_id).cloned())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
 /// Is `(node, backend)` kept out of routing by a GPU hold in progress or in
 /// force, as the gateway marked it?
 pub fn lane_held(node_id: &str, backend: &str) -> bool {

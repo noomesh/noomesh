@@ -1495,6 +1495,16 @@ pub(crate) fn lanes_check(n: &Value) -> Check {
 /// say one thing.
 pub(crate) fn paused_on_purpose(n: &Value, backend: &str, now_unix: i64) -> Option<String> {
     let gc = &n["gpu_contention"];
+    // A lane kept down by a card lent to someone (`gpu hold --gpu`): paused on
+    // purpose while that card's hold stands, and not once its expiry passed.
+    if let Some(h) = lent_card_of(n, backend) {
+        if let Some(exp) = h["expires_at"].as_str().filter(|e| !e.is_empty()) {
+            if !parse_rfc3339_unix(exp).is_some_and(|t| t > now_unix) {
+                return None;
+            }
+        }
+        return Some(format!("paused for a lent GPU card ({})", lent_card_words(h)));
+    }
     if !gc["paused_backends"].as_array()?.iter().any(|b| b.as_str() == Some(backend)) {
         return None;
     }
@@ -1524,6 +1534,33 @@ pub(crate) fn paused_on_purpose(n: &Value, backend: &str, now_unix: i64) -> Opti
         Some(r) => format!("paused: the GPU is in use outside noomesh ({r})"),
         None => "paused: the GPU is in use outside noomesh".to_string(),
     })
+}
+
+/// The held card (`gpu_contention.held_cards`) that keeps `backend` paused: it
+/// lists the lane, or the lane's cards (`backend_cards`) include it. None for
+/// a lane with none of its cards held.
+pub(crate) fn lent_card_of<'a>(n: &'a Value, backend: &str) -> Option<&'a Value> {
+    let gc = &n["gpu_contention"];
+    gc["held_cards"].as_array()?.iter().find(|h| {
+        h["backends"].as_array().is_some_and(|a| a.iter().any(|b| b.as_str() == Some(backend)))
+            || h["uuid"].as_str().is_some_and(|u| gc["backend_cards"][backend].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(u))))
+    })
+}
+
+/// `card 1, operation 7c1e, by alice`: which card and whose lease.
+fn lent_card_words(h: &Value) -> String {
+    let which = match h["index"].as_u64() {
+        Some(i) => format!("card {i}"),
+        None => format!("card {}", super::cluster_gpu::short_uuid(h["uuid"].as_str().unwrap_or("?"))),
+    };
+    let mut s = which;
+    if let Some(op) = h["operation_id"].as_str().filter(|o| !o.is_empty()) {
+        s.push_str(&format!(", operation {op}"));
+    }
+    if let Some(o) = h["owner"].as_str().filter(|o| !o.is_empty()) {
+        s.push_str(&format!(", by {o}"));
+    }
+    s
 }
 
 pub(crate) fn lanes_check_at(n: &Value, now_unix: i64) -> Check {
@@ -1639,6 +1676,19 @@ pub(crate) fn gpu_contention_check_at(n: &Value, now_unix: i64) -> Option<Check>
     if !orphans.is_empty() {
         off.push_str(&format!(", orphan container {} holds the GPU — remove it", orphans.join(", ")));
     }
+    // Cards lent one by one: the node serves on the others, so this is said
+    // plainly, as a held node is (a WARN: someone else has a card).
+    if matches!(state, "free" | "shared") {
+        if let Some(note) = lent_cards_phrase(n, now_unix) {
+            let nums: Vec<String> = gc["held_cards"].as_array().into_iter().flatten().map(|h| match h["index"].as_u64() {
+                Some(i) => i.to_string(),
+                None => h["uuid"].as_str().unwrap_or("?").to_string(),
+            }).collect();
+            return Some(warn("gpu",
+                format!("{note}: {paused_phrase}{off}"),
+                Some(format!("noo cluster gpu release {id} --gpu {}   # when the other work is done", nums.join(",")))));
+        }
+    }
     Some(match state {
         "free" => ok("gpu", format!("free{off}")),
         "shared" => ok("gpu", format!("shared: foreign {:.1} GB beside noomesh, backends running ({method}){off}", gb("foreign_mb"))),
@@ -1696,6 +1746,35 @@ pub(crate) fn gpu_contention_check_at(n: &Value, now_unix: i64) -> Option<Check>
             None),
         other => warn("gpu", format!("agent reports an unknown gpu_contention state {other:?}"), None),
     })
+}
+
+/// `1 of 2 cards held (card 1, until 17:40 UTC (in 80 min))`, from the
+/// heartbeat's `held_cards` and the node's card list; None when no card is
+/// lent one by one. A hold with no expiry says nothing of one.
+pub(crate) fn lent_cards_phrase(n: &Value, now_unix: i64) -> Option<String> {
+    let held = n["gpu_contention"]["held_cards"].as_array().filter(|a| !a.is_empty())?;
+    let total = n["gpus"].as_array().map(Vec::len).filter(|t| *t >= held.len()).unwrap_or(held.len());
+    let each: Vec<String> = held
+        .iter()
+        .map(|h| {
+            let which = match h["index"].as_u64() {
+                Some(i) => format!("card {i}"),
+                None => format!("card {}", super::cluster_gpu::short_uuid(h["uuid"].as_str().unwrap_or("?"))),
+            };
+            let until = h["expires_at"].as_str().and_then(parse_rfc3339_unix).map(|t| {
+                let left = t - now_unix;
+                if left <= 0 {
+                    ", until now (expired; the node hands the card back on its next tick)".to_string()
+                } else {
+                    let when = crate::addon_lock::utc_minute(t);
+                    let when = if left < 86_400 { when[11..].to_string() } else { when };
+                    format!(", until {when} (in {})", super::cluster_gpu_mode::age_text(left))
+                }
+            });
+            format!("{which}{}", until.unwrap_or_default())
+        })
+        .collect();
+    Some(format!("{} of {total} {} held ({})", held.len(), if total == 1 { "card" } else { "cards" }, each.join("; ")))
 }
 
 /// The `image sources` row: which images the agent started containers from
@@ -19103,6 +19182,62 @@ mod reservation_pause_tests {
     fn a_yield_to_outside_work_is_said_too() {
         let n = json!({"gpu_contention": {"state": "shared", "paused_backends": ["vllm"], "reason": "VR"}});
         assert_eq!(paused_on_purpose(&n, "vllm", 1).as_deref(), Some("paused: the GPU is in use outside noomesh (VR)"));
+    }
+
+    fn lent_node(expires: Option<&str>) -> Value {
+        let mut held = json!({"uuid": "GPU-00000000-0000-0000-0000-00000000000b", "index": 1, "backends": ["vllm:b"],
+            "owner": "alice", "operation_id": "op-9", "generation": 2, "since": "2026-11-12T15:00:00Z"});
+        if let Some(e) = expires {
+            held["expires_at"] = e.into();
+        }
+        json!({"id": "node-a",
+            "gpus": [{"index": 0, "uuid": "GPU-00000000-0000-0000-0000-00000000000a"}, {"index": 1, "uuid": "GPU-00000000-0000-0000-0000-00000000000b"}],
+            "lanes": [{"backend": "vllm", "model": "m", "state": "serving", "reason": ""},
+                      {"backend": "vllm:b", "model": "m", "state": "down", "reason": "not running"}],
+            "gpu_contention": {"state": "free", "method": "nvidia-smi", "paused_backends": ["vllm:b"],
+                "backend_cards": {"vllm": ["GPU-00000000-0000-0000-0000-00000000000a"], "vllm:b": ["GPU-00000000-0000-0000-0000-00000000000b"]},
+                "held_cards": [held]}})
+    }
+
+    #[test]
+    fn a_lane_paused_by_a_lent_card_is_paused_on_purpose_and_not_warned_as_not_routed() {
+        let now = 1_794_000_000;
+        let c = lanes_check_at(&lent_node(None), now);
+        assert_eq!(c.verdict, Verdict::Ok, "{c:?}");
+        assert!(c.detail.contains("vllm:b=m: paused for a lent GPU card (card 1, operation op-9, by alice)"), "{}", c.detail);
+        assert!(!c.detail.contains("not routed"), "{}", c.detail);
+        // Found by the lane's cards when the agent lists no backends for the card.
+        let mut by_cards = lent_node(None);
+        by_cards["gpu_contention"]["held_cards"][0]["backends"] = json!([]);
+        assert!(paused_on_purpose(&by_cards, "vllm:b", now).is_some());
+        // A lane paused with none of its cards held is judged as on dev: down.
+        let mut off = lent_node(None);
+        off["gpu_contention"]["paused_backends"] = json!(["vllm"]);
+        off["lanes"][0] = json!({"backend": "vllm", "model": "m", "state": "down", "reason": "not running"});
+        assert_eq!(paused_on_purpose(&off, "vllm", now), None);
+        assert_eq!(lanes_check_at(&off, now).verdict, Verdict::Warn);
+        // An expired card hold excuses nothing.
+        let past = lent_node(Some("2020-01-01T00:00:00Z"));
+        assert_eq!(paused_on_purpose(&past, "vllm:b", now), None);
+        assert_eq!(lanes_check_at(&past, now).verdict, Verdict::Warn);
+    }
+
+    #[test]
+    fn the_gpu_row_says_how_many_cards_are_held_and_until_when() {
+        let now = 1_794_000_000;
+        let c = gpu_contention_check_at(&lent_node(None), now).unwrap();
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.starts_with("1 of 2 cards held (card 1): vllm:b paused"), "{}", c.detail);
+        assert_eq!(c.remedy.as_deref(), Some("noo cluster gpu release node-a --gpu 1   # when the other work is done"));
+        let timed = gpu_contention_check_at(&lent_node(Some("2026-12-12T00:00:00Z")), now - 600).unwrap();
+        assert!(timed.detail.starts_with("1 of 2 cards held (card 1, until "), "{}", timed.detail);
+        // No card lent: the row is the one it always was.
+        let mut none = lent_node(None);
+        none["gpu_contention"]["held_cards"] = json!([]);
+        none["gpu_contention"]["paused_backends"] = json!([]);
+        let free = gpu_contention_check_at(&none, now).unwrap();
+        assert_eq!(free.verdict, Verdict::Ok);
+        assert_eq!(free.detail, "free");
     }
 
     #[test]
