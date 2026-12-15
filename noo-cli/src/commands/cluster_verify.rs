@@ -1719,7 +1719,9 @@ pub(crate) fn gpu_cards_check(n: &Value) -> Option<Check> {
         v => v.as_f64(),
     };
     let short = |u: &str| super::cluster_gpu::short_uuid(u);
-    let (mut fails, mut warns): (Vec<(String, String)>, Vec<(String, String)>) = (Vec::new(), Vec::new());
+    // (what is wrong, its one-line remedy)
+    type Problems = Vec<(String, String)>;
+    let (mut fails, mut warns): (Problems, Problems) = (Vec::new(), Vec::new());
     let key = |p: &Value| p["backend"].as_str().unwrap_or("?").to_string();
     let model = |p: &Value| p["model"].as_str().unwrap_or("<model>").to_string();
     let lane_of = |p: &Value| crate::backend_key::lane_of(p["backend"].as_str().unwrap_or("")).map(str::to_string);
