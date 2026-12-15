@@ -4029,6 +4029,28 @@ pub(crate) fn is_floating_image_ref(r: &str) -> bool {
     }
 }
 
+/// The machine-readable code of a backend name that carries the kind/lane
+/// separator.
+pub(crate) const BACKEND_NAME_IS_A_KIND: &str = "backend_name_is_a_kind";
+
+/// A backend name an operator types is an engine kind (`vllm`, `ollama`,
+/// `llamacpp`, ...): a name that contains the key separator is refused with
+/// [`BACKEND_NAME_IS_A_KIND`]. Every name without a separator is unchanged.
+/// Removing (`placement_delete`) and stopping stay permissive so a stray row
+/// can always be cleared.
+pub(crate) fn refuse_backend_key_separator(backend: &str) -> Result<(), AppError> {
+    if !backend.contains(crate::backend_key::SEP) {
+        return Ok(());
+    }
+    Err(AppError::BadRequestCode {
+        code: BACKEND_NAME_IS_A_KIND,
+        msg: format!(
+            "backend name '{backend}' is not an engine kind: a backend name is an engine kind such as vllm, vllm-secondary, ollama or llamacpp, with no '{}' in it",
+            crate::backend_key::SEP
+        ),
+    })
+}
+
 /// POST /api/cluster/backends/start — Start a backend on a node.
 ///
 /// Native Rust: resolves node, sends POST to node-agent, polls health.
@@ -4041,6 +4063,7 @@ async fn backends_start(
         .or(body.backend_type)
         .or(body.type_field)
         .unwrap_or_else(|| "ollama".into());
+    refuse_backend_key_separator(&backend)?;
     let model = body.model.unwrap_or_default();
     Ok(Json(
         start_backend_core(&state, body.node_id.as_deref(), &backend, &model).await?,
@@ -4492,6 +4515,7 @@ pub(crate) async fn models_pull(
         return Err(AppError::BadRequest("model is required".into()));
     }
     let backend = body.backend.unwrap_or_else(|| "ollama".into());
+    refuse_backend_key_separator(&backend)?;
 
     // Resolve target node
     let node_id = if let Some(ref nid) = body.node_id {
@@ -6099,6 +6123,7 @@ async fn placement_put(
     Path((node_id, backend)): Path<(String, String)>,
     Json(mut body): Json<PlacementBody>,
 ) -> AppResult {
+    refuse_backend_key_separator(&backend)?;
     let desired = body.desired_state.clone().unwrap_or_else(|| "running".into());
     if !matches!(desired.as_str(), "running" | "stopped") {
         return Err(AppError::BadRequest(
@@ -11912,6 +11937,38 @@ mod ollama_tag_check_tests {
         assert!(put.contains("OllamaTagCheck::Warn(w) => fit_warnings.push(w),"), "unknown: a warning in the answer");
         let next = json!([super::super::bootstrap::next_cmd("noo models fetch ollama:gemma4:12b", &[])]);
         assert_eq!(next, json!([{"kind": "command", "command": "noo models fetch ollama:gemma4:12b"}]));
+    }
+
+    /// A backend name with the key separator is a 400 with a code; every name
+    /// without one passes.
+    #[tokio::test]
+    async fn a_backend_name_with_the_separator_is_refused() {
+        use axum::response::IntoResponse;
+        for bad in ["vllm:b", "vllm:", ":b", "vllm:b:c", "a:"] {
+            let r = refuse_backend_key_separator(bad).expect_err(bad).into_response();
+            assert_eq!(r.status(), axum::http::StatusCode::BAD_REQUEST, "{bad}");
+            let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.expect("the body reads");
+            let body: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(body["code"], "backend_name_is_a_kind", "{bad}");
+            assert!(body["error"].as_str().unwrap().contains("engine kind"), "{bad}");
+        }
+        for ok in ["vllm", "vllm-secondary", "ollama", "llamacpp", "reranker", "harness", "my-addon_2"] {
+            assert!(refuse_backend_key_separator(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(BACKEND_NAME_IS_A_KIND, "backend_name_is_a_kind", "the code clients read");
+    }
+
+    /// The write routes that take a backend name from the operator ask first;
+    /// the removal routes do not.
+    #[test]
+    fn the_routes_that_store_or_start_a_backend_refuse_the_separator() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        for marker in ["async fn placement_put(", "async fn backends_start(", "pub(crate) async fn models_pull("] {
+            assert!(crate::test_src::fn_body(&own, marker).contains("refuse_backend_key_separator(&backend)?;"), "{marker}");
+        }
+        for marker in ["async fn placement_delete(", "pub(crate) async fn backends_stop("] {
+            assert!(!crate::test_src::fn_body(&own, marker).contains("refuse_backend_key_separator"), "{marker} stays permissive");
+        }
     }
 
     /// The 409 body carries `next` beside `error`.
