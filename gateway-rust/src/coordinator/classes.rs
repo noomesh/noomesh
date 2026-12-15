@@ -4550,7 +4550,7 @@ mod lane_routing_tests {
         set_node_draining(id, true);
         assert_eq!(listed(la.clone()), all, "a drain does not either");
         // The dynamic default and the derived class of the same facts do drop them.
-        assert!(build_table(&[la.clone()], &pa, &Declarations::default()).class(CHAT_DEFAULT).is_none());
+        assert!(build_table(std::slice::from_ref(&la), &pa, &Declarations::default()).class(CHAT_DEFAULT).is_none());
         assert!(build_table(&[la], &pa, &Declarations::default()).class(M1).is_none());
         set_node_draining(id, false);
     }
