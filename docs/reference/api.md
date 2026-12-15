@@ -302,6 +302,46 @@ request never reaches another node: `422` (`node_serves_no_chat`) when
 the node serves no chat, `409` (`node_cannot_serve`) when it serves chat
 but not the `model` named, and a `504`/`502` when it cannot answer.
 
+**Keeping a caller on one engine (`user`).** A tool loop sends the same long
+prompt again each round, and an engine that served the last round still holds
+that prompt in its cache. Send the OpenAI `user` field (a stable id per end
+user or agent, a string of 1 to 128 bytes after trimming) on
+`/v1/chat/completions`, `/api/external/chat/completions` or `/api/inference`,
+and the gateway remembers which engine (a node's backend lane) served it:
+the caller's next request is ranked as usual and that engine is then moved to
+the front when it stands as well as the first candidate (not degraded,
+unhealthy, stalled, held, draining or reported full) and carries at most one
+more request in flight than that candidate. Without `user`, or with one that
+is longer or not a string, the request is routed exactly as without this
+feature. What this never does:
+
+- It never overrides a pin. A `node` pin (strict or not) still decides the
+  node: affinity only picks among that node's own lanes. A named `model`
+  still decides the class, and only the class's own candidates are
+  considered, never the fallback tier.
+- It never overrides a declared order. In a declared class that is not a
+  pool, only lanes of one declared candidate (one node's `vllm` and
+  `vllm:b`) are interchangeable for it; different declared candidates keep
+  their order. In a pool any engine of the class may be chosen.
+- It never changes the order behind the first candidate, so failover is as
+  before; a request that fails over updates what is remembered to the engine
+  that answered.
+
+The key is the caller's identity (the service key's name or the account,
+never a secret), the `user` string, the class and the requested model, kept
+only as a 128-bit keyed hash: the `user` value is not logged or stored in
+clear. The memory is per gateway process (another gateway, or a restart,
+starts empty), holds at most 50,000 callers (the oldest goes first) and
+forgets a caller after `inference.affinity_ttl_secs` (default 600; `0` turns
+the feature off). `inference.affinity_slack` (default 1, 0 to 8) is how many
+more requests in flight than the first candidate the remembered engine may
+carry and still be moved ahead of it. Where a pool's quicker-replica order
+and the remembered engine differ, affinity wins only within that slack. The
+`raw_chat_candidates` and `raw_chat_served` log lines carry
+`affinity=hit|moved|none|skipped_standing|skipped_load`, and
+`noo_chat_affinity_total{result}` counts the same results for requests that
+carried a usable `user`. `/v1/responses` does not use affinity.
+
 The gateway tries
 candidates in order (non-degraded before degraded, healthy before not,
 declared position, load): a candidate that cannot be connected to within
@@ -916,7 +956,7 @@ that account's JWT see the same batches; an unbound key sees only its own.
 {
   "defaults": {"model": "...", "max_tokens": 256, "temperature": 0.2,
                "system": "...", "messages": [], "response_format": {}, "tools": [],
-               "reasoning": {}},
+               "reasoning": {}, "user": "..."},
   "items": [
     {"id": "a", "prompt": "one user message"},
     {"id": "b", "messages": [{"role": "user", "content": "..."}], "max_tokens": 64,
@@ -931,7 +971,11 @@ that account's JWT see the same batches; an unbound key sees only its own.
   `system` (the item's, else the default) is prepended as a system message.
   `prompt` is one user message. An item may override `model`, `max_tokens`,
   `temperature`, `response_format`, `tools`, `reasoning` and may pin a `node`
-  (`node_strict` as on a single chat). Each item renders to an ordinary chat
+  (`node_strict` as on a single chat). An item (or `defaults`) may carry `user`,
+  which keeps a batch of agents on the engines that served them as on a single
+  chat; the gate's lane accounting does not read it, and an item the gate steers
+  to an exact lane or places under its non-strict node preference keeps that
+  choice (affinity then moves only among that node's own lanes). Each item renders to an ordinary chat
   completions body with `stream` unset. A string holding a NUL character (U+0000)
   anywhere in the body is `400 nul_character`, naming the item id and field
   (never the content), before anything is stored or counted.
@@ -940,7 +984,7 @@ that account's JWT see the same batches; an unbound key sees only its own.
   `user` and `assistant`, string content), `system`, `model`, `max_tokens` and
   `temperature` (and the same in `defaults`), with thinking turned off as that
   route does. `tools`, `response_format`, `reasoning`, a non-string content part,
-  another role and `node` / `node_strict` are `403 not_allowed_for_tier`. An Operator
+  another role, `user` and `node` / `node_strict` are `403 not_allowed_for_tier`. An Operator
   or above on the JWT lane, and a service key with scope `chat`, send the full body.
 - The shared `defaults` are stored once for the batch, not copied into each item,
   and are cleared when the batch ends (an item stores only its own fields, cleared

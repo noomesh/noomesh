@@ -222,6 +222,7 @@ mod mesh;
 mod metrics;
 mod middleware;
 mod model_capabilities;
+mod chat_affinity;
 mod chat_context;
 mod context_cut;
 mod node_tier;

@@ -453,6 +453,51 @@ gateway that predates them answers 404; neither widens the ask to the whole
 node. Declared classes are unchanged: they rely on the held node's own
 refusal and the next candidate.
 
+### Caller affinity keeps a caller on one engine
+
+A tool loop sends the same long prompt again each round, and the engine that
+served the last round holds it in its prefix cache. A pool (or the several
+lanes of one node's engine) picks by load, so the next round can land on an
+engine that has to read the prompt again. A caller that sends the OpenAI
+`user` field is remembered: after a request is served, the gateway keeps
+which engine (url and backend key) answered; the next request from the same
+caller is ranked as usual and the remembered engine is then moved to the
+front, only when all of these hold:
+
+- it is one of the class's own candidates (never the fallback tier) and stands
+  no worse than the current first by the same notion the batch gate's lane
+  steering uses: not degraded, healthy, serving, not stalled, not thermally
+  hot, no full slots;
+- it has at most `inference.affinity_slack` (default 1, 0 to 8) more requests
+  in flight than the current first; where the quicker-replica order and the
+  remembered engine differ, affinity wins only within that slack;
+- the class is a pool, or the remembered engine and the first are lanes of one
+  declared candidate (one node's `vllm` and `vllm:b`): the declared order of
+  different candidates is never overridden.
+
+A `node` pin keeps the node (affinity moves only among the pinned node's own
+lanes), a named model keeps its class, and the batch gate's exact-lane steering
+is not touched. The order behind the first candidate is unchanged, and a
+request that fails over updates the memory to the engine that answered.
+
+```yaml
+inference:
+  affinity_ttl_secs: 600   # 0 turns caller affinity off
+  affinity_slack: 1
+```
+
+Both keys are read per request. The memory is per gateway process, so a
+restart, or a second gateway, starts empty; it holds at most 50,000 callers
+(the oldest goes first) and forgets a caller after the TTL. The key is the
+caller's identity (service key name or account, never a secret) with the
+`user` string, the class and the model, kept as a 128-bit keyed hash; the
+`user` value is not logged. Each `raw_chat_candidates` and `raw_chat_served`
+line carries `affinity=hit|moved|none|skipped_standing|skipped_load`, and
+`noo_chat_affinity_total{result}` counts the same. A request without a usable
+`user` (absent, not a string, blank, over 128 bytes) is routed exactly as
+without the feature. Batch items on the service-key lane may carry `user`;
+a signed-in account's batch cannot choose one.
+
 ### Batch chat shares the same backends
 
 `POST /api/inference/batches` (and `/api/external/inference/batches`) runs an

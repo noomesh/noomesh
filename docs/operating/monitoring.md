@@ -148,6 +148,7 @@ native agent, never compose.
 |---|---|---|---|
 | `noo_gateway_up{engine="rust"}` | gauge | constant 1 | liveness (`GatewayDown` rule) |
 | `noo_gateway_start_time_seconds` | gauge | process start (unix seconds) | the window every in-memory `_total` counter was counted over; `time() - noo_gateway_start_time_seconds` is the uptime |
+| `noo_chat_affinity_total{result}` | counter | raw chat path, once per request that carried a usable `user` | what caller affinity did to the candidate order: `hit` (the remembered engine was already first), `moved`, `none` (nothing remembered), `skipped_standing` (the engine stands worse, is not of the class's own tier, or sits behind a declared order) or `skipped_load` (more in flight than the first plus `inference.affinity_slack`). See [Caller affinity](../operating/operator-manual.md#caller-affinity-keeps-a-caller-on-one-engine) |
 | `noo_legacy_lane_uses_total{lane,…}` | counter | auth middleware, on every ADMITTED request that used a legacy credential lane | retirement evidence for the shared-secret and token-only lanes — see [Legacy credential lanes](#legacy-credential-lanes) |
 | `pages_embedding_backlog` | gauge | DB query | pages awaiting embedding; sustained growth means the embedder is down or overloaded |
 | `temporal_edges_total` | gauge | DB | graph growth |
