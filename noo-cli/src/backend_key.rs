@@ -224,7 +224,7 @@ mod tests {
             for h in *helpers {
                 assert!(body.contains(h), "{marker} must call {h}");
             }
-            let bad = engine_name_offences(&body);
+            let bad = engine_name_offences(body);
             assert!(bad.is_empty(), "{marker}: {bad:?}");
         }
         let doc = fn_body(verify.as_str(), "pub(crate) fn vllm_compute_check(");
@@ -259,7 +259,7 @@ mod tests {
         let own = crate::test_src::own_code(include_str!("commands/cluster_verify.rs"));
         for marker in ["pub(crate) fn vllm_placements(", "pub(crate) fn default_chat_check("] {
             let body = crate::test_src::fn_body(&own, marker);
-            assert!(engine_name_offences(&body).is_empty(), "{marker}");
+            assert!(engine_name_offences(body).is_empty(), "{marker}");
         }
         // A role test that names no engine is not an offence.
         assert!(engine_name_offences(r#"matches!(role, "" | "chat")"#).is_empty());
