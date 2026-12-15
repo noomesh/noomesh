@@ -1597,9 +1597,11 @@ pub(crate) fn lanes_check_at(n: &Value, now_unix: i64) -> Check {
     };
     let count = |st: &str| chat.iter().filter(|l| text(l, "state") == st).count();
     let unconfirmed: Vec<String> = chat.iter().filter(|l| matches!(text(l, "state").as_str(), "unknown" | "unplaced")).map(|l| label(l)).collect();
+    // A named lane that is down is said once, in its `lane health` row.
     let down: Vec<&&Value> = chat
         .iter()
         .filter(|l| !matches!(text(l, "state").as_str(), "serving" | "on_demand" | "unknown" | "unplaced"))
+        .filter(|l| !(crate::backend_key::is_vllm(&text(l, "backend")) && crate::backend_key::lane_of(&text(l, "backend")).is_some()))
         .collect();
     // A lane the node paused on purpose (a live GPU reservation or hold) is
     // said as such, never as "down": the `gpu` row carries the hold itself.
@@ -1641,7 +1643,7 @@ pub(crate) fn lane_health_checks(n: &Value, now_unix: i64) -> Vec<Check> {
     const NAME: &str = "lane health";
     let id = n["id"].as_str().unwrap_or("?");
     let text = |l: &Value, k: &str| l[k].as_str().map(str::trim).unwrap_or("").to_string();
-    let named = |b: &str| crate::backend_key::lane_of(b).is_some();
+    let named = |b: &str| crate::backend_key::is_vllm(b) && crate::backend_key::lane_of(b).is_some();
     let mut out = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for l in n["lanes"].as_array().into_iter().flatten() {
@@ -1679,41 +1681,63 @@ pub(crate) fn lane_health_checks(n: &Value, now_unix: i64) -> Vec<Check> {
     out
 }
 
-/// The vLLM placements of a node's desired config that name cards or a lane,
-/// as `{backend, model, gpu_devices, gpu_memory_utilization}`: what the `gpu
-/// cards` row reads. Empty when none does, so a node with no lane carries no
-/// extra key.
+/// The vLLM placements of a node's desired config, as `{backend, model,
+/// gpu_devices, gpu_memory_utilization, gpu_count}`: what the `gpu cards` row
+/// reads. Empty unless at least one of them names cards or a lane, so a node
+/// with no card-bound placement carries no extra key; when one does, every
+/// running vLLM placement is listed, because an unpinned one holds cards 0 to
+/// N-1 (`gpu_count`, the `GPU_COUNT` the agent and the fit ledger read).
 pub(crate) fn card_placements(placements: &Value) -> Vec<Value> {
-    placements
+    let running: Vec<&Value> = placements
         .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|p| p["backend"].as_str().is_some_and(crate::backend_key::is_vllm) && p["desired_state"] != "stopped")
-                .filter(|p| {
-                    p["gpu_devices"].as_array().is_some_and(|d| !d.is_empty()) || p["backend"].as_str().is_some_and(|b| crate::backend_key::lane_of(b).is_some())
-                })
-                .map(|p| {
-                    serde_json::json!({
-                        "backend": p["backend"], "model": p["model"], "gpu_devices": p["gpu_devices"],
-                        "gpu_memory_utilization": p["env"]["GPU_MEMORY_UTILIZATION"],
-                    })
-                })
-                .collect()
+        .map(|a| a.iter().filter(|p| p["backend"].as_str().is_some_and(crate::backend_key::is_vllm) && p["desired_state"] != "stopped").collect())
+        .unwrap_or_default();
+    let bound = |p: &&Value| {
+        p["gpu_devices"].as_array().is_some_and(|d| !d.is_empty()) || p["backend"].as_str().is_some_and(|b| crate::backend_key::lane_of(b).is_some())
+    };
+    if !running.iter().any(bound) {
+        return Vec::new();
+    }
+    running
+        .into_iter()
+        .map(|p| {
+            // The unpinned placement's card count: a whole `GPU_COUNT` above one, else one.
+            let count = match &p["env"]["GPU_COUNT"] {
+                Value::String(s) => s.trim().parse::<u64>().ok(),
+                v => v.as_u64(),
+            }
+            .filter(|n| *n > 1)
+            .unwrap_or(1);
+            serde_json::json!({
+                "backend": p["backend"], "model": p["model"], "gpu_devices": p["gpu_devices"],
+                "gpu_memory_utilization": p["env"]["GPU_MEMORY_UTILIZATION"], "gpu_count": count,
+            })
         })
-        .unwrap_or_default()
+        .collect()
 }
 
-/// The `gpu cards` row: the cards the node's placements are bound to
-/// (`card_placements`, injected from its desired config). FAIL: a card pinned by
-/// two placements (unless both set `GPU_MEMORY_UTILIZATION` and the two sum to
-/// at most 1.0, the rule `noo cluster place` applies), and a placement bound to
-/// a card the node no longer reports. WARN: a named lane that names no card.
-/// One line of remedy. No row without a card-bound placement.
+/// The `gpu cards` row: the cards the node's placements hold (`card_placements`,
+/// injected from its desired config). A placement holds the cards it is pinned
+/// to, or, with none, cards 0 to N-1 as the agent and the fit ledger read it.
+/// FAIL: a card held by two placements (unless both set `GPU_MEMORY_UTILIZATION`
+/// and the two sum to at most 1.0, the rule `noo cluster place` applies), and a
+/// placement bound to a card the node reports no longer (only when the node
+/// reports a non-empty card list that lacks it). WARN: the node reports no
+/// cards yet (a record between a restart and its first beat, or an agent that
+/// sends none), and a named lane that names no card. One line of remedy, using
+/// the placement's own backend kind. No row without a card-bound placement.
 pub(crate) fn gpu_cards_check(n: &Value) -> Option<Check> {
     const NAME: &str = "gpu cards";
     let id = n["id"].as_str().unwrap_or("?");
     let placed = n["card_placements"].as_array().filter(|a| !a.is_empty())?;
-    let reported: Vec<&str> = n["gpus"].as_array().into_iter().flatten().filter_map(|c| c["uuid"].as_str()).collect();
+    // The reported cards, by index.
+    let mut cards: Vec<(u64, &str)> = n["gpus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c["index"].as_u64()?, c["uuid"].as_str()?)))
+        .collect();
+    cards.sort();
     let util = |p: &Value| match &p["gpu_memory_utilization"] {
         Value::String(s) => s.trim().parse::<f64>().ok(),
         v => v.as_f64(),
@@ -1723,36 +1747,50 @@ pub(crate) fn gpu_cards_check(n: &Value) -> Option<Check> {
     type Problems = Vec<(String, String)>;
     let (mut fails, mut warns): (Problems, Problems) = (Vec::new(), Vec::new());
     let key = |p: &Value| p["backend"].as_str().unwrap_or("?").to_string();
+    let kind = |p: &Value| crate::backend_key::kind_of(p["backend"].as_str().unwrap_or("vllm")).to_string();
     let model = |p: &Value| p["model"].as_str().unwrap_or("<model>").to_string();
     let lane_of = |p: &Value| crate::backend_key::lane_of(p["backend"].as_str().unwrap_or("")).map(str::to_string);
-    let mut cards = 0usize;
-    for (i, p) in placed.iter().enumerate() {
+    // What each placement holds: its pinned cards, else the first N reported.
+    let mut holds: Vec<Vec<&str>> = Vec::new();
+    let mut implicit: Vec<bool> = Vec::new();
+    let mut pinned_cards = 0usize;
+    for p in placed {
         let devices: Vec<&str> = p["gpu_devices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if devices.is_empty() {
-            if let Some(l) = lane_of(p) {
-                warns.push((
-                    format!("{} is a named lane with no cards", key(p)),
-                    format!("noo cluster place {id} vllm {} --lane {l} --gpu <index>", model(p)),
-                ));
-            }
+        if !devices.is_empty() {
+            pinned_cards += devices.len();
+            holds.push(devices);
+            implicit.push(false);
             continue;
         }
-        for u in devices {
-            cards += 1;
-            if !reported.contains(&u) {
+        if let Some(l) = lane_of(p) {
+            warns.push((
+                format!("{} is a named lane with no cards", key(p)),
+                format!("noo cluster place {id} {} {} --lane {l} --gpu <index>", kind(p), model(p)),
+            ));
+            holds.push(Vec::new());
+            implicit.push(false);
+            continue;
+        }
+        let n_held = p["gpu_count"].as_u64().unwrap_or(1) as usize;
+        holds.push(cards.iter().take(n_held).map(|(_, u)| *u).collect());
+        implicit.push(true);
+    }
+    for (i, p) in placed.iter().enumerate() {
+        for &u in &holds[i] {
+            if !implicit[i] && !cards.is_empty() && !cards.iter().any(|(_, r)| *r == u) {
                 let lane = lane_of(p).map(|l| format!(" --lane {l}")).unwrap_or_default();
                 fails.push((
                     format!("{} is bound to card {}, which {id} no longer reports", key(p), short(u)),
-                    format!("noo cluster place {id} vllm {}{lane} --gpu <index>   # `noo cluster gpu status {id}` lists the cards", model(p)),
+                    format!("noo cluster place {id} {} {}{lane} --gpu <index>   # `noo cluster gpu status {id}` lists the cards", kind(p), model(p)),
                 ));
             }
-            for q in &placed[i + 1..] {
-                let theirs = q["gpu_devices"].as_array().is_some_and(|d| d.iter().any(|x| x.as_str() == Some(u)));
+            for (j, q) in placed.iter().enumerate().skip(i + 1) {
                 let agreed = matches!((util(p), util(q)), (Some(a), Some(b)) if a + b <= 1.0 + 1e-9);
-                if theirs && !agreed {
+                if holds[j].contains(&u) && !agreed {
+                    let how = |k: usize, w: &Value| if implicit[k] { format!("{} (no cards named: holds the first {})", key(w), w["gpu_count"].as_u64().unwrap_or(1)) } else { key(w) };
                     fails.push((
-                        format!("card {} is pinned by both {} and {}", short(u), key(p), key(q)),
-                        format!("noo cluster unplace {id} {}   # or place it on another card: noo cluster place {id} vllm <model> --lane <lane> --gpu <index>", key(q)),
+                        format!("card {} is held by both {} and {}", short(u), how(i, p), how(j, q)),
+                        format!("noo cluster unplace {id} {}   # or place it on another card: noo cluster place {id} {} <model> --lane <lane> --gpu <index>", key(q), kind(q)),
                     ));
                 }
             }
@@ -1762,11 +1800,18 @@ pub(crate) fn gpu_cards_check(n: &Value) -> Option<Check> {
         let all: Vec<&str> = fails.iter().chain(warns.iter()).map(|(w, _)| w.as_str()).collect();
         return Some(fail(NAME, all.join("; "), remedy.clone()));
     }
+    if cards.is_empty() {
+        let mut why = vec![format!("{id} reports no cards yet: card bindings are not checked until its next beat")];
+        why.extend(warns.iter().map(|(w, _)| w.clone()));
+        let remedy = warns.first().map(|(_, r)| r.clone()).unwrap_or_else(|| format!("noo cluster gpu status {id}"));
+        return Some(warn(NAME, why.join("; "), Some(remedy)));
+    }
     if let Some((_, remedy)) = warns.first() {
         let all: Vec<&str> = warns.iter().map(|(w, _)| w.as_str()).collect();
         return Some(warn(NAME, all.join("; "), Some(remedy.clone())));
     }
-    Some(ok(NAME, format!("{} placement(s) on {cards} card(s), each card held by one placement or shared by agreement", placed.len())))
+    let held: usize = holds.iter().map(Vec::len).sum();
+    Some(ok(NAME, format!("{} placement(s) holding {held} card slot(s) ({pinned_cards} pinned), each card held by one placement or shared by agreement", placed.len())))
 }
 
 /// The `gpu` row, from the node agent's `gpu_contention` heartbeat report
@@ -11821,6 +11866,14 @@ fn checks_json(checks: &[Check]) -> Value {
         });
         if let Some(fold) = rows::by_name(c.name).and_then(|r| r.shown_as) {
             o["shown_as"] = fold.into();
+        }
+        // Several rows share the name `lane health`: each says which lane it
+        // is (the detail begins with the registered key).
+        if c.name == "lane health" {
+            if let Some((key, _)) = c.detail.split_once('=') {
+                o["backend"] = key.into();
+                o["lane"] = crate::backend_key::lane_of(key).into();
+            }
         }
         o
     }).collect())
@@ -22149,7 +22202,7 @@ mod lane_rows_tests {
         assert!(rows[0].detail.starts_with("vllm:b=m: serving, routed"), "{}", rows[0].detail);
         let c = gpu_cards_check(&node()).expect("a row");
         assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
-        assert!(c.detail.contains("2 placement(s) on 2 card(s)"), "{}", c.detail);
+        assert!(c.detail.contains("2 placement(s) holding 2 card slot(s) (2 pinned)"), "{}", c.detail);
     }
 
     #[test]
@@ -22195,7 +22248,7 @@ mod lane_rows_tests {
         n["card_placements"][1]["gpu_devices"] = json!([A]);
         let c = gpu_cards_check(&n).unwrap();
         assert_eq!(c.verdict, Verdict::Fail);
-        assert!(c.detail.contains("card GPU-00000000 is pinned by both vllm and vllm:b"), "{}", c.detail);
+        assert!(c.detail.contains("card GPU-00000000 is held by both vllm and vllm:b"), "{}", c.detail);
         assert!(c.remedy.as_deref().unwrap().starts_with("noo cluster unplace node-a vllm:b"), "{:?}", c.remedy);
         assert!(!c.remedy.as_deref().unwrap().contains('\n'));
         n["card_placements"][0]["gpu_memory_utilization"] = json!("0.5");
@@ -22227,10 +22280,157 @@ mod lane_rows_tests {
             {"backend": "vllm:c", "model": "m3", "desired_state": "stopped", "gpu_devices": [B]},
             {"backend": "vllm", "model": "plain", "desired_state": "running"},
             {"backend": "ollama", "model": "q", "desired_state": "running"}]);
+        // With a placement bound to cards, every running vLLM is listed (an
+        // unpinned one holds cards 0 to N-1); a stopped one and another engine are not.
         let got = card_placements(&ps);
-        assert_eq!(got.len(), 2);
+        assert_eq!(got.len(), 3);
         assert_eq!(got[0]["gpu_memory_utilization"], "0.5");
         assert_eq!(got[1]["backend"], "vllm:b");
+        assert_eq!((got[2]["backend"].as_str(), got[2]["gpu_count"].as_u64()), (Some("vllm"), Some(1)));
+        // Nothing bound: nothing listed, and the row is absent.
+        assert!(card_placements(&json!([{"backend": "vllm", "model": "plain", "desired_state": "running", "env": {"GPU_COUNT": "2"}}])).is_empty());
+    }
+
+    /// The agent's `gpus` is absent or empty on a record between a restart and
+    /// its first beat: the row says it cannot judge yet (WARN, never FAIL).
+    /// It FAILs "no longer reports" only on a non-empty list that lacks the card.
+    #[test]
+    fn a_record_without_cards_warns_and_only_a_listed_set_without_the_card_fails() {
+        for gpus in [None, Some(json!([])), Some(json!(null))] {
+            let mut n = node();
+            match gpus {
+                None => {
+                    n.as_object_mut().unwrap().remove("gpus");
+                }
+                Some(g) => n["gpus"] = g,
+            }
+            let c = gpu_cards_check(&n).expect("a row");
+            assert_eq!(c.verdict, Verdict::Warn, "{}", c.detail);
+            assert!(c.detail.contains("node-a reports no cards yet"), "{}", c.detail);
+            assert_eq!(c.remedy.as_deref(), Some("noo cluster gpu status node-a"));
+        }
+        // A list that lacks the pinned card is a FAIL, as before.
+        let mut gone = node();
+        gone["gpus"] = json!([{"index": 0, "uuid": A}]);
+        assert_eq!(gpu_cards_check(&gone).unwrap().verdict, Verdict::Fail);
+        // Two placements pinned to one card stay a FAIL without a list: that needs no card list.
+        let mut twice = node();
+        twice.as_object_mut().unwrap().remove("gpus");
+        twice["card_placements"][1]["gpu_devices"] = json!([A]);
+        assert_eq!(gpu_cards_check(&twice).unwrap().verdict, Verdict::Fail);
+        // The row is a WARN, so it is never softened to "starting" by the settle pass:
+        // the settle list holds the rows that FAIL on a restart, not this one.
+        assert!(!SETTLING_ROWS.contains(&"gpu cards"));
+    }
+
+    /// An unpinned vLLM holds cards 0 to N-1, so a lane pinned to one of them
+    /// is two placements on one card: the rule the fit ledger and the agent apply.
+    #[test]
+    fn an_unpinned_vllm_and_a_lane_pinned_to_one_of_its_cards_share_that_card() {
+        let mut n = node();
+        n["card_placements"][0]["gpu_devices"] = json!([]);
+        n["card_placements"][0]["gpu_count"] = json!(2);
+        let c = gpu_cards_check(&n).unwrap();
+        assert_eq!(c.verdict, Verdict::Fail, "{}", c.detail);
+        assert!(c.detail.contains("card GPU-00000000 is held by both vllm (no cards named: holds the first 2) and vllm:b"), "{}", c.detail);
+        // One card held (the default): card 0 only, the lane on card 1 shares nothing.
+        n["card_placements"][0]["gpu_count"] = json!(1);
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Ok);
+        // The same card by agreement.
+        n["card_placements"][1]["gpu_devices"] = json!([A]);
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Fail);
+        n["card_placements"][0]["gpu_memory_utilization"] = json!("0.5");
+        n["card_placements"][1]["gpu_memory_utilization"] = json!("0.4");
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Ok);
+    }
+
+    /// The remedies name the placement's own backend kind, not a hard-coded one.
+    #[test]
+    fn remedies_use_the_placements_own_kind() {
+        let mut n = node();
+        n["gpus"] = json!([{"index": 0, "uuid": A}]);
+        n["card_placements"][1]["backend"] = json!("vllm:b");
+        let c = gpu_cards_check(&n).unwrap();
+        assert!(c.remedy.as_deref().unwrap().starts_with("noo cluster place node-a vllm m --lane b"), "{:?}", c.remedy);
+        // The code reads the kind of the key, never a literal engine in a remedy.
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let body = crate::test_src::fn_body(&own, "pub(crate) fn gpu_cards_check(");
+        assert!(!body.contains("place {id} vllm"), "a remedy hard-codes the engine");
+    }
+
+    /// `lane health` rows are for vLLM lanes only; a named lane that is down is
+    /// said once, in its `lane health` row, and the `lanes` row does not repeat it.
+    #[test]
+    fn a_down_named_lane_is_reported_once_and_only_a_vllm_lane_gets_a_row() {
+        let mut n = node();
+        n["lanes"][1]["state"] = json!("down");
+        n["lanes"][1]["reason"] = json!("not running");
+        let lanes = lanes_check_at(&n, 1_800_000_000);
+        assert_eq!(lanes.verdict, Verdict::Ok, "{}", lanes.detail);
+        assert!(!lanes.detail.contains("vllm:b"), "{}", lanes.detail);
+        assert_eq!(lane_health_checks(&n, 1_800_000_000)[0].verdict, Verdict::Warn);
+        // A default lane that is down is still the `lanes` row's.
+        let mut d = node();
+        d["lanes"][0]["state"] = json!("down");
+        assert_eq!(lanes_check_at(&d, 1_800_000_000).verdict, Verdict::Warn);
+        assert_eq!(lane_health_checks(&d, 1_800_000_000)[0].detail.split_once('=').map(|x| x.0), Some("vllm:b"));
+        // Another engine's key never gets a lane row.
+        let mut o = node();
+        o["lanes"] = json!([{"backend": "ollama:b", "model": "q", "role": "chat", "state": "down", "reason": "x"}]);
+        assert!(lane_health_checks(&o, 1_800_000_000).is_empty());
+    }
+
+    /// Several lanes are several rows with one name: `--json` tells them apart
+    /// by `backend` and `lane`, `id` stays the registered one.
+    #[test]
+    fn lane_health_rows_are_told_apart_in_json() {
+        let mut n = node();
+        n["lanes"].as_array_mut().unwrap().push(json!({"backend": "vllm:c", "model": "m", "role": "chat", "state": "serving", "reason": ""}));
+        let rows = lane_health_checks(&n, 1_800_000_000);
+        assert_eq!(rows.len(), 2);
+        let j = checks_json(&rows);
+        let a = j.as_array().unwrap();
+        assert_eq!((a[0]["backend"].as_str(), a[0]["lane"].as_str()), (Some("vllm:b"), Some("b")));
+        assert_eq!((a[1]["backend"].as_str(), a[1]["lane"].as_str()), (Some("vllm:c"), Some("c")));
+        assert_eq!(a[0]["id"], a[1]["id"]);
+        assert_eq!(a[0]["id"], "lane_health");
+        // No other row carries the fields.
+        let other = checks_json(&[ok("lanes", "x")]);
+        assert!(other[0].get("lane").is_none() && other[0].get("backend").is_none());
+    }
+
+    /// The remedy strings of the new rows sit past the point where the source
+    /// lint stops reading (the first `#[cfg(test)]` line), so each one the rows
+    /// can print is fed to the lint's own checker here.
+    #[test]
+    fn the_new_rows_remedies_pass_the_hint_lint() {
+        let mut seen: Vec<String> = Vec::new();
+        let mut take = |c: Option<Check>| seen.extend(c.and_then(|c| c.remedy));
+        let mut gone = node();
+        gone["gpus"] = json!([{"index": 0, "uuid": A}]);
+        take(gpu_cards_check(&gone));
+        let mut twice = node();
+        twice["card_placements"][1]["gpu_devices"] = json!([A]);
+        take(gpu_cards_check(&twice));
+        let mut bare = node();
+        bare["card_placements"][1]["gpu_devices"] = json!([]);
+        take(gpu_cards_check(&bare));
+        let mut none = node();
+        none.as_object_mut().unwrap().remove("gpus");
+        take(gpu_cards_check(&none));
+        let mut down = node();
+        down["lanes"][1]["state"] = json!("down");
+        let mut placed = node();
+        placed["lanes"] = json!([placed["lanes"][0].clone()]);
+        placed["running_backends"] = json!({"vllm": "m"});
+        for n in [&down, &placed] {
+            seen.extend(lane_health_checks(n, 1_800_000_000).into_iter().filter_map(|c| c.remedy));
+        }
+        assert!(seen.len() >= 6, "{seen:?}");
+        for r in &seen {
+            let bad = crate::hint_lint::remedy_mismatches(r);
+            assert!(bad.is_empty(), "{r}: {bad:?}");
+        }
     }
 
     /// `vllm_placements` and the door row see a lane as a vLLM.

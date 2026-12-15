@@ -127,28 +127,60 @@ type GPUCardMetric struct {
 	Held bool
 }
 
-// writeGPUCards renders noo_gpu_card_info, one series per card, only for a
-// node with more than one card (a single-card node's series are unchanged).
-// The uuid label is the short form (`GPU-1a2b3c4d`): enough to tell cards
-// apart, so the label set stays small and the cardinality is the card count.
+// cardName makes a card name safe for a label value: printable ASCII only
+// (anything else becomes `_`), at most 64 characters.
+func cardName(name string) string {
+	out := make([]byte, 0, len(name))
+	for i := 0; i < len(name) && len(out) < 64; i++ {
+		c := name[i]
+		if c < 0x20 || c > 0x7e {
+			c = '_'
+		}
+		out = append(out, c)
+	}
+	return string(out)
+}
+
+// writeGPUCards renders the per-card series, only for a node with more than
+// one card (a single-card node's series are unchanged):
+//
+//	noo_gpu_card_info{node_id,index,uuid,name} 1       identity, constant
+//	noo_gpu_card_held{node_id,index,uuid} 0|1          1 while the card is lent
+//	noo_gpu_card_memory_total_gb{node_id,index,uuid}   the card's memory
+//
+// Identity lives in the labels of the info series and never changes with a
+// hold; a hold changes one gauge's value, not a series. The uuid label is the
+// short form (`GPU-1a2b3c4d`): enough to tell cards apart, so the cardinality
+// is the card count.
 func writeGPUCards(b *strings.Builder, nodeID string, cards []GPUCardMetric) {
 	if len(cards) < 2 {
 		return
 	}
 	sorted := append([]GPUCardMetric(nil), cards...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Index < sorted[j].Index })
-	b.WriteString("# HELP noo_gpu_card_info One series per GPU card of a multi-GPU node; held is 1 while the card is lent\n")
+	short := func(u string) string {
+		if len(u) > 12 {
+			return u[:12]
+		}
+		return u
+	}
+	b.WriteString("# HELP noo_gpu_card_info One series per GPU card of a multi-GPU node; the labels name the card, the value is 1\n")
 	b.WriteString("# TYPE noo_gpu_card_info gauge\n")
+	for _, c := range sorted {
+		fmt.Fprintf(b, "noo_gpu_card_info{node_id=%q,index=\"%d\",uuid=%q,name=%q} 1\n", nodeID, c.Index, short(c.UUID), cardName(c.Name))
+	}
+	b.WriteString("# HELP noo_gpu_card_held 1 while the GPU card is lent (a per-card hold, or the whole node's)\n")
+	b.WriteString("# TYPE noo_gpu_card_held gauge\n")
 	for _, c := range sorted {
 		held := 0
 		if c.Held {
 			held = 1
 		}
-		short := c.UUID
-		if len(short) > 12 {
-			short = short[:12]
-		}
-		fmt.Fprintf(b, "noo_gpu_card_info{node_id=%q,index=\"%d\",uuid=%q,name=%q,vram_gb=\"%.1f\",held=\"%d\"} 1\n",
-			nodeID, c.Index, short, c.Name, c.VRAMGB, held)
+		fmt.Fprintf(b, "noo_gpu_card_held{node_id=%q,index=\"%d\",uuid=%q} %d\n", nodeID, c.Index, short(c.UUID), held)
+	}
+	b.WriteString("# HELP noo_gpu_card_memory_total_gb Memory of one GPU card, GB\n")
+	b.WriteString("# TYPE noo_gpu_card_memory_total_gb gauge\n")
+	for _, c := range sorted {
+		fmt.Fprintf(b, "noo_gpu_card_memory_total_gb{node_id=%q,index=\"%d\",uuid=%q} %.1f\n", nodeID, c.Index, short(c.UUID), c.VRAMGB)
 	}
 }

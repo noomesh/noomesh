@@ -165,36 +165,104 @@ mod tests {
         }
     }
 
+    const ENGINES: [&str; 4] = ["vllm", "vllm-secondary", "llamacpp", "ollama"];
+
+    /// What a function body does with an engine name that the helpers should do:
+    /// `==`/`!=` against one (either side, with or without `Some(..)`), a
+    /// `matches!(..)` naming one, and `starts_with("<engine>")` on anything.
+    fn engine_name_offences(body: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in ENGINES {
+            for pat in [
+                format!("== \"{e}\""), format!("!= \"{e}\""), format!("\"{e}\" =="), format!("\"{e}\" !="),
+                format!("== Some(\"{e}\")"), format!("!= Some(\"{e}\")"), format!("starts_with(\"{e}"),
+            ] {
+                if body.contains(&pat) {
+                    out.push(format!("compares or prefix-tests an engine name: {pat}"));
+                }
+            }
+        }
+        let mut rest = body;
+        while let Some(at) = rest.find("matches!(") {
+            let tail = &rest[at..];
+            // The macro's arguments end at the line's closing `)`; a multi-line
+            // macro is read to the end of its statement.
+            let end = [tail.find(";\n"), tail.find(")\n")].into_iter().flatten().min().unwrap_or(tail.len());
+            let call = &tail[..end];
+            for e in ENGINES {
+                if call.contains(&format!("\"{e}\"")) {
+                    out.push(format!("matches! names an engine: {e}"));
+                }
+            }
+            rest = &tail["matches!(".len()..];
+        }
+        out
+    }
+
     /// The verify and status sites that ask "is this a vLLM?" ask the helper:
-    /// none compares a backend variable with an engine name.
+    /// each calls the helper it should and none compares a backend variable with
+    /// an engine name, matches one with `matches!`, or prefix-tests one.
     #[test]
     fn verify_and_status_sites_use_the_helper() {
         use crate::test_src::{fn_body, own_code};
         let verify = own_code(include_str!("commands/cluster_verify.rs"));
         let cluster = own_code(include_str!("commands/cluster.rs"));
-        let sites: &[(&str, &str, bool)] = &[
-            (verify.as_str(), "pub(crate) fn vllm_placements(", true),
-            (verify.as_str(), "pub(crate) fn card_placements(", true),
-            (verify.as_str(), "pub(crate) fn lane_health_checks(", true),
-            (verify.as_str(), "pub(crate) fn gpu_cards_check(", true),
-            (verify.as_str(), "pub(crate) fn backend_doors_check_with(", true),
-            (cluster.as_str(), "pub(crate) fn shows_cards(", true),
-            (cluster.as_str(), "pub(crate) fn status_cards(", false),
+        // (source, function marker, the helper calls it must make)
+        let sites: &[(&str, &str, &[&str])] = &[
+            (verify.as_str(), "pub(crate) fn vllm_placements(", &["crate::backend_key::is_vllm"]),
+            (verify.as_str(), "pub(crate) fn card_placements(", &["crate::backend_key::is_vllm", "crate::backend_key::lane_of"]),
+            (verify.as_str(), "pub(crate) fn lane_health_checks(", &["crate::backend_key::is_vllm", "crate::backend_key::lane_of"]),
+            (verify.as_str(), "pub(crate) fn gpu_cards_check(", &["crate::backend_key::kind_of", "crate::backend_key::lane_of"]),
+            (verify.as_str(), "pub(crate) fn backend_doors_check_with(", &["crate::backend_key::kind_of"]),
+            (verify.as_str(), "pub(crate) fn default_chat_check(", &["crate::backend_key::is_vllm"]),
+            (cluster.as_str(), "pub(crate) fn shows_cards(", &["crate::backend_key::lane_of"]),
+            (cluster.as_str(), "pub(crate) fn vllm_asked_on_cpu(", &["crate::backend_key::is_vllm"]),
+            (cluster.as_str(), "pub(crate) fn status_cards(", &[]),
         ];
-        for (code, marker, helper) in sites {
+        for (code, marker, helpers) in sites {
             let body = fn_body(code, marker);
-            if *helper {
-                assert!(body.contains("crate::backend_key::"), "{marker} asks the helper");
+            for h in *helpers {
+                assert!(body.contains(h), "{marker} must call {h}");
             }
-            for engine in ["vllm", "vllm-secondary", "llamacpp", "ollama"] {
-                for op in ["==", "!="] {
-                    let pat = format!("{op} \"{engine}\"");
-                    assert!(!body.contains(&pat), "{marker} compares a backend with {engine}");
-                }
-            }
+            let bad = engine_name_offences(&body);
+            assert!(bad.is_empty(), "{marker}: {bad:?}");
         }
         let doc = fn_body(verify.as_str(), "pub(crate) fn vllm_compute_check(");
         assert!(doc.contains("n[\"vllm_placements\"]"), "the compute row reads the helper-built list");
+    }
+
+    /// The guard rejects the text these two sites had before they took a lane
+    /// as a vLLM, and passes their text now: proved on fixtures of the old text.
+    #[test]
+    fn the_guard_rejects_the_old_text_of_the_converted_sites() {
+        // `vllm_placements` as it was: a `matches!` naming both default engines.
+        let old_vllm_placements = r#"pub(crate) fn vllm_placements(placements: &Value) -> Vec<String> {
+    placements.as_array().map(|a| {
+        a.iter()
+            .filter(|p| matches!(p["backend"].as_str(), Some("vllm" | "vllm-secondary")) && p["desired_state"] != "stopped")
+            .map(|p| String::new())
+            .collect()
+    }).unwrap_or_default()
+}"#;
+        // `default_chat_check`'s GPU test as it was: a prefix test on the key.
+        let old_default_chat = r#"    let is_gpu = |c: &Value| c["gpu"].as_bool().unwrap_or(false) || c["backend"].as_str().is_some_and(|b| b.starts_with("vllm"));"#;
+        assert!(!engine_name_offences(old_vllm_placements).is_empty(), "the old vllm_placements passes the guard");
+        assert!(!engine_name_offences(old_default_chat).is_empty(), "the old default_chat_check passes the guard");
+        // The other shapes, one each.
+        for bad in [
+            r#"if b == "vllm" {}"#, r#"if "ollama" != b {}"#, r#"x.as_deref() == Some("llamacpp")"#,
+            "let k = matches!(b,\n \"vllm\" | \"vllm-secondary\");\n", r#"b.starts_with("vllm-")"#,
+        ] {
+            assert!(!engine_name_offences(bad).is_empty(), "{bad}");
+        }
+        // The code as it is now.
+        let own = crate::test_src::own_code(include_str!("commands/cluster_verify.rs"));
+        for marker in ["pub(crate) fn vllm_placements(", "pub(crate) fn default_chat_check("] {
+            let body = crate::test_src::fn_body(&own, marker);
+            assert!(engine_name_offences(&body).is_empty(), "{marker}");
+        }
+        // A role test that names no engine is not an offence.
+        assert!(engine_name_offences(r#"matches!(role, "" | "chat")"#).is_empty());
     }
 
     #[test]

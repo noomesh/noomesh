@@ -540,33 +540,50 @@ way. This section ties them together; the commands are in `docs/cli/fleet.md`.
   those cards, less what the other vLLM placements on them already claim: each
   claims `GPU_MEMORY_UTILIZATION` (default 0.9) of every card it holds. An
   engine bound to no card holds cards `0` to `N-1` for its count `N`
-  (`--gpus N`, default one), and a count of `all` holds every card. A card
+  (`GPU_COUNT`, set by `--gpus N`; default one; a vLLM count is a whole number,
+  and a count of `all` is refused for vLLM). A pin naming a card the node does
+  not report claims no card: it is judged in the pool and the report says so.
+  A card that reports no memory is listed with its claims and not judged. A card
   claimed beyond its memory does not fit and the refusal names the card, for
   example `card 1 (GPU-1a2b3c4d, T4, 24.0 GB): vllm 21.6 GB + vllm:b 21.6 GB
   claim 43.2 GB of it: short by 19.2 GB`; a card claimed past its usable
-  memory (memory less the GPU headroom) is tight. `--force` passes the verdict
-  as it passes any other. `noo cluster fit <node>` prints one line per card
+  memory (memory less the GPU headroom) is tight. The shortfall is the larger of
+  the pool's and the largest card's, not their sum, and the fit screen says
+  which card it is. `--force` passes the verdict as it passes any other. `noo cluster fit <node>` prints one line per card
   when a placement is bound to cards. A node with no placement bound to cards
-  is judged on its GPU pool alone, as before; `ollama` and `llamacpp` placements
-  (which split a model across every card) are counted in the pool, not per card.
+  is judged on its GPU pool alone, as before. Only vLLM is counted per card:
+  `ollama` and `llamacpp` placements (which split a model across every card) are
+  counted in the pool, and beside a card-bound placement the report notes that
+  such an engine may load on any card.
 - **Verify rows.** `noo cluster verify` has a `lane health` row for each named
-  lane, whose detail begins with the lane's full key (`vllm:b=<model>: serving,
-  routed`): serving or on demand passes, a lane paused by a lent card says so
-  and passes, any other state, or a lane placed and not running, warns with
-  `noo cluster show <node>`. The `gpu cards` row fails when two placements pin
-  one card (unless both set `GPU_MEMORY_UTILIZATION` and the two sum to at most
-  1.0) or when a lane is bound to a card the node no longer reports, and warns
-  for a named lane that names no card; each has a one-line remedy. The `vllm
-  compute` and `backend doors` rows judge a lane as they judge the default
-  lane. A node with no named lane prints none of these rows.
+  vLLM lane, whose detail begins with the lane's full key (`vllm:b=<model>:
+  serving, routed`; in `--json` each row also carries `backend` and `lane`, and
+  `id` stays `lane_health`): serving or on demand passes, a lane paused by a lent
+  card says so and passes, and any other state warns with `noo cluster show
+  <node>`. A named lane that is down is reported in its `lane health` row only,
+  not again by the `lanes` row. A lane that is placed and not running warns with
+  `noo cluster logs <node> --backend <lane key>`. The `gpu cards` row appears
+  for any node with a card-pinned placement or a named lane. It counts an
+  unpinned vLLM as holding cards `0` to `N-1`, as the fit does, and fails when
+  two placements hold one card (unless both set `GPU_MEMORY_UTILIZATION` and the
+  two sum to at most 1.0) or when a placement is bound to a card missing from a
+  card list the node reports. It warns when the node reports no cards yet (a
+  record between an agent restart and its first heartbeat) and for a named lane
+  that names no card; each has a one-line remedy naming the placement's engine.
+  The `vllm compute` and `backend doors` rows judge a lane as they judge the
+  default lane. A node with no card-pinned placement and no named lane prints
+  none of these rows.
 - **Status.** `noo cluster status` prints a **gpu cards** section for a node
   with more than one card, or any named lane: one line per card with its index,
   short UUID, name, memory, the lane and model on it (or `free`, or `-` when the
   agent does not say) and a `held by` marker; `--json` adds a `cards` array to
   those nodes. A single-card node with no lane prints exactly what it did.
   The gateway's `/metrics` carries each lane's vLLM series under
-  `backend="vllm:b"`, and a node agent with more than one card exports
-  `noo_gpu_card_info{node_id,index,uuid,name,vram_gb,held}`, one series per card.
+  `backend="vllm:b"`, and a node agent with more than one card exports, one series per card,
+  `noo_gpu_card_info{node_id,index,uuid,name} 1` (identity, never changing with
+  a hold; the name is printable ASCII, at most 64 characters),
+  `noo_gpu_card_held{node_id,index,uuid}` (1 while the card is lent) and
+  `noo_gpu_card_memory_total_gb{node_id,index,uuid}`.
 
 Limits: vLLM lanes are for Linux nodes with NVIDIA cards (not macOS); one model
 cannot span the cards of different nodes; and a card is isolated only as far as

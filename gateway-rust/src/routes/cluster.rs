@@ -583,6 +583,21 @@ pub(crate) fn carry_gpus(data: &mut Value, body: &Value) {
     }
 }
 
+/// A registration rebuilds the record without `gpus`; carry the cards the
+/// stored record (the same node, beaten or registered a moment ago) held until
+/// the first heartbeat replaces or clears them. A registration body that lists
+/// cards is validated as a heartbeat's is and wins. Heartbeats keep
+/// [`carry_gpus`]'s semantics.
+pub(crate) fn carry_gpus_on_register(data: &mut Value, stored: Option<&Value>, body: &Value) {
+    carry_gpus(data, body);
+    if data.get("gpus").is_some() {
+        return;
+    }
+    if let Some(cards) = stored.and_then(|s| s.get("gpus")).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+        data["gpus"] = cards.clone();
+    }
+}
+
 pub(crate) fn carry_lanes(data: &mut Value, body: &Value) {
     match body.get("lanes").filter(|v| v.is_array()) {
         Some(v) => data["lanes"] = v.clone(),
@@ -1748,6 +1763,7 @@ async fn node_register_body(
                 kept.push(key);
             }
         }
+        carry_gpus_on_register(&mut data, from, &body);
         let payload = serde_json::to_vec(&data).unwrap_or_default();
         if kv.put(node_id, payload.into()).await.is_ok() && node_id != "unknown" {
             // An agent registers on every start, and an applied bundle
@@ -13443,5 +13459,62 @@ mod lane_place_tests {
         let specs = fit_specs(&[default_lane, lane], None, None);
         assert_eq!(specs.len(), 2);
         assert_eq!(specs.iter().find(|s| s.backend == "vllm:b").map(|s| s.gpu_devices.clone()), Some(vec![A.to_string()]), "the fit sees the cards");
+    }
+}
+
+#[cfg(test)]
+mod register_keeps_cards_tests {
+    //! A re-registration of the same node keeps the cards its record listed,
+    //! so the card list does not vanish between a restart and the first beat.
+    use super::{carry_gpus, carry_gpus_on_register, stored_for_carry};
+    use serde_json::json;
+
+    const A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+
+    fn card() -> serde_json::Value {
+        json!({"index": 0, "uuid": A, "name": "T4", "vram_gb": 16.0})
+    }
+
+    #[test]
+    fn a_registration_without_cards_keeps_the_stored_ones() {
+        let stored = json!({"id": "node-a", "ts": 1000.0, "gpus": [card()]});
+        let mut data = json!({"id": "node-a"});
+        carry_gpus_on_register(&mut data, stored_for_carry(Some(&stored), "node-a", 1010.0), &json!({}));
+        assert_eq!(data["gpus"], json!([card()]));
+    }
+
+    #[test]
+    fn what_the_registration_lists_wins_and_another_node_or_an_old_record_carries_nothing() {
+        let stored = json!({"id": "node-a", "ts": 1000.0, "gpus": [card()]});
+        let other = json!({"uuid": "GPU-00000000-0000-0000-0000-00000000000b", "index": 1, "name": "T4", "vram_gb": 16.0});
+        let mut data = json!({"id": "node-a"});
+        carry_gpus_on_register(&mut data, Some(&stored), &json!({"gpus": [other.clone()]}));
+        assert_eq!(data["gpus"], json!([other]));
+        // A different node id, and a record past the carry age, give nothing.
+        let mut d2 = json!({"id": "node-b"});
+        carry_gpus_on_register(&mut d2, stored_for_carry(Some(&stored), "node-b", 1010.0), &json!({}));
+        assert!(d2.get("gpus").is_none());
+        let mut d3 = json!({"id": "node-a"});
+        carry_gpus_on_register(&mut d3, stored_for_carry(Some(&stored), "node-a", 1_000_000.0), &json!({}));
+        assert!(d3.get("gpus").is_none());
+        // A record with no cards carries none.
+        let mut d4 = json!({"id": "node-a"});
+        carry_gpus_on_register(&mut d4, Some(&json!({"id": "node-a", "gpus": []})), &json!({}));
+        assert!(d4.get("gpus").is_none());
+    }
+
+    /// Heartbeats are unchanged: a beat without cards clears them.
+    #[test]
+    fn a_heartbeat_without_cards_still_clears_them() {
+        let mut data = json!({"id": "node-a", "gpus": [card()]});
+        carry_gpus(&mut data, &json!({}));
+        assert!(data.get("gpus").is_none());
+    }
+
+    #[test]
+    fn the_register_path_calls_it_after_the_routing_carry() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let reg = crate::test_src::fn_body(&own, "async fn node_register_body(");
+        assert!(reg.contains("carry_gpus_on_register(&mut data, from, &body);"));
     }
 }
