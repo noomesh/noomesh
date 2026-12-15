@@ -939,7 +939,7 @@ fn print_desired(node: &str, body: &serde_json::Value, node_live: &serde_json::V
                 cs.iter().find(|c| c["backend"] == backend && c["role"] == role).and_then(|c| c["state"].as_str())
             });
             vec![
-                truncate(backend, 12),
+                truncate(backend, 17),
                 role.to_string(),
                 truncate(p["model"].as_str().unwrap_or(""), 52),
                 target_cell(p, node_live),
@@ -972,6 +972,9 @@ fn print_desired(node: &str, body: &serde_json::Value, node_live: &serde_json::V
             &rows,
         )
     );
+    if let Some(lanes) = lane_cards_section(placements, node_live) {
+        print!("{lanes}");
+    }
     if let Some(r) = refusal_for(node_live, "harness") {
         println!();
         ui::warned(&format!("harness: {r}"));
@@ -1166,6 +1169,113 @@ pub(crate) struct PlaceArgs {
     /// already holds (they are otherwise kept on a re-place of the same
     /// model and target, so an upgrade never moves a working context).
     retune: bool,
+    /// `--gpu`: the cards a vLLM placement is bound to, as the body sends
+    /// them (an index as a number, a GPU UUID as text). None: no cards named.
+    gpu: Option<Vec<serde_json::Value>>,
+}
+
+/// The codes the gateway answers a refused lane or card ask with
+/// (`gateway-rust/src/lane_devices.rs`, `CODES`); the CLI shows each with its
+/// message.
+pub(crate) const LANE_REFUSAL_CODES: &[&str] = &[
+    "node_reports_no_cards",
+    "gpu_not_on_node",
+    "gpu_duplicate",
+    "gpu_selector_invalid",
+    "lane_not_vllm",
+    "lane_needs_gpu",
+    "gpu_not_for_backend",
+    "gpu_with_cpu_target",
+    "gpu_count_mismatch",
+    "gpu_in_use",
+    "gpu_unpinned_multi",
+    "backend_key_invalid",
+];
+
+/// `--gpu` values as the body's `gpu` list: each value is one entry or a comma
+/// list; a card index becomes a number, a GPU UUID stays text. The same card
+/// typed twice is refused here; an index and its UUID being one card is the
+/// gateway's to say (it knows the node's cards). Pure.
+pub(crate) fn parse_gpu_selectors(raw: &[String]) -> Result<Vec<serde_json::Value>, String> {
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for value in raw {
+        for tok in value.split(',') {
+            let tok = tok.trim();
+            if tok.is_empty() {
+                return Err(format!("--gpu has an empty entry in `{value}`: list cards as `--gpu 0,1` or `--gpu 0 --gpu 1`"));
+            }
+            let entry = if tok.bytes().all(|b| b.is_ascii_digit()) {
+                match tok.parse::<u64>() {
+                    Ok(i) => serde_json::json!(i),
+                    Err(_) => return Err(format!("--gpu `{tok}` is not a card index")),
+                }
+            } else if tok.starts_with("GPU-") && tok.len() > 4 {
+                serde_json::json!(tok)
+            } else {
+                return Err(format!("--gpu takes card indices (1) or GPU UUIDs (GPU-...), got `{tok}`; `noo cluster show <node>` lists the cards"));
+            };
+            if seen.iter().any(|t| t == tok) {
+                return Err(format!("--gpu names card `{tok}` twice"));
+            }
+            seen.push(tok.to_string());
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
+/// The backend key a place or unplace names: `backend` as typed, joined with
+/// `--lane` when one is given. A lane is for vllm only; its name is 1 to 12
+/// lowercase letters or digits and is not `secondary`. Pure.
+pub(crate) fn lane_backend(backend: &str, lane: Option<&str>) -> Result<String, String> {
+    use crate::backend_key as bk;
+    let typed = match bk::parse(backend) {
+        Ok((kind, l)) => (kind.to_string(), l.map(str::to_string)),
+        Err(_) => {
+            return Err(format!(
+                "`{backend}` is not a backend or a <kind>:<lane> key: a lane name is 1 to 12 lowercase letters or digits and is not `secondary`"
+            ))
+        }
+    };
+    let lane = match (lane, typed.1) {
+        (None, l) => l,
+        (Some(flag), l) => {
+            if !bk::valid_lane(flag) {
+                return Err(format!("--lane takes 1 to 12 lowercase letters or digits and is not `secondary`, got `{flag}`"));
+            }
+            if let Some(l) = l.filter(|l| l != flag) {
+                return Err(format!("the backend names lane `{l}` and --lane says `{flag}`: say it once"));
+            }
+            Some(flag.to_string())
+        }
+    };
+    match lane {
+        None => Ok(typed.0),
+        Some(l) if typed.0 == "vllm" => Ok(format!("vllm{}{l}", bk::SEP)),
+        Some(_) => Err(format!("a lane is for vllm only: `{}` runs one engine per node; place vllm with --lane to run a second one on its own cards", typed.0)),
+    }
+}
+
+/// The checks `--lane` and `--gpu` make before anything is sent, with the
+/// message that explains each. Pure.
+pub(crate) fn check_lane_and_gpu(backend: &str, gpu: Option<&[serde_json::Value]>, gpus: Option<i64>, on: Option<&str>) -> Result<(), String> {
+    let lane = crate::backend_key::parse(backend).ok().and_then(|(_, l)| l);
+    if gpu.is_some() && gpus.is_some() {
+        return Err("--gpus N and --gpu name two different things: --gpus asks for a COUNT of cards and the node picks them; --gpu NAMES the cards (its length is the count). Pass one".to_string());
+    }
+    if gpu.is_some() && crate::backend_key::kind_of(backend) != "vllm" {
+        return Err(format!("--gpu is for a vllm placement: {backend} does not take named cards"));
+    }
+    if let Some(l) = lane {
+        if gpu.is_none() {
+            return Err(format!("lane `{l}` names no cards: a lane runs on the cards you give it, e.g. `--lane {l} --gpu 1` (`noo cluster show <node>` lists them)"));
+        }
+    }
+    if gpu.is_some() && on == Some("cpu") {
+        return Err("--gpu names GPU cards and --on cpu runs on the CPU: pass one".to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_place_with(a: &mut Args) -> Result<PlaceArgs, ArgError> {
@@ -1194,6 +1304,10 @@ pub(crate) fn parse_place_with(a: &mut Args) -> Result<PlaceArgs, ArgError> {
     }
     // How many GPUs a vLLM placement spreads its model over (stored as GPU_COUNT).
     let gpus = a.number::<i64>(&["--gpus"])?;
+    // A vLLM lane (`--lane b`: the backend key `vllm:b`) and the cards a vLLM
+    // placement is bound to (`--gpu 1`, `--gpu 0,1`, `--gpu GPU-...`).
+    let lane = a.value(&["--lane"])?;
+    let gpu_raw = a.values(&["--gpu"])?;
     let port = a.number::<i64>(&["--port"])?;
     let tls = a.flag(&["--tls"]);
     let image = a.value(&["--image"])?;
@@ -1204,10 +1318,13 @@ pub(crate) fn parse_place_with(a: &mut Args) -> Result<PlaceArgs, ArgError> {
     let kind = a.value(&["--kind"])?;
     let [node, backend, model]: [String; 3] =
         a.positionals()?.try_into().map_err(|_| ArgError::new("expected <node> <backend> <model>"))?;
+    let gpu = if gpu_raw.is_empty() { None } else { Some(parse_gpu_selectors(&gpu_raw).map_err(ArgError::new)?) };
+    let backend = lane_backend(&backend, lane.as_deref()).map_err(ArgError::new)?;
+    check_lane_and_gpu(&backend, gpu.as_deref(), gpus, on.as_deref()).map_err(ArgError::new)?;
     if let Some(change) = gpus_env_change(&backend, gpus, &env_changes).map_err(ArgError::new)? {
         env_changes.push(change);
     }
-    Ok(PlaceArgs { node, backend, model, port, tls, image, stopped, force, role, kind, env_changes, on, keep_warm, retune })
+    Ok(PlaceArgs { node, backend, model, port, tls, image, stopped, force, role, kind, env_changes, on, keep_warm, retune, gpu })
 }
 
 /// `--gpus N` as the placement env change it stands for: `GPU_COUNT=N`, which
@@ -1290,7 +1407,7 @@ pub(crate) fn reranker_role(backend: &str, role: Option<&str>) -> Result<Option<
 /// the node's reported hardware and usage profile unless `--env` names them
 /// (`cluster_tune`).
 pub fn cluster_place(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
-    let PlaceArgs { node, backend, model, port, tls, image, stopped, force, mut role, kind, mut env_changes, on, keep_warm, retune } =
+    let PlaceArgs { node, backend, model, port, tls, image, stopped, force, mut role, kind, mut env_changes, on, keep_warm, retune, gpu } =
         parse_place_with(&mut Args::new(args))?;
     let (node, backend, model) = (&node, &backend, &model);
     if let Some(why) = auto_model_refusal(backend, model) {
@@ -1380,6 +1497,9 @@ pub fn cluster_place(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         body["force"] = serde_json::json!(true);
     }
     apply_keep_warm(&mut body, keep_warm);
+    if let Some(cards) = &gpu {
+        body["gpu"] = serde_json::json!(cards);
+    }
     if let Some(p) = port {
         body["port"] = serde_json::json!(p);
     }
@@ -1413,6 +1533,14 @@ pub fn cluster_place(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let resp = match crate::http::put_json_try(g, &place_path, &body, true, 10) {
         Ok(v) => v,
         Err(e) => {
+            // A refused lane or card ask: its code and its message, once.
+            if let Some((code, msg)) = lane_refusal_body(&e) {
+                crate::output::fail(g.json, ExitCode::RemoteError, &code, &msg, Some(&lane_refusal_hint(&code, node)));
+            }
+            // A gateway that predates lanes and cards.
+            if (gpu.is_some() || crate::backend_key::lane_of(backend).is_some()) && gateway_lacks_lanes(&e) {
+                crate::output::fail(g.json, ExitCode::RemoteError, "gateway_needs_upgrade", GATEWAY_LACKS_LANES, Some("noo upgrade"));
+            }
             // The gateway's ollama tag refusal is not a staging the CLI can do
             // and retry: show it once, with its `next`, and stop.
             if let Some(refusal) = ollama_tag_refusal_body(&e) {
@@ -1448,6 +1576,13 @@ pub fn cluster_place(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let native = fetch_node_opt(g, node)
         .map(|n| n["backend_runtimes"][backend].as_str() == Some("native"))
         .unwrap_or(false);
+    // A gateway that predates lanes stores what it can read and says nothing
+    // of the cards: its answer names none. Say so, loudly, once.
+    if (gpu.is_some() || crate::backend_key::lane_of(backend).is_some()) && resp.get("gpu_devices").is_none() {
+        crate::output::fail(g.json, ExitCode::RemoteError, "gateway_needs_upgrade",
+            &format!("{GATEWAY_LACKS_LANES}; this one stored {backend} on {node} without cards, so remove it: noo cluster unplace {node} {backend}"),
+            Some("noo upgrade"));
+    }
     if g.json {
         let mut resp = resp;
         if let Some(p) = &placed_on {
@@ -1486,7 +1621,23 @@ pub fn cluster_place(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     if let Some(line) = keep_warm_line(keep_warm, model) {
         println!("  {line}");
     }
+    if let Some(line) = placed_cards_line(&resp, &node_rec_for_cards(g, node)) {
+        println!("  {line}");
+    }
     Ok(0)
+}
+
+/// The node's record, for naming the cards a placement landed on. Null when it
+/// cannot be read: a card is then named by its UUID alone.
+fn node_rec_for_cards(g: &Globals, node: &str) -> serde_json::Value {
+    fetch_node_opt(g, node).unwrap_or(serde_json::Value::Null)
+}
+
+/// "cards 1 (GPU-...), 2 (GPU-...)" from the gateway's answer to a place.
+/// None when the placement names no cards. Pure.
+pub(crate) fn placed_cards_line(resp: &serde_json::Value, node: &serde_json::Value) -> Option<String> {
+    let cards: Vec<String> = resp["gpu_devices"].as_array()?.iter().filter_map(|u| u.as_str()).map(|u| card_label(u, node)).collect();
+    (!cards.is_empty()).then(|| format!("cards {}", cards.join(", ")))
 }
 
 /// What `place` says when the node serves `backend` natively: the agent
@@ -1506,6 +1657,78 @@ pub(crate) fn native_placement_warning(node: &str, backend: &str) -> String {
 /// `routes::cluster::OLLAMA_TAG_NOT_STAGED`): a 409 whose body carries
 /// `next` (`noo models fetch ollama:<tag>`).
 pub(crate) const OLLAMA_TAG_NOT_STAGED: &str = "ollama_tag_not_staged";
+
+/// A refused lane or card ask, out of `put_json_try`'s error
+/// (`HTTP 400: <body>`): its `code` (one of [`LANE_REFUSAL_CODES`]) and
+/// message, recognised by the code, never by the text. None for any other
+/// error. Pure.
+pub(crate) fn lane_refusal_body(err: &str) -> Option<(String, String)> {
+    let body: serde_json::Value = serde_json::from_str(err.strip_prefix("HTTP 400: ")?).ok()?;
+    let code = body["code"].as_str().filter(|c| LANE_REFUSAL_CODES.contains(c))?;
+    let msg = body["error"].as_str().unwrap_or("the gateway refused the placement");
+    Some((code.to_string(), msg.to_string()))
+}
+
+/// What to run next after a refused lane or card ask. Pure.
+pub(crate) fn lane_refusal_hint(code: &str, node: &str) -> String {
+    match code {
+        "gpu_in_use" | "gpu_unpinned_multi" => format!("noo cluster show {node}"),
+        "node_reports_no_cards" | "gpu_not_on_node" | "gpu_duplicate" | "gpu_selector_invalid" => format!("noo cluster show {node}"),
+        _ => "noo cluster place --help".to_string(),
+    }
+}
+
+/// What a gateway that predates lanes and `--gpu` leaves the operator with.
+pub(crate) const GATEWAY_LACKS_LANES: &str =
+    "this gateway does not take lanes or --gpu (it predates them): upgrade the controller's stack, then place again";
+
+/// Whether a refused place is a gateway that does not know lanes: a route it
+/// does not have (404), or the older refusal of any backend name with a `:`.
+/// Pure.
+pub(crate) fn gateway_lacks_lanes(err: &str) -> bool {
+    if err.starts_with("HTTP 404") || err.starts_with("HTTP 405") {
+        return true;
+    }
+    err.strip_prefix("HTTP 400: ")
+        .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+        .is_some_and(|b| b["code"].as_str() == Some("backend_name_is_a_kind"))
+}
+
+/// A card as `noo cluster show` prints it: its index and shortened UUID,
+/// resolved against the node's reported `gpus` (the UUID alone when the node
+/// no longer lists it). Pure.
+pub(crate) fn card_label(uuid: &str, node: &serde_json::Value) -> String {
+    let index = node["gpus"].as_array().and_then(|cs| cs.iter().find(|c| c["uuid"].as_str() == Some(uuid))).and_then(|c| c["index"].as_u64());
+    match index {
+        Some(i) => format!("{i} ({})", short_gpu_uuid(uuid)),
+        None => format!("{} (not on the node's card list)", short_gpu_uuid(uuid)),
+    }
+}
+
+/// The "Lanes and cards" block of `cluster show`: each placement bound to
+/// cards, with its lane and cards. None when no placement names cards. Pure.
+pub(crate) fn lane_cards_section(placements: &[serde_json::Value], node: &serde_json::Value) -> Option<String> {
+    let rows: Vec<Vec<String>> = placements
+        .iter()
+        .filter_map(|p| {
+            let cards: Vec<String> = p["gpu_devices"].as_array()?.iter().filter_map(|u| u.as_str()).map(|u| card_label(u, node)).collect();
+            if cards.is_empty() {
+                return None;
+            }
+            let backend = p["backend"].as_str().unwrap_or("?");
+            let lane = p["lane"].as_str().map(str::to_string).or_else(|| crate::backend_key::lane_of(backend).map(str::to_string));
+            Some(vec![backend.to_string(), lane.unwrap_or_else(|| "default".to_string()), cards.join(", ")])
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}\n{}",
+        ui::section("Lanes and cards"),
+        ui::table(&[Col::left("backend"), Col::left("lane"), Col::left("cards")], &rows)
+    ))
+}
 
 /// The gateway's ollama tag refusal body, out of `put_json_try`'s error
 /// (`HTTP 409: <body>`), recognised by its `code`, never by its text. None
@@ -1645,6 +1868,9 @@ fn plan_target_and_tuning(
 ) -> PlacedOn {
     use super::cluster_tune as t;
     let role_eff = role.unwrap_or("chat");
+    // The tuner and the target rules know engine KINDS: a lane (`vllm:b`) is
+    // tuned as its kind, and judged by the fit under its own key.
+    let kind = crate::backend_key::kind_of(backend);
     let stored_target = desired["placements"].as_array().and_then(|ps| {
         ps.iter().find(|p| {
             p["backend"].as_str() == Some(backend)
@@ -1656,26 +1882,26 @@ fn plan_target_and_tuning(
     let hw = node_rec.as_ref().map(t::Hardware::of).unwrap_or_default();
     let node_facts = node_rec.clone().unwrap_or(serde_json::Value::Null);
     let pre_env = merge_placement_env(current, explicit);
-    let target = t::resolve_target(on, backend, &hw, stored_target.as_deref(), &pre_env)
+    let target = t::resolve_target(on, kind, &hw, stored_target.as_deref(), &pre_env)
         .unwrap_or_else(|e| fail(g.json, ExitCode::Usage, "bad_target", &e, Some(&format!("noo cluster show {node}"))));
     // i545 45/46: a GPU target this node cannot honour (llamacpp where the
     // CUDA image cannot run: t::llamacpp_gpu_usable) is placed on cpu, with
     // CPU sizing and N_GPU_LAYERS=0, and said so; never a GPU-sized
     // placement that silently runs on the CPU. On a node that can, gpu stays.
-    let cpu_build = t::runs_on_cpu_regardless(backend, target, &node_facts);
+    let cpu_build = t::runs_on_cpu_regardless(kind, target, &node_facts);
     let target = if cpu_build { "cpu" } else { target };
     let target_why = match (on, stored_target.as_deref()) {
         _ if cpu_build => "this node cannot run the CUDA llama.cpp image".to_string(),
         (Some(_), _) => "--on".to_string(),
         (None, Some(s)) if s == target => "as already placed".to_string(),
-        _ if t::target_env(backend, "gpu", &pre_env).iter().any(|(k, _)| k == "N_GPU_LAYERS") && target == "cpu" => "N_GPU_LAYERS=0 pins it to cpu".to_string(),
+        _ if t::target_env(kind, "gpu", &pre_env).iter().any(|(k, _)| k == "N_GPU_LAYERS") && target == "cpu" => "N_GPU_LAYERS=0 pins it to cpu".to_string(),
         _ => match hw.has_gpu() {
             Some(true) => "the node has a GPU".to_string(),
             Some(false) => "the node has no GPU".to_string(),
             None => "the node reports no hardware yet: assumed gpu".to_string(),
         },
     };
-    let mut env_changes: Vec<(String, Option<String>)> = t::target_env(backend, target, &pre_env)
+    let mut env_changes: Vec<(String, Option<String>)> = t::target_env(kind, target, &pre_env)
         .into_iter()
         .filter(|(k, _)| !explicit.iter().any(|(e, _)| e == k))
         .collect();
@@ -1714,7 +1940,7 @@ fn plan_target_and_tuning(
         notes.push(note);
     }
     let choices = t::tune(&t::TuneInput {
-        backend,
+        backend: kind,
         role: role_eff,
         target,
         usage: &usage,
@@ -1825,9 +2051,9 @@ mod gpu_build_tests {
     fn a_gpu_target_the_image_cannot_honour_is_placed_on_cpu_and_said() {
         let own = crate::test_src::own_code(include_str!("cluster.rs"));
         let b = crate::test_src::fn_body(&own, "fn plan_target_and_tuning(");
-        let check = b.find("let cpu_build = t::runs_on_cpu_regardless(backend, target, &node_facts);").expect("the check");
+        let check = b.find("let cpu_build = t::runs_on_cpu_regardless(kind, target, &node_facts);").expect("the check");
         let swap = b.find("let target = if cpu_build { \"cpu\" } else { target };").expect("the swap");
-        let env = b.find("t::target_env(backend, target, &pre_env)").expect("the target env");
+        let env = b.find("t::target_env(kind, target, &pre_env)").expect("the target env");
         let fit = b.find("\"target\": target, \"model_size_bytes\"").expect("the fit");
         assert!(check < swap && swap < env && swap < fit, "the cpu target drives the env and the fit");
         assert!(b.contains("t::LLAMACPP_NO_GPU_NOTE") && b.contains("notes.push(note);"), "and it is said");
@@ -2113,9 +2339,15 @@ pub(crate) struct UnplaceArgs {
 
 pub(crate) fn parse_unplace_with(a: &mut Args) -> Result<UnplaceArgs, ArgError> {
     let role = a.value(&["--role"])?;
+    // `vllm --lane b` is the key `vllm:b`, as `noo cluster place` takes it.
+    let lane = a.value(&["--lane"])?;
     // Which embed model to remove: a node may serve several.
     let model = a.value(&["--model"])?;
     let [node, backend]: [String; 2] = a.positionals()?.try_into().map_err(|_| ArgError::new("expected <node> <backend>"))?;
+    let backend = match lane.as_deref() {
+        Some(_) => lane_backend(&backend, lane.as_deref()).map_err(ArgError::new)?,
+        None => backend,
+    };
     Ok(UnplaceArgs { node, backend, role, model })
 }
 
@@ -4744,5 +4976,169 @@ mod gpu_cards_tests {
         let json_arm = body.split("// Additive: the node row as before").nth(1).expect("json arm").split("return Ok(0);").next().unwrap();
         assert!(json_arm.contains("let mut out = n.clone();"), "the --json record is the node row, gpus included");
         assert!(body.contains("gpu_cards_section(n)"), "text mode renders the cards");
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    //! `noo cluster place <node> vllm <model> --lane b --gpu 1`: the flags, the
+    //! body, the refusals the gateway answers with, and `cluster show`.
+    use super::*;
+    use crate::args::Args;
+    use serde_json::json;
+
+    const A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+    const B: &str = "GPU-00000000-0000-0000-0000-00000000000b";
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn parse(args: &[&str]) -> Result<PlaceArgs, String> {
+        parse_place_with(&mut Args::new(&v(args))).map_err(|e| e.0)
+    }
+
+    fn node() -> serde_json::Value {
+        json!({"id": "n1", "gpus": [
+            {"index": 0, "uuid": A, "name": "T", "vram_gb": 24.0},
+            {"index": 1, "uuid": B, "name": "T", "vram_gb": 24.0},
+        ]})
+    }
+
+    #[test]
+    fn lane_and_gpu_forms_parse_into_the_key_and_the_selectors() {
+        let p = parse(&["n1", "vllm", "m", "--lane", "b", "--gpu", "1"]).unwrap();
+        assert_eq!((p.backend.as_str(), p.gpu.clone()), ("vllm:b", Some(vec![json!(1)])));
+        // The key typed whole, a comma list, repeats, UUIDs and a mix.
+        assert_eq!(parse(&["n1", "vllm:b", "m", "--gpu", "0,1"]).unwrap().gpu, Some(vec![json!(0), json!(1)]));
+        assert_eq!(parse(&["n1", "vllm", "m", "--lane", "b", "--gpu", "0", "--gpu", "1"]).unwrap().gpu, Some(vec![json!(0), json!(1)]));
+        assert_eq!(parse(&["n1", "vllm", "m", "--lane", "b", "--gpu", A]).unwrap().gpu, Some(vec![json!(A)]));
+        assert_eq!(parse(&["n1", "vllm", "m", "--lane", "b", "--gpu", &format!("1,{A}")]).unwrap().gpu, Some(vec![json!(1), json!(A)]));
+        assert_eq!(parse(&["n1", "vllm:b", "m", "--lane", "b", "--gpu", "1"]).unwrap().backend, "vllm:b", "the same lane twice is one");
+        // The default lane pinned to a card.
+        let d = parse(&["n1", "vllm", "m", "--gpu", "0"]).unwrap();
+        assert_eq!((d.backend.as_str(), d.gpu), ("vllm", Some(vec![json!(0)])));
+        // Nothing asked: exactly what it was.
+        let plain = parse(&["n1", "vllm", "m"]).unwrap();
+        assert_eq!((plain.backend.as_str(), plain.gpu), ("vllm", None));
+        assert_eq!(parse(&["n1", "ollama", "m"]).unwrap().backend, "ollama");
+        // `--gpus N` still asks for a count on the default lane.
+        let two = parse(&["n1", "vllm", "m", "--gpus", "2"]).unwrap();
+        assert_eq!(two.env_changes, vec![("GPU_COUNT".to_string(), Some("2".to_string()))]);
+    }
+
+    #[test]
+    fn the_flag_refusals_say_what_to_do() {
+        let e = parse(&["n1", "vllm", "m", "--gpus", "2", "--gpu", "1"]).unwrap_err();
+        assert!(e.contains("COUNT") && e.contains("NAMES"), "the difference is explained: {e}");
+        let e = parse(&["n1", "vllm", "m", "--lane", "b"]).unwrap_err();
+        assert!(e.contains("names no cards") && e.contains("--gpu"), "{e}");
+        for bad in ["B", "secondary", "thirteenchars1", "a-b", "a:b", ""] {
+            let e = parse(&["n1", "vllm", "m", "--lane", bad, "--gpu", "1"]).unwrap_err();
+            assert!(e.contains("--lane"), "{bad}: {e}");
+        }
+        assert!(parse(&["n1", "ollama", "m", "--lane", "b", "--gpu", "1"]).unwrap_err().contains("vllm only"));
+        assert!(parse(&["n1", "ollama:b", "m", "--gpu", "1"]).unwrap_err().contains("vllm only"));
+        assert!(parse(&["n1", "vllm-secondary", "m", "--lane", "b", "--gpu", "1"]).unwrap_err().contains("vllm only"));
+        assert!(parse(&["n1", "ollama", "m", "--gpu", "1"]).unwrap_err().contains("vllm placement"));
+        assert!(parse(&["n1", "vllm:b", "m", "--lane", "c", "--gpu", "1"]).unwrap_err().contains("say it once"));
+        assert!(parse(&["n1", "vllm:B", "m", "--gpu", "1"]).unwrap_err().contains("not a backend"));
+        assert!(parse(&["n1", "vllm", "m", "--gpu", "1", "--on", "cpu"]).unwrap_err().contains("--on cpu"));
+        for (bad, why) in [("x", "indices"), ("1,,2", "empty"), ("1,1", "twice"), ("-1", "indices"), ("GPU-", "indices")] {
+            let e = parse(&["n1", "vllm", "m", "--gpu", bad]).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        assert!(parse(&["n1", "vllm", "m", "--gpu", A, "--gpu", A]).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn the_body_carries_backend_and_gpu_and_the_tuner_sees_the_kind() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let place = crate::test_src::fn_body(&own, "pub fn cluster_place(");
+        assert!(place.contains("body[\"gpu\"] = serde_json::json!(cards);"), "the selectors are sent as given");
+        assert!(place.contains("super::urlencode(backend)"), "the lane key rides the path");
+        let tune = crate::test_src::fn_body(&own, "fn plan_target_and_tuning(");
+        assert!(tune.contains("let kind = crate::backend_key::kind_of(backend);") && tune.contains("backend: kind,"), "a lane is tuned as its kind");
+        // The refusal and the older-gateway answer are read before the generic error path.
+        let refused = place.find("lane_refusal_body(&e)").expect("refusal");
+        let old = place.find("gateway_lacks_lanes(&e)").expect("old gateway");
+        let generic = place.find("put_json(g, &place_path, &body, true, 10)").expect("generic path");
+        assert!(refused < old && old < generic);
+    }
+
+    #[test]
+    fn every_gateway_code_for_a_lane_ask_is_shown_with_its_message() {
+        for code in LANE_REFUSAL_CODES {
+            let err = format!("HTTP 400: {}", json!({"error": format!("because {code}"), "code": code}));
+            assert_eq!(lane_refusal_body(&err), Some((code.to_string(), format!("because {code}"))), "{code}");
+        }
+        assert_eq!(LANE_REFUSAL_CODES.len(), 12, "the twelve codes of the gateway's lane_devices::CODES");
+        let gateway = include_str!("../../../gateway-rust/src/lane_devices.rs");
+        for code in LANE_REFUSAL_CODES {
+            assert!(gateway.contains(&format!("= \"{code}\";")), "{code} is a gateway code");
+        }
+        // Another 400, another status, another body: not ours.
+        assert_eq!(lane_refusal_body(&format!("HTTP 400: {}", json!({"error": "x", "code": "backend_name_is_a_kind"}))), None);
+        assert_eq!(lane_refusal_body(&format!("HTTP 409: {}", json!({"error": "x", "code": "gpu_in_use"}))), None);
+        assert_eq!(lane_refusal_body("HTTP 400: not json"), None);
+        assert_eq!(lane_refusal_body("connection refused"), None);
+        assert!(lane_refusal_hint("gpu_in_use", "n1").contains("noo cluster show n1"));
+    }
+
+    #[test]
+    fn an_older_gateway_is_told_to_upgrade() {
+        assert!(gateway_lacks_lanes("HTTP 404: {\"error\":\"not found\"}"));
+        assert!(gateway_lacks_lanes("HTTP 405: method not allowed"));
+        assert!(gateway_lacks_lanes(&format!("HTTP 400: {}", json!({"error": "x", "code": "backend_name_is_a_kind"}))));
+        assert!(!gateway_lacks_lanes(&format!("HTTP 400: {}", json!({"error": "x", "code": "gpu_in_use"}))));
+        assert!(!gateway_lacks_lanes("HTTP 500: boom"));
+        assert!(GATEWAY_LACKS_LANES.contains("upgrade"));
+        // A gateway that stored the row but names no cards in its answer.
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let place = crate::test_src::fn_body(&own, "pub fn cluster_place(");
+        assert!(place.contains("resp.get(\"gpu_devices\").is_none()"), "an answer without gpu_devices is an older gateway");
+    }
+
+    #[test]
+    fn show_lists_each_lane_with_its_cards_and_nothing_without_lanes() {
+        let placements = [
+            json!({"backend": "vllm", "model": "m", "gpu_devices": [A]}),
+            json!({"backend": "vllm:b", "model": "m", "lane": "b", "gpu_devices": [B]}),
+            json!({"backend": "ollama", "model": "g"}),
+        ];
+        let out = lane_cards_section(&placements, &node()).expect("a section");
+        assert!(out.contains("Lanes and cards"), "{out}");
+        assert!(out.contains("vllm:b") && out.contains("default") && out.contains(" b "), "{out}");
+        assert!(out.contains("1 (GPU-0000000") && out.contains("0 (GPU-0000000"), "index + short uuid: {out}");
+        // No placement names cards: nothing printed.
+        assert_eq!(lane_cards_section(&[json!({"backend": "vllm", "model": "m"}), json!({"backend": "ollama"})], &node()), None);
+        assert_eq!(lane_cards_section(&[], &node()), None);
+        // A card the node no longer lists is named by its uuid, and said so.
+        let gone = lane_cards_section(&[json!({"backend": "vllm:c", "gpu_devices": ["GPU-00000000-0000-0000-0000-0000000000ff"]})], &node()).unwrap();
+        assert!(gone.contains("not on the node's card list"), "{gone}");
+        // The lane comes from the key when the row carries no `lane`.
+        assert!(lane_cards_section(&[json!({"backend": "vllm:d", "gpu_devices": [A]})], &node()).unwrap().contains(" d "));
+    }
+
+    #[test]
+    fn the_place_answer_names_the_cards_it_landed_on() {
+        let line = placed_cards_line(&json!({"gpu_devices": [B, A]}), &node()).unwrap();
+        assert!(line.starts_with("cards 1 (") && line.contains(", 0 ("), "{line}");
+        assert_eq!(placed_cards_line(&json!({"gpu_devices": null}), &node()), None);
+        assert_eq!(placed_cards_line(&json!({"ok": true}), &node()), None);
+        assert_eq!(card_label(A, &json!({})), format!("{} (not on the node's card list)", short_gpu_uuid(A)));
+    }
+
+    #[test]
+    fn unplace_takes_a_lane_key_or_the_lane_flag() {
+        let un = |args: &[&str]| parse_unplace_with(&mut Args::new(&v(args))).map(|p| p.backend).map_err(|e| e.0);
+        assert_eq!(un(&["n1", "vllm:b"]).unwrap(), "vllm:b");
+        assert_eq!(un(&["n1", "vllm", "--lane", "b"]).unwrap(), "vllm:b");
+        assert_eq!(un(&["n1", "vllm"]).unwrap(), "vllm", "the default lane is its own placement");
+        assert_eq!(un(&["n1", "ollama"]).unwrap(), "ollama");
+        assert!(un(&["n1", "ollama", "--lane", "b"]).unwrap_err().contains("vllm only"));
+        assert!(un(&["n1", "vllm", "--lane", "B"]).unwrap_err().contains("--lane"));
+        // The key is the path segment, so one DELETE removes exactly that row.
+        assert_eq!(super::super::urlencode("vllm:b"), "vllm%3Ab");
     }
 }

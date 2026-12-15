@@ -235,6 +235,75 @@ that does not pass `--gpus` is unchanged. An agent older than this feature
 ignores the count and starts vLLM on one card as before, so update the node
 before relying on it.
 
+A vLLM placement can run on cards you name, as a **lane**. A lane is a
+second vLLM engine on one node, with its own container and its own door, bound
+to the cards you give it, so two models serve side by side from one box:
+
+```
+noo cluster show <node>                              # the cards: index, name, memory, uuid
+noo cluster place <node> vllm <model> --lane b --gpu 1
+noo cluster place <node> vllm <model> --lane c --gpu 2,3 --env GPU_MEMORY_UTILIZATION=0.5
+noo cluster unplace <node> vllm:b                    # or: unplace <node> vllm --lane b
+```
+
+`--lane <name>` is 1 to 12 lowercase letters or digits (not `secondary`) and is
+for vLLM only; the placement's backend is `vllm:<name>`, and `vllm` alone stays
+the default lane. `--gpu` takes card indices, GPU UUIDs, or both (`--gpu 0,1`,
+`--gpu 0 --gpu GPU-...`); the gateway turns each index into that card's UUID
+once, when you place, and stores the UUIDs, so a later reordering of the node's
+cards does not move a lane. A named lane must name its cards. The default lane
+may take `--gpu` too, which pins `vllm` to those cards. `--gpus N` asks for a count and lets the node pick; `--gpu` names the cards
+(its length is the count). They are different asks, and passing both is
+refused. A re-place that omits `--gpu` keeps the stored cards.
+
+Lanes are for **vLLM on a Linux node with NVIDIA cards that reports them** in its
+heartbeat (the **GPUs** table of `noo cluster show`; an agent from this
+release on). `noo cluster show` also prints a **Lanes and cards** table, each
+placement bound to cards with its lane and its cards (index and shortened
+UUID, resolved against the node's list; `--json` carries the full UUIDs in each
+placement's `gpu_devices`, and `lane`).
+
+The place is refused with a code and a sentence, before anything is stored,
+and `--force` does not pass any of them (it passes fit verdicts only):
+
+| code | why |
+|---|---|
+| `node_reports_no_cards` | the node's latest heartbeat lists no cards (an older agent, or no NVIDIA card) |
+| `gpu_not_on_node` | an index or UUID the node's card list does not hold |
+| `gpu_duplicate` | the same card named twice (an index and its UUID are one card) |
+| `gpu_selector_invalid` | a `gpu` entry that is not a card index or a `GPU-...` UUID |
+| `lane_not_vllm` | a lane on a backend that is not `vllm` |
+| `lane_needs_gpu` | a named lane with no cards |
+| `gpu_not_for_backend` | `--gpu` on a backend other than `vllm` |
+| `gpu_with_cpu_target` | `--gpu` with a cpu target (`--on cpu`) |
+| `gpu_count_mismatch` | `GPU_COUNT` or `TENSOR_PARALLEL_SIZE` in the env disagrees with the number of cards; leave both unset and the node derives them from the list |
+| `gpu_in_use` | a card another vLLM placement on the node already uses; the message names it. Two share a card only when both set `GPU_MEMORY_UTILIZATION` and the two sum to at most 1.0 (unset counts as 0.9). A vLLM placement with no `--gpu` holds cards `0` to `N-1` (`N` is its `GPU_COUNT`, default 1) |
+| `gpu_unpinned_multi` | a vLLM placement with no `--gpu` that uses more than one GPU, beside a placement bound to named cards (or the reverse): its cards are implicit and could overlap, so name them |
+| `backend_key_invalid` | a backend key that is not `<kind>` or `<kind>:<lane>` |
+
+A model larger than the cards you name (weights known, against
+`GPU_MEMORY_UTILIZATION` times those cards' memory) is a does-not-fit 409
+that `--force` passes, like any fit verdict. The fit counts a lane's share
+against its own cards, and a node with a lane budgets across all of its cards;
+there is no per-card ledger of what else sits on each card.
+
+The node agent stays the judge. It reads its own live card list and refuses what
+it cannot honour: a refusal is recorded as a start refusal whose text begins
+`backend_lane_refused:`, `gpu_device_refused:`, `gpu_count_refused:` or
+`gpu_device_busy:`, and the engine is not started on other cards. The gateway
+refuses a placement that overlaps any stored one, so it is never more permissive
+than the node on overlap; it cannot see a node workload pinned to a card, or a
+card list that changed since the last heartbeat, which the node does.
+
+**What routes to a lane in this release: nothing.** A lane runs and reports, but
+class routing still sends traffic only to the default lane (`vllm`); a model
+served by a lane is reachable at its own door and is not picked by a class. A
+node is handed a lane row only while its latest heartbeat lists cards; if the
+node goes back to an agent that does not report them, the stored rows stay and
+are withheld from that node until it reports cards again, and `unplace` removes
+them. A CLI placing a lane on a gateway that predates lanes says so and asks for
+an upgrade.
+
 `noo cluster fit` budgets each placement against its own pool: a gpu
 placement against GPU memory (`vram`, or the `unified` GPU share on Apple
 Silicon), a cpu placement against RAM (on a unified-memory node, the RAM
@@ -1085,8 +1154,8 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo cluster proposals` | `[--status <s>] [--limit <n>]` | List the enrollment proposals agents filed, with each host in full |
 | `noo cluster show` | `<node>` | Show one node in full: hardware, agent version, tier drift, bus principal, roles |
 | `noo cluster forget` | `<node> [--purge-tailscale] [-y\|--yes]` | Remove a dead node's row, KV entry and enrollments; --purge-tailscale drops its device |
-| `noo cluster place` | `<node> <backend\|harness> <model\|auto> [--on cpu\|gpu] [--keep-warm\|--no-keep-warm] [--env KEY=VALUE]... [--kind noo\|claude-code\|copilot\|codex] [--role chat\|embed\|rerank] [--gpus <n>] [--port <port>] [--tls] [--image <image>] [--stopped] [--force] [--retune]` | Declare a backend and model on a node (cpu or gpu), auto-tuned; model auto: harness only |
-| `noo cluster unplace` | `<node> <backend> [--role chat\|embed\|rerank] [--model <model>]` | Remove a placement or one embed model; the agent then stops and removes what it ran |
+| `noo cluster place` | `<node> <backend\|harness> <model\|auto> [--on cpu\|gpu] [--keep-warm\|--no-keep-warm] [--env KEY=VALUE]... [--kind noo\|claude-code\|copilot\|codex] [--role chat\|embed\|rerank] [--gpus <n>] [--lane <name>] [--gpu <index\|uuid>[,...]]... [--port <port>] [--tls] [--image <image>] [--stopped] [--force] [--retune]` | Declare a backend and model on a node (cpu or gpu), auto-tuned; model auto: harness only |
+| `noo cluster unplace` | `<node> <backend> [--lane <name>] [--role chat\|embed\|rerank] [--model <model>]` | Remove a placement or one embed model; the agent then stops and removes what it ran |
 | `noo cluster fit` | `<node> [--with <backend> <model> [--on cpu\|gpu] [--role <role>] [--gpus <n>] [--env KEY=VALUE]...]` | Show whether placements fit a node's GPU memory and RAM, with or without one more |
 | `noo cluster class list` | — | Show the model classes consumers may send as `model`, with candidate placement and health |
 | `noo cluster class set` | `<class> <node>/<backend>[=<model>]... [--degraded <node>/<backend>[=<model>]]... [--alias <name>]... [--pool]` | Declare a model class: failover order, or --pool to share the load; --degraded ones last |
