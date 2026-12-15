@@ -686,3 +686,56 @@ func TestANamedLaneWithoutCardsIsRecordedAndNeverStarted(t *testing.T) {
 		t.Fatalf("recorded refusal = %q, want %q", found, want)
 	}
 }
+
+// A named lane whose row lost its cards and whose engine keeps running still
+// holds the cards the container was started on: a new lane pinned to one of
+// them is refused, one pinned to a free card is not.
+func TestARefusedButRunningLaneStillHoldsItsCards(t *testing.T) {
+	lost := vllmP("vllm:b", nil, "")
+	onB := vllmP("vllm:c", []string{cardB}, "")
+	onA := vllmP("vllm:c", []string{cardA}, "")
+	facts := laneFacts{cards: twoCards(), incumbent: map[string]bool{}, runningCards: map[string][]string{"vllm:b": {cardB}}}
+	got := laneRefusals([]placement{lost, onB}, facts)
+	if !strings.HasPrefix(got["vllm:c"], "gpu_device_busy:") || !strings.Contains(got["vllm:c"], "vllm:b") {
+		t.Fatalf("lane on the held card = %q, want gpu_device_busy naming vllm:b", got["vllm:c"])
+	}
+	if got["vllm:b"] == "" {
+		t.Fatalf("the lane without cards must stay refused: %v", got)
+	}
+	if got := laneRefusals([]placement{lost, onA}, facts); got["vllm:c"] != "" {
+		t.Fatalf("lane on a free card refused: %q", got["vllm:c"])
+	}
+	// No record of its cards: nothing is held (the pre-label behaviour).
+	facts.runningCards = nil
+	if got := laneRefusals([]placement{lost, onB}, facts); got["vllm:c"] != "" {
+		t.Fatalf("unrecorded lane held a card: %q", got["vllm:c"])
+	}
+}
+
+// The yield sizes a refused, still-running lane by the cards its container
+// holds, and the label is read only when such a lane exists.
+func TestARefusedRunningLaneIsSizedByItsHeldCards(t *testing.T) {
+	var rec laneRec
+	r := laneFixture(t, &rec)
+	reads := 0
+	r.deviceLabelsFn = func(context.Context) (map[string]string, error) {
+		reads++
+		return map[string]string{"vllm:b": cardA + "," + cardB}, nil
+	}
+	lost := vllmP("vllm:b", nil, "")
+	tk := laneTick(r, context.Background(), []placement{lost}, lost)
+	if reads != 1 || len(tk.runningCards["vllm:b"]) != 2 {
+		t.Fatalf("reads=%d cards=%v", reads, tk.runningCards)
+	}
+	sized := withHeldCards(withoutRefusedUnlessRunning(tk.effective, tk.laneRefused, tk.running), tk.laneRefused, tk.runningCards)
+	if len(sized) != 1 || sized[0].Env["GPU_COUNT"] != "2" {
+		t.Fatalf("sized = %+v", sized)
+	}
+	// A tick with no such lane reads nothing.
+	reads = 0
+	def := vllmP("vllm", nil, "")
+	laneTick(r, context.Background(), []placement{def}, def)
+	if reads != 0 {
+		t.Fatalf("label read %d times with no lane to size", reads)
+	}
+}

@@ -174,7 +174,10 @@ type Reconciler struct {
 	nudgeOnce sync.Once
 	cfg       *config.Config
 	docker    *dockerpkg.Client
-	client    *http.Client
+	// deviceLabelsFn replaces the container-label read of the cards a running
+	// lane holds (tests).
+	deviceLabelsFn func(context.Context) (map[string]string, error)
+	client         *http.Client
 	// onReclaimPolicy receives desired-config's disk_reclaim on every
 	// successful fetch (nil when the gateway sends none).
 	onReclaimPolicy func(*diskreclaim.Policy)
@@ -699,7 +702,10 @@ type tick struct {
 	running    map[string]string
 	native     map[string]string
 	specLabels map[string]string
-	floating   map[string]string
+	// runningCards: the cards a refused, still-running named lane was
+	// started on (lane_rules.go).
+	runningCards map[string][]string
+	floating     map[string]string
 	// effective: ONE placement per backend after multi-role merging.
 	effective []placement
 	// laneRefused: backend key -> why this pass will not start it (lane_rules.go).
@@ -995,7 +1001,7 @@ func (r *Reconciler) sizeGpuYield(ctx context.Context, t *tick) bool {
 	// The shared-GPU yield sizes what the GPU backends need from these.
 	// A placement this node refuses (a lane rule) and that is not running
 	// claims no GPU or slots; one that still runs keeps both.
-	startable := withoutRefusedUnlessRunning(t.effective, t.laneRefused, t.running)
+	startable := withHeldCards(withoutRefusedUnlessRunning(t.effective, t.laneRefused, t.running), t.laneRefused, t.runningCards)
 	gpuyield.PublishPlacements(gpuPlacements(startable))
 	// The proxy's admission counts requests against these (occupancy).
 	occupancy.SetSlots(backendSlots(startable))

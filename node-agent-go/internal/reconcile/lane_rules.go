@@ -64,6 +64,10 @@ type laneFacts struct {
 	// incumbent: backend keys whose container runs now with this placement's
 	// spec. They are never refused for cards.
 	incumbent map[string]bool
+	// runningCards maps a backend key to the card UUIDs its RUNNING container
+	// was started on (the noo.gpu.devices label). Read only for a named lane
+	// whose row has lost its devices.
+	runningCards map[string][]string
 }
 
 // wantsDevices reports whether any running vLLM placement names cards: the
@@ -163,6 +167,10 @@ func laneRefusals(ps []placement, f laneFacts) map[string]string {
 		if out[p.Backend] == "" && len(p.GPUDevices) > 0 {
 			anyPinned = true
 		}
+		// A refused lane that still runs holds the cards it started on.
+		if out[p.Backend] != "" && len(f.runningCards[p.Backend]) > 0 {
+			anyPinned = true
+		}
 	}
 	held := map[string][]placement{} // card UUID -> placements that took it
 	index := map[string]int{}
@@ -184,7 +192,16 @@ func laneRefusals(ps []placement, f laneFacts) map[string]string {
 			}
 		}
 	}
-	// What runs keeps its cards: incumbents take them first.
+	// What runs keeps its cards: a refused lane that still runs (its row lost
+	// its devices) holds the ones its container was started on, then the
+	// incumbents take theirs.
+	for _, p := range ordered {
+		if out[p.Backend] != "" {
+			for _, u := range f.runningCards[p.Backend] {
+				held[u] = append(held[u], p)
+			}
+		}
+	}
 	incumbentImplicitMulti := false
 	for _, p := range ordered {
 		if out[p.Backend] == "" && f.incumbent[p.Backend] {
@@ -345,7 +362,69 @@ func (r *Reconciler) planLaneRefusals(ctx context.Context, t *tick) map[string]s
 			}
 		}
 	}
+	f.runningCards = r.runningLaneCards(ctx, t)
+	t.runningCards = f.runningCards
 	return laneRefusals(t.effective, f)
+}
+
+// runningLaneCards reads the cards a running named lane without devices in
+// its row was started on: the container label (docker.GPUDevicesLabel),
+// listed only when such a lane exists, so an ordinary tick adds no read.
+func (r *Reconciler) runningLaneCards(ctx context.Context, t *tick) map[string][]string {
+	need := false
+	for _, p := range t.effective {
+		if _, up := t.running[p.Backend]; up && p.DesiredState == "running" && backendkey.LaneOf(p.Backend) != "" &&
+			backendkey.IsKind(p.Backend, "vllm") && len(p.GPUDevices) == 0 {
+			need = true
+		}
+	}
+	if !need {
+		return nil
+	}
+	var labels map[string]string
+	var err error
+	switch {
+	case r.deviceLabelsFn != nil:
+		labels, err = r.deviceLabelsFn(ctx)
+	case r.docker != nil:
+		labels, err = r.docker.BackendLabels(ctx, dockerpkg.GPUDevicesLabel)
+	default:
+		return nil
+	}
+	if err != nil {
+		return nil
+	}
+	out := map[string][]string{}
+	for key, v := range labels {
+		for _, u := range strings.Split(v, ",") {
+			if u = strings.TrimSpace(u); u != "" {
+				out[key] = append(out[key], u)
+			}
+		}
+	}
+	return out
+}
+
+// withHeldCards is ps with the GPU count of every refused lane that still
+// runs set to the cards its container holds, so the shared-GPU yield sizes it
+// by those cards, not by the one card a row with no devices implies.
+func withHeldCards(ps []placement, refused map[string]string, cards map[string][]string) []placement {
+	if len(cards) == 0 {
+		return ps
+	}
+	out := make([]placement, 0, len(ps))
+	for _, p := range ps {
+		if n := len(cards[p.Backend]); n > 0 && refused[p.Backend] != "" && p.DesiredState == "running" {
+			env := make(map[string]string, len(p.Env)+1)
+			for k, v := range p.Env {
+				env[k] = v
+			}
+			env["GPU_COUNT"] = strconv.Itoa(n)
+			p.Env = env
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // incumbents are the vLLM keys whose container runs now, with the model and

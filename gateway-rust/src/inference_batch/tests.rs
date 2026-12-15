@@ -218,7 +218,7 @@ fn lane(backend: &str, total: Option<u32>, agent: u32) -> Lane {
 }
 
 fn node_lane(node: &str, backend: &str, total: Option<u32>, agent: u32) -> Lane {
-    Lane { node: node.to_string(), url: format!("https://{node}.example"), backend: backend.to_string(), slots_total: total, agent_in_flight: agent }
+    Lane { node: node.to_string(), url: format!("https://{node}.example"), backend: backend.to_string(), slots_total: total, agent_in_flight: agent, down: false }
 }
 
 #[test]
@@ -1148,6 +1148,55 @@ fn a_node_with_two_lanes_steers_to_the_exact_lane_and_one_lane_to_the_node() {
     assert_eq!(lanes.iter().map(|l| l.backend.as_str()).collect::<Vec<_>>(), ["vllm", "vllm:b"]);
     assert_eq!(lane_cap("vllm:b", None), VLLM_UNKNOWN_LANE_CAP);
     assert_eq!(lane_cap("vllm:b", Some(4)), 3);
+}
+
+#[test]
+fn a_node_with_two_engines_is_steered_by_node_as_one_lane_per_engine_always_was() {
+    let (v, o) = (node_lane("node_a", "vllm", Some(4), 0), node_lane("node_a", "ollama", Some(4), 0));
+    assert!(!node_has_other_lanes(&[v.clone(), o.clone()], &v), "vllm and ollama are two engines, not two lanes");
+    assert!(!node_has_other_lanes(&[v.clone(), o.clone()], &o));
+    // Two vLLM lanes beside an ollama: each vLLM lane has its sibling, the ollama still has none.
+    let b = node_lane("node_a", "vllm:b", Some(4), 0);
+    let all = [v.clone(), b.clone(), o.clone()];
+    assert!(node_has_other_lanes(&all, &v) && node_has_other_lanes(&all, &b) && !node_has_other_lanes(&all, &o));
+}
+
+#[test]
+fn only_an_item_the_node_preference_reaches_is_steered_at_all() {
+    let key = |hint: Option<&str>, strict: bool| GateKey { hint: hint.map(str::to_string), node: None, strict };
+    assert!(steers(&key(Some("m"), false)));
+    assert!(!steers(&key(None, false)), "no model hint: counted, never steered");
+    assert!(!steers(&key(Some("m"), true)), "a strict pin is the caller's own");
+}
+
+#[test]
+fn a_lane_the_chat_path_would_demote_or_skip_is_never_chosen() {
+    let up = |backend: &str, room_slots: u32| node_lane("node_a", backend, Some(room_slots), 0);
+    let down = |l: Lane| Lane { down: true, ..l };
+    let idle = |_: &Lane| (0usize, 0usize);
+    // The lane with the most room is stalled or held: the one with less is chosen.
+    let lanes = vec![up("vllm", 3), down(up("vllm:b", 9))];
+    assert_eq!(choose_lane(&lanes, &idle), Some(0));
+    // The healthy lane is full: the item waits, it does not go to the down lane.
+    let full = |l: &Lane| if l.backend == "vllm" { (2usize, 0usize) } else { (0, 0) };
+    assert_eq!(choose_lane(&lanes, &full), None);
+    // Every lane down: the chat path decides, so the lane with room is chosen as before.
+    let all_down = vec![down(up("vllm", 3)), down(up("vllm:b", 9))];
+    assert_eq!(choose_lane(&all_down, &idle), Some(1));
+}
+
+#[test]
+fn lanes_of_marks_a_stalled_held_or_unhealthy_candidate_down() {
+    let mk = |node: &str, backend: &str| classes::Candidate::synthetic(node.into(), backend.into(), "m".into(), format!("https://{node}.lanes-down.example"));
+    let (a, b, c, d) = (mk("down_a", "vllm"), mk("down_a", "vllm:b"), mk("down_a", "vllm:c"), mk("down_d", "vllm"));
+    classes::note_stall(&b.url, "vllm:b");
+    classes::set_lanes_paused("down_a", &["vllm:c".to_string()]);
+    let mut sick = d.clone();
+    sick.healthy = false;
+    let lanes = lanes_of(&[a, b, c, sick]);
+    let down: Vec<bool> = lanes.iter().map(|l| l.down).collect();
+    classes::set_lanes_paused("down_a", &[]);
+    assert_eq!(down, [false, true, true, true]);
 }
 
 #[tokio::test]

@@ -41,7 +41,7 @@ pub(crate) fn parse_candidate(word: &str) -> Option<(String, String, Option<Stri
 }
 
 /// Why `backend` cannot be a class candidate's backend key: `<kind>` (the
-/// default lane, and every running lane of the kind) or `<kind>:<lane>`, a
+/// default lane, and the running lanes of the kind serving its model) or `<kind>:<lane>`, a
 /// lane being 1-12 lowercase letters or digits and never `secondary`.
 pub(crate) fn candidate_key_error(backend: &str) -> Option<String> {
     crate::backend_key::parse(backend).err().map(|e| {

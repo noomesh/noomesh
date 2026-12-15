@@ -73,7 +73,7 @@ fn sort(
         while let Some((next, k, _)) = rows.get(end) {
             if (key.0, key.1, key.2, key.3, key.4, key.5 == 0)
                 != (k.0, k.1, k.2, k.3, k.4, k.5 == 0)
-                || first.backend != next.backend
+                || crate::backend_key::kind_of(&first.backend) != crate::backend_key::kind_of(&next.backend)
                 || !first.model.eq_ignore_ascii_case(&next.model)
             {
                 break;

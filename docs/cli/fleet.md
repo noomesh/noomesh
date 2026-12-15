@@ -296,10 +296,10 @@ than the node on overlap; it cannot see a node workload pinned to a card, or a
 card list that changed since the last heartbeat, which the node does.
 
 **Class routing reaches every lane.** A class candidate `node/vllm` covers
-every vLLM lane running on that node, the default lane and the named ones;
-`node/vllm:b` names that one lane (see "Declare what consumers may ask for"
-below). A pool, or a class that already lists the node, spreads over the node's
-second card with no class edit. A node is handed a lane row only while its
+the default lane and the named vLLM lanes of that node that serve the same
+model; `node/vllm:b` names that one lane (see "Declare what consumers may ask
+for" below). A pool, or a class that already lists the node, spreads over the
+node's second card with no class edit once that lane serves the pool's model. A node is handed a lane row only while its
 latest heartbeat lists cards; if the node goes back to an agent that does not
 report them, the stored rows stay and are withheld from that node until it
 reports cards again, and `unplace` removes them. A lane row that carries no
@@ -397,9 +397,13 @@ advertised spelling differs from the name you gave only by case; requests
 match the name in any case. **Lanes.** A candidate backend is an engine kind or `<kind>:<lane>`. `node-1/vllm`
 means every vLLM lane running on `node-1` (the default lane first, then the
 named lanes by name), each one its own candidate with its own placed model,
-slots, stall and hold state; `=model` keeps only the lanes serving that model
-(without `=model` each lane is the model it is placed with). `node-1/vllm:b`
-names exactly that lane, running or not when you declare it; a malformed key
+slots, stall and hold state. Without `=model` the candidate covers the default
+lane and the named lanes serving the same model as the default lane (with no
+default lane running, as the first running lane); `=model` covers every lane
+serving that model. A lane serving another model is reached by naming it. `node-1/vllm:b`
+names exactly that lane, running or not when you declare it, and a lane the
+class names this way is that entry alone (its `=model` and `degraded`, at its
+own place in the order), whichever side of `node-1/vllm` it stands on; a malformed key
 (`vllm:`, `vllm:B`, `vllm:secondary`) is refused with
 `class_backend_key_invalid`. The lanes of one node share load: in a `--pool`
 class they are peers like any others (fewest requests in flight, then load); in
@@ -407,8 +411,12 @@ a class without `--pool` the lanes one candidate stands for share that
 candidate's place in the order and take requests by fewest in flight, then lane
 order, while different candidates keep the order you declared; in a derived
 class or the dynamic `chat-default`, lanes of one node and model rank equal and
-the same rule breaks the tie. A GPU hold takes every lane of the node out at
-once; a stalled or held lane stands aside while its sibling keeps serving.
+the same rule breaks the tie; among lanes of one candidate, a lane its agent
+reports full stands after a sibling with room. A GPU hold or drain of a node
+takes every vLLM lane of the node out of the dynamic `chat-default` and of the
+derived classes at once. A declared class keeps its lanes listed through a hold:
+the held node refuses at its own admission and the request moves to the next
+candidate. A stalled lane stands behind its sibling for five minutes.
 `noo cluster class list` shows each lane as its own row (`node-1/vllm:b=<model>`)
 with the requests the gateway has open to it when there are any. A class is a preference, not a fence: when none of its candidates can
 answer, every other live chat node follows in the dynamic ranking below,
