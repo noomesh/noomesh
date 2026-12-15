@@ -30,7 +30,7 @@ Retired in 0.6.12 (each still answers with its successor instead of "unknown com
 
 `noo cluster show <node>` prints a **Chat context** line per chat model on an Ollama: `running` is the context the daemon runs the model at now (`?` when the node does not report it), `decided` is the one context every chat call to that Ollama asks for (the placement's `OLLAMA_CONTEXT_LENGTH`, else the tier profile's context, capped by the model's ceiling), and `capped` says why memory took it below that, with the numbers. `--json` carries the rows as `chat_contexts`.
 
-`noo cluster show <node>` also prints a **GPUs** table (index, name, memory, shortened uuid) when the node reports its cards, and `--json` carries them as `gpus` with each full `uuid`. An NVIDIA agent sends `gpus` in its heartbeats, read from one `nvidia-smi` query at most once a minute (a probe that errors keeps the last list for up to five minutes; one that answers with no valid list clears it at once) (`index, uuid, name, memory.total`); the list is all or nothing, so a card whose uuid or memory `nvidia-smi` cannot print leaves the node with no list. The gateway keeps the list only when it is well formed (at most 16 cards, each a uuid of the form `GPU-<hex and dashes>`, a name of at most 128 characters and a finite memory), and a heartbeat without `gpus` clears it. A node on an older agent, a Mac, or a host without `nvidia-smi` shows no GPUs table.
+`noo cluster show <node>` also prints a **GPUs** table (index, name, memory, shortened uuid) when the node reports its cards, and `--json` carries them as `gpus` with each full `uuid`. An NVIDIA agent sends `gpus` in its heartbeats, read from one `nvidia-smi` query at most once a minute (a probe that errors keeps the last list for up to five minutes; one that answers with no valid list clears it at once) (`index, uuid, name, memory.total`); the list is all or nothing, so a card whose uuid or memory `nvidia-smi` cannot print leaves the node with no list. The gateway keeps the list only when it is well formed (at most 16 cards, each a uuid of the form `GPU-<hex and dashes>`, a name of at most 128 characters and a finite memory), and a heartbeat without `gpus` clears it. A beat sends the held list even when the model or memory probe of that beat failed, and a re-registration of the same node (an agent restart) keeps the stored list until its first heartbeat replaces or clears it. A node on an older agent, a Mac, or a host without `nvidia-smi` shows no GPUs table.
 
 Both the tuned context and the decided one are sized on a **declared basis**: the node's RAM less a 10% headroom, less 2.5 GB for the stack on the controller's own box, less every declared model at its weights' file size plus its cache and overhead. A live memory reading is never used, because Ollama's resident figure leaves out the memory-mapped weights and so reads the box emptier the moment a model loads. The same box with the same placements therefore always gets the same context, loaded or not. On the controller's own box, when the chat model runs in the stack's own Ollama (the agent manages no Ollama there, as on a one-box), the slots counted are the stack's `compose_env` `OLLAMA_EMBED_NUM_PARALLEL`, whatever the placement says, because that daemon never takes a placement's env. The cache per token comes from one table: where config/model-capabilities.json has a row (every model the install wizard offers has one, derived from the model's own layers, KV heads and head size at full attention, or measured), else the architecture the node reports for the model (the agent reads it from Ollama), else an estimate from the weights. The reason line says which. `noo cluster place` prints the context it chose and why; a placement keeps its context when it is placed again with the same model and target, including on upgrade. To re-run the tuner deliberately: `noo cluster place <node> ollama <model> --retune`.
 
@@ -286,9 +286,12 @@ A model larger than the cards you name (weights known, against
 that `--force` passes, like any fit verdict. The fit also keeps a ledger per
 card when any placement on the node is bound to cards: each vLLM placement
 claims `GPU_MEMORY_UTILIZATION` (default 0.9) of every card it holds (the
-cards it names; with none named, cards `0` to `N-1` for `--gpus N`, default one,
-and every card for a count of `all`), and a card claimed beyond its memory does
-not fit. The refusal names the card and the placements on it, and `noo cluster
+cards it names; with none named, cards `0` to `N-1` for `--gpus N`, default one;
+a vLLM count is a whole number and `all` is refused), and a card claimed beyond
+its memory does not fit. A pin naming a card the node does not report claims no
+card and is judged in the pool. Only vLLM is counted per card: beside a
+card-bound placement, an `ollama` or `llamacpp` placement on the GPU is noted as
+able to load on any card. The refusal names the card and the placements on it, and `noo cluster
 fit <node>` prints one line per card (`--json` adds `cards`). A node with no
 placement bound to cards is budgeted on its GPU pool alone, as before.
 
@@ -320,9 +323,12 @@ lane and model on it or `free`, and `held by <owner>` while it is lent); `--json
 adds a `cards` array to those nodes, and a single-card node with no lane is
 unchanged. `noo cluster verify` has a `lane health` row for each named lane
 (its detail begins with the full key, `vllm:b=<model>: serving, routed`) and a
-`gpu cards` row that fails when one card is pinned by two placements or a lane's
-card is no longer reported, and warns for a named lane with no card; both are
-absent on a node with no lane. See "Multiple GPUs" in the operator manual.
+`gpu cards` row that fails when one card is held by two placements (an unpinned
+vLLM holds cards `0` to `N-1`) or a placement's card is missing from the cards
+the node reports, and warns when the node reports no cards yet or a named lane
+has no card. `lane health` appears only for a node with a named vLLM lane; `gpu
+cards` for any node with a card-pinned placement or a named lane. A named lane
+that is down is reported once, in `lane health`. See "Multiple GPUs" in the operator manual.
 
 `noo cluster fit` budgets each placement against its own pool: a gpu
 placement against GPU memory (`vram`, or the `unified` GPU share on Apple

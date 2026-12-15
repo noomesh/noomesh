@@ -183,3 +183,31 @@ func (g *blockingCards) DetectGPUCards() ([]hardware.GPUCard, error) {
 	<-g.release
 	return g.cards, nil
 }
+
+// A failed model/VRAM probe drops gpu_model and vram_gb (the controller keeps
+// its last value) but not the cards: the beat still sends the cached list, so
+// one failed probe never makes a node look like it lost its cards.
+func TestHeartbeatKeepsGPUsWhenTheModelProbeFails(t *testing.T) {
+	srv, cap := captureServer(t)
+	gpu := &identityGPU{
+		scriptedGPU: scriptedGPU{model: "Tesla P40", vram: 24, count: 1},
+		cards:       []hardware.GPUCard{{Index: 0, UUID: "GPU-00000000-0000-0000-0000-00000000000a", Name: "Tesla P40", VRAMGB: 24}},
+	}
+	r := newReporterWith(srv.URL, gpu, func() (map[string]string, error) { return map[string]string{}, nil })
+	clock := time.Unix(1000, 0)
+	r.gpuCards.now = func() time.Time { return clock }
+	r.SendHeartbeat()
+	if _, ok := cap.last(&cap.beats)["gpus"]; !ok {
+		t.Fatal("the first beat sends the cards")
+	}
+	gpu.set("", 0, 0, errors.New("nvidia-smi: timeout"))
+	clock = clock.Add(time.Second)
+	r.SendHeartbeat()
+	beat := cap.last(&cap.beats)
+	if _, ok := beat["gpus"]; !ok {
+		t.Fatalf("a failed model probe dropped the cards: %v", beat)
+	}
+	if _, ok := beat["gpu_model"]; ok {
+		t.Fatalf("gpu_model must stay omitted on a failed probe: %v", beat)
+	}
+}

@@ -2622,12 +2622,16 @@ fn render_fit_cards(cards: &serde_json::Value, verdict_cell: &dyn Fn(&str) -> St
             .map(|a| a.iter().map(|x| format!("{} {:.1} GB", x["backend"].as_str().unwrap_or("?"), x["gb"].as_f64().unwrap_or(0.0))).collect())
             .unwrap_or_default();
         let by = if claims.is_empty() { "free".to_string() } else { format!("{} claimed", claims.join(" + ")) };
+        // A card that reports no memory is listed, never judged.
+        let (size, verdict) = if c["size_known"] == false {
+            ("size not reported".to_string(), "not judged".to_string())
+        } else {
+            (format!("{:.1} GB", c["vram_gb"].as_f64().unwrap_or(0.0)), verdict_cell(c["verdict"].as_str().unwrap_or("?")))
+        };
         out.push_str(&format!(
-            "  card {}  {}  {:.1} GB: {by}, {}\n",
+            "  card {}  {}  {size}: {by}, {verdict}\n",
             c["index"].as_u64().map(|i| i.to_string()).unwrap_or_else(|| "?".into()),
             super::cluster_gpu::short_uuid(c["uuid"].as_str().unwrap_or("?")),
-            c["vram_gb"].as_f64().unwrap_or(0.0),
-            verdict_cell(c["verdict"].as_str().unwrap_or("?")),
         ));
     }
     out
@@ -2720,7 +2724,13 @@ pub(crate) fn render_fit(node: &str, r: &serde_json::Value) -> String {
     let total_of = if pools.len() == 1 { format!(" of {} GB", gb(&pools[0]["total_gb"])) } else { String::new() };
     out.push_str(&format!("total {} GB{}: {}\n", gb(&r["total_gb"]), total_of, verdict_cell(r["verdict"].as_str().unwrap_or("?"))));
     if r["verdict"] == "does_not_fit" {
-        out.push_str(&format!("short by {} GB; `noo cluster place` refuses this unless --force\n", gb(&r["shortfall_gb"])));
+        // With a per-card ledger the figure is the larger of the pool's and the
+        // largest card's shortfall (never their sum): say which it is.
+        let on = match r["shortfall_card"].as_u64() {
+            Some(i) => format!(" on card {i} (the most any one card is over; the pool alone is short by less)"),
+            None => String::new(),
+        };
+        out.push_str(&format!("short by {} GB{on}; `noo cluster place` refuses this unless --force\n", gb(&r["shortfall_gb"])));
     }
     if r["verdict"] == "unknown" {
         out.push_str("can't judge: a size or a memory figure is missing (see below); `noo cluster place` does not refuse on that\n");
@@ -5357,5 +5367,21 @@ mod status_cards_tests {
         let out = render_fit("node-a", &with);
         assert!(out.contains("card 0  GPU-1a2b3c4d  24.0 GB: vllm 21.6 GB claimed,"), "{out}");
         assert!(out.contains("card 1  GPU-5e6f7a8b  24.0 GB: free,"), "{out}");
+    }
+
+    /// With a card ledger the shortfall is the larger of the pool's and one
+    /// card's: the fit screen says it is a card's, and a card that reports no
+    /// memory is listed, not judged.
+    #[test]
+    fn the_fit_screen_says_which_shortfall_it_prints_and_lists_an_unsized_card() {
+        let mut r = json!({"verdict": "does_not_fit", "total_gb": 64.8, "shortfall_gb": 19.2, "budgets": [], "models": [],
+            "cards": [{"index": 0, "uuid": A, "vram_gb": 24.0, "claims": [{"backend": "vllm", "gb": 21.6}], "verdict": "does_not_fit"},
+                      {"index": 1, "uuid": B, "vram_gb": 0.0, "size_known": false, "claims": [{"backend": "vllm:b", "gb": 0.0}], "verdict": "unknown"}]});
+        let plain = render_fit("node-a", &r);
+        assert!(plain.contains("short by 19.2 GB;"), "{plain}");
+        assert!(plain.contains("card 1  GPU-5e6f7a8b  size not reported: vllm:b 0.0 GB claimed, not judged"), "{plain}");
+        r["shortfall_card"] = json!(0);
+        let on = render_fit("node-a", &r);
+        assert!(on.contains("short by 19.2 GB on card 0 ("), "{on}");
     }
 }

@@ -731,7 +731,7 @@ pub(crate) const ROWS: &[Row] = &[
         name: "gpu cards",
         scope: Scope::Node,
         verdicts: &[Verdict::Warn, Verdict::Fail],
-        meaning: "Whether the cards the node's vLLM placements are bound to (a lane's `--gpu`) are each held by one placement (or shared by agreement on GPU_MEMORY_UTILIZATION), are still reported by the node, and whether a named lane names any card.",
+        meaning: "Whether the cards the node's vLLM placements hold (the cards a placement is pinned to, or cards 0 to N-1 for an unpinned one) are each held by one placement (or shared by agreement on GPU_MEMORY_UTILIZATION), are still reported by the node, and whether a named lane names any card. Warns, never fails, while the node reports no cards yet.",
         clears: "Place the lane on another card: `noo cluster place <node> vllm <model> --lane <lane> --gpu <index>`; `noo cluster gpu status <node>` lists the cards; or `noo cluster unplace <node> <lane key>`.",
         findings: &[],
         shown_as: None,
