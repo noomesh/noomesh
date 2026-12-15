@@ -471,6 +471,22 @@ async fn ended(eng: &Arc<Engine>, id: Uuid, secs: u64) -> store::BatchRow {
     }
 }
 
+/// Like [`ended`], lifting the retry holds each round: the retries run back
+/// to back, so the test does not wait out a Retry-After on the wall clock.
+async fn ended_without_holds(eng: &Arc<Engine>, id: Uuid, secs: u64) -> store::BatchRow {
+    let who = Who { all: true, ..Who::default() };
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        eng.release_holds();
+        let row = store::load_visible(eng.db(), &who, id).await.expect("read").expect("the batch exists");
+        if is_ended(&row.status) {
+            return row;
+        }
+        assert!(Instant::now() < until, "the batch did not end in {secs}s: {}", row.status);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn items_of(db: &PgPool, id: Uuid) -> Vec<store::ItemRow> {
     store::load_items(db, id, false, 500, 0).await.expect("items").0
 }
@@ -542,7 +558,7 @@ async fn a_busy_answer_is_retried_and_then_succeeds() {
     eng.start_loop();
     let who = caller_for(Some(uuid_of(&db, &alice.sub).await), None, "alice");
     let sub = submit(&eng, &who, &spec_of(&["x"], json!({})), None).await.expect("submits");
-    let row = ended(&eng, sub.batch_id, 30).await;
+    let row = ended_without_holds(&eng, sub.batch_id, 60).await;
     assert_eq!((row.status.as_str(), row.done), ("completed", 1));
     let items = items_of(&db, sub.batch_id).await;
     assert_eq!(items[0].attempts, 2);
@@ -558,7 +574,7 @@ async fn three_busy_answers_fail_with_retries_exhausted() {
     eng.start_loop();
     let who = caller_for(Some(uuid_of(&db, &alice.sub).await), None, "alice");
     let sub = submit(&eng, &who, &spec_of(&["x"], json!({})), None).await.expect("submits");
-    let row = ended(&eng, sub.batch_id, 40).await;
+    let row = ended_without_holds(&eng, sub.batch_id, 60).await;
     assert_eq!((row.status.as_str(), row.failed), ("partial", 1));
     let items = items_of(&db, sub.batch_id).await;
     assert_eq!(items[0].attempts, 3);
@@ -928,16 +944,27 @@ async fn the_sweep_fails_a_silent_runner_and_expires_old_results() {
 }
 
 #[tokio::test]
-async fn an_erased_account_takes_its_batches_with_it() {
+async fn both_tables_follow_the_account_and_the_batch() {
     let _g = DB_LOCK.lock().await;
     let Some(db) = scratch("ib_cascade").await else { return };
+    // The catalogue says it: the owner column and the item's batch column cascade.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT conrelid::regclass::text, confdeltype::text FROM pg_constraint \
+         WHERE contype = 'f' AND conrelid IN ('noo_inference_batches'::regclass, 'noo_inference_batch_items'::regclass)",
+    )
+    .fetch_all(&db)
+    .await
+    .expect("constraints");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|(_, d)| d == "c"), "{rows:?}");
+    // Deleting a batch takes its items.
     let alice = account(&db, "alice", Role::User).await;
     let who = caller_for(Some(uuid_of(&db, &alice.sub).await), None, "alice");
     let id = match store::insert_batch(&db, &who, &spec_of(&["x"], json!({})), None, "i").await.expect("inserts") {
         store::Inserted::New(id) => id,
         _ => panic!("expected a new batch"),
     };
-    sqlx::query("DELETE FROM noo_users WHERE username = 'alice'").execute(&db).await.expect("delete");
+    sqlx::query("DELETE FROM noo_inference_batches WHERE batch_id = $1").bind(id).execute(&db).await.expect("delete");
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM noo_inference_batch_items WHERE batch_id = $1").bind(id).fetch_one(&db).await.expect("count");
     assert_eq!(left, 0);
 }

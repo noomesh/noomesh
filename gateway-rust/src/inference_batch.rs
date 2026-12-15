@@ -1280,6 +1280,18 @@ impl Engine {
         }
     }
 
+    /// Test hook: lift every retry hold so a requeued item is released by the
+    /// next tick instead of after its Retry-After.
+    #[cfg(test)]
+    pub(crate) fn release_holds(&self) {
+        for b in self.lock().batches.iter_mut() {
+            for it in b.items.iter_mut() {
+                it.not_before = None;
+            }
+        }
+        self.nudge();
+    }
+
     /// The item is over in memory; a batch with every item over leaves it.
     fn mark_ended(&self, batch_id: Uuid, seq: usize) {
         let mut inner = self.lock();
