@@ -311,9 +311,9 @@ and the gateway remembers which engine (a node's backend lane) served it:
 the caller's next request is ranked as usual and that engine is then moved to
 the front when it stands as well as the first candidate (not degraded,
 unhealthy, stalled, held, draining or reported full) and carries at most one
-more request in flight than that candidate. Without `user`, or with one that
-is longer or not a string, the request is routed exactly as without this
-feature. What this never does:
+more request in flight than that candidate. A `user` that is longer or not a
+string earns no `user` entry (the prompt key below still applies). What this
+never does:
 
 - It never overrides a pin. A `node` pin (strict or not) still decides the
   node: affinity only picks among that node's own lanes. A named `model`
@@ -341,6 +341,25 @@ and the remembered engine differ, affinity wins only within that slack. The
 `affinity=hit|moved|none|skipped_standing|skipped_load`, and
 `noo_chat_affinity_total{result}` counts the same results for requests that
 carried a usable `user`. `/v1/responses` does not use affinity.
+
+A caller that sends no `user` is followed by its prompt instead: the mesh
+keeps a caller's follow-up request on the engine that already read its
+prompt, by `user` when sent and by the prompt's leading messages otherwise.
+The gateway takes a chain of keyed hashes over the request (the caller's
+identity, class, model, the leading system messages, `tools` in the order
+sent and the reasoning settings, then each further message in turn), and
+after a serve remembers the last two message boundaries against the engine
+that answered. A later request whose chain reaches one of them follows it:
+the next round of a tool loop contains the previous round's whole request,
+so it matches; a request that shares only the system text and tools, or that
+comes from another caller, does not. A match must cover at least
+`inference.affinity_min_prefix_bytes` (default 2048) of hashed content, at
+most 64 messages and 256 KiB per request are hashed, and nothing is hashed
+when the class has only one candidate of its own tier. Nothing of the prompt
+is stored or logged, only the hashes, with the same bound, lifetime, slack
+and pin rules as `user`. When both a prompt match and a `user` entry exist,
+the prompt match wins. The log lines add `affinity_key=user|prefix|none`
+and the metric a `key` label.
 
 The gateway tries
 candidates in order (non-degraded before degraded, healthy before not,

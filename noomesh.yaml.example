@@ -190,6 +190,9 @@ inference:
   # How many more requests in flight than the first candidate that engine may
   # carry and still be moved ahead of it (default 1, 0 to 8).
   # affinity_slack: 1
+  # The least prompt content (bytes) a prompt-prefix match must cover to steer
+  # a request that sends no `user` (default 2048).
+  # affinity_min_prefix_bytes: 2048
   vllm_max_model_len: 16384   # env VLLM_MAX_MODEL_LEN
   vllm_max_tokens: 4096       # env VLLM_MAX_TOKENS — output reserve; keep ≥256 for thinking models
 

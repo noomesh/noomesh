@@ -82,7 +82,10 @@ fn the_jwt_lane_derives_the_owner_from_the_credential() {
     assert!(ext.contains(r#"bind_identity(None, None, Some(consumer), None, "batch")"#));
     assert!(ext.contains("consumer.user"), "a bound key's batches belong to its account");
     // The body cannot name an owner: the renderer accepts no such field.
-    for k in ["owner", "user", "user_id", "consumer", "actor", "source"] {
+    // (`user` is the chat field that keys caller affinity on the service-key
+    // lane; it names no owner: the owner is the credential, and the JWT lane
+    // refuses it for a User, see the renderer's tests.)
+    for k in ["owner", "user_id", "consumer", "actor", "source"] {
         assert!(ib::render(&json!({"items": [{"id": "a", "prompt": "x"}], k: "x"}), 64, Profile::Full).is_err(), "{k}");
         assert!(ib::render(&json!({"items": [{"id": "a", "prompt": "x", k: "x"}]}), 64, Profile::Full).is_err(), "{k}");
     }
