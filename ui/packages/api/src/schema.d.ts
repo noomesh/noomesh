@@ -11487,6 +11487,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/external/inference/batches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get batches
+         * @description [native] A batch of chat items as its submitter sees it (service key, scope `chat`): status, counts and the items; `wait` (at most 25 s) holds the call until the batch ends, or with `after_done` until more items than that have ended. A batch another caller submitted is a 404.
+         */
+        get: operations["batch_get_external"];
+        put?: never;
+        /**
+         * Create batches
+         * @description [native] Submit a batch of chat items (service key, scope `chat`): one call takes an array of items, runs each through the single-chat path under a bound and answers 200 with every item when the batch ends inside `wait` seconds, else 202 with the handle and the items finished so far.
+         */
+        post: operations["batch_submit_external"];
+        /**
+         * Delete batches
+         * @description [native] Cancel a batch of chat items (service key, scope `chat`): the runner stops the running items, ends the rest as cancelled and keeps the results already finished. A batch another caller submitted is a 404.
+         */
+        delete: operations["batch_cancel_external"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/external/inference/batches/{batch_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get batches
+         * @description [native] A batch of chat items as its submitter sees it (service key, scope `chat`): status, counts and the items; `wait` (at most 25 s) holds the call until the batch ends, or with `after_done` until more items than that have ended. A batch another caller submitted is a 404.
+         */
+        get: operations["batch_get_external"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete batches
+         * @description [native] Cancel a batch of chat items (service key, scope `chat`): the runner stops the running items, ends the rest as cancelled and keeps the results already finished. A batch another caller submitted is a 404.
+         */
+        delete: operations["batch_cancel_external"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/inference/batches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create batches
+         * @description [native] Submit a batch of chat items (User tier and up): one call takes an array of items, runs each through the single-chat path under a bound and answers 200 with every item when the batch ends inside `wait` seconds, else 202 with the handle and the items finished so far.
+         */
+        post: operations["batch_submit_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/inference/batches/{batch_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get batches
+         * @description [native] A batch of chat items as its owner sees it (User tier and up; an Operator or above sees any): status, counts and the items; `wait` (at most 25 s) holds the call until the batch ends, or with `after_done` until more items than that have ended. A batch another account submitted is a 404.
+         */
+        get: operations["batch_get_user"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete batches
+         * @description [native] Cancel a batch of chat items (User tier and up; an Operator or above may cancel any): the runner stops the running items, ends the rest as cancelled and keeps the results already finished. A batch another account submitted is a 404.
+         */
+        delete: operations["batch_cancel_user"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -27734,6 +27830,194 @@ export interface operations {
                         char_count?: number;
                         text?: string;
                         truncated?: boolean;
+                    };
+                };
+            };
+        };
+    };
+    batch_get_external: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    batch_submit_external: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    batch_cancel_external: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    batch_get_external: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    batch_cancel_external: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    batch_submit_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    batch_get_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    batch_cancel_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
                     };
                 };
             };
