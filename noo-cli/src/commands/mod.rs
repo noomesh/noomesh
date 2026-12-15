@@ -68,6 +68,7 @@ pub mod harrier_store;
 pub mod health;
 pub mod heartbeat;
 pub mod inference;
+pub mod inference_batch;
 pub mod jobs;
 pub mod kiosk;
 pub mod kiosk_seat;
@@ -176,6 +177,7 @@ pub use heartbeat::{
     heartbeat_proposals, heartbeat_reject, heartbeat_review_existing, heartbeat_remove, heartbeat_run, heartbeat_set_schedule, heartbeat_status, heartbeat_toggle,
 };
 pub use inference::{inference_agent, inference_run};
+pub use inference_batch::{inference_batch_cancel, inference_batch_run, inference_batch_status};
 pub use jobs::{
     jobs_cancel, jobs_drain, jobs_history, jobs_list, jobs_pause, jobs_reprioritize, jobs_resume,
     jobs_run, jobs_scheduler, jobs_status, jobs_submit, jobs_undrain,

@@ -895,6 +895,10 @@ a single `POST /api/external/chat/completions` (routing, failover, the node pin,
 usage accounting), concurrently under a bound. The call answers with a result
 per item when they finish inside `wait` seconds, else with a handle to poll.
 
+From a terminal: `noo inference batch` ([the recipe](../cli/fleet.md#run-many-prompts-as-one-batch)).
+From an MCP client: `noo_inference_batch`, `noo_inference_batch_status` and
+`noo_inference_batch_cancel` ([Batch inference](../channels/mcp-your-client.md#batch-inference)).
+
 | Lane | Method | Path | Who |
 |---|---|---|---|
 | service key, scope `chat` | POST | `/api/external/inference/batches` | the key's bound account, else the key's own name |

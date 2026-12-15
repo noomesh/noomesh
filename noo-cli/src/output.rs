@@ -6,7 +6,7 @@
 //! Exit codes are part of the agent API — scripts branch on them instead of
 //! parsing prose. Keep in sync with the table in main.rs and NOO_CLI.md.
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // Ok/Generic document the full contract even before a handler uses them
 pub enum ExitCode {
     Ok = 0,
@@ -19,6 +19,12 @@ pub enum ExitCode {
     /// (trust, a licence, consent, a reserve), or a step only they can do.
     /// What to run is printed. Not an error: the work so far stands.
     NeedsDecision = 6,
+    /// `noo inference batch`: the batch ended `partial` (some item failed or
+    /// was cancelled). The results that finished are printed; the code says
+    /// the set is not whole.
+    BatchPartial = 7,
+    /// `noo inference batch`: the batch ended `cancelled` or `expired`.
+    BatchEnded = 8,
 }
 
 /// Print an error (JSON on stderr in json mode, human text otherwise) and exit.

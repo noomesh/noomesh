@@ -21,7 +21,9 @@
 //!   - Errors go to stderr — as JSON (`{"error","code","hint"}`) in json mode.
 //!   - Exit codes: 0 ok, 1 generic, 2 usage, 3 gateway unreachable,
 //!     4 auth failed, 5 gateway returned an error status,
-//!     6 stopped for a decision (it will not decide for you; the command to run is printed).
+//!     6 stopped for a decision (it will not decide for you; the command to run is printed),
+//!     7 a batch ended partial (`noo inference batch`: some item failed or was cancelled),
+//!     8 a batch ended cancelled or expired.
 //!
 //! Environment parity with `noomesh/cli_utils.py`: loads the repo `.env`
 //! (already-exported vars win) and resolves the gateway URL the same way.
@@ -135,6 +137,11 @@ const NATIVE: &[(&[&str], Handler)] = &[
     (&["cluster", "status"], commands::cluster_status),
     (&["jobs", "list"], commands::jobs_list),
     (&["inference", "run"], commands::inference_run),
+    // Batch chat (gateway routes/inference_batch.rs). `status` and `cancel` come
+    // before the bare `batch`: dispatch takes the first prefix match.
+    (&["inference", "batch", "status"], commands::inference_batch_status),
+    (&["inference", "batch", "cancel"], commands::inference_batch_cancel),
+    (&["inference", "batch"], commands::inference_batch_run),
     (&["db", "status"], commands::db_status),
     (&["doctor", "docker"], commands::doctor_docker),
     (&["doctor", "privileges"], commands::doctor_privileges),
