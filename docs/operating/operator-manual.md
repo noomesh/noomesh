@@ -410,6 +410,19 @@ turns and other inference paths. Each caller can queue 16 requests, up to
 128 total. Overflow or a wait of 15 seconds returns HTTP 429 with
 `Retry-After: 1`. Backend availability checks still apply after admission.
 
+### Lanes of one node
+
+A class candidate `node/vllm` covers every vLLM lane running on that node (the
+default lane and each named one); `node/vllm:b` names a single lane. Each lane is
+its own candidate with its own slots, requests in flight, stall memory and GPU
+hold, so a pool or a class that already lists the node spreads over a second
+card as soon as its lane is placed (`noo cluster place <node> vllm <model> --lane
+b --gpu 1`), with no class edit. A node-wide GPU hold or drain takes every lane
+of the node out of routing; a stalled lane stands behind its sibling for five
+minutes. `noo cluster class list` prints one row per lane. A gateway that
+predates this routes only the default lane, and an agent that predates lanes
+reports none, so nothing changes until both are current.
+
 ### Batch chat shares the same backends
 
 `POST /api/inference/batches` (and `/api/external/inference/batches`) runs an
@@ -429,9 +442,13 @@ What keeps batch work off interactive callers:
   refusal, so it never takes a `chat_slots` place and is never sent an
   expected-wait answer.
 - Each item goes to one lane (a node's backend) of its own class, taken in
-  the order a single chat would try them; the fallback tier is not a lane. The
-  lane with the most room gets the item (ties by that order), and the item runs
-  with a non-strict preference for that node so it can still fail over. Nothing is
+  the order a single chat would try them; the fallback tier is not a lane. Each
+  lane of a node's engine (`vllm`, `vllm:b`) is its own lane here, counted by its
+  full backend key. The lane with the most room gets the item (ties by that
+  order), and the item runs with a non-strict preference for that node so it can
+  still fail over; when the node runs more than one lane of the class, the item
+  is also steered to the exact lane it was counted on (tried first, the rest
+  stay as failover), so two cards on one node each carry at most their own cap. Nothing is
   released when no single lane has room. A lane's cap: a backend that reports its
   slots gives a batch all but one, so one slot stays free for interactive chat (a
   single-slot backend gives a batch that one); a backend that reports none counts

@@ -573,7 +573,7 @@ pub fn lane_cap(backend: &str, slots_total: Option<u32>) -> u32 {
     match slots_total {
         Some(n) if n >= 2 => n - 1,
         Some(1) => 1,
-        _ if backend.starts_with("vllm") => VLLM_UNKNOWN_LANE_CAP,
+        _ if crate::backend_key::is_vllm(backend) => VLLM_UNKNOWN_LANE_CAP,
         _ => OTHER_UNKNOWN_LANE_CAP,
     }
 }
@@ -621,6 +621,12 @@ pub fn lanes_of(cands: &[classes::Candidate]) -> Vec<Lane> {
     out
 }
 
+/// Whether another of the selection's lanes runs on `lane`'s node: then an
+/// item counted on `lane` is steered to that exact lane, not only its node.
+pub fn node_has_other_lanes(lanes: &[Lane], lane: &Lane) -> bool {
+    lanes.iter().any(|l| l.node == lane.node && l.id() != lane.id())
+}
+
 /// The owner to serve next among `owners` (those with an item ready): the
 /// lowest pass, the earlier name on a tie. An owner without a pass is at 0.
 pub fn pick_owner(owners: &[String], pass: &HashMap<String, u64>) -> Option<usize> {
@@ -643,6 +649,11 @@ pub struct ExecJob {
     /// Turn thinking off on whichever engine answers, as the single route's
     /// raw branch does (a User-tier item).
     pub think_off: bool,
+    /// The `(node, backend key)` lane the gate counted the item on, set only
+    /// when that node runs more than one lane of the class: the chat path
+    /// tries it first. Internal to the gate; no request field or header
+    /// carries it.
+    pub lane: Option<(String, String)>,
 }
 
 /// Who answered, as the item reports it.
@@ -744,7 +755,8 @@ async fn run_chat(state: &AppState, job: ExecJob) -> Result<ExecOk, ExecErr> {
             crate::coordinator::thinking::disable_on_wire(b, "openai", &cand.backend, cand.backend.starts_with("cloud-"));
         }
     };
-    match raw_chat::chat_completions_with(state, &mut body, "batch", job.actor, &raw_chat::PinHeaders::default(), pin).await {
+    let lane = job.lane.as_ref().map(|(n, b)| (n.as_str(), b.as_str()));
+    match raw_chat::chat_completions_with(state, &mut body, "batch", job.actor, &raw_chat::PinHeaders::default(), lane, pin).await {
         Ok(Outcome::Json { data, served }) => Ok(ExecOk {
             data,
             served: ServedInfo {
@@ -1500,7 +1512,7 @@ impl Engine {
     /// Reserve the picked item on `lane`: it is `Running` from here, in
     /// memory, and counted against the lane. The body is assembled now, with
     /// a non-strict preference for the lane's node.
-    fn claim(&self, pick: &Pick, lane: Option<&Lane>) -> Option<Claimed> {
+    fn claim(&self, pick: &Pick, lane: Option<&Lane>, exact: bool) -> Option<Claimed> {
         let now = self.now();
         let mut inner = self.lock();
         if inner.running_total() >= self.slots {
@@ -1522,7 +1534,8 @@ impl Engine {
             }
             *assigned.entry(l.id()).or_insert(0) += 1;
         }
-        let job = ExecJob { body, actor: b.actor.clone(), think_off: b.think_off };
+        let steer = lane.filter(|_| exact).map(|l| (l.node.clone(), l.backend.clone()));
+        let job = ExecJob { body, actor: b.actor.clone(), think_off: b.think_off, lane: steer };
         let queued_ms = now.saturating_duration_since(b.accepted).as_millis().min(i64::MAX as u128) as i64;
         let it = &mut b.items[pick.seq];
         it.state = IState::Running;
@@ -1640,7 +1653,11 @@ impl Engine {
                 continue;
             }
             let before = lane.as_ref().map(|l| (self.seams.in_flight)(l));
-            let Some(claimed) = self.claim(&pick, lane.as_ref()) else { continue };
+            let exact = match (&lane, &lanes) {
+                (Some(l), Some(ls)) => node_has_other_lanes(ls, l),
+                _ => false,
+            };
+            let Some(claimed) = self.claim(&pick, lane.as_ref(), exact) else { continue };
             if !self.start(claimed).await {
                 continue;
             }

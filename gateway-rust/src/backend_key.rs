@@ -282,7 +282,12 @@ mod tests {
         let cfg = own_code(include_str!("config.rs"));
         assert!(fn_body(&cfg, "pub fn backend_port(").contains("\"vllm\" | \"vllm-secondary\" => Some(8000)"));
         let cl = own_code(include_str!("routes/cluster.rs"));
-        assert!(cl.contains("matches!(backend, \"vllm\" | \"vllm-secondary\" | \"ollama\" | \"llamacpp\")"));
+        // The class candidate's backend is an operator's input: its KIND must
+        // be an inference kind (a lane of one is a candidate), never the raw
+        // string compared with the names.
+        assert!(cl.contains("const CLASS_BACKEND_KINDS: [&str; 4] = [\"vllm\", \"vllm-secondary\", \"ollama\", \"llamacpp\"];"));
+        assert!(cl.contains("CLASS_BACKEND_KINDS.contains(&crate::backend_key::kind_of(backend))"));
+        assert!(!cl.contains("matches!(backend, \"vllm\" | \"vllm-secondary\" | \"ollama\" | \"llamacpp\")"));
         let chat = own_code(include_str!("chat_context.rs"));
         assert!(chat.contains("pub const STACK_BACKEND_CONTAINERS"));
     }

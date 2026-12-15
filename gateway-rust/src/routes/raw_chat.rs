@@ -1161,19 +1161,25 @@ pub async fn chat_completions(
     actor: UsageActor,
     pin: &PinHeaders,
 ) -> Result<Outcome, RawChatError> {
-    chat_completions_with(state, body, source, actor, pin, |_, _| {}).await
+    chat_completions_with(state, body, source, actor, pin, None, |_, _| {}).await
 }
 
 /// [`chat_completions`], with `adjust` applied to each candidate's body
 /// after its model is set: for a caller whose fields depend on the engine
 /// that will answer (`/api/inference`'s raw path turns thinking off on
 /// every engine's own switch, `thinking::disable_on_wire`).
+///
+/// `lane` is an in-process preference no request can set (it is not read
+/// from the body or a header): the `(node, backend key)` a caller of this
+/// crate wants tried first among the class's own candidates (the batch gate,
+/// which accounts per lane). See [`prefer_lane`].
 pub async fn chat_completions_with(
     state: &AppState,
     body: &mut Value,
     source: &'static str,
     actor: UsageActor,
     pin: &PinHeaders,
+    lane: Option<(&str, &str)>,
     adjust: impl Fn(&mut Value, &Candidate),
 ) -> Result<Outcome, RawChatError> {
     if !body.is_object() {
@@ -1182,9 +1188,12 @@ pub async fn chat_completions_with(
     budget_fits_thinking(body)?;
     let pin = node_pin(body, pin)?;
     let hint = coordinator::model_hint(body.get("model").and_then(Value::as_str)).map(str::to_string);
-    let (class, cands) = resolve_candidates(state, hint.as_deref(), pin.node.as_deref(), pin.strict)
+    let (class, mut cands) = resolve_candidates(state, hint.as_deref(), pin.node.as_deref(), pin.strict)
         .await
         .map_err(|e| e.naming_model(hint.as_deref()))?;
+    if let Some((node, backend)) = lane {
+        prefer_lane(&mut cands, node, backend);
+    }
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     if stream {
         body["stream_options"] = json!({"include_usage": true});
@@ -1198,6 +1207,18 @@ pub async fn chat_completions_with(
     })
     .await
     .map_err(|e| e.naming_model(hint.as_deref()))
+}
+
+/// Move the candidate on `(node, backend)` (the full backend key: `vllm:b`)
+/// to the front of the class's own candidates, the rest keeping their order.
+/// A candidate of the fallback tier, or one that is not there, changes
+/// nothing. The batch gate uses it to put an item on the exact lane it
+/// counted it against when its node runs more than one.
+pub fn prefer_lane(cands: &mut [Candidate], node: &str, backend: &str) {
+    let at = cands.iter().position(|c| !c.rank.starts_with("fallback,") && c.node_id == node && c.backend == backend);
+    if let Some(i) = at {
+        cands[..=i].rotate_right(1);
+    }
 }
 
 /// The smallest `max_tokens` a structured-output request may carry while
@@ -2477,5 +2498,54 @@ mod num_ctx_tests {
         let stamp = f.find("with_num_ctx(&path, &mut body, n);").expect("stamps the built body");
         let core = f.find("failover_core(&client, class, candidates, stream, Timeouts::PRODUCTION, deadline, retry_first, build,").expect("hands the wrapped builder over");
         assert!(ask < stamp && stamp < core, "{f}");
+    }
+}
+
+#[cfg(test)]
+mod lane_preference_tests {
+    use super::*;
+
+    fn cand(node: &str, backend: &str, rank: &str) -> Candidate {
+        let mut c = Candidate::synthetic(node.into(), backend.into(), "m".into(), format!("https://{node}.example"));
+        c.rank = rank.into();
+        c
+    }
+
+    fn order(c: &[Candidate]) -> Vec<String> {
+        c.iter().map(|c| format!("{}/{}", c.node_id, c.backend)).collect()
+    }
+
+    #[test]
+    fn the_preferred_lane_goes_first_and_the_rest_keep_their_order() {
+        let mut c = vec![cand("a", "vllm", "rank=vllm"), cand("a", "vllm:b", "rank=vllm"), cand("b", "vllm", "rank=vllm")];
+        prefer_lane(&mut c, "a", "vllm:b");
+        assert_eq!(order(&c), ["a/vllm:b", "a/vllm", "b/vllm"]);
+        prefer_lane(&mut c, "a", "vllm:b");
+        assert_eq!(order(&c), ["a/vllm:b", "a/vllm", "b/vllm"], "already first: unchanged");
+        prefer_lane(&mut c, "b", "vllm");
+        assert_eq!(order(&c), ["b/vllm", "a/vllm:b", "a/vllm"]);
+    }
+
+    #[test]
+    fn a_lane_that_is_absent_or_in_the_fallback_tier_changes_nothing() {
+        let mut c = vec![cand("a", "vllm", "rank=vllm"), cand("a", "vllm:b", "fallback,rank=vllm")];
+        prefer_lane(&mut c, "a", "vllm:b");
+        prefer_lane(&mut c, "a", "vllm:c");
+        prefer_lane(&mut c, "z", "vllm");
+        assert_eq!(order(&c), ["a/vllm", "a/vllm:b"]);
+    }
+
+    /// The preference is a parameter of the in-process call: the pin readers
+    /// take a node and strictness from the body and headers, and no field
+    /// or header names a backend.
+    #[test]
+    fn no_request_field_or_header_names_a_lane() {
+        let code = crate::test_src::own_code(include_str!("raw_chat.rs"));
+        let pin = crate::test_src::fn_body(&code, "pub fn node_pin(");
+        assert!(!pin.contains("backend") && !pin.contains("lane"), "{pin}");
+        let headers = crate::test_src::fn_body(&code, "pub fn pin_headers(");
+        assert!(!headers.contains("backend") && !headers.contains("lane"), "{headers}");
+        let with = crate::test_src::fn_body(&code, "pub async fn chat_completions_with(");
+        assert!(with.contains("prefer_lane(&mut cands, node, backend)"));
     }
 }

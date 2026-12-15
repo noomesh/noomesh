@@ -1097,6 +1097,90 @@ async fn a_declared_order_class_never_runs_more_than_its_cap_on_either_lane() {
     }
 }
 
+/// Like [`per_node_exec`], counting by the exact lane the gate steered the
+/// item to (`job.lane`, its backend key), which is what a node with two
+/// lanes needs.
+fn per_lane_exec(counts: Arc<PerNode>, hold: Duration, steered: Arc<std::sync::Mutex<Vec<Option<(String, String)>>>>) -> ExecFn {
+    Arc::new(move |job: ExecJob| {
+        let c = counts.clone();
+        let seen = steered.clone();
+        Box::pin(async move {
+            seen.lock().unwrap_or_else(|p| p.into_inner()).push(job.lane.clone());
+            let key = job.lane.as_ref().map(|(_, b)| b.clone()).unwrap_or_else(|| "none".into());
+            let now = {
+                let mut r = c.running.lock().unwrap_or_else(|p| p.into_inner());
+                let n = r.entry(key.clone()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            {
+                let mut p = c.peak.lock().unwrap_or_else(|p| p.into_inner());
+                let e = p.entry(key.clone()).or_insert(0);
+                *e = (*e).max(now);
+            }
+            tokio::time::sleep(hold).await;
+            {
+                let mut r = c.running.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(n) = r.get_mut(&key) {
+                    *n -= 1;
+                }
+            }
+            Ok(ExecOk { data: ok_data("ok"), served: served() })
+        }) as ExecFuture
+    })
+}
+
+#[test]
+fn a_node_with_two_lanes_steers_to_the_exact_lane_and_one_lane_to_the_node() {
+    let (a, b) = (node_lane("node_a", "vllm", Some(4), 0), node_lane("node_a", "vllm:b", Some(4), 0));
+    let other = node_lane("node_b", "vllm", Some(4), 0);
+    assert!(node_has_other_lanes(&[a.clone(), b.clone()], &a) && node_has_other_lanes(&[a.clone(), b.clone()], &b));
+    assert!(!node_has_other_lanes(&[a.clone(), other.clone()], &a), "one lane per node: the node pin is enough");
+    assert!(!node_has_other_lanes(std::slice::from_ref(&a), &a));
+    // The lanes of one node are distinct in the gate's own books.
+    assert_ne!(a.id(), b.id());
+    let cands = |backend: &str| {
+        let mut c = classes::Candidate::synthetic("node_a".into(), backend.into(), "m".into(), "https://node_a.example".into());
+        c.slots = Some(classes::Slots { in_flight: 0, total: 4, queued: 0 });
+        c
+    };
+    let lanes = lanes_of(&[cands("vllm"), cands("vllm:b")]);
+    assert_eq!(lanes.iter().map(|l| l.backend.as_str()).collect::<Vec<_>>(), ["vllm", "vllm:b"]);
+    assert_eq!(lane_cap("vllm:b", None), VLLM_UNKNOWN_LANE_CAP);
+    assert_eq!(lane_cap("vllm:b", Some(4)), 3);
+}
+
+#[tokio::test]
+async fn two_lanes_of_one_node_never_carry_more_than_their_cap_each() {
+    let _g = DB_LOCK.lock().await;
+    let Some(db) = scratch("ib_lane_one_node").await else { return };
+    let alice = account(&db, "alice", Role::User).await;
+    // One node, two vLLM lanes, four slots each: a cap of three batch items on each.
+    let lanes = vec![node_lane("node_a", "vllm", Some(4), 0), node_lane("node_a", "vllm:b", Some(4), 0)];
+    let counts = Arc::new(PerNode::default());
+    let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut seams = test_seams(per_lane_exec(counts.clone(), Duration::from_millis(150), steered.clone()));
+    seams.pass = lookup_of(lanes);
+    let c = counts.clone();
+    seams.in_flight = Arc::new(move |l: &Lane| c.live(&l.backend));
+    let eng = Engine::new(db.clone(), "test-instance".into(), 16, seams);
+    eng.start_loop();
+    let who = caller_for(Some(uuid_of(&db, &alice.sub).await), None, "alice");
+    let prompts: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+    let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+    let spec = spec_of(&refs, json!({"defaults": {"model": "m1"}, "concurrency": 16}));
+    let sub = submit(&eng, &who, &spec, None).await.expect("submits");
+    let row = ended(&eng, sub.batch_id, 60).await;
+    assert_eq!((row.status.as_str(), row.done), ("completed", 12));
+    let peak = counts.peaks();
+    assert!(peak.get("vllm").copied().unwrap_or(0) <= 3 && peak.get("vllm:b").copied().unwrap_or(0) <= 3, "{peak:?}");
+    assert!(peak.contains_key("vllm") && peak.contains_key("vllm:b"), "both lanes carry work: {peak:?}");
+    assert!(!peak.contains_key("none"), "every item was steered to a lane: {peak:?}");
+    for lane in steered.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        assert_eq!(lane.as_ref().map(|(n, _)| n.as_str()), Some("node_a"));
+    }
+}
+
 #[tokio::test]
 async fn a_dynamic_class_with_three_lanes_stays_within_each_lanes_cap() {
     let _g = DB_LOCK.lock().await;
