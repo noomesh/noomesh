@@ -11583,6 +11583,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/cluster/nodes/{node_id}/gpu/cards/hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create hold
+         * @description [native] POST /api/cluster/nodes/{node_id}/gpu/cards/hold: the same hold, for the cards the body's `gpu` names (a list of card indices and `GPU-...` UUIDs, the grammar of `noo cluster place --gpu`; required). The node's engines on those cards yield as a node-wide hold yields them (drain first, the same lease, expiry and refusals); engines on other cards keep serving and keep taking traffic. The cards are resolved to UUIDs here and sent to the agent as `gpu_devices`. A node whose agent does not advertise per-card holds is refused (`gpu_card_hold_unsupported`), never widened to the whole node. A gateway that predates per-card holds has no such route, so an older one answers 404 and nothing is held. Operator only; audited as `node_gpu_hold`.
+         */
+        post: operations["gpu_cards_hold"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/cluster/nodes/{node_id}/gpu/cards/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create release
+         * @description [native] POST /api/cluster/nodes/{node_id}/gpu/cards/release: ends the hold on the cards the body's `gpu` names (required; the grammar of a hold's), with the release's own `{operation_id?, generation?, force?, resume?: "now"}`: the ids must match each card's lease unless forced, and a body with no `operation_id` is a force of those cards. Each engine resumes when none of its cards is held any more. Operator only; audited as `node_gpu_release`.
+         */
+        post: operations["gpu_cards_release"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -28009,6 +28049,62 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    gpu_cards_hold: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    gpu_cards_release: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
         responses: {
             /** @description OK */
             200: {
