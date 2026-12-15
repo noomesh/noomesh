@@ -3583,7 +3583,7 @@ pub(crate) async fn gpu_hold_op(
                     if undone {
                         "the hold it took on the whole node was ended at once, and nothing is held"
                     } else {
-                        "it may be holding the whole node: check `noo cluster gpu status` and release it"
+                        "it may be holding the whole node: read its GPU status and release it"
                     }
                 ),
                 next: json!([super::bootstrap::next_cmd("noo upgrade --all", &[])]),
