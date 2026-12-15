@@ -83,6 +83,12 @@ func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	// One info series per card of a node with more than one: its cardinality is
+	// the card count, and a single-card node exports nothing new.
+	if s.gpuCards != nil {
+		writeGPUCards(&b, nodeID, s.gpuCards())
+	}
+
 	// Legacy credential lanes admitted since this agent started. Two fixed lanes: the label set is closed.
 	writeLegacyLanes(&b, nodeID, auth.LegacyLaneCounts())
 
@@ -108,5 +114,41 @@ func writeLegacyLanes(b *strings.Builder, nodeID string, counts map[string]uint6
 	b.WriteString("# TYPE noo_node_legacy_lane_uses_total counter\n")
 	for _, l := range lanes {
 		fmt.Fprintf(b, "noo_node_legacy_lane_uses_total{node_id=%q,lane=%q} %d\n", nodeID, l, counts[l])
+	}
+}
+
+// GPUCardMetric is one card of the node as the metrics page reports it.
+type GPUCardMetric struct {
+	Index  int
+	UUID   string
+	Name   string
+	VRAMGB float64
+	// Held is true while the card is lent (a per-card hold, or the whole node's).
+	Held bool
+}
+
+// writeGPUCards renders noo_gpu_card_info, one series per card, only for a
+// node with more than one card (a single-card node's series are unchanged).
+// The uuid label is the short form (`GPU-1a2b3c4d`): enough to tell cards
+// apart, so the label set stays small and the cardinality is the card count.
+func writeGPUCards(b *strings.Builder, nodeID string, cards []GPUCardMetric) {
+	if len(cards) < 2 {
+		return
+	}
+	sorted := append([]GPUCardMetric(nil), cards...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Index < sorted[j].Index })
+	b.WriteString("# HELP noo_gpu_card_info One series per GPU card of a multi-GPU node; held is 1 while the card is lent\n")
+	b.WriteString("# TYPE noo_gpu_card_info gauge\n")
+	for _, c := range sorted {
+		held := 0
+		if c.Held {
+			held = 1
+		}
+		short := c.UUID
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		fmt.Fprintf(b, "noo_gpu_card_info{node_id=%q,index=\"%d\",uuid=%q,name=%q,vram_gb=\"%.1f\",held=\"%d\"} 1\n",
+			nodeID, c.Index, short, c.Name, c.VRAMGB, held)
 	}
 }

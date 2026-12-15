@@ -165,6 +165,38 @@ mod tests {
         }
     }
 
+    /// The verify and status sites that ask "is this a vLLM?" ask the helper:
+    /// none compares a backend variable with an engine name.
+    #[test]
+    fn verify_and_status_sites_use_the_helper() {
+        use crate::test_src::{fn_body, own_code};
+        let verify = own_code(include_str!("commands/cluster_verify.rs"));
+        let cluster = own_code(include_str!("commands/cluster.rs"));
+        let sites: &[(&str, &str, bool)] = &[
+            (verify.as_str(), "pub(crate) fn vllm_placements(", true),
+            (verify.as_str(), "pub(crate) fn card_placements(", true),
+            (verify.as_str(), "pub(crate) fn lane_health_checks(", true),
+            (verify.as_str(), "pub(crate) fn gpu_cards_check(", true),
+            (verify.as_str(), "pub(crate) fn backend_doors_check_with(", true),
+            (cluster.as_str(), "pub(crate) fn shows_cards(", true),
+            (cluster.as_str(), "pub(crate) fn status_cards(", false),
+        ];
+        for (code, marker, helper) in sites {
+            let body = fn_body(code, marker);
+            if *helper {
+                assert!(body.contains("crate::backend_key::"), "{marker} asks the helper");
+            }
+            for engine in ["vllm", "vllm-secondary", "llamacpp", "ollama"] {
+                for op in ["==", "!="] {
+                    let pat = format!("{op} \"{engine}\"");
+                    assert!(!body.contains(&pat), "{marker} compares a backend with {engine}");
+                }
+            }
+        }
+        let doc = fn_body(verify.as_str(), "pub(crate) fn vllm_compute_check(");
+        assert!(doc.contains("n[\"vllm_placements\"]"), "the compute row reads the helper-built list");
+    }
+
     #[test]
     fn is_kind_and_is_vllm() {
         assert!(is_kind("vllm", "vllm") && is_kind("vllm:b", "vllm") && !is_kind("vllm:b", "ollama"));

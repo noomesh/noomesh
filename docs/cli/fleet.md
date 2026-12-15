@@ -283,9 +283,14 @@ and `--force` does not pass any of them (it passes fit verdicts only):
 
 A model larger than the cards you name (weights known, against
 `GPU_MEMORY_UTILIZATION` times those cards' memory) is a does-not-fit 409
-that `--force` passes, like any fit verdict. The fit counts a lane's share
-against its own cards, and a node with a lane budgets across all of its cards;
-there is no per-card ledger of what else sits on each card.
+that `--force` passes, like any fit verdict. The fit also keeps a ledger per
+card when any placement on the node is bound to cards: each vLLM placement
+claims `GPU_MEMORY_UTILIZATION` (default 0.9) of every card it holds (the
+cards it names; with none named, cards `0` to `N-1` for `--gpus N`, default one,
+and every card for a count of `all`), and a card claimed beyond its memory does
+not fit. The refusal names the card and the placements on it, and `noo cluster
+fit <node>` prints one line per card (`--json` adds `cards`). A node with no
+placement bound to cards is budgeted on its GPU pool alone, as before.
 
 The node agent stays the judge. It reads its own live card list and refuses what
 it cannot honour: a refusal is recorded as a start refusal whose text begins
@@ -308,6 +313,16 @@ no cards (`backend_lane_refused: a named lane names its cards`), so a lane never
 starts unpinned; a lane already running when its row loses its cards keeps
 running on the cards it started with and the refusal is recorded. A CLI placing
 a lane on a gateway that predates lanes says so and asks for an upgrade.
+
+`noo cluster status` adds a **gpu cards** section for a node with more than one
+card or a named lane: one line per card (index, short UUID, name, memory, the
+lane and model on it or `free`, and `held by <owner>` while it is lent); `--json`
+adds a `cards` array to those nodes, and a single-card node with no lane is
+unchanged. `noo cluster verify` has a `lane health` row for each named lane
+(its detail begins with the full key, `vllm:b=<model>: serving, routed`) and a
+`gpu cards` row that fails when one card is pinned by two placements or a lane's
+card is no longer reported, and warns for a named lane with no card; both are
+absent on a node with no lane. See "Multiple GPUs" in the operator manual.
 
 `noo cluster fit` budgets each placement against its own pool: a gpu
 placement against GPU memory (`vram`, or the `unified` GPU share on Apple

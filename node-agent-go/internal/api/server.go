@@ -87,6 +87,8 @@ type Server struct {
 	// (internal/gpuyield). nil = not wired; the routes then answer 503.
 	gpuHold    func(ctx context.Context, req gpuyield.HoldRequest) (gpuyield.Contention, error)
 	gpuRelease func(ctx context.Context, req gpuyield.ReleaseRequest) (gpuyield.Contention, error)
+	// gpuCards lists the node's cards for the metrics page. nil = not wired.
+	gpuCards func() []GPUCardMetric
 	// diskReclaim reports the node's own disk-reclaim state for /health.
 	diskReclaim func() any
 	// chatContext is the decided chat context per model (i802); nil = none.
@@ -194,6 +196,10 @@ func (s *Server) SetBusStatus(f func() BusStatus) { s.busStatus = f }
 
 // SetGPUWatch installs the GPU watchdog state provider (GPU nodes only).
 func (s *Server) SetGPUWatch(f func() any) { s.gpuWatch = f }
+
+// SetGPUCards installs the card list the metrics page reports per card
+// (`noo_gpu_card_info`).
+func (s *Server) SetGPUCards(f func() []GPUCardMetric) { s.gpuCards = f }
 
 // SetGPUHold installs the shared-GPU hold/release operations
 // (`noo cluster gpu hold|release`, via the gateway).

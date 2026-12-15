@@ -242,6 +242,12 @@ mod tests {
             (include_str!("routes/cluster.rs"), "pub(crate) fn is_vllm_backend("),
             (include_str!("routes/cluster.rs"), "pub(crate) fn validate_vllm_gpus("),
             (include_str!("coordinator/backend.rs"), "let inference_types = ["),
+            // The per-card ledger and the legacy node pin read the kind and the lane.
+            (include_str!("placement_fit.rs"), "pub fn card_ledger("),
+            (include_str!("placement_fit.rs"), "fn held_positions("),
+            (include_str!("routes/inference.rs"), "pub(crate) fn pick_chat_backend("),
+            (include_str!("routes/inference.rs"), "fn running_keys_of_kind<"),
+            (include_str!("routes/inference.rs"), "fn native_vllm_candidates("),
         ];
         // The exact-name shapes a kind site must not contain.
         let exact = |body: &str| -> Vec<String> {
@@ -290,5 +296,16 @@ mod tests {
         assert!(!cl.contains("matches!(backend, \"vllm\" | \"vllm-secondary\" | \"ollama\" | \"llamacpp\")"));
         let chat = own_code(include_str!("chat_context.rs"));
         assert!(chat.contains("pub const STACK_BACKEND_CONTAINERS"));
+        // Sites that deliberately do not apply to lanes (lanes are vLLM only):
+        // the static last-resort backend is an Ollama or the configured default,
+        // an operator's `--backend` override of the auto plan names an engine, and
+        // a user job names an engine kind.
+        let be = own_code(include_str!("coordinator/backend.rs"));
+        assert!(fn_body(&be, "pub(crate) fn placed_chat_model(").contains("backend == default_backend || backend == \"ollama\""));
+        assert!(fn_body(&cl, "fn apply_override(").contains("ov == \"vllm\""));
+        // The native-start health table names the default lane's port: identity.
+        assert!(fn_body(&cl, "fn backend_health(").contains("\"vllm\" => Some((8000, \"/health\"))"));
+        let adm = own_code(include_str!("routes/admin.rs"));
+        assert!(adm.contains("const USER_JOB_BACKENDS: &[&str] = &[\"vllm\", \"ollama\", \"llamacpp\"];"));
     }
 }

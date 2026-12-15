@@ -921,7 +921,8 @@ impl NodeChat {
 /// wrong, not the backend: 4xx, never the 502 it used to be.
 pub(crate) const NO_CHAT_STATUS: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
 
-/// The node's first chat-capable backend (vllm > ollama > llamacpp), or the
+/// The node's first chat-capable backend (vllm > ollama > llamacpp; within a
+/// kind the default lane, then the named lanes in lane order), or the
 /// `(backend, model)` pairs it runs when none may serve chat. Pure: the
 /// caller supplies the node's `running_backends` and the declared non-chat
 /// `(node, backend)` set (`coordinator::non_chat_backends`, the one the
@@ -932,15 +933,26 @@ pub(crate) fn pick_chat_backend(
     non_chat: &std::collections::HashSet<(String, String)>,
 ) -> Result<(String, String), Vec<(String, String)>> {
     let mut skipped = Vec::new();
-    for bt in ["vllm", "ollama", "llamacpp"] {
-        let Some(m) = running.get(bt).and_then(|m| m.as_str()).filter(|m| !m.is_empty()) else { continue };
-        if non_chat.contains(&(node_id.to_string(), bt.to_string())) || crate::coordinator::classes::is_embedding_model_name(m) {
-            skipped.push((bt.to_string(), m.to_string()));
-            continue;
+    for kind in ["vllm", "ollama", "llamacpp"] {
+        for bt in running_keys_of_kind(running, kind) {
+            let Some(m) = running.get(bt).and_then(|m| m.as_str()).filter(|m| !m.is_empty()) else { continue };
+            if non_chat.contains(&(node_id.to_string(), bt.to_string())) || crate::coordinator::classes::is_embedding_model_name(m) {
+                skipped.push((bt.to_string(), m.to_string()));
+                continue;
+            }
+            return Ok((bt.to_string(), m.to_string()));
         }
-        return Ok((bt.to_string(), m.to_string()));
     }
     Err(skipped)
+}
+
+/// The running backend keys of engine `kind`: the default lane first (the bare
+/// kind), then the named lanes in lane-name order. A node with no named lane
+/// has the bare kind or nothing, so it is read as `running.get(kind)` always was.
+fn running_keys_of_kind<'a>(running: &'a serde_json::Map<String, Value>, kind: &str) -> Vec<&'a str> {
+    let mut keys: Vec<&str> = running.keys().map(String::as_str).filter(|k| crate::backend_key::is_kind(k, kind)).collect();
+    keys.sort_by_key(|k| crate::backend_key::lane_of(k).map(str::to_string));
+    keys
 }
 
 /// The refusal for a chat pinned to a node that serves no chat, naming what
@@ -1346,7 +1358,7 @@ async fn compat_model_detail(
 fn native_vllm_candidates(cands: &[crate::coordinator::classes::Candidate]) -> Vec<crate::coordinator::classes::Candidate> {
     cands
         .iter()
-        .filter(|c| c.backend.starts_with("vllm") && !coordinator::is_node_agent_url(&c.url))
+        .filter(|c| crate::backend_key::is_vllm(&c.backend) && !coordinator::is_node_agent_url(&c.url))
         .cloned()
         .collect()
 }
@@ -2095,6 +2107,48 @@ mod pinned_no_chat_tests {
     fn no_backends_is_not_a_no_chat_refusal() {
         let got = pick_chat_backend("x", &running(serde_json::json!({"ollama": ""})), &HashSet::new());
         assert_eq!(got, Err(vec![]));
+    }
+
+    /// A node whose only running chat engine is a named lane is a usable pin;
+    /// the default lane is tried first, then the lanes in lane-name order.
+    #[test]
+    fn a_node_whose_only_chat_engine_is_a_named_lane_is_usable() {
+        let rb = running(serde_json::json!({"vllm:b": "gemma"}));
+        assert_eq!(pick_chat_backend("node-a", &rb, &HashSet::new()), Ok(("vllm:b".to_string(), "gemma".to_string())));
+        // Default lane first, whatever the map's order; then lanes by name.
+        let rb = running(serde_json::json!({"vllm:c": "c-model", "vllm:b": "b-model", "vllm": "d-model"}));
+        assert_eq!(pick_chat_backend("node-a", &rb, &HashSet::new()), Ok(("vllm".to_string(), "d-model".to_string())));
+        let rb = running(serde_json::json!({"vllm:c": "c-model", "vllm:b": "b-model", "ollama": "o"}));
+        assert_eq!(pick_chat_backend("node-a", &rb, &HashSet::new()), Ok(("vllm:b".to_string(), "b-model".to_string())));
+        // A lane that serves an embedder or is declared non-chat is skipped, and reported.
+        let rb = running(serde_json::json!({"vllm:b": "harrier", "vllm:c": "chat-model"}));
+        assert_eq!(pick_chat_backend("node-a", &rb, &HashSet::new()), Ok(("vllm:c".to_string(), "chat-model".to_string())));
+        let rb = running(serde_json::json!({"vllm:b": "gemma"}));
+        assert_eq!(pick_chat_backend("node-a", &rb, &non_chat(&[("node-a", "vllm:b")])), Err(vec![("vllm:b".to_string(), "gemma".to_string())]));
+        // Another kind's lane key, a vllm-secondary and a malformed key are not vllm lanes.
+        let rb = running(serde_json::json!({"vllm-secondary": "s", "vllm:": "x", "vllm:B": "y"}));
+        assert_eq!(pick_chat_backend("node-a", &rb, &HashSet::new()), Err(vec![]));
+    }
+
+    /// Plain backends pick exactly as before: the expectations are the
+    /// pre-lane rule (`running.get(kind)` in the order vllm, ollama, llamacpp).
+    #[test]
+    fn plain_backends_pick_as_before() {
+        let order = ["vllm", "ollama", "llamacpp"];
+        for mask in 0u8..8 {
+            let mut m = serde_json::Map::new();
+            for (i, k) in order.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    m.insert((*k).to_string(), serde_json::json!(format!("{k}-model")));
+                }
+            }
+            let want = order.iter().find(|k| m.contains_key(**k)).map(|k| (k.to_string(), format!("{k}-model")));
+            match (pick_chat_backend("n", &m, &HashSet::new()), want) {
+                (Ok(got), Some(w)) => assert_eq!(got, w, "mask {mask}"),
+                (Err(skipped), None) => assert!(skipped.is_empty(), "mask {mask}"),
+                (got, want) => panic!("mask {mask}: {got:?} vs {want:?}"),
+            }
+        }
     }
 
     #[test]
