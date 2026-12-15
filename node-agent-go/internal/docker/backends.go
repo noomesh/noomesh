@@ -701,6 +701,13 @@ func rerankerModelEnv(model string, envOverrides map[string]string) {
 // detect spec drift. Absent on containers created before this feature.
 const SpecHashLabel = "noo.spec.hash"
 
+// GPUDevicesLabel names the container label that carries the GPU UUIDs a
+// pinned vLLM engine was started on, comma-joined. Nothing else records them
+// (the device request is only readable by inspecting each container), and the
+// lane rules need them for a running lane whose placement row has since lost
+// its cards. Absent on an engine started unpinned or by an older agent.
+const GPUDevicesLabel = "noo.gpu.devices"
+
 // StartBackendSDK creates and starts a backend container using the Docker API directly.
 // This replaces the `docker compose up` shell-out, eliminating the Docker CLI dependency.
 //
@@ -1004,6 +1011,9 @@ func (c *Client) StartBackendSDK(ctx context.Context, backend, model string, gpu
 	// spec drift (env/image/port/tls edits) on a later pass and recreate.
 	if overrides.SpecHash != "" {
 		containerCfg.Labels[SpecHashLabel] = overrides.SpecHash
+	}
+	if len(overrides.GPUDevices) > 0 {
+		containerCfg.Labels[GPUDevicesLabel] = strings.Join(overrides.GPUDevices, ",")
 	}
 	if len(cmd) > 0 {
 		containerCfg.Cmd = cmd

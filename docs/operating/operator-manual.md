@@ -412,14 +412,17 @@ turns and other inference paths. Each caller can queue 16 requests, up to
 
 ### Lanes of one node
 
-A class candidate `node/vllm` covers every vLLM lane running on that node (the
-default lane and each named one); `node/vllm:b` names a single lane. Each lane is
+A class candidate `node/vllm` covers the default lane and the named vLLM lanes
+of that node that serve the same model; `node/vllm:b` names a single lane, and
+a lane the class names that way is that entry alone. Each lane is
 its own candidate with its own slots, requests in flight, stall memory and GPU
 hold, so a pool or a class that already lists the node spreads over a second
-card as soon as its lane is placed (`noo cluster place <node> vllm <model> --lane
-b --gpu 1`), with no class edit. A node-wide GPU hold or drain takes every lane
-of the node out of routing; a stalled lane stands behind its sibling for five
-minutes. `noo cluster class list` prints one row per lane. A gateway that
+card as soon as its lane serves the same model (`noo cluster place <node> vllm
+<model> --lane b --gpu 1`), with no class edit. A node-wide GPU hold or drain
+takes every vLLM lane of the node out of the dynamic `chat-default` and the
+derived classes; a declared class keeps its lanes listed and the held node
+refuses at its own admission, so the request moves to the next candidate. A
+stalled lane stands behind its sibling for five minutes. `noo cluster class list` prints one row per lane. A gateway that
 predates this routes only the default lane, and an agent that predates lanes
 reports none, so nothing changes until both are current.
 
@@ -446,10 +449,14 @@ What keeps batch work off interactive callers:
   lane of a node's engine (`vllm`, `vllm:b`) is its own lane here, counted by its
   full backend key. The lane with the most room gets the item (ties by that
   order), and the item runs with a non-strict preference for that node so it can
-  still fail over; when the node runs more than one lane of the class, the item
-  is also steered to the exact lane it was counted on (tried first, the rest
-  stay as failover), so two cards on one node each carry at most their own cap. Nothing is
-  released when no single lane has room. A lane's cap: a backend that reports its
+  still fail over; when the node runs more than one lane of one engine in the
+  class (`vllm` and `vllm:b`, not `vllm` and `ollama`), the item is also steered
+  to the exact lane it was counted on (tried first among lanes that stand as
+  well as it does, the rest stay as failover), so two cards on one node each
+  carry at most their own cap. An item with no model hint, or with a strict
+  node pin, is counted on its lane but placed by the chat path alone. A lane
+  that is stalled, held, draining or not serving is not chosen while another
+  lane is up. Nothing is released when no single lane has room. A lane's cap: a backend that reports its
   slots gives a batch all but one, so one slot stays free for interactive chat (a
   single-slot backend gives a batch that one); a backend that reports none counts
   as 8 for vLLM and 1 for Ollama and llama.cpp. Room is the cap minus the

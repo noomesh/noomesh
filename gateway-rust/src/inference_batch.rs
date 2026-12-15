@@ -555,6 +555,11 @@ pub struct Lane {
     pub slots_total: Option<u32>,
     /// The agent's count of open requests, every caller included.
     pub agent_in_flight: u32,
+    /// The chat path would demote or skip this lane now: stalled in the last
+    /// [`classes::STALL_DEMOTION`], held or draining, not healthy, or not
+    /// placed. The gate counts an item on such a lane only when every lane
+    /// of the class is in that state.
+    pub down: bool,
 }
 
 /// A lane's identity in the gate's own bookkeeping.
@@ -587,11 +592,17 @@ pub fn room(lane: &Lane, live_in_flight: usize, assigned: usize) -> i64 {
 }
 
 /// The lane an item goes to: the one with the most room, the earlier one (the
-/// order the chat path would try them) on a tie. `None` when no single lane
-/// has room.
+/// order the chat path would try them) on a tie. A lane the chat path would
+/// demote or skip ([`Lane::down`]) is never chosen while another lane is up;
+/// when every lane is down the chat path decides, as it always has. `None`
+/// when no single lane has room.
 pub fn choose_lane(lanes: &[Lane], busy: &dyn Fn(&Lane) -> (usize, usize)) -> Option<usize> {
     let mut best: Option<(usize, i64)> = None;
+    let any_up = lanes.iter().any(|l| !l.down);
     for (i, l) in lanes.iter().enumerate() {
+        if any_up && l.down {
+            continue;
+        }
         let (live, assigned) = busy(l);
         let r = room(l, live, assigned);
         if r > 0 && best.is_none_or(|(_, b)| r > b) {
@@ -616,15 +627,36 @@ pub fn lanes_of(cands: &[classes::Candidate]) -> Vec<Lane> {
             backend: c.backend.clone(),
             slots_total: c.slots.map(|s| s.total).filter(|t| *t > 0),
             agent_in_flight: c.slots.map(|s| s.in_flight).unwrap_or(0),
+            down: lane_is_down(c, classes::recently_stalled(&c.url, &c.backend), classes::lane_held(&c.node_id, &c.backend)),
         });
     }
     out
 }
 
-/// Whether another of the selection's lanes runs on `lane`'s node: then an
-/// item counted on `lane` is steered to that exact lane, not only its node.
+/// Whether the gate places an item on its counted lane at all, by the node
+/// preference and, where the node runs more than one lane of an engine, by
+/// the exact lane. Without a model hint the preference would change the class
+/// (a node pin with no model selects that node's whole pool), and a strict
+/// pin is the caller's own: such an item is counted on the lane but placed by
+/// the chat path alone.
+pub fn steers(key: &GateKey) -> bool {
+    key.hint.is_some() && !key.strict
+}
+
+/// A lane the chat path would not start a request on first: stalled, held (a
+/// gateway hold or drain mark), unhealthy, or not placed.
+pub fn lane_is_down(c: &classes::Candidate, stalled: bool, held: bool) -> bool {
+    stalled || held || !c.healthy || c.status == classes::CandidateStatus::Unplaced
+}
+
+/// Whether another of the selection's lanes runs the SAME engine kind on
+/// `lane`'s node (`vllm` and `vllm:b`, not `vllm` and `ollama`): only then is
+/// an item counted on `lane` steered to that exact lane; otherwise the node
+/// preference alone places it, as it does for one lane per engine.
 pub fn node_has_other_lanes(lanes: &[Lane], lane: &Lane) -> bool {
-    lanes.iter().any(|l| l.node == lane.node && l.id() != lane.id())
+    lanes
+        .iter()
+        .any(|l| l.node == lane.node && l.id() != lane.id() && crate::backend_key::kind_of(&l.backend) == crate::backend_key::kind_of(&lane.backend))
 }
 
 /// The owner to serve next among `owners` (those with an item ready): the
@@ -1525,16 +1557,13 @@ impl Engine {
         }
         let mut body = assemble(&b.defaults, &b.items[pick.seq].own);
         if let Some(l) = lane {
-            // Without a model hint the preference would change the class (a
-            // node pin with no model selects that node's whole pool), so such
-            // an item is counted on the lane but placed by the chat path.
-            if pick.key.hint.is_some() && !pick.key.strict {
+            if steers(&pick.key) {
                 body["node"] = json!(l.node);
                 body["node_strict"] = json!(false);
             }
             *assigned.entry(l.id()).or_insert(0) += 1;
         }
-        let steer = lane.filter(|_| exact).map(|l| (l.node.clone(), l.backend.clone()));
+        let steer = lane.filter(|_| exact && steers(&pick.key)).map(|l| (l.node.clone(), l.backend.clone()));
         let job = ExecJob { body, actor: b.actor.clone(), think_off: b.think_off, lane: steer };
         let queued_ms = now.saturating_duration_since(b.accepted).as_millis().min(i64::MAX as u128) as i64;
         let it = &mut b.items[pick.seq];

@@ -1209,15 +1209,37 @@ pub async fn chat_completions_with(
     .map_err(|e| e.naming_model(hint.as_deref()))
 }
 
+/// How well a candidate stands to start a request now, lowest best: not
+/// degraded, healthy, lane state, then [`classes::availability_key`]
+/// (not stalled, not thermally hot, a free slot).
+type Standing = (u8, u8, u8, (u8, u8, u32));
+
+fn standing(c: &Candidate, busy: usize, stalled: bool) -> Standing {
+    (u8::from(c.degraded), u8::from(!c.healthy), c.lane_rank(), classes::availability_key(c, busy, stalled))
+}
+
 /// Move the candidate on `(node, backend)` (the full backend key: `vllm:b`)
-/// to the front of the class's own candidates, the rest keeping their order.
-/// A candidate of the fallback tier, or one that is not there, changes
-/// nothing. The batch gate uses it to put an item on the exact lane it
-/// counted it against when its node runs more than one.
+/// ahead of the class's own candidates that stand no better than it does
+/// (its equals and those behind it); one that stands better keeps its place,
+/// so a lane that is stalled, full, held or not serving is never lifted above
+/// a healthy one. The rest keep their order. A candidate of the fallback
+/// tier, or one that is not there, changes nothing. The batch gate uses it to
+/// put an item on the exact lane it counted it against when its node runs
+/// more than one lane of an engine.
 pub fn prefer_lane(cands: &mut [Candidate], node: &str, backend: &str) {
-    let at = cands.iter().position(|c| !c.rank.starts_with("fallback,") && c.node_id == node && c.backend == backend);
-    if let Some(i) = at {
-        cands[..=i].rotate_right(1);
+    prefer_lane_by(cands, node, backend, &|c| {
+        standing(c, classes::in_flight(&c.url, &c.backend), classes::recently_stalled(&c.url, &c.backend))
+    });
+}
+
+/// [`prefer_lane`] with the live standing supplied, so the order is tested
+/// without the process-wide registries.
+pub fn prefer_lane_by(cands: &mut [Candidate], node: &str, backend: &str, stand: &dyn Fn(&Candidate) -> Standing) {
+    let own = |c: &Candidate| !c.rank.starts_with("fallback,");
+    let Some(i) = cands.iter().position(|c| own(c) && c.node_id == node && c.backend == backend) else { return };
+    let mine = stand(&cands[i]);
+    if let Some(j) = cands[..i].iter().position(|c| own(c) && stand(c) >= mine) {
+        cands[j..=i].rotate_right(1);
     }
 }
 
@@ -2533,6 +2555,51 @@ mod lane_preference_tests {
         prefer_lane(&mut c, "a", "vllm:c");
         prefer_lane(&mut c, "z", "vllm");
         assert_eq!(order(&c), ["a/vllm", "a/vllm:b"]);
+    }
+
+    fn live(stalled: &'static [&'static str]) -> impl Fn(&Candidate) -> Standing {
+        move |c: &Candidate| standing(c, 0, stalled.contains(&c.backend.as_str()))
+    }
+
+    #[test]
+    fn a_stalled_lane_is_never_lifted_above_a_lane_that_is_not() {
+        let mut c = vec![cand("a", "vllm", "rank=vllm"), cand("a", "vllm:b", "rank=vllm")];
+        prefer_lane_by(&mut c, "a", "vllm:b", &live(&["vllm:b"]));
+        assert_eq!(order(&c), ["a/vllm", "a/vllm:b"], "stalled preferred lane stays behind its healthy sibling");
+        // Two stalled lanes are equals: the preferred one goes first of them.
+        let mut c = vec![cand("a", "vllm", "rank=vllm"), cand("a", "vllm:b", "rank=vllm")];
+        prefer_lane_by(&mut c, "a", "vllm:b", &live(&["vllm", "vllm:b"]));
+        assert_eq!(order(&c), ["a/vllm:b", "a/vllm"]);
+        // A stalled lane ahead of a healthy preferred one is passed: the healthy lane stands better.
+        let mut c = vec![cand("a", "vllm", "rank=vllm"), cand("a", "vllm:b", "rank=vllm")];
+        prefer_lane_by(&mut c, "a", "vllm:b", &live(&["vllm"]));
+        assert_eq!(order(&c), ["a/vllm:b", "a/vllm"]);
+    }
+
+    #[test]
+    fn a_full_unhealthy_or_degraded_lane_keeps_its_place_behind_a_better_one() {
+        let slots = |total, in_flight| Some(classes::Slots { in_flight, total, queued: 0 });
+        let mut full = cand("a", "vllm:b", "rank=vllm");
+        full.slots = slots(2, 2);
+        let mut c = vec![cand("a", "vllm", "rank=vllm"), full];
+        prefer_lane_by(&mut c, "a", "vllm:b", &live(&[]));
+        assert_eq!(order(&c), ["a/vllm", "a/vllm:b"], "full");
+        let mut sick = cand("a", "vllm:b", "rank=vllm");
+        sick.healthy = false;
+        let mut c = vec![cand("a", "vllm", "rank=vllm"), sick];
+        prefer_lane_by(&mut c, "a", "vllm:b", &live(&[]));
+        assert_eq!(order(&c), ["a/vllm", "a/vllm:b"], "unhealthy");
+        let mut slow = cand("a", "vllm:b", "rank=vllm");
+        slow.degraded = true;
+        let mut c = vec![cand("a", "vllm", "rank=vllm"), slow];
+        prefer_lane_by(&mut c, "a", "vllm:b", &live(&[]));
+        assert_eq!(order(&c), ["a/vllm", "a/vllm:b"], "degraded");
+        // It does pass a candidate that stands worse than it.
+        let mut worse = cand("a", "vllm", "rank=vllm");
+        worse.slots = slots(2, 2);
+        let mut c = vec![worse, cand("a", "vllm:b", "rank=vllm")];
+        prefer_lane_by(&mut c, "a", "vllm:b", &live(&[]));
+        assert_eq!(order(&c), ["a/vllm:b", "a/vllm"]);
     }
 
     /// The preference is a parameter of the in-process call: the pin readers
