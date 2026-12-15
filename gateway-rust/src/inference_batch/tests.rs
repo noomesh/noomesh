@@ -126,6 +126,7 @@ fn a_user_tier_body_takes_only_the_single_routes_fields() {
         ("reasoning", json!({"id": "a", "prompt": "p", "reasoning": {"effort": "high"}})),
         ("node", json!({"id": "a", "prompt": "p", "node": "node_a"})),
         ("node_strict", json!({"id": "a", "prompt": "p", "node_strict": true})),
+        ("user", json!({"id": "a", "prompt": "p", "user": "agent-1"})),
     ] {
         let r = basic(json!({"items": [item]})).expect_err(name);
         assert_eq!((r.status, r.code), (403, "not_allowed_for_tier"), "{name}");
@@ -133,6 +134,8 @@ fn a_user_tier_body_takes_only_the_single_routes_fields() {
     }
     let r = basic(json!({"defaults": {"tools": []}, "items": [{"id": "a", "prompt": "p"}]})).expect_err("defaults tools");
     assert_eq!(r.code, "not_allowed_for_tier");
+    let r = basic(json!({"defaults": {"user": "agent-1"}, "items": [{"id": "a", "prompt": "p"}]})).expect_err("defaults user");
+    assert_eq!((r.status, r.code), (403, "not_allowed_for_tier"), "a signed-in account's batch derives no affinity key");
     // Parts that are not plain text, and roles other than user and assistant.
     let parts = json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]);
     assert_eq!(basic(json!({"items": [{"id": "a", "messages": parts}]})).expect_err("parts").code, "not_allowed_for_tier");
@@ -1860,4 +1863,23 @@ async fn a_long_poll_wakes_on_the_batch_and_pages_report_truncation() {
     let started = Instant::now();
     wait_progress(&db, sub.batch_id, 20, Some(2)).await.expect("waits");
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn the_service_key_lane_passes_an_items_user_and_the_gate_does_not_read_it() {
+    let spec = render(
+        &json!({
+            "defaults": {"user": "team-1"},
+            "items": [{"id": "a", "prompt": "p"}, {"id": "b", "prompt": "q", "user": "agent-2"}, {"id": "c", "prompt": "r", "model": "m1"}]
+        }),
+        MAX_ITEMS,
+        Profile::Full,
+    )
+    .expect("the service-key lane takes user");
+    let own = |i: usize| spec.items[i].own.as_object().unwrap().clone();
+    assert_eq!(assemble(&spec.defaults, &own(0))["user"], "team-1", "inherited from the defaults");
+    assert_eq!(assemble(&spec.defaults, &own(1))["user"], "agent-2", "the item's own value wins");
+    let bare = render(&json!({"items": [{"id": "a", "prompt": "p"}]}), MAX_ITEMS, Profile::Full).unwrap();
+    assert!(assemble(&bare.defaults, bare.items[0].own.as_object().unwrap()).get("user").is_none(), "no user, none sent");
+    assert_eq!(spec.items[0].key, bare.items[0].key, "the gate's key is unchanged by user");
 }

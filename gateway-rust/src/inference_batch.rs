@@ -195,16 +195,21 @@ pub fn not_found() -> Refusal {
 // ───────────────────────────── the submit body ─────────────────────────────
 
 const TOP_KEYS: [&str; 5] = ["defaults", "items", "concurrency", "deadline_s", "wait"];
-const DEFAULT_KEYS: [&str; 8] = ["model", "max_tokens", "temperature", "system", "messages", "response_format", "tools", "reasoning"];
-const ITEM_KEYS: [&str; 12] =
-    ["id", "messages", "prompt", "system", "model", "max_tokens", "temperature", "response_format", "tools", "reasoning", "node", "node_strict"];
+const DEFAULT_KEYS: [&str; 9] = ["model", "max_tokens", "temperature", "system", "messages", "response_format", "tools", "reasoning", "user"];
+const ITEM_KEYS: [&str; 13] =
+    ["id", "messages", "prompt", "system", "model", "max_tokens", "temperature", "response_format", "tools", "reasoning", "node", "node_strict", "user"];
 /// What a User-tier caller may send on the JWT lane, as `/api/inference`'s raw
 /// branch takes it: text only, no tools, no response format, no reasoning
-/// settings, no node preference.
+/// settings, no node preference, and no `user`: a signed-in account's batch
+/// takes no caller-chosen affinity key (the 403 `not_allowed_for_tier` any
+/// other field outside this list gets).
 const BASIC_ITEM_KEYS: [&str; 7] = ["id", "messages", "prompt", "system", "model", "max_tokens", "temperature"];
 const BASIC_DEFAULT_KEYS: [&str; 5] = ["model", "max_tokens", "temperature", "system", "messages"];
 /// The settings an item inherits from `defaults` and passes to the backend.
-const SETTING_KEYS: [&str; 6] = ["model", "max_tokens", "temperature", "response_format", "tools", "reasoning"];
+/// `user` is the OpenAI field a caller sends to keep its requests on the
+/// engine that holds their prompt prefix (`chat_affinity`); an item's own
+/// value wins over the batch's default, and the gate does not read it.
+const SETTING_KEYS: [&str; 7] = ["model", "max_tokens", "temperature", "response_format", "tools", "reasoning", "user"];
 
 /// Which fields a caller's tier may send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

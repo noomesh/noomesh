@@ -1322,6 +1322,8 @@ pub struct Selection {
     /// `node/backend: reason` for every candidate left out or demoted.
     pub skipped: Vec<String>,
     pub last_resort: bool,
+    /// The class is a declared pool (its candidates are interchangeable).
+    pub pool: bool,
 }
 
 /// Why a request has no candidate.
@@ -1516,7 +1518,7 @@ pub fn select_with(
         c.rank = format!("fallback,{}", rank_reason(&c, busy(f), stalled(f)));
         candidates.push(c);
     }
-    Ok(Selection { class: class.name.clone(), label, candidates, skipped, last_resort: ranked.last_resort })
+    Ok(Selection { class: class.name.clone(), label, candidates, skipped, last_resort: ranked.last_resort, pool: class.pool })
 }
 
 /// Why a pinned node cannot take this request: unknown (422), present

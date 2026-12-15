@@ -182,6 +182,14 @@ inference:
   # gateway, all batches together. Default 8; zero turns batch inference off.
   # Not an env switch; read at startup.
   # batch_slots: 8
+  # Caller affinity: a request carrying the OpenAI `user` field is steered to
+  # the engine that last served that caller, for this many seconds (default
+  # 600; zero turns it off). Per gateway process; never overrides a node pin
+  # or a declared order. Not an env switch; read per request.
+  # affinity_ttl_secs: 600
+  # How many more requests in flight than the first candidate that engine may
+  # carry and still be moved ahead of it (default 1, 0 to 8).
+  # affinity_slack: 1
   vllm_max_model_len: 16384   # env VLLM_MAX_MODEL_LEN
   vllm_max_tokens: 4096       # env VLLM_MAX_TOKENS — output reserve; keep ≥256 for thinking models
 

@@ -333,9 +333,29 @@ pub struct InferenceConfig {
     /// 8; zero turns batch inference off. Read at startup.
     #[serde(default)]
     pub batch_slots: Option<u16>,
+    /// How long, in seconds, a caller's `user` stays tied to the engine that
+    /// last served it (chat caller affinity). Unset is 600; zero turns the
+    /// feature off. Read per request.
+    #[serde(default)]
+    pub affinity_ttl_secs: Option<u64>,
+    /// How many more requests in flight than the first candidate the
+    /// remembered engine may carry and still be moved ahead of it. Unset is
+    /// 1; values above 8 read as 8. Read per request.
+    #[serde(default)]
+    pub affinity_slack: Option<u8>,
 }
 
 impl InferenceConfig {
+    /// The affinity memory's lifetime: the configured value, else the default.
+    pub fn affinity_ttl_secs(&self) -> u64 {
+        self.affinity_ttl_secs.unwrap_or(crate::chat_affinity::DEFAULT_TTL_SECS)
+    }
+
+    /// The affinity load slack: the configured value (at most 8), else the default.
+    pub fn affinity_slack(&self) -> usize {
+        self.affinity_slack.map(usize::from).unwrap_or(crate::chat_affinity::DEFAULT_SLACK).min(crate::chat_affinity::MAX_SLACK)
+    }
+
     /// The batch gate's slot count: the configured value, else the default.
     pub fn batch_slots(&self) -> usize {
         self.batch_slots.map(usize::from).unwrap_or(crate::inference_batch::DEFAULT_BATCH_SLOTS)
