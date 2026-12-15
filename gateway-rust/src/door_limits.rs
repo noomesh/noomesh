@@ -729,6 +729,37 @@ mod tests {
         }
     }
 
+    /// `noo_inference_batch_status` is paged by its route (`limit`, `offset`,
+    /// and `truncated`/`returned`/`total`/`next` in the answer), so it has no
+    /// row in [`BOUNDS`]: a door window over a route that pages would strip the
+    /// route's own `limit` and `offset` and cut its page a second time. The
+    /// manifests declare the route's numbers, and the door passes the answer
+    /// through untouched.
+    #[test]
+    fn the_batch_status_tool_is_paged_by_its_route_not_cut_again_by_the_door() {
+        assert!(bound("noo_inference_batch_status").is_none(), "a door bound would cut the route's page again");
+        let local = include_str!("../mcp-tools-local.json");
+        let user = include_str!("../mcp-tools.json");
+        for raw in [local, user] {
+            let t = manifest_tool(raw, "noo_inference_batch_status").expect("the status tool is on both doors");
+            let props = &t["input_schema"]["properties"];
+            let limit = &props["limit"]["anyOf"][0];
+            assert_eq!(limit["minimum"], 1);
+            assert_eq!(limit["maximum"], crate::inference_batch::MAX_PAGE);
+            let d = props["limit"]["description"].as_str().unwrap();
+            assert!(d.contains(&format!("default {}, max {}", crate::inference_batch::DEFAULT_PAGE, crate::inference_batch::MAX_PAGE)), "{d}");
+            assert!(props.get("offset").is_some() && props.get("after_done").is_some() && props.get("wait").is_some());
+            let spec: crate::mcp_external::ToolSpec = serde_json::from_value(t.clone()).unwrap();
+            assert!(unknown_args(&spec, &args(json!({ "batch_id": "b", "limit": 5, "offset": 10, "after_done": 1, "wait": 0 }))).is_none());
+            // The route's own paging reaches the route: the door sends limit and offset on.
+            let (path, consumed) = crate::mcp_external::build_path(&spec, &args(json!({ "batch_id": "b", "limit": 5, "offset": 10 }))).unwrap();
+            assert_eq!(path, "/api/inference/batches/b");
+            let rest = crate::mcp_external::remaining_args(&spec, &args(json!({ "batch_id": "b", "limit": 5, "offset": 10 })), &consumed);
+            assert_eq!(rest.get("limit"), Some(&json!(5)));
+            assert_eq!(rest.get("offset"), Some(&json!(10)));
+        }
+    }
+
     #[test]
     fn bounds_name_each_tool_once_and_defaults_fit_under_maxima() {
         for (i, b) in BOUNDS.iter().enumerate() {

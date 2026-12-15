@@ -329,6 +329,72 @@ They act only on **your own** tasks, whatever your role: an admin's door
 cannot see anyone else's. Any other id answers `task not found`. Full
 reference: [API → MCP doors](../reference/api.md#mcp-doors).
 
+### Batch inference
+
+Three tools run many chat prompts as one batch, on both doors. They call the
+gateway's batch routes (`POST /api/inference/batches`, `GET` and `DELETE
+/api/inference/batches/{batch_id}`; see [API → Batch chat
+inference](../reference/api.md#batch-chat-inference-routesinference_batchrs)).
+
+- `noo_inference_batch {items, defaults?, concurrency?, deadline_s?, wait?}`
+  submits the batch. Each item has an `id`, a `prompt` or `messages`, and
+  optionally its own `system`, `model`, `max_tokens`, `temperature`;
+  `defaults` holds the same fields (plus a shared `messages`) for every item
+  that does not set its own. A batch that finishes inside `wait` seconds
+  (0-25, default 20) comes back complete in the same call; a larger one comes
+  back with its `batch_id` and the items finished so far.
+- `noo_inference_batch_status {batch_id, wait?, after_done?, limit?, offset?}`
+  reads it. `wait` (0-25) holds the call until the batch ends, or with
+  `after_done` until more than that many items have ended, so one call waits
+  instead of a polling loop. Items come in submit order, 50 a page (`limit` up
+  to 200); when `truncated` is true, `next.offset` is the `offset` that fetches
+  the rest.
+- `noo_inference_batch_cancel {batch_id}` stops the running items and keeps the
+  results already finished.
+
+Each item in an answer has `id`, `state` (`queued`, `running`, `done`, `failed`,
+`cancelled`), `text`, `usage`, `served` (which node and model answered),
+`elapsed_ms` and, when it failed, `error` with a `code` and `message`. One item
+failing never fails the others.
+
+Many personas over one shared task: put the task in `defaults.messages` and give
+each item its own `system`. Three reviewers over one question:
+
+```json
+{
+  "defaults": {
+    "max_tokens": 300,
+    "messages": [{"role": "user", "content": "Should we move the nightly backup from 02:00 to 04:00? Answer in three sentences."}]
+  },
+  "items": [
+    {"id": "operator", "system": "You are the on-call operator. You care about pages at night."},
+    {"id": "finance", "system": "You are the finance lead. You care about egress cost."},
+    {"id": "security", "system": "You are the security lead. You care about the exposure window."}
+  ]
+}
+```
+
+Pass that object as the arguments of `noo_inference_batch`. Three items finish
+well inside the wait, so the answer holds all three `text` fields. For a batch
+that does not, call `noo_inference_batch_status` with its `batch_id` and
+`wait: 25` until `status` is `completed`, `partial`, `cancelled` or `expired`.
+
+What applies through the door:
+
+- At most 64 items per batch (256 at operator tier), 4 live batches and 60
+  submits an hour per account; the route names a limit it refuses on.
+- The door takes at most 256 KiB per call. A larger batch goes through
+  [`noo inference batch`](../cli/fleet.md#run-many-prompts-as-one-batch) or
+  `POST /api/inference/batches`.
+- A user-tier account sends text prompts, `system`, `model`, `max_tokens` and
+  `temperature`. `tools`, `response_format`, `reasoning` and a `node` pin need
+  operator tier and are refused with `not_allowed_for_tier`.
+- The tools take no idempotency key: the `Idempotency-Key` header the route reads
+  it from is not something a door tool can set. To retry a submit safely, use the
+  CLI (`--idempotency-key`) or HTTP.
+- The status tool's pages are the route's own (`truncated`, `returned`, `total`,
+  `next` in the answer); the door does not cut them again.
+
 ### Knowledge-base visibility
 
 Documents carry audience tags. You see the union of the tiers you belong to:

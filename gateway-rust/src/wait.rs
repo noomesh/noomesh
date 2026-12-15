@@ -300,13 +300,13 @@ mod tests {
         assert!(slots.acquire("alice", "x").is_ok());
     }
 
-    /// The job and op status tools declare `wait` with the gateway's bound
+    /// The job, op and batch status tools declare `wait` with the gateway's bound
     /// and a door timeout that outlasts it.
     #[test]
     fn the_status_tools_declare_wait_with_its_bounds() {
         for raw in [include_str!("../mcp-tools.json"), include_str!("../mcp-tools-local.json")] {
             let manifest: serde_json::Value = serde_json::from_str(raw).expect("manifest parses");
-            for name in ["noo_job_status", "noo_op_status"] {
+            for name in ["noo_job_status", "noo_op_status", "noo_inference_batch_status"] {
                 let tool = manifest["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} is declared"));
                 let wait = &tool["input_schema"]["properties"]["wait"];
                 let int = wait["anyOf"].as_array().expect("wait is optional").iter().find(|v| v["type"] == "integer").expect("an integer");

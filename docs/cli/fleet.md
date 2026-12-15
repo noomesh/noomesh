@@ -8,7 +8,7 @@ Does not cover: the Docker stack on THIS host (`noo stack`), or memory and the k
 
 - `noo cluster` is the **fleet**: nodes, their desired state, enrollment and teardown. `noo stack` (Stack & data) is the Docker stack on **this host** — start, stop, rebuild, clean.
 - `noo cluster place` **declares** that a node should run a backend with a model and lets the node-agent converge to it; `noo cluster down` is the older **imperative** stop call and is not remembered across an agent restart.
-- `noo inference run` sends one prompt to the gateway (a plain model call with `--raw`); `noo inference agent` runs the coordinator's full agentic loop (plan, tools, reflect); `noo jobs run` queues the prompt through the scheduler and polls the job. `noo chat` (Agents & channels) is the streaming conversation.
+- `noo inference run` sends one prompt to the gateway (a plain model call with `--raw`); `noo inference agent` runs the coordinator's full agentic loop (plan, tools, reflect); `noo jobs run` queues the prompt through the scheduler and polls the job. `noo inference batch` runs a file of many prompts as one batch, in parallel, and prints every answer. `noo chat` (Agents & channels) is the streaming conversation.
 - `noo models` is the **catalog** (search, info, recommendations, pull through the gateway's Ollama proxy); getting a model onto a **specific node** is `noo cluster ship-model`, `sync-model-files` or a placement.
 - `noo autonomy` is the self-healing engine (condition → action patrols); `noo heartbeat` (Stack & data) is the cron scheduler for user-facing tasks.
 - `noo skills` runs **containerized code** in a sandbox on a node; `noo prompt-skills` (Memory & knowledge) are prompt templates; `noo tools` is the gateway's registry of the tools an agent may call.
@@ -657,6 +657,67 @@ restart dispatch; `jobs drain <node>` stops sending a node work while
 its running jobs finish, `undrain` reverses it. `jobs cancel` asks for
 confirmation.
 
+### Run many prompts as one batch
+
+`noo inference batch` takes a JSONL file, one chat item per line, and runs the
+items in parallel across the mesh under the gateway's own limits (see
+[Batch chat inference](../reference/api.md#batch-chat-inference-routesinference_batchrs)).
+A line is a JSON object: `id` (optional; the line number when absent), `prompt`
+or `messages`, and per-item `system`, `model`, `max_tokens`, `temperature`.
+`-` reads standard input; with `--text` each non-blank line is one prompt.
+
+```jsonl
+{"id": "security", "system": "You review code for security flaws.", "prompt": "Review: def f(x): return eval(x)"}
+{"id": "style", "system": "You review code for style.", "prompt": "Review: def f(x): return eval(x)"}
+{"prompt": "Review: def f(x): return eval(x)", "max_tokens": 64}
+```
+
+```sh
+noo inference batch review.jsonl -m qwen2.5:7b-instruct --max-tokens 256
+noo --json inference batch review.jsonl > answers.json
+printf 'one\ntwo\nthree\n' | noo inference batch - --text --system "Answer in one word."
+```
+
+The flags fill the batch's `defaults` (`-m`, `--system`, `--max-tokens`,
+`--temperature`); an item's own fields win. `--concurrency <n>` (1-16, default 8)
+is how many items run at once and `--deadline <secs>` (default 1800) is when
+items not yet started end failed. Without `--no-wait` the command submits,
+and when the batch has not ended follows it with long-polls until it does,
+printing one progress line per change on stderr. Then it prints one block per
+item in input order: the id, its state, which node and model served it and how
+long it took, then the text; a failed item shows its error code and message.
+`--json` prints the route's final answer as one document on stdout, with every
+item (the CLI pages through `next` until the list is whole) and nothing else.
+
+`--no-wait` prints the batch id and returns at once. Pick it up later, or stop it:
+
+```sh
+noo inference batch status <batch_id> --wait    # follow it to its end, print every item
+noo inference batch status <batch_id>           # one read, whatever has finished so far
+noo inference batch cancel <batch_id>           # running items stop, finished results are kept
+```
+
+Ctrl-C while following prints the batch id and these two commands; it does not
+cancel the batch. `--idempotency-key <key>` sends the `Idempotency-Key` header:
+the same key from the same account within 24 hours returns the same batch and
+starts nothing, which also makes a refused submit (`429`, `503`, with
+`Retry-After`) safe to retry; the CLI retries those up to three times when a
+key is set and never otherwise (it says when to retry). A gateway that answers
+`404` for the route needs an upgrade. The CLI checks the item count (256), one
+item's size (256 KiB) and the body (2 MiB) before it sends; a User-tier account
+takes 64 items, and the gateway says so when a file has more.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | every item done |
+| 7 | the batch ended `partial`: some item failed or was cancelled (the finished results are printed) |
+| 8 | the batch ended `cancelled` or `expired` |
+| 2 | bad input: an unreadable file, a line that is not JSON (named by line number, never echoed), a limit exceeded |
+| 3, 4, 5 | gateway unreachable, not signed in or not allowed for your account tier, the gateway refused the call |
+
+`status` and `cancel` use the same codes for a batch that has ended (`cancel`
+itself exits 0 once the request is accepted).
+
 ### Upgrade the fleet's agents
 
 ```sh
@@ -1242,6 +1303,9 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 |---|---|---|
 | `noo inference run` | `<prompt> [-m\|--model <model>] [-n\|--node <node> [--strict-node]] [--raw] [-u\|--user <user>] [--max-tokens <n>] [-t\|--temperature <temperature>]` | Run one prompt; --raw skips mesh context (RAG, memory, skills) |
 | `noo inference agent` | `<prompt>` | Run a prompt through the gateway agent runner and print the response |
+| `noo inference batch` | `<file\|-> [-m\|--model <model>] [--system <text>] [--max-tokens <n>] [-t\|--temperature <t>] [--concurrency <n>] [--deadline <secs>] [--text] [--wait \| --no-wait] [--idempotency-key <key>]` | Run a JSONL file of chat items as one batch; exit 0 all done, 7 some failed, 8 cancelled |
+| `noo inference batch status` | `<batch_id> [--wait]` | Show a batch with every item; --wait follows it to its end (same exit codes as batch) |
+| `noo inference batch cancel` | `<batch_id>` | Cancel a batch: running items stop, finished results are kept |
 
 ### `noo jobs` — Job queue & scheduler management
 | Command | Arguments | What it does |

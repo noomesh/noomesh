@@ -1650,6 +1650,86 @@ pub fn request_try(
     Ok((status, resp.body_mut().read_to_string().unwrap_or_default()))
 }
 
+/// One answer from [`call_raw`]: the status, the `Retry-After` it carried (in
+/// seconds), and the body text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawAnswer {
+    pub status: u16,
+    pub retry_after: Option<u64>,
+    pub body: String,
+}
+
+/// The largest body [`call_raw`] reads: a batch of 256 items with the largest
+/// answers is far below it.
+const RAW_BODY_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// One request that keeps what [`request_try`] drops: the answer's status and
+/// `Retry-After`, with extra request headers (an `Idempotency-Key`) and a
+/// `DELETE`. A body-less `GET` shares the process's pool. The one 401 refresh
+/// every request gets applies; `Err` only when no answer arrived (no trust
+/// anchor, refused, timed out), as the sentence to print.
+pub(crate) fn call_raw(
+    g: &Globals,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    headers: &[(&str, &str)],
+    default_timeout: u64,
+) -> Result<RawAnswer, String> {
+    use std::io::Read;
+    let base = crate::envfile::gateway_url(&g.gateway_override);
+    let url = format!("{base}{path}");
+    if g.verbose {
+        eprintln!("{method} {url}");
+    }
+    let secs = effective_timeout(g, default_timeout);
+    let pool = if method == "GET" && body.is_none() { Some(pooled_for(&base, secs)?) } else { None };
+    let plain = if pool.is_none() { Some(agent_for(&base, secs)?) } else { None };
+    let sent = send_with_retry(g, true, |bearer| match (&pool, &plain, body) {
+        (Some(p), _, _) => p.send(|a| {
+            let mut req = a.get(&url);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            if let Some(b) = bearer {
+                req = req.header("Authorization", b);
+            }
+            req.call()
+        }),
+        (None, Some(a), Some(json_body)) => {
+            let mut req = a.post(&url);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            if let Some(b) = bearer {
+                req = req.header("Authorization", b);
+            }
+            req.send_json(json_body)
+        }
+        (None, Some(a), None) => {
+            let mut req = if method == "DELETE" { a.delete(&url) } else { a.get(&url) };
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            if let Some(b) = bearer {
+                req = req.header("Authorization", b);
+            }
+            req.call()
+        }
+        (None, None, _) => unreachable!("one of the two agents is always built"),
+    });
+    let mut resp = sent.map_err(|e| describe_send_error(&base, &e, secs))?;
+    let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let mut text = String::new();
+    let _ = resp.body_mut().with_config().limit(RAW_BODY_LIMIT).reader().read_to_string(&mut text);
+    Ok(RawAnswer { status, retry_after, body: text })
+}
+
 // ── Posture writes ──────────────────────────────────────
 //
 // `POST /api/security/posture[/profile]` admits an operator client

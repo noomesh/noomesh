@@ -144,12 +144,13 @@ pub fn classify_tool_risk(tool_name: &str, args: &Value) -> RiskLevel {
         | "noo_device_battery" | "web_search"
         | "noo_agent_inbox" | "noo_agent_ack" | "noo_agent_thread" | "noo_agent_wait" | "noo_task_done"
         | "noo_task_ask" | "noo_task_status" | "noo_task_wait"
-        | "noo_op_status" | "noo_op_list" => RiskLevel::Low,
+        | "noo_op_status" | "noo_op_list" | "noo_inference_batch_status" => RiskLevel::Low,
 
         // Medium: side effects, external communication, inference
         "noo_python_exec" | "python_tool"
         | "noo_browser" | "browser"
         | "noo_inference" | "noo_agentic_inference"
+        | "noo_inference_batch" | "noo_inference_batch_cancel"
         | "noo_task_delegate"
         | "noo_job_submit" | "noo_job_cancel" | "noo_job_reprioritize"
         | "noo_rag_retag"
@@ -827,6 +828,10 @@ mod tests {
     fn test_inference_tools_are_medium_risk() {
         let args = json!({});
         assert_eq!(classify_tool_risk("noo_inference", &args), RiskLevel::Medium);
+        // A batch submit and cancel spend inference capacity; reading one does not.
+        assert_eq!(classify_tool_risk("noo_inference_batch", &args), RiskLevel::Medium);
+        assert_eq!(classify_tool_risk("noo_inference_batch_cancel", &args), RiskLevel::Medium);
+        assert_eq!(classify_tool_risk("noo_inference_batch_status", &args), RiskLevel::Low);
     }
 
     #[test]
