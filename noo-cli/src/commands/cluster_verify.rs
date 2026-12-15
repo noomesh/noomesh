@@ -604,6 +604,10 @@ pub(crate) fn node_checks(n: &Value, controller_tag: &str, cli_version: &str, no
     // 6e'. Lanes (proposal i403): what the class table routes on this node,
     //      by the agent's lane states.
     out.push(lanes_check_at(n, now_unix));
+    //      A named lane (`vllm:b`) is judged on its own, by the same rules, and
+    //      the cards the placements are bound to are checked once.
+    out.extend(lane_health_checks(n, now_unix));
+    out.extend(gpu_cards_check(n));
 
     // 6d. The log shipper (fleet logging phase 6), from the agent's own
     //     account in its heartbeat.
@@ -1624,6 +1628,145 @@ pub(crate) fn lanes_check_at(n: &Value, now_unix: i64) -> Check {
     warn(NAME, format!("not routed: {}; {detail}", not_routed.join(", ")), Some(format!("noo cluster show {id}")))
 }
 
+/// The `lane health` rows: one per NAMED lane (`vllm:b`) of a node, judged by
+/// the rules the `lanes` row applies to every lane: serving or on demand is
+/// routed; unconfirmed lanes are ranked last and pass; a lane paused on purpose
+/// (a lent card, a GPU reservation) says so and passes; any other state is not
+/// routed and warns. A lane placed (`vllm_placements`) that the agent reports
+/// no lane for and is not running warns as a placed default lane that is down
+/// does. Each row's detail begins with the lane's full key. No rows for a node
+/// with no named lane, so a node with only default lanes prints exactly as
+/// before.
+pub(crate) fn lane_health_checks(n: &Value, now_unix: i64) -> Vec<Check> {
+    const NAME: &str = "lane health";
+    let id = n["id"].as_str().unwrap_or("?");
+    let text = |l: &Value, k: &str| l[k].as_str().map(str::trim).unwrap_or("").to_string();
+    let named = |b: &str| crate::backend_key::lane_of(b).is_some();
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for l in n["lanes"].as_array().into_iter().flatten() {
+        let (backend, model) = (text(l, "backend"), text(l, "model"));
+        if !named(&backend) || model.is_empty() || !matches!(text(l, "role").as_str(), "" | "chat") {
+            continue;
+        }
+        seen.push(backend.clone());
+        let state = text(l, "state");
+        let why = text(l, "reason");
+        let said = if why.is_empty() { state.clone() } else { format!("{state} ({why})") };
+        match state.as_str() {
+            "serving" | "on_demand" => out.push(ok(NAME, format!("{backend}={model}: {said}, routed"))),
+            "unknown" | "unplaced" => out.push(ok(NAME, format!("{backend}={model}: {said}, unconfirmed: ranked last"))),
+            _ => match paused_on_purpose(n, &backend, now_unix) {
+                Some(p) => out.push(ok(NAME, format!("{backend}={model}: {p}"))),
+                None => out.push(warn(NAME, format!("{backend}={model}: not routed: {said}"), Some(format!("noo cluster show {id}")))),
+            },
+        }
+    }
+    let running = |b: &str| n["running_backends"].get(b).is_some_and(|v| !v.is_null());
+    for placed in n["vllm_placements"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let (backend, model) = placed.split_once(' ').unwrap_or((placed, ""));
+        if named(backend) && !seen.iter().any(|b| b == backend) && !running(backend) {
+            if paused_on_purpose(n, backend, now_unix).is_some() {
+                continue;
+            }
+            out.push(warn(
+                NAME,
+                format!("{backend}={model}: placed, but not running on {id}"),
+                Some(format!("noo cluster logs {id} --backend {backend}")),
+            ));
+        }
+    }
+    out
+}
+
+/// The vLLM placements of a node's desired config that name cards or a lane,
+/// as `{backend, model, gpu_devices, gpu_memory_utilization}`: what the `gpu
+/// cards` row reads. Empty when none does, so a node with no lane carries no
+/// extra key.
+pub(crate) fn card_placements(placements: &Value) -> Vec<Value> {
+    placements
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|p| p["backend"].as_str().is_some_and(crate::backend_key::is_vllm) && p["desired_state"] != "stopped")
+                .filter(|p| {
+                    p["gpu_devices"].as_array().is_some_and(|d| !d.is_empty()) || p["backend"].as_str().is_some_and(|b| crate::backend_key::lane_of(b).is_some())
+                })
+                .map(|p| {
+                    serde_json::json!({
+                        "backend": p["backend"], "model": p["model"], "gpu_devices": p["gpu_devices"],
+                        "gpu_memory_utilization": p["env"]["GPU_MEMORY_UTILIZATION"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The `gpu cards` row: the cards the node's placements are bound to
+/// (`card_placements`, injected from its desired config). FAIL: a card pinned by
+/// two placements (unless both set `GPU_MEMORY_UTILIZATION` and the two sum to
+/// at most 1.0, the rule `noo cluster place` applies), and a placement bound to
+/// a card the node no longer reports. WARN: a named lane that names no card.
+/// One line of remedy. No row without a card-bound placement.
+pub(crate) fn gpu_cards_check(n: &Value) -> Option<Check> {
+    const NAME: &str = "gpu cards";
+    let id = n["id"].as_str().unwrap_or("?");
+    let placed = n["card_placements"].as_array().filter(|a| !a.is_empty())?;
+    let reported: Vec<&str> = n["gpus"].as_array().into_iter().flatten().filter_map(|c| c["uuid"].as_str()).collect();
+    let util = |p: &Value| match &p["gpu_memory_utilization"] {
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        v => v.as_f64(),
+    };
+    let short = |u: &str| super::cluster_gpu::short_uuid(u);
+    let (mut fails, mut warns): (Vec<(String, String)>, Vec<(String, String)>) = (Vec::new(), Vec::new());
+    let key = |p: &Value| p["backend"].as_str().unwrap_or("?").to_string();
+    let model = |p: &Value| p["model"].as_str().unwrap_or("<model>").to_string();
+    let lane_of = |p: &Value| crate::backend_key::lane_of(p["backend"].as_str().unwrap_or("")).map(str::to_string);
+    let mut cards = 0usize;
+    for (i, p) in placed.iter().enumerate() {
+        let devices: Vec<&str> = p["gpu_devices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if devices.is_empty() {
+            if let Some(l) = lane_of(p) {
+                warns.push((
+                    format!("{} is a named lane with no cards", key(p)),
+                    format!("noo cluster place {id} vllm {} --lane {l} --gpu <index>", model(p)),
+                ));
+            }
+            continue;
+        }
+        for u in devices {
+            cards += 1;
+            if !reported.contains(&u) {
+                let lane = lane_of(p).map(|l| format!(" --lane {l}")).unwrap_or_default();
+                fails.push((
+                    format!("{} is bound to card {}, which {id} no longer reports", key(p), short(u)),
+                    format!("noo cluster place {id} vllm {}{lane} --gpu <index>   # `noo cluster gpu status {id}` lists the cards", model(p)),
+                ));
+            }
+            for q in &placed[i + 1..] {
+                let theirs = q["gpu_devices"].as_array().is_some_and(|d| d.iter().any(|x| x.as_str() == Some(u)));
+                let agreed = matches!((util(p), util(q)), (Some(a), Some(b)) if a + b <= 1.0 + 1e-9);
+                if theirs && !agreed {
+                    fails.push((
+                        format!("card {} is pinned by both {} and {}", short(u), key(p), key(q)),
+                        format!("noo cluster unplace {id} {}   # or place it on another card: noo cluster place {id} vllm <model> --lane <lane> --gpu <index>", key(q)),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some((_, remedy)) = fails.first() {
+        let all: Vec<&str> = fails.iter().chain(warns.iter()).map(|(w, _)| w.as_str()).collect();
+        return Some(fail(NAME, all.join("; "), remedy.clone()));
+    }
+    if let Some((_, remedy)) = warns.first() {
+        let all: Vec<&str> = warns.iter().map(|(w, _)| w.as_str()).collect();
+        return Some(warn(NAME, all.join("; "), Some(remedy.clone())));
+    }
+    Some(ok(NAME, format!("{} placement(s) on {cards} card(s), each card held by one placement or shared by agreement", placed.len())))
+}
+
 /// The `gpu` row, from the node agent's `gpu_contention` heartbeat report
 /// (internal/gpuyield). A node that gave its GPU to other work (VR, model
 /// development, a voice stack) is working as designed: yielded and held are
@@ -2204,13 +2347,13 @@ pub(crate) fn docker_compose_check(v: &ComposeVersion, none_remedy: &str, upgrad
 }
 
 /// The running vLLM placements of a node's desired config, as `<backend>
-/// <model>` (both vLLM backends run the one pinned image).
+/// <model>` (both vLLM backends and every named lane run the one pinned image).
 pub(crate) fn vllm_placements(placements: &Value) -> Vec<String> {
     placements
         .as_array()
         .map(|a| {
             a.iter()
-                .filter(|p| matches!(p["backend"].as_str(), Some("vllm" | "vllm-secondary")) && p["desired_state"] != "stopped")
+                .filter(|p| p["backend"].as_str().is_some_and(crate::backend_key::is_vllm) && p["desired_state"] != "stopped")
                 .map(|p| format!("{} {}", p["backend"].as_str().unwrap_or(""), p["model"].as_str().unwrap_or("")).trim_end().to_string())
                 .collect()
         })
@@ -2874,7 +3017,7 @@ pub(crate) fn backend_doors_check_with(
     let remedy = format!("noo cluster provision {id}   # issues/renews the node's door leaves and delivers them on the rail");
     let native = |b: &str| n["backend_runtimes"][b].as_str() == Some("native");
     let mut backends: Vec<String> = n["running_backends"].as_object()
-        .map(|m| m.keys().filter(|b| !native(b) && door_leaf_for_backend(b).is_some()).cloned().collect())
+        .map(|m| m.keys().filter(|b| !native(b) && door_leaf_for_backend(crate::backend_key::kind_of(b)).is_some()).cloned().collect())
         .unwrap_or_default();
     let refusals: Vec<&Value> = n["reconcile_refusals"].as_array()
         .map(|rs| rs.iter().filter(|r| r["scope"] == "backend_tls" || r["scope"] == "backend_door").collect())
@@ -2908,13 +3051,15 @@ pub(crate) fn backend_doors_check_with(
     let reported = n["backend_leaves"].as_object();
     let mut unreported: Vec<&str> = Vec::new();
     for b in &backends {
-        let Some(door) = door_leaf_for_backend(b) else {
+        // A named lane's door is the kind's door (the agent verifies it as `noo-vllm`).
+        let kind = crate::backend_key::kind_of(b);
+        let Some(door) = door_leaf_for_backend(kind) else {
             continue; // a refusal target this CLI has no door for (airllm): the refusal line above says it
         };
         let svc = door.service;
         let dial = if door.backends.len() > 1 {
             // vllm and vllm-secondary share the leaf; each is dialled by its own name.
-            format!("noo-{b}")
+            format!("noo-{kind}")
         } else {
             door.doors[0].to_string()
         };
@@ -3382,6 +3527,8 @@ fn with_harness_wanted(g: &Globals, pass: &PassFetch, n: &Value, gateway_uptime:
     // The `vllm compute` row: the vLLM placements, judged against the node's
     // gpu_compute_cap.
     let vllm_placed = desired.as_ref().map(|d| vllm_placements(&d["placements"])).unwrap_or_default();
+    // The `gpu cards` row: placements bound to cards or to a named lane.
+    let card_bound = desired.as_ref().map(|d| card_placements(&d["placements"])).unwrap_or_default();
     // The `unsupported engine` row: placements on the TEI engine (i1182a).
     let removed_engines = desired.as_ref().map(|d| removed_engine_placements(&d["placements"]));
     // Control over the bus: a node that advertises it gets one health round
@@ -3424,6 +3571,9 @@ fn with_harness_wanted(g: &Globals, pass: &PassFetch, n: &Value, gateway_uptime:
         }
         if !vllm_placed.is_empty() {
             obj.insert("vllm_placements".into(), serde_json::json!(vllm_placed));
+        }
+        if !card_bound.is_empty() {
+            obj.insert("card_placements".into(), serde_json::json!(card_bound));
         }
         if let Some(r) = removed_engines {
             obj.insert("removed_engine_placements".into(), serde_json::json!(r));
@@ -4303,7 +4453,7 @@ pub(crate) fn default_chat_check(classes: Option<&Value>, has_gpu: Option<bool>,
     if !skipped.is_empty() {
         detail.push_str(&format!("; skipped {}", skipped.join(", ")));
     }
-    let is_gpu = |c: &Value| c["gpu"].as_bool().unwrap_or(false) || c["backend"].as_str().is_some_and(|b| b.starts_with("vllm"));
+    let is_gpu = |c: &Value| c["gpu"].as_bool().unwrap_or(false) || c["backend"].as_str().is_some_and(crate::backend_key::is_vllm);
     let mut nodes: Vec<&str> = order.iter().filter_map(|c| c["node_id"].as_str()).collect();
     nodes.sort();
     nodes.dedup();
@@ -21940,5 +22090,176 @@ mod pass_fetch_tests {
         assert!(!run.contains("get_json_opt(g, \"/api/cluster/nodes\""), "the node list comes from the pass");
         assert!(!run.contains("get_json_opt(g, \"/api/settings/flags\""), "the flags come from the pass");
         assert!(!run.contains("provision-bundle"), "the bundle status comes from the pass");
+    }
+}
+
+/// A named lane (`vllm:b`) is judged on its own by the rules the default lane
+/// is, and a node with no named lane prints exactly the rows it always did.
+#[cfg(test)]
+mod lane_rows_tests {
+    use super::*;
+    use serde_json::json;
+
+    const A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+    const B: &str = "GPU-00000000-0000-0000-0000-00000000000b";
+
+    fn node() -> Value {
+        json!({"id": "node-a",
+            "gpus": [{"index": 0, "uuid": A, "name": "T", "vram_gb": 24.0}, {"index": 1, "uuid": B, "name": "T", "vram_gb": 24.0}],
+            "running_backends": {"vllm": "m", "vllm:b": "m"},
+            "lanes": [{"backend": "vllm", "model": "m", "role": "chat", "state": "serving", "reason": ""},
+                      {"backend": "vllm:b", "model": "m", "role": "chat", "state": "serving", "reason": ""}],
+            "vllm_placements": ["vllm m", "vllm:b m"],
+            "card_placements": [
+                {"backend": "vllm", "model": "m", "gpu_devices": [A], "gpu_memory_utilization": null},
+                {"backend": "vllm:b", "model": "m", "gpu_devices": [B], "gpu_memory_utilization": null}]})
+    }
+
+    /// Expected: a node with only default lanes has neither new row, whatever
+    /// else it reports (the rows are emitted only for a named lane or a card
+    /// binding; derived from the functions' guards, which read the lane of the key).
+    #[test]
+    fn a_node_with_no_named_lane_gets_neither_row() {
+        let plain = json!({"id": "node-a", "running_backends": {"vllm": "m", "ollama": "q"},
+            "lanes": [{"backend": "vllm", "model": "m", "role": "chat", "state": "serving", "reason": ""},
+                      {"backend": "ollama", "model": "q", "role": "chat", "state": "down", "reason": "x"}],
+            "vllm_placements": ["vllm m", "vllm-secondary m2"], "gpus": [{"index": 0, "uuid": A}]});
+        assert!(lane_health_checks(&plain, 1_800_000_000).is_empty());
+        assert!(gpu_cards_check(&plain).is_none());
+        assert!(card_placements(&json!([{"backend": "vllm", "model": "m", "desired_state": "running"}, {"backend": "ollama", "model": "q", "gpu_devices": [A]}])).is_empty());
+    }
+
+    /// Both rows are part of the node's checks, after `lanes`.
+    #[test]
+    fn the_node_checks_carry_both_rows_after_lanes() {
+        let code = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let body = crate::test_src::fn_body(&code, "pub(crate) fn node_checks(");
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle} is in node_checks"));
+        assert!(at("lanes_check_at(n, now_unix)") < at("lane_health_checks(n, now_unix)"));
+        assert!(at("lane_health_checks(n, now_unix)") < at("gpu_cards_check(n)"));
+    }
+
+    #[test]
+    fn a_serving_lane_is_its_own_ok_row_under_its_full_key() {
+        let rows = lane_health_checks(&node(), 1_800_000_000);
+        assert_eq!(rows.len(), 1, "only the named lane gets a row; the default lane stays in `lanes`");
+        assert_eq!((rows[0].name, rows[0].verdict), ("lane health", Verdict::Ok));
+        assert!(rows[0].detail.starts_with("vllm:b=m: serving, routed"), "{}", rows[0].detail);
+        let c = gpu_cards_check(&node()).expect("a row");
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        assert!(c.detail.contains("2 placement(s) on 2 card(s)"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_lane_that_is_down_warns_like_a_default_lane_and_a_lent_card_does_not() {
+        let mut n = node();
+        n["lanes"][1]["state"] = json!("down");
+        n["lanes"][1]["reason"] = json!("not running");
+        let rows = lane_health_checks(&n, 1_800_000_000);
+        assert_eq!(rows[0].verdict, Verdict::Warn);
+        assert!(rows[0].detail.starts_with("vllm:b=m: not routed: down (not running)"), "{}", rows[0].detail);
+        assert_eq!(rows[0].remedy.as_deref(), Some("noo cluster show node-a"));
+        // The default lane in the same state reads the same through `lanes`.
+        let mut d = node();
+        d["lanes"][0]["state"] = json!("down");
+        d["lanes"][0]["reason"] = json!("not running");
+        assert_eq!(lanes_check_at(&d, 1_800_000_000).verdict, Verdict::Warn);
+        // A lent card: paused on purpose, the row passes and says why.
+        let mut lent = node();
+        lent["lanes"][1]["state"] = json!("down");
+        lent["gpu_contention"] = json!({"state": "free", "backend_cards": {"vllm:b": [B]},
+            "held_cards": [{"uuid": B, "index": 1, "backends": ["vllm:b"], "owner": "alice", "operation_id": "op-9"}]});
+        let rows = lane_health_checks(&lent, 1_800_000_000);
+        assert_eq!(rows[0].verdict, Verdict::Ok);
+        assert!(rows[0].detail.contains("paused for a lent GPU card (card 1, operation op-9, by alice)"), "{}", rows[0].detail);
+    }
+
+    #[test]
+    fn a_placed_lane_that_is_not_running_warns() {
+        let mut n = node();
+        n["lanes"] = json!([n["lanes"][0].clone()]);
+        n["running_backends"] = json!({"vllm": "m"});
+        let rows = lane_health_checks(&n, 1_800_000_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].verdict, Verdict::Warn);
+        assert!(rows[0].detail.starts_with("vllm:b=m: placed, but not running on node-a"), "{}", rows[0].detail);
+        assert_eq!(rows[0].remedy.as_deref(), Some("noo cluster logs node-a --backend vllm:b"));
+    }
+
+    #[test]
+    fn cards_pinned_twice_gone_or_missing_are_rows_with_one_line_remedies() {
+        // Two placements on one card: FAIL; agreed shares sum to at most 1.0 pass.
+        let mut n = node();
+        n["card_placements"][1]["gpu_devices"] = json!([A]);
+        let c = gpu_cards_check(&n).unwrap();
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("card GPU-00000000 is pinned by both vllm and vllm:b"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap().starts_with("noo cluster unplace node-a vllm:b"), "{:?}", c.remedy);
+        assert!(!c.remedy.as_deref().unwrap().contains('\n'));
+        n["card_placements"][0]["gpu_memory_utilization"] = json!("0.5");
+        n["card_placements"][1]["gpu_memory_utilization"] = json!(0.5);
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Ok, "0.5 + 0.5 is an agreed share");
+        n["card_placements"][1]["gpu_memory_utilization"] = json!(0.6);
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Fail);
+        // A card the node no longer reports: FAIL, remedy names the lane and gpu status.
+        let mut gone = node();
+        gone["gpus"] = json!([{"index": 0, "uuid": A}]);
+        let c = gpu_cards_check(&gone).unwrap();
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("vllm:b is bound to card GPU-00000000, which node-a no longer reports"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap().contains("--lane b --gpu <index>") && c.remedy.as_deref().unwrap().contains("gpu status node-a"), "{:?}", c.remedy);
+        // A named lane with no cards: WARN.
+        let mut bare = node();
+        bare["card_placements"][1]["gpu_devices"] = json!([]);
+        let c = gpu_cards_check(&bare).unwrap();
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.contains("vllm:b is a named lane with no cards"), "{}", c.detail);
+        assert_eq!(c.remedy.as_deref(), Some("noo cluster place node-a vllm m --lane b --gpu <index>"));
+    }
+
+    #[test]
+    fn the_card_placements_are_the_running_vllm_ones_that_name_cards_or_a_lane() {
+        let ps = json!([
+            {"backend": "vllm", "model": "m", "desired_state": "running", "gpu_devices": [A], "env": {"GPU_MEMORY_UTILIZATION": "0.5"}},
+            {"backend": "vllm:b", "model": "m2", "desired_state": "running", "gpu_devices": [B]},
+            {"backend": "vllm:c", "model": "m3", "desired_state": "stopped", "gpu_devices": [B]},
+            {"backend": "vllm", "model": "plain", "desired_state": "running"},
+            {"backend": "ollama", "model": "q", "desired_state": "running"}]);
+        let got = card_placements(&ps);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["gpu_memory_utilization"], "0.5");
+        assert_eq!(got[1]["backend"], "vllm:b");
+    }
+
+    /// `vllm_placements` and the door row see a lane as a vLLM.
+    #[test]
+    fn the_vllm_placement_list_and_the_door_row_take_a_lane_as_vllm() {
+        let ps = json!([{"backend": "vllm:b", "model": "m", "desired_state": "running"}, {"backend": "vllm-secondary", "model": "s"}, {"backend": "vllm:b", "model": "x", "desired_state": "stopped"}, {"backend": "vllm:", "model": "bad"}]);
+        assert_eq!(vllm_placements(&ps), vec!["vllm:b m".to_string(), "vllm-secondary s".to_string()]);
+        let now = 1_800_000_000;
+        let far = now + 90 * 86_400;
+        let n = json!({"id": "node-a", "running_backends": {"vllm:b": "m"},
+            "backend_leaves": {"vllm": {"dns": ["noo-vllm"], "not_after": far}}});
+        let leaf: &dyn Fn(&str) -> crate::commands::node_leaves::LeafState =
+            &|_: &str| crate::commands::node_leaves::LeafState::Present { dns: vec!["noo-vllm".to_string()], not_after: far, aki: None };
+        let c = backend_doors_check_with(&n, Some(leaf), now);
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        assert!(c.detail.starts_with("vllm:b: leaf present"), "{}", c.detail);
+        let wrong: &dyn Fn(&str) -> crate::commands::node_leaves::LeafState =
+            &|_: &str| crate::commands::node_leaves::LeafState::Present { dns: vec!["vllm".to_string()], not_after: far, aki: None };
+        assert!(backend_doors_check_with(&n, Some(wrong), now).detail.contains("vllm:b: the controller's vllm leaf for node-a does not name noo-vllm"));
+        // The default lanes keep their own dial names.
+        let sec = json!({"id": "node-a", "running_backends": {"vllm-secondary": "m"}, "backend_leaves": {"vllm": {"dns": ["noo-vllm"], "not_after": far}}});
+        assert!(backend_doors_check_with(&sec, Some(leaf), now).detail.contains("does not name noo-vllm-secondary"));
+    }
+
+    /// The compute-floor row follows a lane: a lane on a GPU below the floor
+    /// is a vLLM that can never start.
+    #[test]
+    fn the_compute_floor_row_covers_a_lane() {
+        let n = json!({"id": "node-a", "vllm_placements": ["vllm:b m"], "gpu_compute_cap": "6.1"});
+        let c = vllm_compute_check(&n).expect("a row");
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.remedy.as_deref().unwrap().starts_with("noo cluster unplace node-a vllm:b"), "{:?}", c.remedy);
     }
 }

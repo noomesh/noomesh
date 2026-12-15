@@ -72,8 +72,9 @@ fn cluster_status_once(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     if !args.is_empty() {
         return Err(Unhandled);
     }
-    let body = get_json(g, "/api/cluster/nodes", true, 10);
+    let mut body = get_json(g, "/api/cluster/nodes", true, 10);
     if g.json {
+        with_status_cards(&mut body);
         println!("{body}");
         return Ok(0);
     }
@@ -203,6 +204,14 @@ fn cluster_status_once(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             &rows,
         )
     );
+    let card_lines: Vec<String> = nodes.iter().flat_map(status_card_lines).collect();
+    if !card_lines.is_empty() {
+        println!();
+        println!("{}", ui::section("gpu cards"));
+        for line in &card_lines {
+            println!("{line}");
+        }
+    }
     if !harness_refusals.is_empty() {
         println!();
         for (id, reason) in &harness_refusals {
@@ -235,6 +244,86 @@ fn cluster_status_once(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         ("noo cluster place <node> <backend> <model>", "assign a model to a node (desired state; the agent keeps it running)"),
     ]);
     Ok(0)
+}
+
+/// Whether a node's status shows its cards: it has more than one, or runs or
+/// places a named lane. A node with one card and no lane shows nothing more
+/// than it always did.
+pub(crate) fn shows_cards(n: &serde_json::Value) -> bool {
+    let lane = |b: &str| crate::backend_key::lane_of(b).is_some();
+    n["gpus"].as_array().is_some_and(|c| c.len() > 1)
+        || n["running_backends"].as_object().is_some_and(|m| m.keys().any(|k| lane(k.as_str())))
+        || n["lanes"].as_array().is_some_and(|a| a.iter().any(|l| l["backend"].as_str().is_some_and(lane)))
+}
+
+/// `noo cluster fit --with <backend> ... --on cpu` names a vLLM (the default
+/// lane, `vllm-secondary`, or a named lane): it runs on a GPU only. Pure.
+pub(crate) fn vllm_asked_on_cpu(backend: &str, on: Option<&str>) -> bool {
+    on == Some("cpu") && crate::backend_key::is_vllm(backend)
+}
+
+/// A node's cards for the status screen and `--json`: each card of
+/// `cluster_gpu::card_rows` with `occupants`, the `{backend, model}` running on
+/// it (the agent's `gpu_contention.backend_cards` says which). `occupants` is
+/// null when the agent does not say which engine holds which card. Empty unless
+/// [`shows_cards`].
+pub(crate) fn status_cards(n: &serde_json::Value) -> Vec<serde_json::Value> {
+    if !shows_cards(n) {
+        return Vec::new();
+    }
+    let says = n["gpu_contention"]["backend_cards"].is_object();
+    let mut rows = super::cluster_gpu::card_rows(n);
+    for r in &mut rows {
+        let on: Vec<serde_json::Value> = r["lanes"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|b| b.as_str()).map(|b| serde_json::json!({"backend": b, "model": n["running_backends"][b].as_str().unwrap_or("")})).collect())
+            .unwrap_or_default();
+        r["occupants"] = if says { serde_json::Value::Array(on) } else { serde_json::Value::Null };
+    }
+    rows
+}
+
+/// `--json`: every node that shows its cards gains a `cards` array. A node
+/// that does not is left exactly as the gateway sent it.
+fn with_status_cards(body: &mut serde_json::Value) {
+    let Some(nodes) = body["nodes"].as_array_mut() else { return };
+    for n in nodes {
+        let cards = status_cards(n);
+        if !cards.is_empty() {
+            n["cards"] = serde_json::Value::Array(cards);
+        }
+    }
+}
+
+/// One line per card of a node that shows its cards: `node-a  card 1
+/// GPU-1a2b3c4d  NVIDIA T4  24.0 GB  vllm:b=gemma  held`. Empty for any other node.
+pub(crate) fn status_card_lines(n: &serde_json::Value) -> Vec<String> {
+    let id = n["id"].as_str().unwrap_or("?");
+    status_cards(n)
+        .iter()
+        .map(|c| {
+            let on = match c["occupants"].as_array() {
+                Some(o) if o.is_empty() => "free".to_string(),
+                Some(o) => o
+                    .iter()
+                    .map(|x| match x["model"].as_str().filter(|m| !m.is_empty()) {
+                        Some(m) => format!("{}={m}", x["backend"].as_str().unwrap_or("?")),
+                        None => x["backend"].as_str().unwrap_or("?").to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                None => "-".to_string(),
+            };
+            let vram = c["vram_gb"].as_f64().map(|g| format!("{g:.1} GB")).unwrap_or_else(|| "- GB".to_string());
+            let held = if c["held"] == true { format!("  held by {}", c["holder"].as_str().unwrap_or("operator")) } else { String::new() };
+            format!(
+                "  {id}  card {}  {}  {}  {vram}  {on}{held}",
+                c["index"].as_u64().map(|i| i.to_string()).unwrap_or_else(|| "?".into()),
+                super::cluster_gpu::short_uuid(c["uuid"].as_str().unwrap_or("?")),
+                c["name"].as_str().unwrap_or("?"),
+            )
+        })
+        .collect()
 }
 
 /// `noo cluster forget NODE` — agent-less controller-side cleanup: removes
@@ -2499,7 +2588,7 @@ pub fn cluster_fit(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     }
     let mut body = serde_json::json!({});
     if let Some((b, m)) = &with {
-        if on.as_deref() == Some("cpu") && (b == "vllm" || b == "vllm-secondary") {
+        if vllm_asked_on_cpu(b, on.as_deref()) {
             fail(g.json, ExitCode::Usage, "bad_target", "vLLM runs on a GPU only; try llamacpp or ollama with --on cpu", None);
         }
         // With no --on the gateway judges the target the placement would get
@@ -2522,6 +2611,28 @@ pub fn cluster_fit(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
 /// One budget line per pool the placements draw on (GPU memory, RAM), each
 /// with its own verdict; "can't judge" when a size or the pool is unknown -
 /// never dressed up as "tight".
+/// The per-card lines of the fit screen: `card 1  GPU-1a2b3c4d  24.0 GB:
+/// vllm:b 21.6 GB claimed, fits`. Empty when the report names no cards.
+fn render_fit_cards(cards: &serde_json::Value, verdict_cell: &dyn Fn(&str) -> String) -> String {
+    let Some(cards) = cards.as_array().filter(|c| !c.is_empty()) else { return String::new() };
+    let mut out = String::new();
+    for c in cards {
+        let claims: Vec<String> = c["claims"]
+            .as_array()
+            .map(|a| a.iter().map(|x| format!("{} {:.1} GB", x["backend"].as_str().unwrap_or("?"), x["gb"].as_f64().unwrap_or(0.0))).collect())
+            .unwrap_or_default();
+        let by = if claims.is_empty() { "free".to_string() } else { format!("{} claimed", claims.join(" + ")) };
+        out.push_str(&format!(
+            "  card {}  {}  {:.1} GB: {by}, {}\n",
+            c["index"].as_u64().map(|i| i.to_string()).unwrap_or_else(|| "?".into()),
+            super::cluster_gpu::short_uuid(c["uuid"].as_str().unwrap_or("?")),
+            c["vram_gb"].as_f64().unwrap_or(0.0),
+            verdict_cell(c["verdict"].as_str().unwrap_or("?")),
+        ));
+    }
+    out
+}
+
 pub(crate) fn render_fit(node: &str, r: &serde_json::Value) -> String {
     let gb = |v: &serde_json::Value| v.as_f64().map(|x| format!("{x:.1}")).unwrap_or_else(|| "-".to_string());
     let verdict_cell = |v: &str| match v {
@@ -2575,6 +2686,9 @@ pub(crate) fn render_fit(node: &str, r: &serde_json::Value) -> String {
     if !kv.is_empty() {
         out.push_str(&format!("{}\n", ui::kv(&kv)));
     }
+    // A node with a placement bound to cards (a newer gateway): one line per
+    // card with what each placement claims of it. Absent otherwise.
+    out.push_str(&render_fit_cards(&r["cards"], &verdict_cell));
     let rows: Vec<Vec<String>> = r["models"]
         .as_array()
         .map(|ms| {
@@ -5142,5 +5256,106 @@ mod lane_tests {
         assert!(un(&["n1", "vllm", "--lane", "B"]).unwrap_err().contains("--lane"));
         // The key is the path segment, so one DELETE removes exactly that row.
         assert_eq!(super::super::urlencode("vllm:b"), "vllm%3Ab");
+    }
+}
+
+#[cfg(test)]
+mod status_cards_tests {
+    use super::*;
+    use serde_json::json;
+
+    const A: &str = "GPU-1a2b3c4d-0000-0000-0000-00000000000a";
+    const B: &str = "GPU-5e6f7a8b-0000-0000-0000-00000000000b";
+
+    fn two_cards() -> serde_json::Value {
+        json!({"id": "node-a",
+            "gpus": [{"index": 0, "uuid": A, "name": "T4", "vram_gb": 16.0}, {"index": 1, "uuid": B, "name": "T4", "vram_gb": 16.0}],
+            "running_backends": {"vllm": "gemma", "vllm:b": "qwen"},
+            "gpu_contention": {"state": "free", "backend_cards": {"vllm": [A], "vllm:b": [B]},
+                "held_cards": [{"uuid": B, "index": 1, "backends": ["vllm:b"], "owner": "alice"}]}})
+    }
+
+    /// Single card, no lane: the status screen and `--json` print what they
+    /// always did (no card section, the body untouched).
+    #[test]
+    fn a_single_card_node_with_no_lane_shows_nothing_more() {
+        let one = json!({"id": "node-a", "gpus": [{"index": 0, "uuid": A, "name": "T4", "vram_gb": 16.0}],
+            "running_backends": {"vllm": "gemma", "ollama": "q"}, "gpu_contention": {"state": "free", "backend_cards": {"vllm": [A]}}});
+        assert!(!shows_cards(&one));
+        assert!(status_cards(&one).is_empty() && status_card_lines(&one).is_empty());
+        let none = json!({"id": "node-b", "running_backends": {"ollama": "q"}});
+        assert!(status_card_lines(&none).is_empty());
+        let mut body = json!({"nodes": [one.clone(), none.clone()]});
+        let before = body.clone();
+        with_status_cards(&mut body);
+        assert_eq!(body, before, "--json is the gateway's body, untouched");
+    }
+
+    #[test]
+    fn a_node_with_two_cards_prints_one_line_per_card_with_what_is_on_it() {
+        let lines = status_card_lines(&two_cards());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "  node-a  card 0  GPU-1a2b3c4d  T4  16.0 GB  vllm=gemma");
+        assert_eq!(lines[1], "  node-a  card 1  GPU-5e6f7a8b  T4  16.0 GB  vllm:b=qwen  held by alice");
+        // A free card says so; an agent that does not say which engine holds which says `-`.
+        let mut free = two_cards();
+        free["gpu_contention"]["backend_cards"] = json!({"vllm": [A]});
+        free["gpu_contention"]["held_cards"] = json!([]);
+        assert!(status_card_lines(&free)[1].ends_with("16.0 GB  free"), "{:?}", status_card_lines(&free));
+        let mut silent = two_cards();
+        silent["gpu_contention"] = json!({"state": "free"});
+        assert!(status_card_lines(&silent)[0].ends_with("16.0 GB  -"), "{:?}", status_card_lines(&silent));
+    }
+
+    /// One card is enough when a named lane runs or is placed.
+    #[test]
+    fn a_single_card_node_with_a_lane_shows_its_card() {
+        let mut n = two_cards();
+        n["gpus"] = json!([{"index": 1, "uuid": B, "name": "T4", "vram_gb": 16.0}]);
+        n["running_backends"] = json!({"vllm:b": "qwen"});
+        assert!(shows_cards(&n));
+        assert_eq!(status_card_lines(&n).len(), 1);
+        let mut placed = json!({"id": "node-a", "gpus": [{"index": 0, "uuid": A}], "lanes": [{"backend": "vllm:b", "model": "m", "state": "down"}]});
+        assert!(shows_cards(&placed));
+        placed["lanes"] = json!([{"backend": "vllm", "model": "m", "state": "down"}]);
+        assert!(!shows_cards(&placed));
+    }
+
+    #[test]
+    fn json_gains_a_cards_array_only_for_a_node_that_shows_them() {
+        let mut body = json!({"nodes": [two_cards(), {"id": "node-b"}]});
+        with_status_cards(&mut body);
+        let cards = body["nodes"][0]["cards"].as_array().expect("cards");
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[1]["occupants"][0], json!({"backend": "vllm:b", "model": "qwen"}));
+        assert_eq!(cards[1]["held"], true);
+        assert!(body["nodes"][1].get("cards").is_none());
+    }
+
+    /// `fit --with vllm:b --on cpu` is refused as `fit --with vllm --on cpu` is.
+    #[test]
+    fn a_vllm_lane_is_refused_on_cpu_like_the_default_lane() {
+        for b in ["vllm", "vllm-secondary", "vllm:b"] {
+            assert!(vllm_asked_on_cpu(b, Some("cpu")), "{b}");
+            assert!(!vllm_asked_on_cpu(b, Some("gpu")) && !vllm_asked_on_cpu(b, None), "{b}");
+        }
+        for b in ["ollama", "llamacpp", "ollama:b", "vllm:", "vllm:B"] {
+            assert!(!vllm_asked_on_cpu(b, Some("cpu")), "{b}");
+        }
+    }
+
+    /// The fit screen: the card lines appear with the report's cards and not without.
+    #[test]
+    fn the_fit_screen_lists_cards_only_when_the_report_has_them() {
+        let base = json!({"verdict": "fits", "total_gb": 1.0, "budgets": [], "models": []});
+        let plain = render_fit("node-a", &base);
+        assert!(!plain.contains("card "), "{plain}");
+        let mut with = base.clone();
+        with["cards"] = json!([
+            {"index": 0, "uuid": A, "vram_gb": 24.0, "claims": [{"backend": "vllm", "gb": 21.6}], "verdict": "fits"},
+            {"index": 1, "uuid": B, "vram_gb": 24.0, "claims": [], "verdict": "fits"}]);
+        let out = render_fit("node-a", &with);
+        assert!(out.contains("card 0  GPU-1a2b3c4d  24.0 GB: vllm 21.6 GB claimed,"), "{out}");
+        assert!(out.contains("card 1  GPU-5e6f7a8b  24.0 GB: free,"), "{out}");
     }
 }

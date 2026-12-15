@@ -405,6 +405,7 @@ func (a *Agent) Run() error {
 		return nil, errors.New("the card list has not been reported yet")
 	})
 	a.server.SetGPUHold(gy.Hold, gy.Release)
+	a.server.SetGPUCards(func() []api.GPUCardMetric { return gpuCardMetrics(a.hb.CachedGPUCards(), gy.Report()) })
 	// The node-held tunnel (followup i131 phase 2): dial the controller
 	// outbound so streaming and bulk calls need no inbound connection.
 	// Never fatal; the heartbeat advertises it only while it is up.
@@ -1216,4 +1217,19 @@ func (a *Agent) drainOnStop() {
 			slog.Warn("agent_stop_drain record not written", "error", err)
 		}
 	}
+}
+
+// gpuCardMetrics is the card list the metrics page reports: each cached card,
+// held while a per-card hold names it or the whole node is held.
+func gpuCardMetrics(cards []hardware.GPUCard, gc gpuyield.Contention) []api.GPUCardMetric {
+	nodeWide := gc.State == gpuyield.StateHeld || gc.State == gpuyield.StateDraining
+	held := map[string]bool{}
+	for _, h := range gc.HeldCards {
+		held[h.UUID] = true
+	}
+	out := make([]api.GPUCardMetric, 0, len(cards))
+	for _, c := range cards {
+		out = append(out, api.GPUCardMetric{Index: c.Index, UUID: c.UUID, Name: c.Name, VRAMGB: c.VRAMGB, Held: nodeWide || held[c.UUID]})
+	}
+	return out
 }

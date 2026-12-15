@@ -516,6 +516,63 @@ it is `503` with `Retry-After`); the shared `defaults` of a batch are stored onc
 Message text never reaches a log line, trace or metric; the gateway logs ids,
 counts, codes and the reference of a refused item.
 
+## Multiple GPUs
+
+A node with more than one NVIDIA card can run more than one vLLM engine, each
+on the cards you give it, and every part of the stack reads the cards the same
+way. This section ties them together; the commands are in `docs/cli/fleet.md`.
+
+- **Cards reported.** The node agent lists each card (index, UUID, name, memory)
+  in its heartbeat; `noo cluster show <node>` prints the **GPUs** table and
+  `noo cluster gpu status <node>` the cards with the lane on each and who holds
+  it. A node whose agent does not report cards has none to name.
+- **Placing a lane on a card.** `noo cluster place <node> vllm <model> --lane b
+  --gpu 1` starts a second vLLM, `vllm:b`, on card 1. The gateway stores the
+  card's UUID, so reordering the node's cards does not move the lane.
+- **Routing across lanes.** A class candidate `node/vllm` covers the default
+  lane and every named lane serving the model; a pool spreads over the cards
+  with no class edit (see "Lanes of one node"). `/api/inference` pinned to a
+  node whose only running chat engine is a named lane serves from that lane:
+  the default lane first, then the lanes in lane-name order.
+- **Lending one card.** `noo cluster gpu hold <node> --gpu 1` lends card 1;
+  engines on the other cards keep serving (see "Lending one card of a node").
+- **Fit per card.** A placement bound to cards is judged against the memory of
+  those cards, less what the other vLLM placements on them already claim: each
+  claims `GPU_MEMORY_UTILIZATION` (default 0.9) of every card it holds. An
+  engine bound to no card holds cards `0` to `N-1` for its count `N`
+  (`--gpus N`, default one), and a count of `all` holds every card. A card
+  claimed beyond its memory does not fit and the refusal names the card, for
+  example `card 1 (GPU-1a2b3c4d, T4, 24.0 GB): vllm 21.6 GB + vllm:b 21.6 GB
+  claim 43.2 GB of it: short by 19.2 GB`; a card claimed past its usable
+  memory (memory less the GPU headroom) is tight. `--force` passes the verdict
+  as it passes any other. `noo cluster fit <node>` prints one line per card
+  when a placement is bound to cards. A node with no placement bound to cards
+  is judged on its GPU pool alone, as before; `ollama` and `llamacpp` placements
+  (which split a model across every card) are counted in the pool, not per card.
+- **Verify rows.** `noo cluster verify` has a `lane health` row for each named
+  lane, whose detail begins with the lane's full key (`vllm:b=<model>: serving,
+  routed`): serving or on demand passes, a lane paused by a lent card says so
+  and passes, any other state, or a lane placed and not running, warns with
+  `noo cluster show <node>`. The `gpu cards` row fails when two placements pin
+  one card (unless both set `GPU_MEMORY_UTILIZATION` and the two sum to at most
+  1.0) or when a lane is bound to a card the node no longer reports, and warns
+  for a named lane that names no card; each has a one-line remedy. The `vllm
+  compute` and `backend doors` rows judge a lane as they judge the default
+  lane. A node with no named lane prints none of these rows.
+- **Status.** `noo cluster status` prints a **gpu cards** section for a node
+  with more than one card, or any named lane: one line per card with its index,
+  short UUID, name, memory, the lane and model on it (or `free`, or `-` when the
+  agent does not say) and a `held by` marker; `--json` adds a `cards` array to
+  those nodes. A single-card node with no lane prints exactly what it did.
+  The gateway's `/metrics` carries each lane's vLLM series under
+  `backend="vllm:b"`, and a node agent with more than one card exports
+  `noo_gpu_card_info{node_id,index,uuid,name,vram_gb,held}`, one series per card.
+
+Limits: vLLM lanes are for Linux nodes with NVIDIA cards (not macOS); one model
+cannot span the cards of different nodes; and a card is isolated only as far as
+the container runtime honours the device request, so a process outside noomesh
+that touches a card is not fenced off by it.
+
 ## Routine checks
 
 ```sh

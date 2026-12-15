@@ -421,6 +421,25 @@ python_gc_objects_collected_total{generation="0"} 100.0
         assert_eq!(targets(&rows), vec![("ctrl".into(), "vllm-secondary".into()), ("node-a".into(), "vllm".into())]);
     }
 
+    /// A named lane is its own series: the `backend` label is its full key and
+    /// every other label is what the default lane's series carry. Expected lines
+    /// are the default lane's (`render` above) with only the backend value changed.
+    #[test]
+    fn a_lane_is_its_own_series_under_its_full_key_with_the_same_label_set() {
+        let (samples, types) = parse(VLLM);
+        let one = |backend: &str| vec![TargetScrape { node: "node-a".into(), backend: backend.into(), up: true, samples: samples.clone(), types: types.clone() }];
+        let default = render(&one("vllm"));
+        let lane = render(&one("vllm:b"));
+        assert_eq!(lane, default.replace("backend=\"vllm\"", "backend=\"vllm:b\""), "only the backend value differs");
+        assert!(lane.contains("noo_backend_metrics_up{node=\"node-a\",backend=\"vllm:b\"} 1\n"), "{lane}");
+        // Both lanes of one node are two series, not one.
+        let mut both = one("vllm");
+        both.extend(one("vllm:b"));
+        let out = render(&both);
+        assert_eq!(out.matches("noo_backend_metrics_up{").count(), 2, "{out}");
+        assert!(out.contains("backend=\"vllm\"") && out.contains("backend=\"vllm:b\""), "{out}");
+    }
+
     #[test]
     fn nothing_placed_renders_nothing() {
         assert_eq!(render(&[]), "");
