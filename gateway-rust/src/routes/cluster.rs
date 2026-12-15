@@ -9462,38 +9462,38 @@ mod heartbeat_carry_tests {
         let rec = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["x", "y"],
             "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a, b], "x": [a], "y": [b]}}});
         // Draining card B marks the engines on B beside the gateway's own marks, never the heartbeat's.
-        assert_eq!(card_drain_lanes(Some(&rec), &[b.clone()], &[]), ["llamacpp", "vllm:b", "y"]);
-        assert_eq!(card_drain_lanes(Some(&rec), &[b.clone()], &s(&["z"])), ["llamacpp", "vllm:b", "y", "z"]);
+        assert_eq!(card_drain_lanes(Some(&rec), std::slice::from_ref(&b), &[]), ["llamacpp", "vllm:b", "y"]);
+        assert_eq!(card_drain_lanes(Some(&rec), std::slice::from_ref(&b), &s(&["z"])), ["llamacpp", "vllm:b", "y", "z"]);
         assert!(card_drain_lanes(Some(&rec), &["GPU-x".to_string()], &s(&["z"])).is_empty(), "no engine on the card: nothing marked");
-        assert!(card_drain_lanes(None, &[b.clone()], &[]).is_empty());
+        assert!(card_drain_lanes(None, std::slice::from_ref(&b), &[]).is_empty());
         // A refused, failed or timed-out card hold leaves the marks exactly as they were: still empty.
-        assert_eq!(card_hold_marks("hold", false, None, &[b.clone()], &[]), HoldMarks { draining: None, lanes: Some(vec![]) });
-        assert_eq!(card_hold_marks("hold", false, None, &[b.clone()], &s(&["z"])), HoldMarks { draining: None, lanes: Some(s(&["z"])) });
+        assert_eq!(card_hold_marks("hold", false, None, std::slice::from_ref(&b), &[]), HoldMarks { draining: None, lanes: Some(vec![]) });
+        assert_eq!(card_hold_marks("hold", false, None, std::slice::from_ref(&b), &s(&["z"])), HoldMarks { draining: None, lanes: Some(s(&["z"])) });
         // A hold that is on adds only the keys on the cards just held (from the answer's backend_cards).
         let answer = json!({"gpu_contention": {"state": "yielded", "paused_backends": ["x", "y", "vllm:b", "llamacpp"],
             "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a, b], "x": [a], "y": [b]},
             "held_cards": [{"uuid": b, "backends": ["llamacpp", "vllm:b"]}]}});
         assert_eq!(
-            card_hold_marks("hold", true, Some(&answer), &[b.clone()], &[]),
+            card_hold_marks("hold", true, Some(&answer), std::slice::from_ref(&b), &[]),
             HoldMarks { draining: None, lanes: Some(s(&["llamacpp", "vllm:b", "y"])) },
             "the node is never marked draining by a card hold; x (on card A) is not marked, y is (it sits on B)"
         );
-        assert_eq!(card_hold_marks("hold", true, Some(&answer), &[b.clone()], &s(&["z"])).lanes, Some(s(&["llamacpp", "vllm:b", "y", "z"])));
-        assert_eq!(card_hold_marks("hold", true, None, &[b.clone()], &s(&["z"])), HoldMarks { draining: None, lanes: None }, "an unreadable answer keeps the drain's marks");
+        assert_eq!(card_hold_marks("hold", true, Some(&answer), std::slice::from_ref(&b), &s(&["z"])).lanes, Some(s(&["llamacpp", "vllm:b", "y", "z"])));
+        assert_eq!(card_hold_marks("hold", true, None, std::slice::from_ref(&b), &s(&["z"])), HoldMarks { draining: None, lanes: None }, "an unreadable answer keeps the drain's marks");
         // Release of card B while card A is still held: only what no held card keeps down leaves.
         let after = json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm", "llamacpp"],
             "backend_cards": {"vllm": [a], "vllm:b": [b], "llamacpp": [a, b]},
             "held_cards": [{"uuid": a, "backends": ["llamacpp", "vllm"]}]}});
         let own = s(&["llamacpp", "vllm", "vllm:b"]);
-        assert_eq!(card_hold_marks("release", true, Some(&after), &[b.clone()], &own).lanes, Some(s(&["llamacpp", "vllm"])), "vllm:b is free; llamacpp's other card is held");
+        assert_eq!(card_hold_marks("release", true, Some(&after), std::slice::from_ref(&b), &own).lanes, Some(s(&["llamacpp", "vllm"])), "vllm:b is free; llamacpp's other card is held");
         // The last card released: its engines leave the marks; a lane the gateway marked for another reason stays.
         let none = json!({"gpu_contention": {"state": "free", "paused_backends": [], "backend_cards": {"vllm": [a], "vllm:b": [b]}}});
-        assert_eq!(card_hold_marks("release", true, Some(&none), &[b.clone()], &s(&["vllm:b", "z"])).lanes, Some(s(&["z"])));
+        assert_eq!(card_hold_marks("release", true, Some(&none), std::slice::from_ref(&b), &s(&["vllm:b", "z"])).lanes, Some(s(&["z"])));
         // While the node-wide hold is in force a card release removes nothing.
         let wide = json!({"gpu_contention": {"state": "held", "paused_backends": ["vllm", "vllm:b"], "backend_cards": {"vllm": [a], "vllm:b": [b]}}});
-        assert_eq!(card_hold_marks("release", true, Some(&wide), &[b.clone()], &s(&["vllm", "vllm:b"])).lanes, Some(s(&["vllm", "vllm:b"])));
-        assert_eq!(card_hold_marks("release", true, None, &[b.clone()], &own), HoldMarks { draining: None, lanes: None });
-        assert_eq!(card_hold_marks("release", false, None, &[b.clone()], &own), HoldMarks { draining: None, lanes: None });
+        assert_eq!(card_hold_marks("release", true, Some(&wide), std::slice::from_ref(&b), &s(&["vllm", "vllm:b"])).lanes, Some(s(&["vllm", "vllm:b"])));
+        assert_eq!(card_hold_marks("release", true, None, std::slice::from_ref(&b), &own), HoldMarks { draining: None, lanes: None });
+        assert_eq!(card_hold_marks("release", false, None, std::slice::from_ref(&b), &own), HoldMarks { draining: None, lanes: None });
         // A node-wide release clears everything unless a lent card still holds a lane;
         // while the node-wide hold is still in force every paused lane stays.
         assert_eq!(hold_marks("release", true, Some(&after), false, &[]), HoldMarks { draining: Some(false), lanes: Some(s(&["llamacpp", "vllm"])) });
@@ -9543,8 +9543,8 @@ mod heartbeat_carry_tests {
         let b = "GPU-00000000-0000-0000-0000-00000000000b".to_string();
         let widened = json!({"gpu_contention": {"state": "held", "paused_backends": ["vllm", "vllm:b"], "lease": {"operation_id": "op-1", "generation": 4}}});
         let carded = json!({"gpu_contention": {"state": "free", "paused_backends": ["vllm:b"], "held_cards": [{"uuid": b, "backends": ["vllm:b"]}]}});
-        assert!(!crate::lane_devices::answer_holds_cards(&widened, &[b.clone()]));
-        assert!(crate::lane_devices::answer_holds_cards(&carded, &[b.clone()]));
+        assert!(!crate::lane_devices::answer_holds_cards(&widened, std::slice::from_ref(&b)));
+        assert!(crate::lane_devices::answer_holds_cards(&carded, std::slice::from_ref(&b)));
         assert!(!crate::lane_devices::answer_holds_cards(&carded, &[b.clone(), "GPU-c".to_string()]));
         let src = crate::test_src::own_code(include_str!("cluster.rs"));
         let op = crate::test_src::fn_body(&src, "async fn gpu_hold_op(");
