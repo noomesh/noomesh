@@ -1302,9 +1302,9 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo cluster logs` | `[<node>] [<service>] [-b\|--backend <backend>] [-n\|--tail <n>]` | Tail logs for a noo-* container or host service (harness, agent) on one node or all |
 | `noo cluster restart-agent` | `<node>` | Ask the gateway to restart a node's node-agent |
 | `noo cluster maintenance` | `<node> on --reason <text> [--until <duration>] \| <node> off \| list` | Mute a known-down node's operator alerts (operator-only); the daily summary still lists it |
-| `noo cluster gpu hold` | `<node> [--gpu <index\|UUID>[,..]] [--reason <text>] [--operation <id>] [--timeout <secs>] [--immediate] [--force]` | Drain, then pause a node's GPU backends (or only those on --gpu cards), held as an owned lease until released (operator) |
+| `noo cluster gpu hold` | `<node> [--gpu <index\|UUID>[,..]] [--reason <text>] [--operation <id>] [--timeout <secs>] [--immediate] [--force]` | Drain, then pause a node's GPU backends (or those on --gpu cards), held as an owned lease |
 | `noo cluster gpu mode` | `<node> [user\|mesh] [--timeout <secs>] [--immediate] [--for <time>] [--wait <secs>] [--no-wait]` | Show a node's GPU mode, or switch it: user (GPU yours; --for times it) or mesh (vLLM back) |
-| `noo cluster gpu release` | `<node> [--gpu <index\|UUID>[,..]] [--operation <id> --generation <n>] [--force] [--now]` | End a GPU hold by its lease (or any with --force), of the node or only of --gpu cards; backends resume when free, or now |
+| `noo cluster gpu release` | `<node> [--gpu <index\|UUID>[,..]] [--operation <id> --generation <n>] [--force] [--now]` | End a GPU hold by lease (or any with --force), whole or per --gpu card; resume when free |
 | `noo cluster gpu status` | `<node>` | Show each GPU card of a node with its lane, and whether it is held, by whom and until when |
 | `noo cluster reserve` | `<addon>/<workload> [--node <node>] [--hand-over <reservation-id>] [--timeout <secs>]` | Reserve a GPU for an add-on workload: drain the pool there, pause it, start the workload |
 | `noo cluster reservations` | — | List the GPU reservations the nodes hold: id, workload, holder, node, state |
