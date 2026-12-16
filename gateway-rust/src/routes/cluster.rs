@@ -13652,7 +13652,7 @@ mod hold_release_tests {
         let call = "crate::lane_devices::held_refusal(";
         assert_eq!(put.matches(call).count(), 1, "one lent-card check");
         let held = put.find(call).unwrap();
-        let first_write = put.find("sqlx::query(").expect("the placement write");
+        let first_write = put.find(&format!("sqlx{}query(", "::")).expect("the placement write");
         assert!(held < first_write, "judged before the first write");
         // The card block: its header names no `force`, and it opens at the
         // function's own level (the statement before it ended with `;`).
