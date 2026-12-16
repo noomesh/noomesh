@@ -1146,6 +1146,37 @@ mod tests {
         assert_eq!(current_trace_id(), None);
     }
 
+    /// The share a chat queues under is the authenticated principal alone:
+    /// the same principal gives the same key whatever else the request
+    /// carries, another principal gives another key, and a request that has
+    /// not authenticated has none, however its summary reads.
+    #[tokio::test]
+    async fn the_admission_actor_is_the_authenticated_principal_and_nothing_the_request_carries() {
+        let key_for = |sub: &'static str, claimed: &'static str| async move {
+            let rec = Arc::new(Recorder::new(&Method::POST, "/v1/chat/completions".into(), None, None));
+            CURRENT
+                .scope(rec, async move {
+                    note_usage(Some(claimed), "vllm", claimed, 1, 1);
+                    note_principal(&crate::bus_principal::Principal::user(sub, crate::auth::Role::User, vec!["read".into()]));
+                    note_usage(Some(claimed), "vllm", claimed, 1, 1);
+                    authenticated_actor()
+                })
+                .await
+        };
+        let first = key_for("owner-one", "claimed-a").await;
+        assert_eq!(first.as_deref(), Some("user/owner-one"));
+        assert_eq!(key_for("owner-one", "claimed-b").await, first, "the same principal is one share whatever it sends");
+        let second = key_for("owner-two", "claimed-a").await;
+        assert_eq!(second.as_deref(), Some("user/owner-two"));
+        assert_ne!(first, second, "two principals sending the same fields are two shares");
+        let rec = Arc::new(Recorder::new(&Method::POST, "/v1/chat/completions".into(), None, None));
+        rec.with_summary(|s| {
+            s.actor = Some("owner-one".into());
+            s.actor_kind = Some("user".into());
+        });
+        assert_eq!(CURRENT.scope(rec, async { authenticated_actor() }).await, None, "a request that did not authenticate has no share");
+    }
+
     /// The MCP doors check their own key (the auth layer lets /mcp/* through),
     /// so until 2026-11-11 a door call left NO trace row and its overhead was
     /// unmeasurable. A door now notes its key's principal: the call is

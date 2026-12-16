@@ -753,6 +753,20 @@ mod tests {
         assert_eq!(classify_tool_risk("noo_memory_search", &args), RiskLevel::Low);
     }
 
+    /// The agent-mail wait is a read of the caller's own mailbox: Low, the
+    /// level of the other mailbox reads (and the lowest level there is).
+    #[test]
+    fn the_agent_mail_wait_is_low_risk_like_the_other_mailbox_reads() {
+        for args in [json!({}), json!({"timeout_secs": 30}), json!({"as": "some-name", "timeout_secs": 5})] {
+            assert_eq!(classify_tool_risk("noo_agent_wait", &args), RiskLevel::Low, "{args}");
+        }
+        for t in ["noo_agent_inbox", "noo_agent_thread"] {
+            assert_eq!(classify_tool_risk(t, &json!({})), RiskLevel::Low, "{t}");
+        }
+        // Sending is the side effect, and it stays gated above the wait.
+        assert!(classify_tool_risk("noo_agent_send", &json!({})) > classify_tool_risk("noo_agent_wait", &json!({})));
+    }
+
     /// PINNED: the model's config tool is High for every section.
     #[test]
     fn config_set_of_the_security_section_is_high() {
