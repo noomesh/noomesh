@@ -371,3 +371,34 @@ def test_a_carried_cli_is_still_verified_before_install(tmp_path: Path) -> None:
     r = run(tmp_path, d, "apply_report")
     assert r.returncode != 0
     assert not (tmp_path / "opt/noo/vendor/codex/0.47.0").exists()
+
+
+def test_the_report_stays_free_of_shell_warnings_for_any_file_in_the_vendor_bin(tmp_path: Path) -> None:
+    """Guards the first-bytes test in vendor_report_installed and
+    vendor_prune: a file whose first bytes include NUL reaches no command
+    substitution, so the applier's stderr (and the report cut from it) stays
+    empty, and only this applier's own wrappers are stated."""
+    sha_ok = "ab" * 32
+    ver = tmp_path / "opt/noo/vendor/examplecli/1.0.0"
+    ver.mkdir(parents=True)
+    (ver / "examplecli").write_text("#!/bin/sh\n")
+    (ver / "examplecli").chmod(0o755)
+    (ver / ".noo-sha256").write_text(sha_ok + "\n")
+    bindir = tmp_path / "usr/local/bin"
+    bindir.mkdir(parents=True)
+    wrapper = bindir / "examplecli"
+    wrapper.write_text(
+        "#!/bin/sh\n# noomesh vendor wrapper: examplecli 1.0.0, staged by the controller; do not edit\n"
+        f'exec "{tmp_path}/opt/noo/vendor/examplecli/1.0.0/examplecli" "$@"\n')
+    wrapper.chmod(0o755)
+    # Files whose first nine bytes carry NUL: one ELF-like, one that starts like
+    # a wrapper and then holds NUL on its marker line, one all NUL.
+    (bindir / "compiled").write_bytes(b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00" * 4)
+    (bindir / "nulled").write_bytes(b"#!/bin/sh\n# noomesh vendor wrapper: x\x00y 1.0.0\n")
+    (bindir / "zeros").write_bytes(b"\x00" * 64)
+    (bindir / "shortnul").write_bytes(b"#!/bi\x00n/sh")
+    r = run(tmp_path, stage(tmp_path, {}), "report")
+    assert r.returncode == 0, r.stderr
+    assert r.stderr == "", r.stderr
+    assert reported(r.stdout) == {"vendor/examplecli": sha_ok}, r.stdout
+    assert "compiled" not in r.stdout and "nulled" not in r.stdout

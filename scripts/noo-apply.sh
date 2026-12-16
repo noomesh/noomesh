@@ -1050,6 +1050,7 @@ VENDOR_ROOT=/opt/noo/vendor
 VENDOR_BIN=/usr/local/bin
 VENDOR_OWN=1   # chown root:root; the block's test runs unprivileged with 0
 VENDOR_MARK="# noomesh vendor wrapper:"
+VENDOR_SHEBANG_HEX="23212f62696e2f7368"   # "#!/bin/sh": compared as hex so a binary file never reaches a shell substitution
 # The slots, as noo-cli's cluster_vendor::VENDOR_SLOTS names them.
 VENDOR_SLOTS="vendor-cli vendor-cli-2 vendor-cli-3"
 
@@ -1116,7 +1117,7 @@ vendor_install() {
     _vi_got="$(sha256sum "$1" | awk '{print $1}')"
     [ "$_vi_got" = "$_vi_s" ] || { _vendor_refuse "$3" "payload sha256 $_vi_got is not the manifest's $_vi_s"; NOO_REFUSAL=vendor_cli_invalid; return 65; }
     _vi_dest="$VENDOR_ROOT/$_vi_n/$_vi_v"
-    if [ -f "$_vi_dest/.noo-sha256" ] && [ "$(cat "$_vi_dest/.noo-sha256")" = "$_vi_s" ]; then
+    if [ -f "$_vi_dest/.noo-sha256" ] && [ "$(tr -d '\000' < "$_vi_dest/.noo-sha256")" = "$_vi_s" ]; then
         _vi_outcome=unchanged; return 0
     fi
     mkdir -p "$VENDOR_ROOT/$_vi_n" && chmod 755 "$VENDOR_ROOT" "$VENDOR_ROOT/$_vi_n"
@@ -1172,7 +1173,7 @@ vendor_prune() {
         [ "$_vp_v" = "$2" ] && continue
         _vp_used=0
         for _vp_w in "$VENDOR_BIN"/*; do
-            [ -f "$_vp_w" ] && [ "$(head -c 9 "$_vp_w" 2>/dev/null)" = '#!/bin/sh' ] || continue
+            [ -f "$_vp_w" ] && [ "$(head -c 9 "$_vp_w" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "$VENDOR_SHEBANG_HEX" ] || continue
             head -2 "$_vp_w" | grep -qF "$VENDOR_MARK" || continue
             grep -qF "$VENDOR_ROOT/$1/$_vp_v/" "$_vp_w" && { _vp_used=1; break; }
         done
@@ -1218,8 +1219,8 @@ vendor_apply_slot() {
 vendor_report_installed() {
     for _vr_w in "$VENDOR_BIN"/*; do
         [ -f "$_vr_w" ] && [ ! -L "$_vr_w" ] || continue
-        [ "$(head -c 9 "$_vr_w" 2>/dev/null)" = '#!/bin/sh' ] || continue
-        _vr_h="$(sed -n 2p "$_vr_w")"
+        [ "$(head -c 9 "$_vr_w" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "$VENDOR_SHEBANG_HEX" ] || continue
+        _vr_h="$(sed -n 2p "$_vr_w" | tr -d '\000')"
         case "$_vr_h" in "$VENDOR_MARK "*) ;; *) continue ;; esac
         _vr_r="${_vr_h#"$VENDOR_MARK "}"
         _vr_n="${_vr_r%% *}"; _vr_v="${_vr_r#* }"; _vr_v="${_vr_v%%,*}"
@@ -1228,14 +1229,14 @@ vendor_report_installed() {
         case " $binary_shas " in *" vendor/$_vr_n="*) continue ;; esac
         _vr_d="$VENDOR_ROOT/$_vr_n/$_vr_v"
         [ -d "$_vr_d" ] && [ ! -L "$_vr_d" ] || continue
-        _vr_e="$(sed -n 3p "$_vr_w")"
+        _vr_e="$(sed -n 3p "$_vr_w" | tr -d '\000')"
         _vr_p="exec \"$_vr_d/"
         case "$_vr_e" in "$_vr_p"*'" "$@"') ;; *) continue ;; esac
         _vr_e="${_vr_e#"$_vr_p"}"; _vr_e="${_vr_e%'" "$@"'}"
         _vendor_path_ok "$_vr_e" || continue
         [ -f "$_vr_d/$_vr_e" ] && [ ! -L "$_vr_d/$_vr_e" ] && [ -x "$_vr_d/$_vr_e" ] || continue
         [ -f "$_vr_d/.noo-sha256" ] && [ ! -L "$_vr_d/.noo-sha256" ] || continue
-        _vr_s="$(head -c 200 "$_vr_d/.noo-sha256" | tr -d '\n')"
+        _vr_s="$(head -c 200 "$_vr_d/.noo-sha256" | tr -d '\n\000')"
         _vendor_re "$_vr_s" '[0-9a-f]{64}' || continue
         binary_shas="$binary_shas vendor/$_vr_n=$_vr_s"
     done
