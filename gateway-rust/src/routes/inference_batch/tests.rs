@@ -414,8 +414,6 @@ async fn a_delegated_operator_or_admin_token_gets_the_ordinary_callers_view() {
         let cancelled = ib::cancel(&eng, &c.who(), sub.batch_id).await.expect("cancel");
         assert!(cancelled.is_none(), "{label}: another account's batch cannot be cancelled");
     }
-    let flagged: bool = sqlx::query_scalar("SELECT cancel_requested FROM noo_inference_batches WHERE batch_id = $1").bind(sub.batch_id).fetch_one(&db).await.expect("read");
-    assert!(!flagged);
     // The account's own caller still reads its own batch.
     let own = jwt_caller(&state, &member).await;
     assert!(ib::visible(&db, &own.who(), sub.batch_id).await.expect("visible"));

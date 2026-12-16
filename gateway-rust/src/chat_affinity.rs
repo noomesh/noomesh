@@ -796,7 +796,7 @@ mod tests {
         let mut holders: Vec<String> = Vec::new();
         for f in files {
             let src = std::fs::read_to_string(&f).expect("read");
-            if !src.contains("chat_affinity") {
+            if !["chat_affinity::Input", "user_of(", "user_key(", "affinity_ask("].iter().any(|h| src.contains(h)) {
                 continue;
             }
             let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
