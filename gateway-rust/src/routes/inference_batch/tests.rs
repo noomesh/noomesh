@@ -353,3 +353,146 @@ async fn the_service_key_lane_through_the_router_checks_scope_and_hides_other_ke
     assert_eq!((status, body["error"]["code"].as_str()), (503, Some("limiter_unavailable")), "{body}");
     up.server.abort();
 }
+
+// ───────────────────── whose batches a caller owns and sees ─────────────────────
+
+/// The state the lane builders read (the database handle), assembled as the router harness does.
+async fn lane_state(db: &sqlx::PgPool) -> Arc<AppState> {
+    unsafe { std::env::set_var("NOO_JWT_SECRET", JWT_SECRET) };
+    unsafe { std::env::set_var("NOO_CLUSTER_SECRET", FLEET_SECRET) };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("assemble state"));
+    let _ = state.self_handle.set(Arc::downgrade(&state));
+    state
+}
+
+async fn jwt_caller(state: &Arc<AppState>, r: &RequesterCtx) -> Caller {
+    user_caller(state, &Some(axum::Extension(r.clone()))).await.expect("the account's caller")
+}
+
+/// A delegated agent token gets the ordinary caller's batch view whatever
+/// its role: it owns its own batches, reads no other account's, and has the
+/// ordinary item limit. The same role without the delegation is the
+/// operator's view (the control), and a delegation marked by either the
+/// harness or the actor is enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_operator_or_admin_token_gets_the_ordinary_callers_view() {
+    let _g = DB_LOCK.lock().await;
+    let Some(db) = scratch("ibr_deleg").await else { return };
+    let state = lane_state(&db).await;
+    let eng = test_engine(&db);
+    let member = account(&db, "member-one", Role::User).await;
+    let operator = account(&db, "operator-one", Role::Operator).await;
+    let admin = account(&db, "admin-one", Role::Admin).await;
+    let member_uuid = crate::repo::users::uuid_by_username(&db, &member.sub).await.expect("query").expect("member");
+    let sub = ib::submit(&eng, &core_caller(Some(member_uuid), None, None), &one_item(), None).await.expect("submits");
+
+    // The control: an undelegated Operator or Admin sees every batch and has the larger limit.
+    for r in [&operator, &admin] {
+        let c = jwt_caller(&state, r).await;
+        assert!(c.sees_all, "{} undelegated", r.sub);
+        assert_eq!(c.max_items, ib::MAX_ITEMS_OPERATOR);
+        assert!(ib::visible(&db, &c.who(), sub.batch_id).await.expect("visible"), "{} reads another account's batch", r.sub);
+    }
+
+    let by_harness = |r: &RequesterCtx| RequesterCtx { harness: Some(format!("{}run-1", crate::worker_delegation::HARNESS_PREFIX)), ..r.clone() };
+    let by_actor = |r: &RequesterCtx| RequesterCtx {
+        act: Some(crate::auth::Actor { sub: crate::worker_delegation::WORKER_ACTOR.into(), iss_user: None, task: None, feature: None }),
+        ..r.clone()
+    };
+    for (label, r) in [
+        ("operator, harness", by_harness(&operator)),
+        ("operator, actor", by_actor(&operator)),
+        ("admin, harness", by_harness(&admin)),
+        ("admin, actor", by_actor(&admin)),
+    ] {
+        let c = jwt_caller(&state, &r).await;
+        assert!(!c.sees_all, "{label}: a delegated token is not an operator's view");
+        assert_eq!(c.max_items, ib::MAX_ITEMS, "{label}: the ordinary item limit");
+        assert_eq!(c.owner_key, c.owner_uuid.expect("owner").to_string(), "{label}: owns its own batches");
+        assert!(!ib::visible(&db, &c.who(), sub.batch_id).await.expect("visible"), "{label}: another account's batch is not visible");
+        let cancelled = ib::cancel(&eng, &c.who(), sub.batch_id).await.expect("cancel");
+        assert!(cancelled.is_none(), "{label}: another account's batch cannot be cancelled");
+    }
+    // The account's own caller still reads its own batch.
+    let own = jwt_caller(&state, &member).await;
+    assert!(ib::visible(&db, &own.who(), sub.batch_id).await.expect("visible"));
+}
+
+/// A service key bound to an account owns its batches as that account:
+/// every key bound to the same account reads and cancels them, a key bound
+/// to another account does not, and a key bound to no account owns its
+/// batches under its own name and id only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_bound_to_an_account_owns_its_batches_as_that_account() {
+    let _g = DB_LOCK.lock().await;
+    let Some(db) = scratch("ibr_bound").await else { return };
+    let state = lane_state(&db).await;
+    let eng = test_engine(&db);
+    let first = account(&db, "holder-one", Role::User).await;
+    let second = account(&db, "holder-two", Role::User).await;
+    let first_uuid = crate::repo::users::uuid_by_username(&db, &first.sub).await.expect("query").expect("first");
+    let second_uuid = crate::repo::users::uuid_by_username(&db, &second.sub).await.expect("query").expect("second");
+
+    let consumer = |name: &str, bound: Option<&str>| Consumer {
+        name: name.to_string(),
+        scopes: vec!["chat".to_string()],
+        rpm_limit: None,
+        user: bound.map(str::to_string),
+        user_scopes: Vec::new(),
+        user_role: None,
+        key_id: Some(Uuid::new_v4()),
+    };
+    let bound_a = consumer("bound-a", Some(first.sub.as_str()));
+    let bound_b = consumer("bound-b", Some(first.sub.as_str()));
+    let bound_other = consumer("bound-c", Some(second.sub.as_str()));
+    let unbound = consumer("unbound-d", None);
+    let unbound_twin = consumer("unbound-d", None);
+    // The twin is a key re-created under the same name: it has no row of its own here, only its own id.
+    for c in [&bound_a, &bound_b, &bound_other, &unbound] {
+        crate::repo::inference_batches::insert_test_key(&db, c.key_id.expect("id"), &c.name, &crate::service_keys::sha256_hex(&c.name), &["chat"]).await.expect("key");
+    }
+
+    let caller_of = |c: &Consumer| {
+        let (state, c) = (state.clone(), c.clone());
+        async move { external_caller(&state, &c).await.expect("the key's caller") }
+    };
+    let (ca, cb, cc, cu, ct) = (caller_of(&bound_a).await, caller_of(&bound_b).await, caller_of(&bound_other).await, caller_of(&unbound).await, caller_of(&unbound_twin).await);
+
+    // A bound key acts as its account; an unbound key as itself.
+    assert_eq!(ca.owner_uuid, Some(first_uuid));
+    assert_eq!(ca.owner_key, first_uuid.to_string());
+    assert_eq!(ca.cred.account, Some(first_uuid));
+    assert_eq!(cb.owner_uuid, Some(first_uuid));
+    assert_eq!(cc.owner_uuid, Some(second_uuid));
+    assert_eq!(cu.owner_uuid, None);
+    assert_eq!(cu.owner_key, "consumer:unbound-d");
+    assert_eq!(cu.cred.account, None);
+
+    // The visibility follows the owner: two keys of one account share the batch.
+    let sub = ib::submit(&eng, &ca, &one_item(), None).await.expect("submits");
+    let bid = sub.batch_id;
+    let seen = |c: &Caller| {
+        let who = c.who();
+        let db = db.clone();
+        async move { ib::visible(&db, &who, bid).await.expect("visible") }
+    };
+    assert!(seen(&ca).await);
+    assert!(seen(&cb).await, "another key bound to the same account reads the batch");
+    assert!(!seen(&cc).await, "a key bound to another account does not");
+    assert!(!seen(&cu).await, "a key bound to no account does not");
+    let cancelled = ib::cancel(&eng, &cc.who(), bid).await.expect("cancel");
+    assert!(cancelled.is_none(), "another account's key cannot cancel it");
+
+    // An unbound key's batch belongs to that key (its name and its id) alone.
+    let own = ib::submit(&eng, &cu, &one_item(), None).await.expect("submits");
+    let own_id = own.batch_id;
+    let seen_own = |c: &Caller| {
+        let who = c.who();
+        let db = db.clone();
+        async move { ib::visible(&db, &who, own_id).await.expect("visible") }
+    };
+    assert!(seen_own(&cu).await);
+    assert!(!seen_own(&ca).await, "a key bound to an account does not read an unbound key's batch");
+    assert!(!seen_own(&ct).await, "a key re-created under the same name does not read it");
+}

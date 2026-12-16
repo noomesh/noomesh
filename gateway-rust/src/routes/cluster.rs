@@ -13518,3 +13518,158 @@ mod register_keeps_cards_tests {
         assert!(reg.contains("carry_gpus_on_register(&mut data, from, &body);"));
     }
 }
+
+#[cfg(test)]
+mod hold_release_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A node agent on loopback that records each request (method, path,
+    /// body) and answers 200. The real `NodeLink` and HTTP client run against
+    /// it; only the far end is fake.
+    async fn recording_agent() -> (String, Arc<Mutex<Vec<(String, String, Value)>>>) {
+        let seen: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut raw: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let n = match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).to_string();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let want = text[..end]
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= end + 4 + want {
+                                break;
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+                    let mut first = head.lines().next().unwrap_or("").split_whitespace();
+                    let method = first.next().unwrap_or("").to_string();
+                    let path = first.next().unwrap_or("").to_string();
+                    log.lock().unwrap().push((method, path, serde_json::from_str(body).unwrap_or(Value::Null)));
+                    let reply = "{}";
+                    let out = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+                    let _ = sock.write_all(out.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    fn widened(op: &str, generation: u64) -> Value {
+        json!({"gpu_contention": {"state": "held", "lease": {"operation_id": op, "generation": generation}}})
+    }
+
+    /// The release names the lease's own generation and the operation id this
+    /// call sent, and asks nothing more of the agent.
+    #[tokio::test]
+    async fn ending_a_widened_hold_names_the_leases_own_generation_and_operation_id() {
+        let (base, seen) = recording_agent().await;
+        let link = crate::node_link::NodeLink::for_test_base(&base);
+        let ended = end_widened_hold(&link, &widened("op-a", 7), &json!({"operation_id": "op-a"})).await;
+        assert!(ended, "the agent accepted the release");
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "one release: {got:?}");
+        assert_eq!((got[0].0.as_str(), got[0].1.as_str()), ("POST", "/gpu/release"));
+        assert_eq!(got[0].2["generation"], json!(7), "the lease's generation, not a default: {:?}", got[0].2);
+        assert_eq!(got[0].2["operation_id"], json!("op-a"));
+        assert_eq!((got[0].2["force"].clone(), got[0].2["legacy"].clone()), (json!(false), json!(false)));
+        // Another lease, another generation: the sent value follows the lease.
+        let ended = end_widened_hold(&link, &widened("op-b", 12), &json!({"operation_id": "op-b"})).await;
+        assert!(ended);
+        assert_eq!(seen.lock().unwrap()[1].2["generation"], json!(12));
+    }
+
+    /// A lease held under a different operation id than the one this call sent
+    /// is somebody else's: it is not released, and nothing is sent.
+    #[tokio::test]
+    async fn a_lease_under_another_operation_id_is_not_ended() {
+        let (base, seen) = recording_agent().await;
+        let link = crate::node_link::NodeLink::for_test_base(&base);
+        assert!(!end_widened_hold(&link, &widened("op-other", 7), &json!({"operation_id": "op-a"})).await);
+        // No operation id sent, a lease with none, no lease at all.
+        assert!(!end_widened_hold(&link, &widened("", 7), &json!({"operation_id": ""})).await);
+        assert!(!end_widened_hold(&link, &widened("op-a", 7), &json!({})).await);
+        assert!(!end_widened_hold(&link, &json!({"gpu_contention": {"state": "free"}}), &json!({"operation_id": "op-a"})).await);
+        assert!(!end_widened_hold(&link, &json!({"gpu_contention": {"lease": {"generation": 7}}}), &json!({"operation_id": "op-a"})).await);
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent to the agent: {:?}", seen.lock().unwrap());
+    }
+
+    /// Placing onto a lent card: the handler cannot run without its stores, so
+    /// the property is read from its source, and only the structure that makes
+    /// the refusal unconditional is asserted: the check is one statement at
+    /// the top level of the card block, whose own condition and body never
+    /// name `force`, it propagates its refusal, and it runs before the first
+    /// write. (The decision itself, `held_refusal`, takes no `force` and is
+    /// exercised in lane_devices.)
+    #[test]
+    fn placement_put_judges_a_lent_card_unconditionally_before_any_write() {
+        fn depth(text: &str) -> (i32, i32) {
+            let (mut d, mut lo, mut in_str, mut esc) = (0i32, 0i32, false, false);
+            for c in text.chars() {
+                if in_str {
+                    match (esc, c) {
+                        (true, _) => esc = false,
+                        (false, '\\') => esc = true,
+                        (false, '"') => in_str = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => in_str = true,
+                    '{' => d += 1,
+                    '}' => {
+                        d -= 1;
+                        lo = lo.min(d);
+                    }
+                    _ => {}
+                }
+            }
+            (d, lo)
+        }
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        let call = "crate::lane_devices::held_refusal(";
+        assert_eq!(put.matches(call).count(), 1, "one lent-card check");
+        let held = put.find(call).unwrap();
+        let first_write = put.find(&format!("sqlx{}query(", "::")).expect("the placement write");
+        assert!(held < first_write, "judged before the first write");
+        // The card block: its header names no `force`, and it opens at the
+        // function's own level (the statement before it ended with `;`).
+        let header = "if crate::backend_key::is_kind(&backend, \"vllm\") || backend.contains(crate::backend_key::SEP) || body.gpu.is_some() {";
+        let block = put.find(header).expect("the card block");
+        assert!(block < held && !header.contains("force"));
+        assert_eq!(put[..block].trim_end().chars().last(), Some(';'), "the card block is not inside another branch");
+        let (outer_net, _) = depth(&put[put.find('{').unwrap() + 1..block]);
+        assert_eq!(outer_net, 0, "the card block sits at the top level of the handler");
+        // From the block's opening to the call: no branch opened, none closed,
+        // and no `force` read.
+        let between = &put[block + header.len()..held];
+        assert_eq!(depth(between), (0, 0), "the check is not inside an if or match:\n{between}");
+        assert!(!between.contains("force"), "no `force` between the card block and the check:\n{between}");
+        // The call is its own statement and its refusal propagates.
+        assert_eq!(put[..held].trim_end().chars().last(), Some(';'), "a statement of its own, not part of a condition");
+        let stmt = &put[held..held + put[held..].find(';').unwrap()];
+        assert!(stmt.trim_end().ends_with(".map_err(lane_refusal)?"), "the refusal is returned:\n{stmt}");
+    }
+}
