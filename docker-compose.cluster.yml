@@ -1423,7 +1423,7 @@ services:
         esac
 
         # Build base args
-        ARGS="--model $$VLLM_MODEL $$QUANT_ARG --gpu-memory-utilization $$GPU_MEMORY_UTILIZATION --max-model-len $$VLLM_MAX_MODEL_LEN --tensor-parallel-size $$TENSOR_PARALLEL_SIZE $$MAX_SEQS_ARG --enable-auto-tool-choice --tool-call-parser $$VLLM_TOOL_PARSER --host 127.0.0.1 --port 8000"
+        ARGS="--model $$VLLM_MODEL $$QUANT_ARG --gpu-memory-utilization $$GPU_MEMORY_UTILIZATION --max-model-len $$VLLM_MAX_MODEL_LEN --tensor-parallel-size $$TENSOR_PARALLEL_SIZE $$MAX_SEQS_ARG --enable-auto-tool-choice --tool-call-parser $$VLLM_TOOL_PARSER --host 127.0.0.1 --port 8000 --enable-prompt-tokens-details"
         if [ -n "$$VLLM_REASONING_PARSER" ]; then
           ARGS="$$ARGS --reasoning-parser $$VLLM_REASONING_PARSER"
         fi
@@ -1567,7 +1567,7 @@ services:
           *DeepSeek-R1*|*deepseek*) REASON_ARG="--reasoning-parser deepseek_r1" ;;
         esac
 
-        ARGS="--model $$VLLM_MODEL $$QUANT_ARG --gpu-memory-utilization $$GPU_MEMORY_UTILIZATION --max-model-len $$VLLM_MAX_MODEL_LEN --enable-auto-tool-choice --tool-call-parser $$VLLM_TOOL_PARSER $$REASON_ARG --host 127.0.0.1 --port 8000"
+        ARGS="--model $$VLLM_MODEL $$QUANT_ARG --gpu-memory-utilization $$GPU_MEMORY_UTILIZATION --max-model-len $$VLLM_MAX_MODEL_LEN --enable-auto-tool-choice --tool-call-parser $$VLLM_TOOL_PARSER $$REASON_ARG --host 127.0.0.1 --port 8000 --enable-prompt-tokens-details"
 
         # No TLS here: the engine listens on loopback in its door's namespace
         # and the door (stunnel, verify = 2, callers pinned by name) is the

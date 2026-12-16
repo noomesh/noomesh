@@ -1754,6 +1754,7 @@ async fn native_inference_stream(
                 source: "api",
                 actor: usage_actor,
                 cut: None,
+                chat_counters: None,
             };
             let stream = crate::usage::tap_stream(resp.bytes_stream(), usage_ctx);
             // The backend span ends with the stream it answered.

@@ -112,7 +112,7 @@ case "$VLLM_MODEL" in
 esac
 
 # Build args
-ARGS="--model $VLLM_MODEL $QUANT_ARG --gpu-memory-utilization $GPU_MEMORY_UTILIZATION --max-model-len $VLLM_MAX_MODEL_LEN --tensor-parallel-size $TENSOR_PARALLEL_SIZE $MAX_SEQS_ARG --enable-auto-tool-choice --tool-call-parser $VLLM_TOOL_PARSER --host 127.0.0.1 --port 8000"
+ARGS="--model $VLLM_MODEL $QUANT_ARG --gpu-memory-utilization $GPU_MEMORY_UTILIZATION --max-model-len $VLLM_MAX_MODEL_LEN --tensor-parallel-size $TENSOR_PARALLEL_SIZE $MAX_SEQS_ARG --enable-auto-tool-choice --tool-call-parser $VLLM_TOOL_PARSER --host 127.0.0.1 --port 8000 --enable-prompt-tokens-details"
 if [ -n "$VLLM_REASONING_PARSER" ]; then
   ARGS="$ARGS --reasoning-parser $VLLM_REASONING_PARSER"
 fi

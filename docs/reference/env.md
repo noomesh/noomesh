@@ -452,6 +452,10 @@ Measure before and after:
 
 Prefix caching is on: put the stable prompt prefix (system prompt, instructions) first and variable data last, so that part of prefill is skipped.
 
+### vLLM prompt token details
+
+Every vLLM engine the node agent starts (and the compose `vllm` services) carries `--enable-prompt-tokens-details`, so its answers include `usage.prompt_tokens_details.cached_tokens`, the prompt tokens it served from its prefix cache (a streamed answer needs `stream_options.include_usage`, which the gateway sets upstream). There is no switch. The gateway records the count on the request trace row (`cached_prompt_tokens`) and in `noo_chat_cached_prompt_tokens_total`; an engine that does not report it leaves both absent. The flag is part of the engine's command line, so a node that takes this version recreates each placed vLLM engine once (`BackendEnvGeneration` 2): a cold model load per engine.
+
 ### Model weights
 
 | Variable | Default | Notes |

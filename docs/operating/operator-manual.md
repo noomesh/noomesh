@@ -516,7 +516,11 @@ caller's identity (service key name or account, never a secret) with the
 line carries `affinity=hit|moved|none|skipped_standing|skipped_load`, and
 `noo_chat_affinity_total{result,key}` counts the same for served requests (a
 move another engine overrode, by failover or the expected-wait plan, says
-`overridden`). A `user` that is
+`overridden`). `noo_chat_prompt_tokens_total` and
+`noo_chat_cached_prompt_tokens_total{backend,node,result}` count the prompt
+tokens and those the engine served from its prefix cache, per affinity result,
+and a request's trace row carries the cached count (`cached_prompt_tokens`), so
+same-engine routing can be judged by cache reuse. A `user` that is
 absent, not a string, blank or over 128 bytes earns no `user` entry; with
 `inference.affinity_ttl_secs: 0` every request is routed exactly as without the
 feature. Batch items on the service-key lane may carry `user`;

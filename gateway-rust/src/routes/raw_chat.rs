@@ -1166,6 +1166,7 @@ where
         source,
         actor,
         cut: watch.clone().map(Box::new),
+        chat_counters: Some(crate::usage::ChatCounters { metrics: state.metrics.clone(), affinity: affinity.outcome.as_str() }),
     };
     match ok.body {
         CoreBody::Stream(resp) => Ok(Outcome::Stream { resp, served, usage, guard: ok.guard }),
@@ -1178,7 +1179,11 @@ where
                         w.note(&cut).await;
                     }
                 }
-                crate::usage::record(usage.db, usage.node_id, usage.backend, usage.model, usage.source, usage.actor, p, c);
+                let cached = crate::usage::cached_tokens_from_frame(&data);
+                if let Some(counters) = &usage.chat_counters {
+                    counters.count(usage.node_id.as_deref(), &usage.backend, p, cached).await;
+                }
+                crate::usage::record_cached(usage.db, usage.node_id, usage.backend, usage.model, usage.source, usage.actor, p, c, cached);
             }
             Ok(Outcome::Json { data, served })
         }

@@ -149,6 +149,8 @@ native agent, never compose.
 | `noo_gateway_up{engine="rust"}` | gauge | constant 1 | liveness (`GatewayDown` rule) |
 | `noo_gateway_start_time_seconds` | gauge | process start (unix seconds) | the window every in-memory `_total` counter was counted over; `time() - noo_gateway_start_time_seconds` is the uptime |
 | `noo_chat_affinity_total{result,key}` | counter | raw chat path, once per served request that carried a `user` or whose prompt was hashed (every request to a class with two or more candidates of its own tier, while `inference.affinity_ttl_secs` is not 0); `key` is `user`, `prefix` or `none` (which key found the engine) | what caller affinity did to the candidate order: `hit` (the remembered engine was already first), `moved`, `none` (nothing remembered), `skipped_standing` (the engine stands worse, is not of the class's own tier, or sits behind a declared order), `skipped_load` (more in flight than the first plus `inference.affinity_slack`) or `overridden` (the order led to the remembered engine but a failover, the expected-wait plan or the context filter chose another). See [Caller affinity](../operating/operator-manual.md#caller-affinity-keeps-a-caller-on-one-engine) |
+| `noo_chat_prompt_tokens_total{backend,node,result}` | counter | raw chat path, once per answer that carries a usage count (the non-streaming body, or the stream's final usage chunk); `backend` is the engine kind (`vllm`, `ollama`, …), `node` the node that answered, `result` what caller affinity did (the `noo_chat_affinity_total` values, `none` when no key was taken); never labelled by caller | prompt tokens served, to set against the cached share below |
+| `noo_chat_cached_prompt_tokens_total{backend,node,result}` | counter | same place and labels, counted only for an answer whose engine reported `usage.prompt_tokens_details.cached_tokens` (a vLLM engine started with `--enable-prompt-tokens-details`; the node agent passes it) | prompt tokens the engine served from its prefix cache. `cached / prompt` per `result` compares same-engine routing (`hit`, `moved`) with the rest. It is a share only for an engine that reports it on every answer: an engine that has not restarted yet adds to the prompt counter and not to this one |
 | `noo_legacy_lane_uses_total{lane,…}` | counter | auth middleware, on every ADMITTED request that used a legacy credential lane | retirement evidence for the shared-secret and token-only lanes — see [Legacy credential lanes](#legacy-credential-lanes) |
 | `pages_embedding_backlog` | gauge | DB query | pages awaiting embedding; sustained growth means the embedder is down or overloaded |
 | `temporal_edges_total` | gauge | DB | graph growth |
@@ -984,7 +986,10 @@ and dropped spans are counted per node (`noo_traces_ingest_refused_total`,
 **Reading them.** `GET /api/traces/requests` lists recent requests (filter by
 route, model, node, actor, status, duration); `GET /api/traces/summary`
 groups the window by route, model, node, backend or actor with request and
-error counts, p50/p95/max duration and tokens. Both are Operator/Admin only,
+error counts, p50/p95/max duration and tokens. A request's row also carries
+`cached_prompt_tokens`, the prompt tokens the engine served from its prefix
+cache (summed in the summary), absent (`null`, never 0) when the engine did not
+say. Both are Operator/Admin only,
 and an agent on the operator MCP door reads them as `noo_traces_requests` and
 `noo_traces_summary` (never on `/mcp/user`: a trace names every account's
 requests). A trace id opens the whole trace in Grafana's Tempo data source.
