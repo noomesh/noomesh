@@ -492,4 +492,7 @@ the other nodes first: [Start over](../getting-started/start-over.md).
 | `noo node workloads controller allow` | — | On this node, as root: take add-on workload approvals the controller signs (opt in) |
 | `noo node workloads controller deny` | — | On this node, as root: stop taking the controller's approvals; local ones still count |
 | `noo node workloads controller status` | — | On this node: opted in or not, the policy, and the controller set the agent holds |
+| `noo node mcp-secret set` | `<NAME> (--from-file <path> \| --stdin) [--prefix <text>]` | On this node, as root: store an MCP server secret; the agent needs no restart |
+| `noo node mcp-secret list` | — | On this node, as root: list the MCP secret names stored here (never the values) |
+| `noo node mcp-secret unset` | `<NAME>` | On this node, as root: remove one MCP server secret |
 <!-- END GENERATED -->

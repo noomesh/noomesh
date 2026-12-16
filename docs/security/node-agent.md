@@ -1081,6 +1081,45 @@ deliberately do **not** resolve against the agent's own environment: that
 would let a placement write `headers: {"X-Api-Key": "$NOO_CLUSTER_SECRET"}`
 and post the fleet secret to any URL it named.
 
+The controller never holds these values. The registry stores the reference
+(`$NAME`); the node stores the secret, so a controller compromise yields
+names, not credentials. That is also why the command that writes them runs on
+the node, as root, and nothing on the controller can call it.
+
+Set, list and remove them on the node that dials the server:
+
+```
+printf %s "$TOKEN" | sudo "$(command -v noo)" node mcp-secret set EXAMPLE_AUTH --stdin --prefix "Bearer "
+sudo "$(command -v noo)" node mcp-secret set EXAMPLE_KEY --from-file ./key.txt
+sudo "$(command -v noo)" node mcp-secret list
+sudo "$(command -v noo)" node mcp-secret unset EXAMPLE_AUTH
+```
+
+- The value comes from a file (`--from-file`) or standard input (`--stdin`),
+  never from an argument: there is no `--value` flag, so the secret is not in
+  the process list or the shell history. It is not printed, logged or put in
+  an error message, and `list` prints names only.
+- One trailing newline is dropped. An empty value, a value with a line break
+  or a NUL byte, and a value the agent's reader would alter (outer
+  whitespace, or one matching pair of quotes around it) are refused.
+- The registry requires a header's whole value to be one `$NAME` reference,
+  so a header secret is stored as its full header value: `--prefix "Bearer "`
+  puts `Bearer <value>` on the line.
+- `NAME` follows the registry's reference grammar:
+  `^[A-Za-z_][A-Za-z0-9_]*$`.
+- The file is replaced atomically (a temp file in the same directory, fsynced,
+  then renamed), owned by `root` with the node agent's group, mode `0640`.
+  Comments, blank lines and other names are kept as they were. A symlink at
+  the path is refused. `NOO_MCP_SECRETS_FILE` is honoured as the agent
+  honours it.
+
+**No restart.** The agent checks the file's inode, modification time and size
+at each lookup and re-reads it when they changed, so a value written here is
+used by the next placement start or retry. A placement that failed with
+`unresolved secret reference(s)` is retried on the agent's next reconcile
+tick, so it starts once the name exists. A missing file reads as no secrets;
+an unreadable one reads as no secrets until it is readable again.
+
 A server's environment is **built**, never inherited: `LANG`, `LC_ALL`, `TZ`
 plus its own resolved values (`PATH` and `HOME` come from the image). The
 agent's environment holds the fleet secret, the node-agent token and the NATS
