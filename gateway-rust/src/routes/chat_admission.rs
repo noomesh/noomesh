@@ -187,6 +187,32 @@ mod tests {
         assert_eq!(gate.weights["user/example"], 3);
     }
 
+    /// A share is one authenticated principal: requests under one principal
+    /// queue in one flow and another principal has its own. The flow is
+    /// chosen from the principal [`crate::request_trace::authenticated_actor`]
+    /// stamps, and `acquire` reads nothing the request sends.
+    #[test]
+    fn a_share_is_one_authenticated_principal_and_no_request_field_selects_it() {
+        let gate = Gate::new(1, HashMap::new()).unwrap();
+        let _active = gate.enqueue(Some("user/owner-one".into())).unwrap();
+        let _one = gate.enqueue(Some("user/owner-one".into())).unwrap();
+        let _again = gate.enqueue(Some("user/owner-one".into())).unwrap();
+        let _two = gate.enqueue(Some("user/owner-two".into())).unwrap();
+        {
+            let state = gate.state.lock().unwrap();
+            let mut shares: Vec<(Option<String>, usize)> = state.waiting.iter().map(|f| (f.caller.clone(), f.queue.len())).collect();
+            shares.sort();
+            assert_eq!(shares, vec![(Some("user/owner-one".to_string()), 2), (Some("user/owner-two".to_string()), 1)]);
+        }
+        let code = crate::test_src::own_code(include_str!("chat_admission.rs"));
+        let entry = crate::test_src::fn_body(&code, "pub(super) async fn acquire()");
+        assert!(entry.contains("let caller = crate::request_trace::authenticated_actor();"), "{entry}");
+        assert!(entry.contains("gate.acquire(caller, MAX_WAIT)"), "{entry}");
+        for field in ["header", "body", "user", "hint", "model", "Json", "Extension"] {
+            assert!(!entry.contains(field), "the entry reads `{field}`: {entry}");
+        }
+    }
+
     #[tokio::test]
     async fn borrows_spare_slots_and_keeps_streams_until_last_clone_drops() {
         let gate = Gate::new(2, HashMap::new()).unwrap();

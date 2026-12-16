@@ -615,6 +615,17 @@ mod tests {
     }
 
     #[test]
+    fn two_accounts_with_identical_prompts_do_not_share_a_chain() {
+        let (a, b) = (UsageActor::user("account-one", "api"), UsageActor::user("account-two", "api"));
+        let (mut s, now, ttl) = (Store::new(100), Instant::now(), Duration::from_secs(600));
+        let (ca, cb) = (chain(&a, "pool", &round(&[])), chain(&b, "pool", &round(&[])));
+        assert!(!ca.is_empty() && ca != cb, "the account is part of the chain");
+        served(&mut s, ca.clone(), "http://a", now);
+        assert_eq!(s.recall_prefix(&cb, ttl, 0, now), None, "another account's identical prompt does not follow it");
+        assert_eq!(s.recall_prefix(&ca, ttl, 0, now).map(|x| x.0), Some("http://a".into()), "the same account does");
+    }
+
+    #[test]
     fn a_request_sharing_only_system_and_tools_is_not_matched() {
         let a = actor("svc");
         let (mut s, now, ttl) = (Store::new(100), Instant::now(), Duration::from_secs(600));
@@ -697,6 +708,13 @@ mod tests {
     }
 
     #[test]
+    fn two_accounts_sending_the_same_user_string_get_different_keys() {
+        let (a, b) = (UsageActor::user("account-one", "api"), UsageActor::user("account-two", "api"));
+        assert_eq!(key(&a, "u", "pool", "m"), key(&a, "u", "pool", "m"));
+        assert_ne!(key(&a, "u", "pool", "m"), key(&b, "u", "pool", "m"), "the account is part of the key");
+    }
+
+    #[test]
     fn an_entry_is_recalled_until_its_ttl_and_a_later_serve_replaces_it() {
         let mut s = Store::new(10);
         let t0 = Instant::now();
@@ -752,5 +770,66 @@ mod tests {
         }
         let with = crate::test_src::fn_body(&routes, "pub async fn chat_completions_with(");
         assert!(!with.contains("tracing::"), "{with}");
+    }
+
+    /// Every function in the crate that receives the clear `user` string
+    /// (the request's `Input`, `user_of`, `user_key`, `affinity_ask`) is found
+    /// by reading the source tree, and none of them writes the string to a
+    /// log or a stream: a new holder is scanned without being listed.
+    #[test]
+    fn no_function_holding_the_user_string_writes_it_to_a_log() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).expect("read src tree") {
+                let p = e.expect("dir entry").path();
+                if p.is_dir() {
+                    walk(&p, out)
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p)
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut files);
+        assert!(files.len() > 50, "walked {} files: the tree is not where this test thinks", files.len());
+        let holds = ["chat_affinity::Input", "Input<'", "Input::of(", "user_of(", "user_key(", "affinity_ask("];
+        let sinks = ["tracing::", "println!", "eprintln!", "dbg!"];
+        let mut holders: Vec<String> = Vec::new();
+        for f in files {
+            let src = std::fs::read_to_string(&f).expect("read");
+            if !src.contains("chat_affinity") {
+                continue;
+            }
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            let code = crate::test_src::own_code(&src);
+            let mut at = 0;
+            while let Some(rel) = code[at..].find("fn ") {
+                let start = at + rel;
+                at = start + 3;
+                if code[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let len = code[at..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(0);
+                if len == 0 || !matches!(code[at + len..].chars().next(), Some('(' | '<')) {
+                    continue;
+                }
+                let marker = &code[start..at + len + 1];
+                let body = crate::test_src::fn_body(&code[start..], marker);
+                if !holds.iter().any(|h| body.contains(h)) {
+                    continue;
+                }
+                holders.push(format!("{name}:{marker}"));
+                for sink in sinks {
+                    for (hit, _) in body.match_indices(sink) {
+                        let call = &body[hit..];
+                        let end = call.find(");").unwrap_or(call.len());
+                        assert!(!call[..end].contains("user"), "{name}:{marker} writes the user string: {}", &call[..end]);
+                    }
+                }
+            }
+        }
+        // The holders this was written for are found (a renamed one fails here, not silently).
+        for expected in ["raw_chat.rs:fn finish_selection(", "raw_chat.rs:fn affinity_ask<", "chat_affinity.rs:fn of(", "chat_affinity.rs:fn user_key(", "chat_affinity.rs:fn user_of("] {
+            assert!(holders.iter().any(|h| h == expected), "{expected} not found among {holders:?}");
+        }
     }
 }
