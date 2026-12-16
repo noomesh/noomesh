@@ -68,7 +68,8 @@ pub struct RequestsQuery {
 /// `node`, `actor`, `min_status`, `min_ms`, `limit` (default 100, max 1000).
 /// Each row: when, trace id (look it up in Grafana's Tempo data source),
 /// method, route template, status, duration, actor, model, backend, node,
-/// tokens, span count and sizes. Operator/Admin only.
+/// tokens (and the prompt tokens the engine served from its prefix cache, when
+/// it said), span count and sizes. Operator/Admin only.
 async fn requests(_op: Operator, State(state): State<Arc<AppState>>, Query(q): Query<RequestsQuery>) -> AppResult {
     let hours = hours_of(q.hours);
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
@@ -100,6 +101,9 @@ async fn requests(_op: Operator, State(state): State<Arc<AppState>>, Query(q): Q
                 "node": r.try_get::<Option<String>, _>("node_id").ok().flatten(),
                 "prompt_tokens": r.try_get::<i64, _>("prompt_tokens").ok(),
                 "completion_tokens": r.try_get::<i64, _>("completion_tokens").ok(),
+                // null: the engine did not say how much of the prompt it served
+                // from its prefix cache (not 0).
+                "cached_prompt_tokens": r.try_get::<Option<i64>, _>("cached_prompt_tokens").ok().flatten(),
                 "span_count": r.try_get::<i64, _>("span_count").ok(),
                 "request_bytes": r.try_get::<Option<i64>, _>("request_bytes").ok().flatten(),
                 "response_bytes": r.try_get::<Option<i64>, _>("response_bytes").ok().flatten(),
@@ -161,6 +165,7 @@ async fn summary(_op: Operator, State(state): State<Arc<AppState>>, Query(q): Qu
                 "p50_queue_wait_ms": r.try_get::<Option<f64>, _>("p50_queue_wait_ms").ok().flatten(),
                 "prompt_tokens": r.try_get::<i64, _>("prompt_tokens").ok(),
                 "completion_tokens": r.try_get::<i64, _>("completion_tokens").ok(),
+                "cached_prompt_tokens": r.try_get::<Option<i64>, _>("cached_prompt_tokens").ok().flatten(),
             })
         })
         .collect();

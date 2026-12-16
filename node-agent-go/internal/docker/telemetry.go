@@ -59,7 +59,11 @@ var (
 // each).
 //
 //	1  2026-10-03: vendor telemetry switches (VLLM_NO_USAGE_STATS & co.)
-const BackendEnvGeneration = 1
+//	2  2026-12-15: the vLLM engine is started with --enable-prompt-tokens-details,
+//	   so its answers carry usage.prompt_tokens_details.cached_tokens. The
+//	   entrypoint script is not part of the spec hash, so the engine argument
+//	   is carried by this generation: each placed vLLM engine restarts once.
+const BackendEnvGeneration = 2
 
 // TelemetrySwitchesFor is the set of KEY=value switches a backend's
 // container must carry. nil = the software has no phone-home to switch off

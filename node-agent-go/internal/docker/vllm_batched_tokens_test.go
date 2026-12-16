@@ -60,7 +60,7 @@ func vllmArgsFor(t *testing.T, batched *string) (args, out string) {
 func TestVLLMBatchedTokensUnsetIsByteIdentical(t *testing.T) {
 	const want = "-m vllm.entrypoints.openai.api_server --model test/model-AWQ --quantization awq " +
 		"--gpu-memory-utilization 0.9 --max-model-len 16384 --tensor-parallel-size 1 " +
-		"--enable-auto-tool-choice --tool-call-parser hermes --host 127.0.0.1 --port 8000 " +
+		"--enable-auto-tool-choice --tool-call-parser hermes --host 127.0.0.1 --port 8000 --enable-prompt-tokens-details " +
 		"--reasoning-parser none-needed"
 	empty := ""
 	for name, v := range map[string]*string{"unset": nil, "empty": &empty} {
@@ -95,5 +95,25 @@ func TestVLLMBatchedTokensGarbageIsIgnoredAndSaid(t *testing.T) {
 		if !strings.Contains(out, "Ignoring VLLM_MAX_NUM_BATCHED_TOKENS") {
 			t.Errorf("%q ignored silently:\n%s", v, out)
 		}
+	}
+}
+
+func TestVLLMEngineReportsPromptTokenDetails(t *testing.T) {
+	args, _ := vllmArgsFor(t, nil)
+	if strings.Count(args, "--enable-prompt-tokens-details") != 1 {
+		t.Errorf("engine args must carry --enable-prompt-tokens-details exactly once: %q", args)
+	}
+	v := "8192"
+	args, _ = vllmArgsFor(t, &v)
+	if strings.Count(args, "--enable-prompt-tokens-details") != 1 {
+		t.Errorf("flag lost when batched tokens set: %q", args)
+	}
+}
+
+func TestBackendEnvGenerationCoversPromptTokenDetails(t *testing.T) {
+	// The flag lives in the entrypoint script, which the spec hash does not
+	// read: the generation is what recreates an engine started without it.
+	if BackendEnvGeneration < 2 {
+		t.Errorf("BackendEnvGeneration = %d, want >= 2", BackendEnvGeneration)
 	}
 }
