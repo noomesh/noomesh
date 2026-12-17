@@ -285,7 +285,7 @@ trust declaration that is not in the local file.
 | `NOO_CLUSTER_TOKEN_SIGN` | **retired** | nothing reads it. Node agents and `noo-fetch.sh` sign v2 only; a leftover `=v1` line is ignored |
 | `CONTROLLER_URL` | `https://gateway:8080` | the gateway |
 | `NATS_URL` | `nats://nats:4222` | with `NATS_NODE_USER` / `NATS_NODE_PASSWORD`; unset is a refusal to connect unless `NOO_NATS_ALLOW_ANONYMOUS=1`. There is no shared fallback (retired) |
-| `HEARTBEAT_INTERVAL` | `30` | seconds |
+| `HEARTBEAT_INTERVAL` | `30` | seconds. The agent also sends a beat at once (at least 2 s after the previous one) on registration, on a tunnel change, and after a reconcile pass that started or stopped a backend, so `running_backends` follows a change in about a second; an Ollama start is reported when its door answers. The interval beat stays as the fallback |
 | `GPU_MODEL`, `VRAM_GB` | detected | manual overrides |
 | `NOO_FORCE_GPU`, `NOO_NO_GPU` | — | `1` forces the GPU probe result either way |
 | `NOO_OLLAMA_GPU_COUNT` | — | GPUs reserved for the Ollama container |

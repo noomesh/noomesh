@@ -465,6 +465,7 @@ func (a *Agent) Run() error {
 	}
 	a.server.SetReconcileNudge(rec.Nudge)
 	rec.SetNodeWorkloadsChanged(a.hb.Kick)
+	rec.SetBackendsChanged(a.hb.Kick)
 	a.server.SetMCP(rec.MCP())
 	a.server.SetChatPlacement(func() (api.ChatPlacement, bool) {
 		b, m, ok := rec.ChatPlacement()
