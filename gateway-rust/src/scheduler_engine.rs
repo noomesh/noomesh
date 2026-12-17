@@ -1465,8 +1465,12 @@ mod job_plane_stream_tests {
             assert!(other.subjects.iter().all(|s| !s.starts_with("work.")));
         }
     }
+}
 
-    // ── Dispatch wake ──────────────────────────────────────────
+/// The dispatch wake: a submit runs a pass without the tick.
+#[cfg(test)]
+mod dispatch_wake_tests {
+    use super::*;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
