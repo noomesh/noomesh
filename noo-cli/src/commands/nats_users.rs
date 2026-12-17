@@ -906,7 +906,7 @@ pub const FRESH_ISSUE_SECS: u64 = 300;
 /// An exclusive advisory lock on the install's bus state, held for the life
 /// of the value: one writer, and one reloader, of users.conf and the ledger
 /// at a time. Waits up to `timeout`, then names the lock.
-pub struct UsersLock(std::fs::File);
+pub struct UsersLock(std::fs::File, crate::lock_holder::Holding);
 
 impl UsersLock {
     pub fn take(repo: &std::path::Path, timeout: std::time::Duration) -> Result<UsersLock, String> {
@@ -921,17 +921,20 @@ impl UsersLock {
             .write(true)
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let holder = crate::lock_holder::sidecar_for(&path);
+        let mut notice = crate::lock_holder::Notice::new(&holder);
         let deadline = std::time::Instant::now() + timeout;
         loop {
             // SAFETY: flock on a descriptor this value owns.
             if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(UsersLock(f));
+                return Ok(UsersLock(f, crate::lock_holder::publish(&holder)));
             }
+            notice.on_wait();
             if std::time::Instant::now() >= deadline {
                 return Err(format!(
-                    "another `noo` process has held the bus users lock ({}) for longer than {}s — \
+                    "{} has held the bus users lock ({}) for longer than {}s — \
                      nothing was rendered; re-run once it finishes",
-                    path.display(), timeout.as_secs()));
+                    crate::lock_holder::who(&holder), path.display(), timeout.as_secs()));
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
@@ -941,6 +944,7 @@ impl UsersLock {
 impl Drop for UsersLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd as _;
+        self.1.release();
         // SAFETY: unlocking our own descriptor.
         unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
@@ -2975,6 +2979,25 @@ mod tests {
         }, None).unwrap();
         b.into_inner().unwrap().join().unwrap();
         assert_eq!(users(&repo), ["alpha", "beta", "ctrl"]);
+    }
+
+    /// A render refused by the lock says who holds it; with no readable
+    /// record the text is the one it always was.
+    #[test]
+    fn a_refused_render_names_the_lock_holder() {
+        let repo = scratch("who");
+        let held = UsersLock::take(&repo, std::time::Duration::from_secs(1)).unwrap();
+        let err = render_locked_within(&repo, BusPlan::default(), std::time::Duration::from_millis(150), conf_for, None).unwrap_err();
+        assert!(err.contains(&format!("(pid {}, running", std::process::id())) && err.contains("has held the bus users lock"), "{err}");
+        let record = crate::lock_holder::sidecar_for(&repo.join(USERS_LOCK));
+        assert!(record.is_file());
+        assert!(std::fs::metadata(&record).unwrap().len() > 0);
+        // No readable record: the old text.
+        std::fs::remove_file(&record).unwrap();
+        let err = render_locked_within(&repo, BusPlan::default(), std::time::Duration::from_millis(150), conf_for, None).unwrap_err();
+        assert!(err.starts_with("another `noo` process has held the bus users lock"), "{err}");
+        drop(held);
+        assert!(!record.exists());
     }
 
     /// A render waits for another process holding the lock, then includes

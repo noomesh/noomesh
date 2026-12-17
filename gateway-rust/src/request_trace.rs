@@ -408,6 +408,14 @@ pub fn note_principal(p: &crate::bus_principal::Principal) {
     }
 }
 
+/// Stable chat admission key from the same authenticated kind and subject
+/// that appear in the trace. Ignore attribution supplied with the request.
+pub(crate) fn authenticated_actor() -> Option<String> {
+    let rec = current().filter(|r| r.is_authenticated())?;
+    let s = rec.summary.lock().unwrap_or_else(|e| e.into_inner());
+    Some(format!("{}/{}", s.actor_kind.as_deref()?, s.actor.as_deref()?))
+}
+
 /// What serves this request, noted when the candidate is CHOSEN (raw_chat,
 /// at commit), before any usage exists. A streamed answer's backend, model
 /// and node otherwise reached its trace only through [`note_usage`], when
@@ -1117,11 +1125,13 @@ mod tests {
             .scope(rec.clone(), async {
                 note_usage(Some("node-a"), "vllm", "gemma", 10, 4);
                 note_usage(None, "vllm", "gemma", 1, 1);
+                assert_eq!(authenticated_actor(), None);
                 note_principal(&crate::bus_principal::Principal::user(
                     "alice",
                     crate::auth::Role::User,
                     vec!["read".into()],
                 ));
+                assert_eq!(authenticated_actor().as_deref(), Some("user/alice"));
                 assert_eq!(current_trace_id(), Some(rec.trace_id_hex()));
                 let tp = parse_traceparent(&current_traceparent().expect("in scope")).expect("valid");
                 assert_eq!((tp.trace_id, tp.span_id), (rec.ctx().trace_id, rec.ctx().span_id), "a worker hop parents on the request's span");
@@ -1132,7 +1142,39 @@ mod tests {
         assert_eq!(s.node.as_deref(), Some("node-a"), "a later completion with no node keeps the first one's");
         assert_eq!(s.actor.as_deref(), Some("alice"));
         assert_eq!(s.actor_kind.as_deref(), Some("user"));
+        assert_eq!(authenticated_actor(), None);
         assert_eq!(current_trace_id(), None);
+    }
+
+    /// The share a chat queues under is the authenticated principal alone:
+    /// the same principal gives the same key whatever else the request
+    /// carries, another principal gives another key, and a request that has
+    /// not authenticated has none, however its summary reads.
+    #[tokio::test]
+    async fn the_admission_actor_is_the_authenticated_principal_and_nothing_the_request_carries() {
+        let key_for = |sub: &'static str, claimed: &'static str| async move {
+            let rec = Arc::new(Recorder::new(&Method::POST, "/v1/chat/completions".into(), None, None));
+            CURRENT
+                .scope(rec, async move {
+                    note_usage(Some(claimed), "vllm", claimed, 1, 1);
+                    note_principal(&crate::bus_principal::Principal::user(sub, crate::auth::Role::User, vec!["read".into()]));
+                    note_usage(Some(claimed), "vllm", claimed, 1, 1);
+                    authenticated_actor()
+                })
+                .await
+        };
+        let first = key_for("owner-one", "claimed-a").await;
+        assert_eq!(first.as_deref(), Some("user/owner-one"));
+        assert_eq!(key_for("owner-one", "claimed-b").await, first, "the same principal is one share whatever it sends");
+        let second = key_for("owner-two", "claimed-a").await;
+        assert_eq!(second.as_deref(), Some("user/owner-two"));
+        assert_ne!(first, second, "two principals sending the same fields are two shares");
+        let rec = Arc::new(Recorder::new(&Method::POST, "/v1/chat/completions".into(), None, None));
+        rec.with_summary(|s| {
+            s.actor = Some("owner-one".into());
+            s.actor_kind = Some("user".into());
+        });
+        assert_eq!(CURRENT.scope(rec, async { authenticated_actor() }).await, None, "a request that did not authenticate has no share");
     }
 
     /// The MCP doors check their own key (the auth layer lets /mcp/* through),

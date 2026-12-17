@@ -6,6 +6,8 @@ package reconcile
 import (
 	"strconv"
 	"strings"
+
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 )
 
 // slotKeys names, per backend, the placement env key that declares how
@@ -31,7 +33,7 @@ var slotKeys = map[string][]string{
 func backendSlots(effective []placement) map[string]int {
 	out := map[string]int{}
 	for _, p := range effective {
-		keys, engine := slotKeys[p.Backend]
+		keys, engine := slotKeys[backendkey.KindOf(p.Backend)]
 		if !engine || p.DesiredState != "running" {
 			continue
 		}

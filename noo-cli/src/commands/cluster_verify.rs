@@ -604,6 +604,10 @@ pub(crate) fn node_checks(n: &Value, controller_tag: &str, cli_version: &str, no
     // 6e'. Lanes (proposal i403): what the class table routes on this node,
     //      by the agent's lane states.
     out.push(lanes_check_at(n, now_unix));
+    //      A named lane (`vllm:b`) is judged on its own, by the same rules, and
+    //      the cards the placements are bound to are checked once.
+    out.extend(lane_health_checks(n, now_unix));
+    out.extend(gpu_cards_check(n));
 
     // 6d. The log shipper (fleet logging phase 6), from the agent's own
     //     account in its heartbeat.
@@ -1495,6 +1499,16 @@ pub(crate) fn lanes_check(n: &Value) -> Check {
 /// say one thing.
 pub(crate) fn paused_on_purpose(n: &Value, backend: &str, now_unix: i64) -> Option<String> {
     let gc = &n["gpu_contention"];
+    // A lane kept down by a card lent to someone (`gpu hold --gpu`): paused on
+    // purpose while that card's hold stands, and not once its expiry passed.
+    if let Some(h) = lent_card_of(n, backend) {
+        if let Some(exp) = h["expires_at"].as_str().filter(|e| !e.is_empty()) {
+            if !parse_rfc3339_unix(exp).is_some_and(|t| t > now_unix) {
+                return None;
+            }
+        }
+        return Some(format!("paused for a lent GPU card ({})", lent_card_words(h)));
+    }
     if !gc["paused_backends"].as_array()?.iter().any(|b| b.as_str() == Some(backend)) {
         return None;
     }
@@ -1524,6 +1538,33 @@ pub(crate) fn paused_on_purpose(n: &Value, backend: &str, now_unix: i64) -> Opti
         Some(r) => format!("paused: the GPU is in use outside noomesh ({r})"),
         None => "paused: the GPU is in use outside noomesh".to_string(),
     })
+}
+
+/// The held card (`gpu_contention.held_cards`) that keeps `backend` paused: it
+/// lists the lane, or the lane's cards (`backend_cards`) include it. None for
+/// a lane with none of its cards held.
+pub(crate) fn lent_card_of<'a>(n: &'a Value, backend: &str) -> Option<&'a Value> {
+    let gc = &n["gpu_contention"];
+    gc["held_cards"].as_array()?.iter().find(|h| {
+        h["backends"].as_array().is_some_and(|a| a.iter().any(|b| b.as_str() == Some(backend)))
+            || h["uuid"].as_str().is_some_and(|u| gc["backend_cards"][backend].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(u))))
+    })
+}
+
+/// `card 1, operation 7c1e, by alice`: which card and whose lease.
+fn lent_card_words(h: &Value) -> String {
+    let which = match h["index"].as_u64() {
+        Some(i) => format!("card {i}"),
+        None => format!("card {}", super::cluster_gpu::short_uuid(h["uuid"].as_str().unwrap_or("?"))),
+    };
+    let mut s = which;
+    if let Some(op) = h["operation_id"].as_str().filter(|o| !o.is_empty()) {
+        s.push_str(&format!(", operation {op}"));
+    }
+    if let Some(o) = h["owner"].as_str().filter(|o| !o.is_empty()) {
+        s.push_str(&format!(", by {o}"));
+    }
+    s
 }
 
 pub(crate) fn lanes_check_at(n: &Value, now_unix: i64) -> Check {
@@ -1560,6 +1601,8 @@ pub(crate) fn lanes_check_at(n: &Value, now_unix: i64) -> Check {
         .iter()
         .filter(|l| !matches!(text(l, "state").as_str(), "serving" | "on_demand" | "unknown" | "unplaced"))
         .collect();
+    // A named lane that is down is warned about once, in its `lane health` row.
+    let named_lane = |l: &Value| crate::backend_key::is_vllm(&text(l, "backend")) && crate::backend_key::lane_of(&text(l, "backend")).is_some();
     // A lane the node paused on purpose (a live GPU reservation or hold) is
     // said as such, never as "down": the `gpu` row carries the hold itself.
     let paused: Vec<String> = down
@@ -1568,7 +1611,7 @@ pub(crate) fn lanes_check_at(n: &Value, now_unix: i64) -> Check {
         .collect();
     let not_routed: Vec<String> = down
         .iter()
-        .filter(|l| paused_on_purpose(n, &text(l, "backend"), now_unix).is_none())
+        .filter(|l| paused_on_purpose(n, &text(l, "backend"), now_unix).is_none() && !named_lane(l))
         .map(|l| label(l))
         .collect();
     let mut detail = format!("{} chat lane(s): {} serving, {} on demand", chat.len(), count("serving"), count("on_demand"));
@@ -1585,6 +1628,190 @@ pub(crate) fn lanes_check_at(n: &Value, now_unix: i64) -> Check {
         return ok(NAME, detail);
     }
     warn(NAME, format!("not routed: {}; {detail}", not_routed.join(", ")), Some(format!("noo cluster show {id}")))
+}
+
+/// The `lane health` rows: one per NAMED lane (`vllm:b`) of a node, judged by
+/// the rules the `lanes` row applies to every lane: serving or on demand is
+/// routed; unconfirmed lanes are ranked last and pass; a lane paused on purpose
+/// (a lent card, a GPU reservation) says so and passes; any other state is not
+/// routed and warns. A lane placed (`vllm_placements`) that the agent reports
+/// no lane for and is not running warns as a placed default lane that is down
+/// does. Each row's detail begins with the lane's full key. No rows for a node
+/// with no named lane, so a node with only default lanes prints exactly as
+/// before.
+pub(crate) fn lane_health_checks(n: &Value, now_unix: i64) -> Vec<Check> {
+    const NAME: &str = "lane health";
+    let id = n["id"].as_str().unwrap_or("?");
+    let text = |l: &Value, k: &str| l[k].as_str().map(str::trim).unwrap_or("").to_string();
+    let named = |b: &str| crate::backend_key::is_vllm(b) && crate::backend_key::lane_of(b).is_some();
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for l in n["lanes"].as_array().into_iter().flatten() {
+        let (backend, model) = (text(l, "backend"), text(l, "model"));
+        if !named(&backend) || model.is_empty() || !matches!(text(l, "role").as_str(), "" | "chat") {
+            continue;
+        }
+        seen.push(backend.clone());
+        let state = text(l, "state");
+        let why = text(l, "reason");
+        let said = if why.is_empty() { state.clone() } else { format!("{state} ({why})") };
+        match state.as_str() {
+            "serving" | "on_demand" => out.push(ok(NAME, format!("{backend}={model}: {said}, routed"))),
+            "unknown" | "unplaced" => out.push(ok(NAME, format!("{backend}={model}: {said}, unconfirmed: ranked last"))),
+            _ => match paused_on_purpose(n, &backend, now_unix) {
+                Some(p) => out.push(ok(NAME, format!("{backend}={model}: {p}"))),
+                None => out.push(warn(NAME, format!("{backend}={model}: not routed: {said}"), Some(format!("noo cluster show {id}")))),
+            },
+        }
+    }
+    let running = |b: &str| n["running_backends"].get(b).is_some_and(|v| !v.is_null());
+    for placed in n["vllm_placements"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let (backend, model) = placed.split_once(' ').unwrap_or((placed, ""));
+        if named(backend) && !seen.iter().any(|b| b == backend) && !running(backend) {
+            if paused_on_purpose(n, backend, now_unix).is_some() {
+                continue;
+            }
+            out.push(warn(
+                NAME,
+                format!("{backend}={model}: placed, but not running on {id}"),
+                Some(format!("noo cluster logs {id} --backend {backend}")),
+            ));
+        }
+    }
+    out
+}
+
+/// The vLLM placements of a node's desired config, as `{backend, model,
+/// gpu_devices, gpu_memory_utilization, gpu_count}`: what the `gpu cards` row
+/// reads. Empty unless at least one of them names cards or a lane, so a node
+/// with no card-bound placement carries no extra key; when one does, every
+/// running vLLM placement is listed, because an unpinned one holds cards 0 to
+/// N-1 (`gpu_count`, the `GPU_COUNT` the agent and the fit ledger read).
+pub(crate) fn card_placements(placements: &Value) -> Vec<Value> {
+    let running: Vec<&Value> = placements
+        .as_array()
+        .map(|a| a.iter().filter(|p| p["backend"].as_str().is_some_and(crate::backend_key::is_vllm) && p["desired_state"] != "stopped").collect())
+        .unwrap_or_default();
+    let bound = |p: &&Value| {
+        p["gpu_devices"].as_array().is_some_and(|d| !d.is_empty()) || p["backend"].as_str().is_some_and(|b| crate::backend_key::lane_of(b).is_some())
+    };
+    if !running.iter().any(bound) {
+        return Vec::new();
+    }
+    running
+        .into_iter()
+        .map(|p| {
+            // The unpinned placement's card count: a whole `GPU_COUNT` above one, else one.
+            let count = match &p["env"]["GPU_COUNT"] {
+                Value::String(s) => s.trim().parse::<u64>().ok(),
+                v => v.as_u64(),
+            }
+            .filter(|n| *n > 1)
+            .unwrap_or(1);
+            serde_json::json!({
+                "backend": p["backend"], "model": p["model"], "gpu_devices": p["gpu_devices"],
+                "gpu_memory_utilization": p["env"]["GPU_MEMORY_UTILIZATION"], "gpu_count": count,
+            })
+        })
+        .collect()
+}
+
+/// The `gpu cards` row: the cards the node's placements hold (`card_placements`,
+/// injected from its desired config). A placement holds the cards it is pinned
+/// to, or, with none, cards 0 to N-1 as the agent and the fit ledger read it.
+/// FAIL: a card held by two placements (unless both set `GPU_MEMORY_UTILIZATION`
+/// and the two sum to at most 1.0, the rule `noo cluster place` applies), and a
+/// placement bound to a card the node reports no longer (only when the node
+/// reports a non-empty card list that lacks it). WARN: the node reports no
+/// cards yet (a record between a restart and its first beat, or an agent that
+/// sends none), and a named lane that names no card. One line of remedy, using
+/// the placement's own backend kind. No row without a card-bound placement.
+pub(crate) fn gpu_cards_check(n: &Value) -> Option<Check> {
+    const NAME: &str = "gpu cards";
+    let id = n["id"].as_str().unwrap_or("?");
+    let placed = n["card_placements"].as_array().filter(|a| !a.is_empty())?;
+    // The reported cards, by index.
+    let mut cards: Vec<(u64, &str)> = n["gpus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c["index"].as_u64()?, c["uuid"].as_str()?)))
+        .collect();
+    cards.sort();
+    let util = |p: &Value| match &p["gpu_memory_utilization"] {
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        v => v.as_f64(),
+    };
+    let short = |u: &str| super::cluster_gpu::short_uuid(u);
+    // (what is wrong, its one-line remedy)
+    type Problems = Vec<(String, String)>;
+    let (mut fails, mut warns): (Problems, Problems) = (Vec::new(), Vec::new());
+    let key = |p: &Value| p["backend"].as_str().unwrap_or("?").to_string();
+    let kind = |p: &Value| crate::backend_key::kind_of(p["backend"].as_str().unwrap_or("vllm")).to_string();
+    let model = |p: &Value| p["model"].as_str().unwrap_or("<model>").to_string();
+    let lane_of = |p: &Value| crate::backend_key::lane_of(p["backend"].as_str().unwrap_or("")).map(str::to_string);
+    // What each placement holds: its pinned cards, else the first N reported.
+    let mut holds: Vec<Vec<&str>> = Vec::new();
+    let mut implicit: Vec<bool> = Vec::new();
+    let mut pinned_cards = 0usize;
+    for p in placed {
+        let devices: Vec<&str> = p["gpu_devices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !devices.is_empty() {
+            pinned_cards += devices.len();
+            holds.push(devices);
+            implicit.push(false);
+            continue;
+        }
+        if let Some(l) = lane_of(p) {
+            warns.push((
+                format!("{} is a named lane with no cards", key(p)),
+                format!("noo cluster place {id} {} {} --lane {l} --gpu <index>", kind(p), model(p)),
+            ));
+            holds.push(Vec::new());
+            implicit.push(false);
+            continue;
+        }
+        let n_held = p["gpu_count"].as_u64().unwrap_or(1) as usize;
+        holds.push(cards.iter().take(n_held).map(|(_, u)| *u).collect());
+        implicit.push(true);
+    }
+    for (i, p) in placed.iter().enumerate() {
+        for &u in &holds[i] {
+            if !implicit[i] && !cards.is_empty() && !cards.iter().any(|(_, r)| *r == u) {
+                let lane = lane_of(p).map(|l| format!(" --lane {l}")).unwrap_or_default();
+                fails.push((
+                    format!("{} is bound to card {}, which {id} no longer reports", key(p), short(u)),
+                    format!("noo cluster place {id} {} {}{lane} --gpu <index>   # `noo cluster gpu status {id}` lists the cards", kind(p), model(p)),
+                ));
+            }
+            for (j, q) in placed.iter().enumerate().skip(i + 1) {
+                let agreed = matches!((util(p), util(q)), (Some(a), Some(b)) if a + b <= 1.0 + 1e-9);
+                if holds[j].contains(&u) && !agreed {
+                    let how = |k: usize, w: &Value| if implicit[k] { format!("{} (no cards named: holds the first {})", key(w), w["gpu_count"].as_u64().unwrap_or(1)) } else { key(w) };
+                    fails.push((
+                        format!("card {} is held by both {} and {}", short(u), how(i, p), how(j, q)),
+                        format!("noo cluster unplace {id} {}   # or place it on another card: noo cluster place {id} {} <model> --lane <lane> --gpu <index>", key(q), kind(q)),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some((_, remedy)) = fails.first() {
+        let all: Vec<&str> = fails.iter().chain(warns.iter()).map(|(w, _)| w.as_str()).collect();
+        return Some(fail(NAME, all.join("; "), remedy.clone()));
+    }
+    if cards.is_empty() {
+        let mut why = vec![format!("{id} reports no cards yet: card bindings are not checked until its next beat")];
+        why.extend(warns.iter().map(|(w, _)| w.clone()));
+        let remedy = warns.first().map(|(_, r)| r.clone()).unwrap_or_else(|| format!("noo cluster gpu status {id}"));
+        return Some(warn(NAME, why.join("; "), Some(remedy)));
+    }
+    if let Some((_, remedy)) = warns.first() {
+        let all: Vec<&str> = warns.iter().map(|(w, _)| w.as_str()).collect();
+        return Some(warn(NAME, all.join("; "), Some(remedy.clone())));
+    }
+    let held: usize = holds.iter().map(Vec::len).sum();
+    Some(ok(NAME, format!("{} placement(s) holding {held} card slot(s) ({pinned_cards} pinned), each card held by one placement or shared by agreement", placed.len())))
 }
 
 /// The `gpu` row, from the node agent's `gpu_contention` heartbeat report
@@ -1638,6 +1865,19 @@ pub(crate) fn gpu_contention_check_at(n: &Value, now_unix: i64) -> Option<Check>
     let orphans: Vec<&str> = gc["orphan"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     if !orphans.is_empty() {
         off.push_str(&format!(", orphan container {} holds the GPU — remove it", orphans.join(", ")));
+    }
+    // Cards lent one by one: the node serves on the others, so this is said
+    // plainly, as a held node is (a WARN: someone else has a card).
+    if matches!(state, "free" | "shared") {
+        if let Some(note) = lent_cards_phrase(n, now_unix) {
+            let nums: Vec<String> = gc["held_cards"].as_array().into_iter().flatten().map(|h| match h["index"].as_u64() {
+                Some(i) => i.to_string(),
+                None => h["uuid"].as_str().unwrap_or("?").to_string(),
+            }).collect();
+            return Some(warn("gpu",
+                format!("{note}: {paused_phrase}{off}"),
+                Some(format!("noo cluster gpu release {id} --gpu {}   # when the other work is done", nums.join(",")))));
+        }
     }
     Some(match state {
         "free" => ok("gpu", format!("free{off}")),
@@ -1696,6 +1936,35 @@ pub(crate) fn gpu_contention_check_at(n: &Value, now_unix: i64) -> Option<Check>
             None),
         other => warn("gpu", format!("agent reports an unknown gpu_contention state {other:?}"), None),
     })
+}
+
+/// `1 of 2 cards held (card 1, until 17:40 UTC (in 80 min))`, from the
+/// heartbeat's `held_cards` and the node's card list; None when no card is
+/// lent one by one. A hold with no expiry says nothing of one.
+pub(crate) fn lent_cards_phrase(n: &Value, now_unix: i64) -> Option<String> {
+    let held = n["gpu_contention"]["held_cards"].as_array().filter(|a| !a.is_empty())?;
+    let total = n["gpus"].as_array().map(Vec::len).filter(|t| *t >= held.len()).unwrap_or(held.len());
+    let each: Vec<String> = held
+        .iter()
+        .map(|h| {
+            let which = match h["index"].as_u64() {
+                Some(i) => format!("card {i}"),
+                None => format!("card {}", super::cluster_gpu::short_uuid(h["uuid"].as_str().unwrap_or("?"))),
+            };
+            let until = h["expires_at"].as_str().and_then(parse_rfc3339_unix).map(|t| {
+                let left = t - now_unix;
+                if left <= 0 {
+                    ", until now (expired; the node hands the card back on its next tick)".to_string()
+                } else {
+                    let when = crate::addon_lock::utc_minute(t);
+                    let when = if left < 86_400 { when[11..].to_string() } else { when };
+                    format!(", until {when} (in {})", super::cluster_gpu_mode::age_text(left))
+                }
+            });
+            format!("{which}{}", until.unwrap_or_default())
+        })
+        .collect();
+    Some(format!("{} of {total} {} held ({})", held.len(), if total == 1 { "card" } else { "cards" }, each.join("; ")))
 }
 
 /// The `image sources` row: which images the agent started containers from
@@ -2125,13 +2394,13 @@ pub(crate) fn docker_compose_check(v: &ComposeVersion, none_remedy: &str, upgrad
 }
 
 /// The running vLLM placements of a node's desired config, as `<backend>
-/// <model>` (both vLLM backends run the one pinned image).
+/// <model>` (both vLLM backends and every named lane run the one pinned image).
 pub(crate) fn vllm_placements(placements: &Value) -> Vec<String> {
     placements
         .as_array()
         .map(|a| {
             a.iter()
-                .filter(|p| matches!(p["backend"].as_str(), Some("vllm" | "vllm-secondary")) && p["desired_state"] != "stopped")
+                .filter(|p| p["backend"].as_str().is_some_and(crate::backend_key::is_vllm) && p["desired_state"] != "stopped")
                 .map(|p| format!("{} {}", p["backend"].as_str().unwrap_or(""), p["model"].as_str().unwrap_or("")).trim_end().to_string())
                 .collect()
         })
@@ -2795,7 +3064,7 @@ pub(crate) fn backend_doors_check_with(
     let remedy = format!("noo cluster provision {id}   # issues/renews the node's door leaves and delivers them on the rail");
     let native = |b: &str| n["backend_runtimes"][b].as_str() == Some("native");
     let mut backends: Vec<String> = n["running_backends"].as_object()
-        .map(|m| m.keys().filter(|b| !native(b) && door_leaf_for_backend(b).is_some()).cloned().collect())
+        .map(|m| m.keys().filter(|b| !native(b) && door_leaf_for_backend(crate::backend_key::kind_of(b)).is_some()).cloned().collect())
         .unwrap_or_default();
     let refusals: Vec<&Value> = n["reconcile_refusals"].as_array()
         .map(|rs| rs.iter().filter(|r| r["scope"] == "backend_tls" || r["scope"] == "backend_door").collect())
@@ -2829,13 +3098,15 @@ pub(crate) fn backend_doors_check_with(
     let reported = n["backend_leaves"].as_object();
     let mut unreported: Vec<&str> = Vec::new();
     for b in &backends {
-        let Some(door) = door_leaf_for_backend(b) else {
+        // A named lane's door is the kind's door (the agent verifies it as `noo-vllm`).
+        let kind = crate::backend_key::kind_of(b);
+        let Some(door) = door_leaf_for_backend(kind) else {
             continue; // a refusal target this CLI has no door for (airllm): the refusal line above says it
         };
         let svc = door.service;
         let dial = if door.backends.len() > 1 {
             // vllm and vllm-secondary share the leaf; each is dialled by its own name.
-            format!("noo-{b}")
+            format!("noo-{kind}")
         } else {
             door.doors[0].to_string()
         };
@@ -3146,15 +3417,108 @@ fn uptime_from_metrics(metrics: Option<&str>, now: i64) -> Option<i64> {
 /// The bundle status of one node for the `bundle fetch` row: its stamps, or
 /// `unreadable` when the controller did not answer (a timeout is a WARN row,
 /// not silence). `None` when no bundle is staged (404).
-fn read_bundle_status(g: &Globals, id: &str) -> Option<Value> {
+fn read_bundle_status(pass: &PassFetch, id: &str) -> Option<Value> {
     let unreadable = || Some(serde_json::json!({"unreadable": true}));
-    match crate::http::get_raw_opt(g, &format!("/api/cluster/provision-bundle/{}/status", crate::commands::urlencode(id)), true, 10) {
+    match pass.bundle_status(id) {
         Some((404, _)) => None,
         Some((status, text)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&text) {
             Ok(st) if st.is_object() => Some(serde_json::json!({"staged_at": st["staged_at"], "fetched_at": st["fetched_at"]})),
             _ => unreadable(),
         },
         _ => unreadable(),
+    }
+}
+
+/// What ONE verify pass has already asked the gateway. A resource several
+/// rows judge (the node list, the feature flags, a node's bundle status) is
+/// fetched the first time a row needs it and answered from here after, so a
+/// pass asks once. It is built at the start of a pass and dropped at its end:
+/// a `--wait` that runs another pass builds another, so no pass reads an
+/// earlier pass's answer. Only an answer is kept; a fetch that got none (or a
+/// 5xx) is asked again by the next row, as before. The first fetch of each
+/// resource is made by the same call the row always made, so `--verbose`
+/// prints the same line. The locks cover the maps only, never a fetch.
+pub(crate) struct PassFetch<'a> {
+    json_fetch: Box<PassJson<'a>>,
+    raw_fetch: Box<PassRaw<'a>>,
+    seen_json: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    seen_raw: std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>,
+}
+
+/// One tolerant GET of `(path, timeout secs)` read as a 2xx JSON body.
+type PassJson<'a> = dyn Fn(&str, u64) -> Option<Value> + Sync + 'a;
+/// One tolerant GET of `(path, timeout secs)`: the status and text of any answer.
+type PassRaw<'a> = dyn Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a;
+
+impl<'a> PassFetch<'a> {
+    /// The live gateway, with the CLI's credential: `get_json_opt` for a row
+    /// that reads a JSON body, `get_raw_opt` for one that reads the status.
+    pub(crate) fn live(g: &'a Globals) -> Self {
+        Self::with(
+            move |path, secs| get_json_opt(g, path, true, secs),
+            move |path, secs| crate::http::get_raw_opt(g, path, true, secs),
+        )
+    }
+
+    /// Any fetchers: the seam the tests count through.
+    pub(crate) fn with(
+        json: impl Fn(&str, u64) -> Option<Value> + Sync + 'a,
+        raw: impl Fn(&str, u64) -> Option<(u16, String)> + Sync + 'a,
+    ) -> Self {
+        PassFetch { json_fetch: Box::new(json), raw_fetch: Box::new(raw), seen_json: Default::default(), seen_raw: Default::default() }
+    }
+
+    fn json(&self, path: &str, secs: u64) -> Option<Value> {
+        if let Some(hit) = self.seen_json.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
+            return Some(hit.clone());
+        }
+        // A status-and-text answer already in hand reads as the JSON fetch would.
+        if let Some((status, text)) = self.seen_raw.lock().unwrap_or_else(|p| p.into_inner()).get(path).cloned() {
+            return if (200..300).contains(&status) { serde_json::from_str(&text).ok() } else { None };
+        }
+        let got = (self.json_fetch)(path, secs)?;
+        self.seen_json.lock().unwrap_or_else(|p| p.into_inner()).entry(path.to_string()).or_insert_with(|| got.clone());
+        Some(got)
+    }
+
+    fn raw(&self, path: &str, secs: u64) -> Option<(u16, String)> {
+        if let Some(hit) = self.seen_raw.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
+            return Some(hit.clone());
+        }
+        // A JSON body already in hand was a 2xx whose text parsed.
+        if let Some(v) = self.seen_json.lock().unwrap_or_else(|p| p.into_inner()).get(path) {
+            return Some((200, v.to_string()));
+        }
+        let got = (self.raw_fetch)(path, secs)?;
+        if got.0 < 500 {
+            self.seen_raw.lock().unwrap_or_else(|p| p.into_inner()).entry(path.to_string()).or_insert_with(|| got.clone());
+        }
+        Some(got)
+    }
+
+    /// `/api/cluster/nodes`.
+    pub(crate) fn nodes(&self) -> Option<Value> {
+        self.json("/api/cluster/nodes", 10)
+    }
+
+    /// `/api/settings/flags`.
+    pub(crate) fn flags(&self) -> Option<Value> {
+        self.json("/api/settings/flags", 10)
+    }
+
+    fn bundle_path(id: &str) -> String {
+        format!("/api/cluster/provision-bundle/{}/status", crate::commands::urlencode(id))
+    }
+
+    /// `/api/cluster/provision-bundle/<id>/status`, status and text (the
+    /// per-node `bundle fetch` row's read).
+    fn bundle_status(&self, id: &str) -> Option<(u16, String)> {
+        self.raw(&Self::bundle_path(id), 10)
+    }
+
+    /// The same answer as a 2xx JSON body (the apply-report read).
+    fn bundle_json(&self, id: &str) -> Option<Value> {
+        self.json(&Self::bundle_path(id), 10)
     }
 }
 
@@ -3167,7 +3531,7 @@ fn read_gateway_metrics(g: &Globals) -> Option<String> {
 
 /// The node record plus the gateway's answer on the harness (and the
 /// declared data root), for node_checks.
-fn with_harness_wanted(g: &Globals, n: &Value, gateway_uptime: Option<i64>) -> Value {
+fn with_harness_wanted(g: &Globals, pass: &PassFetch, n: &Value, gateway_uptime: Option<i64>) -> Value {
     let mut n = n.clone();
     let id = n["id"].as_str().unwrap_or_default().to_string();
     let desired = get_json_opt(g, &format!("/api/cluster/nodes/{}/desired-config", crate::commands::urlencode(&id)), true, 10);
@@ -3176,7 +3540,7 @@ fn with_harness_wanted(g: &Globals, n: &Value, gateway_uptime: Option<i64>) -> V
     // Read only for a node the row judges (never the controller's own node or
     // one that is offline): on a cold gateway the status route hashes the
     // staged blob once per node.
-    let bundle = if bundle_row_applies(&n, now_unix()) { read_bundle_status(g, &id) } else { None };
+    let bundle = if bundle_row_applies(&n, now_unix()) { read_bundle_status(pass, &id) } else { None };
     let declared = desired.as_ref()
         .and_then(|d| d["node"]["data_root"].as_str())
         .filter(|s| s.starts_with('/') && s.len() > 1)
@@ -3210,6 +3574,8 @@ fn with_harness_wanted(g: &Globals, n: &Value, gateway_uptime: Option<i64>) -> V
     // The `vllm compute` row: the vLLM placements, judged against the node's
     // gpu_compute_cap.
     let vllm_placed = desired.as_ref().map(|d| vllm_placements(&d["placements"])).unwrap_or_default();
+    // The `gpu cards` row: placements bound to cards or to a named lane.
+    let card_bound = desired.as_ref().map(|d| card_placements(&d["placements"])).unwrap_or_default();
     // The `unsupported engine` row: placements on the TEI engine (i1182a).
     let removed_engines = desired.as_ref().map(|d| removed_engine_placements(&d["placements"]));
     // Control over the bus: a node that advertises it gets one health round
@@ -3252,6 +3618,9 @@ fn with_harness_wanted(g: &Globals, n: &Value, gateway_uptime: Option<i64>) -> V
         }
         if !vllm_placed.is_empty() {
             obj.insert("vllm_placements".into(), serde_json::json!(vllm_placed));
+        }
+        if !card_bound.is_empty() {
+            obj.insert("card_placements".into(), serde_json::json!(card_bound));
         }
         if let Some(r) = removed_engines {
             obj.insert("removed_engine_placements".into(), serde_json::json!(r));
@@ -4131,7 +4500,7 @@ pub(crate) fn default_chat_check(classes: Option<&Value>, has_gpu: Option<bool>,
     if !skipped.is_empty() {
         detail.push_str(&format!("; skipped {}", skipped.join(", ")));
     }
-    let is_gpu = |c: &Value| c["gpu"].as_bool().unwrap_or(false) || c["backend"].as_str().is_some_and(|b| b.starts_with("vllm"));
+    let is_gpu = |c: &Value| c["gpu"].as_bool().unwrap_or(false) || c["backend"].as_str().is_some_and(crate::backend_key::is_vllm);
     let mut nodes: Vec<&str> = order.iter().filter_map(|c| c["node_id"].as_str()).collect();
     nodes.sort();
     nodes.dedup();
@@ -9152,7 +9521,7 @@ mod gateway_bus_tests {
         // The key is joined at run time so this test's own text never
         // matches it (a test module sits above the code in this file).
         let src = include_str!("cluster_verify.rs");
-        let key = ["let Some(body) = get_json_opt(g, ", "\"/api/cluster/nodes\", true, 10) else {"].concat();
+        let key = ["let Some(body) = pass.nodes()", " else {"].concat();
         assert_eq!(src.matches(key.as_str()).count(), 1, "one node-list read");
         let branch = src.split(key.as_str()).nth(1).unwrap();
         let branch = &branch[..branch.find("return Ok(1);").expect("its early return")];
@@ -10050,6 +10419,8 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let mut tally = Tally { brief: brief && !g.verbose && !g.json, ..Tally::default() };
     let started = Instant::now();
     let mut laps: Vec<(String, Duration)> = Vec::new();
+    // What this pass has asked the gateway; the next pass starts empty.
+    let pass = PassFetch::live(g);
     // The fleet as the gateway listed it, when the node half read it: which
     // machine is the controller is decided from it.
     let mut fleet_seen: Option<Value> = None;
@@ -10069,7 +10440,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         if wait && waited_for_gateway.is_none() {
             warmup::wait_for_node_warmup(g, &nodes);
         }
-        let Some(body) = get_json_opt(g, "/api/cluster/nodes", true, 10) else {
+        let Some(body) = pass.nodes() else {
             // A gateway whose bus is down still answers /health at once: say
             // so with the `gateway bus` row rather than only "nothing can be
             // verified" (0.6.16-rc.3: an older gateway's node list waited on
@@ -10138,7 +10509,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // tunnel probes) are independent of every other node's: run them
         // side by side, then judge and print in the listed order.
         let reads_from = Instant::now();
-        let enriched = par_map(&selected, |n| with_harness_wanted(g, n, gateway_uptime));
+        let enriched = par_map(&selected, |n| with_harness_wanted(g, &pass, n, gateway_uptime));
         laps.push((format!("node reads ({} node(s), side by side)", selected.len()), reads_from.elapsed()));
         let mut sections: Vec<(String, Vec<Check>)> = Vec::new();
         for (n, wanted) in selected.iter().zip(&enriched) {
@@ -10221,7 +10592,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // On any other machine they are false rows with remedies that would edit
     // the wrong box: skipped (bare verify) or refused (`--controller`).
     if controller {
-        let body = fleet_seen.clone().or_else(|| get_json_opt(g, "/api/cluster/nodes", true, 10));
+        let body = fleet_seen.clone().or_else(|| pass.nodes());
         if let Some(line) = not_the_controller_line(&vantage_here(body.as_ref())) {
             if asked_for_controller {
                 crate::output::fail(g.json, ExitCode::Generic, "not_the_controller", &line,
@@ -10398,7 +10769,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         let leaf_present = DATA_PLANE_LEAVES
             .iter()
             .all(|s| crate::pki::pki_dir().join("services").join(s).join("service.crt").is_file());
-        let fleet: Vec<Value> = get_json_opt(g, "/api/cluster/nodes", true, 10)
+        let fleet: Vec<Value> = pass.nodes()
             .and_then(|b| b["nodes"].as_array().cloned())
             .unwrap_or_default();
         checks.push(model_cache_check(
@@ -10506,7 +10877,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             };
             // Only ask the gateway when a key makes the answer matter.
             let flag = if keys.is_empty() { None } else {
-                get_json_opt(g, "/api/settings/flags", true, 10).and_then(|b| {
+                pass.flags().and_then(|b| {
                     b["flags"].as_array()?.iter()
                         .find(|f| f["key"] == "CLOUD_PROVIDERS_ENABLED")?["value"].as_bool()
                 })
@@ -10514,7 +10885,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             checks.push(cloud_gate_check(&keys, store_ok, flag));
         }
         checks.push(kiosk_labels_check(
-            get_json_opt(g, "/api/settings/flags", true, 10)
+            pass.flags()
                 .as_ref()
                 .and_then(crate::commands::kiosk::labels_from_flags)
                 .as_ref(),
@@ -10655,7 +11026,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // What this machine can do (TPM) and what the person decided
         // (`noo security at-rest opt-out`): the rows below read both.
         let tpm_facts = crate::commands::at_rest::TpmFacts::probe(std::path::Path::new("/"));
-        let at_rest_flags = get_json_opt(g, "/api/settings/flags", true, 10);
+        let at_rest_flags = pass.flags();
         let at_rest_decision = at_rest_flags.as_ref().and_then(crate::commands::at_rest::state_from_flags);
         checks.push(at_rest_tpm_check(&tpm_facts));
         for row in at_rest_dirs(&|k| std::env::var(k).ok()) {
@@ -10782,7 +11153,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // One read per node, side by side (serially ~0.7 s each on node-a).
         let bundle_ids: Vec<&str> = fleet.iter().filter_map(|n| n["id"].as_str()).collect();
         let apply_reports: Vec<(String, Option<i64>, String)> = par_map(&bundle_ids, |id| {
-            let st = get_json_opt(g, &format!("/api/cluster/provision-bundle/{id}/status"), true, 10)?;
+            let st = pass.bundle_json(id)?;
             Some((id.to_string(), st["apply_rc"].as_i64(), st["apply_msg"].as_str().unwrap_or("").to_string()))
         })
         .into_iter()
@@ -10881,7 +11252,7 @@ const PARALLEL_READS: usize = 8;
 /// `f` over `items`, [`PARALLEL_READS`] at a time, the answers in the order
 /// of `items`. A panic in one read is the caller's panic, as it was when the
 /// reads ran one after another.
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let f = &f;
     let mut out = Vec::with_capacity(items.len());
     for chunk in items.chunks(PARALLEL_READS) {
@@ -11496,6 +11867,14 @@ fn checks_json(checks: &[Check]) -> Value {
         if let Some(fold) = rows::by_name(c.name).and_then(|r| r.shown_as) {
             o["shown_as"] = fold.into();
         }
+        // Several rows share the name `lane health`: each says which lane it
+        // is (the detail begins with the registered key).
+        if c.name == "lane health" {
+            if let Some((key, _)) = c.detail.split_once('=') {
+                o["backend"] = key.into();
+                o["lane"] = crate::backend_key::lane_of(key).into();
+            }
+        }
         o
     }).collect())
 }
@@ -11580,38 +11959,114 @@ fn with_warmup_json(checks: &mut Value, name: &str, seen: Option<&warmup::Warmup
     }
 }
 
+/// What a node's record said while the post-apply check waited for a
+/// heartbeat from the new build: the last record read (if the node was
+/// listed at all) and whether it had heard a heartbeat at or after the
+/// instant the wait was judged from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RecordSeen {
+    pub record: Option<Value>,
+    pub heard: bool,
+}
+
+/// How a node's post-apply check is judged: against the instant `since`
+/// (see [`post_apply_since`]), either by waiting now (`seen: None`) or from a
+/// wait that already ran, silently, together with the other nodes' waits.
+#[derive(Debug, Clone)]
+pub(crate) struct PostApply {
+    pub since: i64,
+    pub seen: Option<RecordSeen>,
+}
+
+impl PostApply {
+    /// Judge from this moment: the record the node had before now is never
+    /// taken for the new build's.
+    pub(crate) fn from_now() -> Self {
+        PostApply { since: now_unix(), seen: None }
+    }
+}
+
+/// The instant a node's post-apply heartbeat is judged from: the moment the
+/// node's apply was reported, not the moment the CLI's turn came to look.
+/// `applied_at` is the gateway's own stamp on the apply report, the same
+/// clock that stamps `last_heartbeat`, so the two compare without a margin
+/// for skew; it is rounded UP to the next whole second because both are read
+/// to the second, and a heartbeat inside the report's own second may be the
+/// one the previous process sent. With no readable `applied_at` the instant
+/// is `seen_now`, the moment the CLI first saw the report as applied, never
+/// an earlier one.
+pub(crate) fn post_apply_since(applied_at: Option<&str>, seen_now: i64) -> i64 {
+    applied_at.and_then(parse_rfc3339_unix).map(|t| t + 1).unwrap_or(seen_now)
+}
+
+/// Poll `fetch` for the node's record until it has heard a heartbeat at or
+/// after `since`, or `cap_secs` have gone by on `elapsed`; `sleep` waits
+/// between reads. Prints nothing, so several of these can run together. A
+/// record that was already heard from after `since` is returned on the first
+/// read, with no wait at all.
+pub(crate) fn await_record_since(
+    fetch: &mut dyn FnMut() -> Option<Value>,
+    since: i64,
+    cap_secs: u64,
+    sleep: &mut dyn FnMut(u64),
+    elapsed: &dyn Fn() -> u64,
+) -> RecordSeen {
+    let mut last: Option<Value> = None;
+    loop {
+        if let Some(n) = fetch() {
+            last = Some(n);
+        }
+        if last.as_ref().is_some_and(|n| heard_since(n, since)) || elapsed() >= cap_secs {
+            break;
+        }
+        sleep(POST_APPLY_POLL_SECS);
+    }
+    let heard = last.as_ref().is_some_and(|n| heard_since(n, since));
+    RecordSeen { record: last, heard }
+}
+
+/// [`await_record_since`] on the live gateway for one node.
+pub(crate) fn await_node_record(g: &Globals, node: &str, since: i64) -> RecordSeen {
+    let start = std::time::Instant::now();
+    await_record_since(
+        &mut || {
+            let body = get_json_opt(g, "/api/cluster/nodes", true, 10)?;
+            let empty = Vec::new();
+            body["nodes"].as_array().unwrap_or(&empty).iter().find(|n| n["id"].as_str() == Some(node)).cloned()
+        },
+        since,
+        POST_APPLY_WAIT_SECS,
+        &mut |secs| std::thread::sleep(std::time::Duration::from_secs(secs)),
+        &|| start.elapsed().as_secs(),
+    )
+}
+
 /// After `provision --wait` reports applied: an enrollment is not done until
 /// the node verifies. Prints the table; the caller decides the exit code.
-pub(crate) fn verify_node_after_apply(g: &Globals, node: &str) -> bool {
+pub(crate) fn verify_node_after_apply(g: &Globals, node: &str, post: &PostApply) -> bool {
     // "Applied" means the agent RESTARTED on the new build a moment ago; its
     // record still holds nothing the new process has said. Judging that
     // record printed ✗ bus / "older agent" on three healthy nodes and told
     // the operator to re-provision them (2026-09-28, then `noo upgrade --nodes`). So
-    // wait for one heartbeat sent after this point — the agent beats every
-    // 30s — and judge that.
-    let since = now_unix();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(POST_APPLY_WAIT_SECS);
-    let mut last: Option<Value> = None;
-    loop {
-        if let Some(body) = get_json_opt(g, "/api/cluster/nodes", true, 10) {
-            let empty = Vec::new();
-            last = body["nodes"].as_array().unwrap_or(&empty).iter()
-                .find(|n| n["id"].as_str() == Some(node)).cloned();
+    // wait for one heartbeat sent after the apply was reported — the agent
+    // beats every 30s and sends one at registration — and judge that.
+    let own;
+    let seen = match &post.seen {
+        Some(s) => s,
+        None => {
+            own = await_node_record(g, node, post.since);
+            &own
         }
-        if last.as_ref().is_some_and(|n| heard_since(n, since)) || std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(3));
-    }
-    let Some(n) = last else {
+    };
+    let Some(n) = seen.record.clone() else {
         ui::say(&ui::status_line(Glyph::Warn, &format!("{node}: not in /api/cluster/nodes yet — verify with `noo cluster verify {node}` once it heartbeats")));
         return true;
     };
-    if !heard_since(&n, since) {
+    if !seen.heard {
         ui::say(&ui::status_line(Glyph::Warn, &format!(
             "{node}: no heartbeat from the new build within {POST_APPLY_WAIT_SECS}s — judging the last record it sent; `noo cluster verify {node}` re-checks")));
     }
-    let checks = node_checks(&with_harness_wanted(g, &n, uptime_from_metrics(read_gateway_metrics(g).as_deref(), now_unix())), &controller_stack_tag(), env!("CARGO_PKG_VERSION"), now_unix(), signing_adopted_for(node));
+    let checks = node_checks(&with_harness_wanted(g, &PassFetch::live(g), &n, uptime_from_metrics(read_gateway_metrics(g).as_deref(), now_unix())), &controller_stack_tag(), env!("CARGO_PKG_VERSION"), now_unix(), signing_adopted_for(node));
     // A `starting` row is not a pass: the caller's note
     // says the invariant does not hold YET, and `cluster verify` re-checks.
     // Under --quiet/--json the table stays off stdout (the caller's JSON
@@ -11623,6 +12078,9 @@ pub(crate) fn verify_node_after_apply(g: &Globals, node: &str) -> bool {
     };
     passed && !checks.iter().any(|c| c.verdict == Verdict::Starting)
 }
+
+/// Seconds between reads of the node's record while waiting for its heartbeat.
+const POST_APPLY_POLL_SECS: u64 = 3;
 
 /// Two and a half heartbeat intervals: one missed beat is not a verdict.
 const POST_APPLY_WAIT_SECS: u64 = 75;
@@ -11892,6 +12350,84 @@ mod tests {
         // The new build's first beat.
         assert!(heard_since(&serde_json::json!({"last_heartbeat": stamp(t0 + 4)}), t0));
         assert!(heard_since(&serde_json::json!({"last_heartbeat": stamp(t0)}), t0));
+    }
+
+    /// Run `await_record_since` over canned reads and a simulated clock;
+    /// returns the answer and how many times it slept.
+    fn await_with(records: &[Value], since: i64) -> (RecordSeen, usize) {
+        use std::cell::Cell;
+        let (clock, naps, reads) = (Cell::new(0u64), Cell::new(0usize), Cell::new(0usize));
+        let seen = await_record_since(
+            &mut || {
+                let i = reads.get().min(records.len() - 1);
+                reads.set(reads.get() + 1);
+                Some(records[i].clone())
+            },
+            since,
+            POST_APPLY_WAIT_SECS,
+            &mut |secs| { naps.set(naps.get() + 1); clock.set(clock.get() + secs); },
+            &|| clock.get(),
+        );
+        (seen, naps.get())
+    }
+
+    /// Guards `await_record_since`'s `heard_since(n, since)` test on the FIRST
+    /// read: a heartbeat sent after the apply was reported but before the
+    /// settle loop reached the node is accepted with zero polls. Reverting
+    /// the loop to check only after a sleep, or `since` to "now", fails it.
+    #[test]
+    fn a_heartbeat_after_the_apply_report_passes_with_no_poll() {
+        let applied = 1_800_000_000;
+        let since = post_apply_since(Some(&stamp(applied)), 0);
+        // The node heard from the new build 12 s after its apply; the settle
+        // loop reaches it 4 minutes later.
+        let (seen, naps) = await_with(&[serde_json::json!({"id": "n", "last_heartbeat": stamp(applied + 12)})], since);
+        assert!(seen.heard, "{seen:?}");
+        assert_eq!(naps, 0, "no poll for a record already heard from");
+    }
+
+    /// Guards the same loop's `sleep(POST_APPLY_POLL_SECS)` and its cap: a
+    /// record from before the apply waits, and one that turns up while
+    /// waiting is then accepted.
+    #[test]
+    fn a_record_from_before_the_apply_waits_for_the_next_heartbeat() {
+        let applied = 1_800_000_000;
+        let since = post_apply_since(Some(&stamp(applied)), 0);
+        let old = serde_json::json!({"id": "n", "last_heartbeat": stamp(applied - 20)});
+        let new = serde_json::json!({"id": "n", "last_heartbeat": stamp(applied + 20)});
+        let (seen, naps) = await_with(&[old.clone(), old.clone(), new.clone()], since);
+        assert!(seen.heard && seen.record == Some(new));
+        assert_eq!(naps, 2, "two reads of the old record, then the new one");
+    }
+
+    /// Guards the protected case: the PRE-restart record is never accepted,
+    /// however late the settle loop reaches the node (the instant is the
+    /// apply's, fixed, not moved forward by the wait), and the wait ends at
+    /// the 75 s cap. Moving `since` to the node's turn, or dropping the cap,
+    /// fails it.
+    #[test]
+    fn the_pre_restart_record_is_never_accepted_and_the_wait_ends_at_the_cap() {
+        let applied = 1_800_000_000;
+        let since = post_apply_since(Some(&stamp(applied)), 0);
+        let old = serde_json::json!({"id": "n", "last_heartbeat": stamp(applied - 1)});
+        let (seen, naps) = await_with(std::slice::from_ref(&old), since);
+        assert!(!seen.heard, "the old process's beat is not the new build's");
+        assert_eq!(seen.record, Some(old), "it is still the record judged, with the warning");
+        assert_eq!(naps as u64 * POST_APPLY_POLL_SECS, POST_APPLY_WAIT_SECS, "waits exactly to the cap");
+    }
+
+    /// Guards `post_apply_since`: the report's own second is not trusted (a
+    /// beat inside it may be the old process's), the next one is; with no
+    /// readable stamp the CLI-observed instant is used.
+    #[test]
+    fn the_instant_is_the_apply_reports_next_second_else_when_the_cli_saw_it() {
+        let t = 1_800_000_000;
+        let since = post_apply_since(Some(&stamp(t)), 5);
+        assert_eq!(since, t + 1);
+        assert!(!heard_since(&serde_json::json!({"last_heartbeat": stamp(t)}), since), "same second as the report");
+        assert!(heard_since(&serde_json::json!({"last_heartbeat": stamp(t + 1)}), since));
+        assert_eq!(post_apply_since(None, 77), 77);
+        assert_eq!(post_apply_since(Some("not a time"), 77), 77);
     }
 
     #[test]
@@ -18458,7 +18994,7 @@ mod speed_tests {
     fn independent_reads_stay_side_by_side() {
         let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
         let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
-        assert!(run.contains("par_map(&selected, |n| with_harness_wanted(g, n, gateway_uptime))"), "node reads run side by side");
+        assert!(run.contains("par_map(&selected, |n| with_harness_wanted(g, &pass, n, gateway_uptime))"), "node reads run side by side");
         assert!(run.contains("par_map(&reads, |w| self_json(g, w))"), "the security/doctor verbs run side by side");
         assert!(run.contains("par_map(&fit_ids,"), "the per-node fit reads run side by side");
         assert!(run.contains("par_map(&bundle_ids,"), "the per-node apply reports run side by side");
@@ -18851,6 +19387,64 @@ mod reservation_pause_tests {
     fn a_yield_to_outside_work_is_said_too() {
         let n = json!({"gpu_contention": {"state": "shared", "paused_backends": ["vllm"], "reason": "VR"}});
         assert_eq!(paused_on_purpose(&n, "vllm", 1).as_deref(), Some("paused: the GPU is in use outside noomesh (VR)"));
+    }
+
+    fn lent_node(expires: Option<&str>) -> Value {
+        let mut held = json!({"uuid": "GPU-00000000-0000-0000-0000-00000000000b", "index": 1, "backends": ["vllm:b"],
+            "owner": "alice", "operation_id": "op-9", "generation": 2, "since": "2026-11-12T15:00:00Z"});
+        if let Some(e) = expires {
+            held["expires_at"] = e.into();
+        }
+        json!({"id": "node-a",
+            "gpus": [{"index": 0, "uuid": "GPU-00000000-0000-0000-0000-00000000000a"}, {"index": 1, "uuid": "GPU-00000000-0000-0000-0000-00000000000b"}],
+            "lanes": [{"backend": "vllm", "model": "m", "state": "serving", "reason": ""},
+                      {"backend": "vllm:b", "model": "m", "state": "down", "reason": "not running"}],
+            "gpu_contention": {"state": "free", "method": "nvidia-smi", "paused_backends": ["vllm:b"],
+                "backend_cards": {"vllm": ["GPU-00000000-0000-0000-0000-00000000000a"], "vllm:b": ["GPU-00000000-0000-0000-0000-00000000000b"]},
+                "held_cards": [held]}})
+    }
+
+    #[test]
+    fn a_lane_paused_by_a_lent_card_is_paused_on_purpose_and_not_warned_as_not_routed() {
+        let now = 1_794_000_000;
+        let c = lanes_check_at(&lent_node(None), now);
+        assert_eq!(c.verdict, Verdict::Ok, "{c:?}");
+        assert!(c.detail.contains("vllm:b=m: paused for a lent GPU card (card 1, operation op-9, by alice)"), "{}", c.detail);
+        assert!(!c.detail.contains("not routed"), "{}", c.detail);
+        // Found by the lane's cards when the agent lists no backends for the card.
+        let mut by_cards = lent_node(None);
+        by_cards["gpu_contention"]["held_cards"][0]["backends"] = json!([]);
+        assert!(paused_on_purpose(&by_cards, "vllm:b", now).is_some());
+        // A lane paused with none of its cards held is judged as on dev: down.
+        let mut off = lent_node(None);
+        off["gpu_contention"]["paused_backends"] = json!(["vllm"]);
+        off["lanes"][0] = json!({"backend": "vllm", "model": "m", "state": "down", "reason": "not running"});
+        assert_eq!(paused_on_purpose(&off, "vllm", now), None);
+        assert_eq!(lanes_check_at(&off, now).verdict, Verdict::Warn);
+        // An expired card hold excuses nothing.
+        let past = lent_node(Some("2020-01-01T00:00:00Z"));
+        assert_eq!(paused_on_purpose(&past, "vllm:b", now), None);
+        // The named lane that is down is warned about once, in its own row.
+        assert_eq!(lanes_check_at(&past, now).verdict, Verdict::Ok);
+        assert_eq!(lane_health_checks(&past, now)[0].verdict, Verdict::Warn);
+    }
+
+    #[test]
+    fn the_gpu_row_says_how_many_cards_are_held_and_until_when() {
+        let now = 1_794_000_000;
+        let c = gpu_contention_check_at(&lent_node(None), now).unwrap();
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.starts_with("1 of 2 cards held (card 1): vllm:b paused"), "{}", c.detail);
+        assert_eq!(c.remedy.as_deref(), Some("noo cluster gpu release node-a --gpu 1   # when the other work is done"));
+        let timed = gpu_contention_check_at(&lent_node(Some("2026-12-12T00:00:00Z")), now - 600).unwrap();
+        assert!(timed.detail.starts_with("1 of 2 cards held (card 1, until "), "{}", timed.detail);
+        // No card lent: the row is the one it always was.
+        let mut none = lent_node(None);
+        none["gpu_contention"]["held_cards"] = json!([]);
+        none["gpu_contention"]["paused_backends"] = json!([]);
+        let free = gpu_contention_check_at(&none, now).unwrap();
+        assert_eq!(free.verdict, Verdict::Ok);
+        assert_eq!(free.detail, "free");
     }
 
     #[test]
@@ -21178,7 +21772,7 @@ mod bundle_fetch_and_refusal_rows_tests {
         assert!(!bundle_row_applies(&quiet, NOW));
         let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
         let inject = crate::test_src::fn_body(&own, "fn with_harness_wanted(");
-        assert!(inject.contains("if bundle_row_applies(&n, now_unix()) { read_bundle_status(g, &id) }"));
+        assert!(inject.contains("if bundle_row_applies(&n, now_unix()) { read_bundle_status(pass, &id) }"));
     }
 
     #[test]
@@ -21400,8 +21994,8 @@ mod bundle_fetch_and_refusal_rows_tests {
     fn the_fleet_run_injects_the_uptime_and_the_bundle_status() {
         let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
         let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
-        assert!(run.contains("par_map(&selected, |n| with_harness_wanted(g, n, gateway_uptime))"));
-        assert!(own.contains("with_harness_wanted(g, &n, uptime_from_metrics(read_gateway_metrics(g).as_deref(), now_unix()))"), "the single-node path injects the uptime too");
+        assert!(run.contains("par_map(&selected, |n| with_harness_wanted(g, &pass, n, gateway_uptime))"));
+        assert!(own.contains("with_harness_wanted(g, &PassFetch::live(g), &n, uptime_from_metrics(read_gateway_metrics(g).as_deref(), now_unix()))"), "the single-node path injects the uptime too");
         let metrics = run.find("read_gateway_metrics(g)").expect("the metrics read");
         let node_loop = run.find("for (n, wanted) in selected.iter().zip(&enriched)").expect("the node loop");
         assert!(metrics < node_loop, "the gateway start time must be read before the node loop");
@@ -21447,5 +22041,429 @@ mod remedy_where_tests {
                 panic!("line {}: a Node remedy line carries a controller command: {}", i + 1, line.trim());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pass_fetch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// A fetcher that counts its calls per path and answers from a fixed table.
+    fn counting(counts: &std::sync::Mutex<Vec<String>>, path: &str) -> Option<(u16, String)> {
+        counts.lock().unwrap().push(path.to_string());
+        match path {
+            "/api/cluster/nodes" => Some((200, r#"{"nodes":[{"id":"node_a"},{"id":"node_b"}]}"#.into())),
+            "/api/settings/flags" => Some((200, r#"{"flags":[]}"#.into())),
+            p if p.ends_with("/node_a/status") => Some((200, r#"{"staged_at":1,"fetched_at":2,"apply_rc":0}"#.into())),
+            p if p.ends_with("/node_b/status") => Some((404, String::new())),
+            _ => None,
+        }
+    }
+
+    /// The JSON reading of [`counting`], as `get_json_opt` reads an answer.
+    fn counting_json(counts: &std::sync::Mutex<Vec<String>>, path: &str) -> Option<Value> {
+        counting(counts, path).filter(|(s, _)| (200..300).contains(s)).and_then(|(_, t)| serde_json::from_str(&t).ok())
+    }
+
+    fn fake(counts: &std::sync::Mutex<Vec<String>>) -> PassFetch<'_> {
+        PassFetch::with(|p, _| counting_json(counts, p), |p, _| counting(counts, p))
+    }
+
+    fn asked(counts: &std::sync::Mutex<Vec<String>>, path: &str) -> usize {
+        counts.lock().unwrap().iter().filter(|p| p.as_str() == path).count()
+    }
+
+    /// One pass reading each resource the way the rows do asks once each.
+    fn one_pass(pass: &PassFetch) {
+        for _ in 0..3 {
+            assert!(pass.nodes().is_some());
+        }
+        for _ in 0..3 {
+            assert!(pass.flags().is_some());
+        }
+        for id in ["node_a", "node_b"] {
+            let _ = read_bundle_status(pass, id);
+            let _ = pass.bundle_json(id);
+        }
+    }
+
+    #[test]
+    fn a_pass_asks_each_resource_once_and_a_new_pass_asks_again() {
+        let counts = std::sync::Mutex::new(Vec::new());
+        for round in 1..=2 {
+            let pass = fake(&counts);
+            one_pass(&pass);
+            for path in [
+                "/api/cluster/nodes",
+                "/api/settings/flags",
+                "/api/cluster/provision-bundle/node_a/status",
+                "/api/cluster/provision-bundle/node_b/status",
+            ] {
+                assert_eq!(asked(&counts, path), round, "{path}: once per pass, fresh in the next");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cached_answers_read_as_the_fetches_did() {
+        let counts = std::sync::Mutex::new(Vec::new());
+        let pass = fake(&counts);
+        assert_eq!(pass.nodes().unwrap()["nodes"].as_array().unwrap().len(), 2);
+        let a = read_bundle_status(&pass, "node_a").unwrap();
+        assert_eq!(a["fetched_at"], 2);
+        assert!(read_bundle_status(&pass, "node_b").is_none(), "404 is no bundle");
+        assert_eq!(pass.bundle_json("node_a").unwrap()["apply_rc"], 0);
+        assert!(pass.bundle_json("node_b").is_none());
+    }
+
+    #[test]
+    fn an_unanswered_or_failing_fetch_is_asked_again() {
+        let n = AtomicUsize::new(0);
+        let pass = PassFetch::with(
+            |_, _| {
+                n.fetch_add(1, SeqCst);
+                None
+            },
+            |_, _| None,
+        );
+        assert!(pass.nodes().is_none());
+        assert!(pass.nodes().is_none());
+        assert_eq!(n.load(SeqCst), 2, "no answer is not cached");
+        let m = AtomicUsize::new(0);
+        let pass = PassFetch::with(|_, _| None, |_, _| {
+            m.fetch_add(1, SeqCst);
+            Some((503, String::new()))
+        });
+        assert!(pass.bundle_status("node_a").is_some());
+        assert!(pass.bundle_status("node_a").is_some());
+        assert_eq!(m.load(SeqCst), 2, "a 5xx is not cached");
+    }
+
+    #[test]
+    fn the_run_reads_the_node_list_and_flags_through_the_pass() {
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
+        assert!(!run.contains("get_json_opt(g, \"/api/cluster/nodes\""), "the node list comes from the pass");
+        assert!(!run.contains("get_json_opt(g, \"/api/settings/flags\""), "the flags come from the pass");
+        assert!(!run.contains("provision-bundle"), "the bundle status comes from the pass");
+    }
+}
+
+/// A named lane (`vllm:b`) is judged on its own by the rules the default lane
+/// is, and a node with no named lane prints exactly the rows it always did.
+#[cfg(test)]
+mod lane_rows_tests {
+    use super::*;
+    use serde_json::json;
+
+    const A: &str = "GPU-00000000-0000-0000-0000-00000000000a";
+    const B: &str = "GPU-00000000-0000-0000-0000-00000000000b";
+
+    fn node() -> Value {
+        json!({"id": "node-a",
+            "gpus": [{"index": 0, "uuid": A, "name": "T", "vram_gb": 24.0}, {"index": 1, "uuid": B, "name": "T", "vram_gb": 24.0}],
+            "running_backends": {"vllm": "m", "vllm:b": "m"},
+            "lanes": [{"backend": "vllm", "model": "m", "role": "chat", "state": "serving", "reason": ""},
+                      {"backend": "vllm:b", "model": "m", "role": "chat", "state": "serving", "reason": ""}],
+            "vllm_placements": ["vllm m", "vllm:b m"],
+            "card_placements": [
+                {"backend": "vllm", "model": "m", "gpu_devices": [A], "gpu_memory_utilization": null},
+                {"backend": "vllm:b", "model": "m", "gpu_devices": [B], "gpu_memory_utilization": null}]})
+    }
+
+    /// Expected: a node with only default lanes has neither new row, whatever
+    /// else it reports (the rows are emitted only for a named lane or a card
+    /// binding; derived from the functions' guards, which read the lane of the key).
+    #[test]
+    fn a_node_with_no_named_lane_gets_neither_row() {
+        let plain = json!({"id": "node-a", "running_backends": {"vllm": "m", "ollama": "q"},
+            "lanes": [{"backend": "vllm", "model": "m", "role": "chat", "state": "serving", "reason": ""},
+                      {"backend": "ollama", "model": "q", "role": "chat", "state": "down", "reason": "x"}],
+            "vllm_placements": ["vllm m", "vllm-secondary m2"], "gpus": [{"index": 0, "uuid": A}]});
+        assert!(lane_health_checks(&plain, 1_800_000_000).is_empty());
+        assert!(gpu_cards_check(&plain).is_none());
+        assert!(card_placements(&json!([{"backend": "vllm", "model": "m", "desired_state": "running"}, {"backend": "ollama", "model": "q", "gpu_devices": [A]}])).is_empty());
+    }
+
+    /// Both rows are part of the node's checks, after `lanes`.
+    #[test]
+    fn the_node_checks_carry_both_rows_after_lanes() {
+        let code = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let body = crate::test_src::fn_body(&code, "pub(crate) fn node_checks(");
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle} is in node_checks"));
+        assert!(at("lanes_check_at(n, now_unix)") < at("lane_health_checks(n, now_unix)"));
+        assert!(at("lane_health_checks(n, now_unix)") < at("gpu_cards_check(n)"));
+    }
+
+    #[test]
+    fn a_serving_lane_is_its_own_ok_row_under_its_full_key() {
+        let rows = lane_health_checks(&node(), 1_800_000_000);
+        assert_eq!(rows.len(), 1, "only the named lane gets a row; the default lane stays in `lanes`");
+        assert_eq!((rows[0].name, rows[0].verdict), ("lane health", Verdict::Ok));
+        assert!(rows[0].detail.starts_with("vllm:b=m: serving, routed"), "{}", rows[0].detail);
+        let c = gpu_cards_check(&node()).expect("a row");
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        assert!(c.detail.contains("2 placement(s) holding 2 card slot(s) (2 pinned)"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_lane_that_is_down_warns_like_a_default_lane_and_a_lent_card_does_not() {
+        let mut n = node();
+        n["lanes"][1]["state"] = json!("down");
+        n["lanes"][1]["reason"] = json!("not running");
+        let rows = lane_health_checks(&n, 1_800_000_000);
+        assert_eq!(rows[0].verdict, Verdict::Warn);
+        assert!(rows[0].detail.starts_with("vllm:b=m: not routed: down (not running)"), "{}", rows[0].detail);
+        assert_eq!(rows[0].remedy.as_deref(), Some("noo cluster show node-a"));
+        // The default lane in the same state reads the same through `lanes`.
+        let mut d = node();
+        d["lanes"][0]["state"] = json!("down");
+        d["lanes"][0]["reason"] = json!("not running");
+        assert_eq!(lanes_check_at(&d, 1_800_000_000).verdict, Verdict::Warn);
+        // A lent card: paused on purpose, the row passes and says why.
+        let mut lent = node();
+        lent["lanes"][1]["state"] = json!("down");
+        lent["gpu_contention"] = json!({"state": "free", "backend_cards": {"vllm:b": [B]},
+            "held_cards": [{"uuid": B, "index": 1, "backends": ["vllm:b"], "owner": "alice", "operation_id": "op-9"}]});
+        let rows = lane_health_checks(&lent, 1_800_000_000);
+        assert_eq!(rows[0].verdict, Verdict::Ok);
+        assert!(rows[0].detail.contains("paused for a lent GPU card (card 1, operation op-9, by alice)"), "{}", rows[0].detail);
+    }
+
+    #[test]
+    fn a_placed_lane_that_is_not_running_warns() {
+        let mut n = node();
+        n["lanes"] = json!([n["lanes"][0].clone()]);
+        n["running_backends"] = json!({"vllm": "m"});
+        let rows = lane_health_checks(&n, 1_800_000_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].verdict, Verdict::Warn);
+        assert!(rows[0].detail.starts_with("vllm:b=m: placed, but not running on node-a"), "{}", rows[0].detail);
+        assert_eq!(rows[0].remedy.as_deref(), Some("noo cluster logs node-a --backend vllm:b"));
+    }
+
+    #[test]
+    fn cards_pinned_twice_gone_or_missing_are_rows_with_one_line_remedies() {
+        // Two placements on one card: FAIL; agreed shares sum to at most 1.0 pass.
+        let mut n = node();
+        n["card_placements"][1]["gpu_devices"] = json!([A]);
+        let c = gpu_cards_check(&n).unwrap();
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("card GPU-00000000 is held by both vllm and vllm:b"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap().starts_with("noo cluster unplace node-a vllm:b"), "{:?}", c.remedy);
+        assert!(!c.remedy.as_deref().unwrap().contains('\n'));
+        n["card_placements"][0]["gpu_memory_utilization"] = json!("0.5");
+        n["card_placements"][1]["gpu_memory_utilization"] = json!(0.5);
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Ok, "0.5 + 0.5 is an agreed share");
+        n["card_placements"][1]["gpu_memory_utilization"] = json!(0.6);
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Fail);
+        // A card the node no longer reports: FAIL, remedy names the lane and gpu status.
+        let mut gone = node();
+        gone["gpus"] = json!([{"index": 0, "uuid": A}]);
+        let c = gpu_cards_check(&gone).unwrap();
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("vllm:b is bound to card GPU-00000000, which node-a no longer reports"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap().contains("--lane b --gpu <index>") && c.remedy.as_deref().unwrap().contains("gpu status node-a"), "{:?}", c.remedy);
+        // A named lane with no cards: WARN.
+        let mut bare = node();
+        bare["card_placements"][1]["gpu_devices"] = json!([]);
+        let c = gpu_cards_check(&bare).unwrap();
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.contains("vllm:b is a named lane with no cards"), "{}", c.detail);
+        assert_eq!(c.remedy.as_deref(), Some("noo cluster place node-a vllm m --lane b --gpu <index>"));
+    }
+
+    #[test]
+    fn the_card_placements_are_the_running_vllm_ones_that_name_cards_or_a_lane() {
+        let ps = json!([
+            {"backend": "vllm", "model": "m", "desired_state": "running", "gpu_devices": [A], "env": {"GPU_MEMORY_UTILIZATION": "0.5"}},
+            {"backend": "vllm:b", "model": "m2", "desired_state": "running", "gpu_devices": [B]},
+            {"backend": "vllm:c", "model": "m3", "desired_state": "stopped", "gpu_devices": [B]},
+            {"backend": "vllm", "model": "plain", "desired_state": "running"},
+            {"backend": "ollama", "model": "q", "desired_state": "running"}]);
+        // With a placement bound to cards, every running vLLM is listed (an
+        // unpinned one holds cards 0 to N-1); a stopped one and another engine are not.
+        let got = card_placements(&ps);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0]["gpu_memory_utilization"], "0.5");
+        assert_eq!(got[1]["backend"], "vllm:b");
+        assert_eq!((got[2]["backend"].as_str(), got[2]["gpu_count"].as_u64()), (Some("vllm"), Some(1)));
+        // Nothing bound: nothing listed, and the row is absent.
+        assert!(card_placements(&json!([{"backend": "vllm", "model": "plain", "desired_state": "running", "env": {"GPU_COUNT": "2"}}])).is_empty());
+    }
+
+    /// The agent's `gpus` is absent or empty on a record between a restart and
+    /// its first beat: the row says it cannot judge yet (WARN, never FAIL).
+    /// It FAILs "no longer reports" only on a non-empty list that lacks the card.
+    #[test]
+    fn a_record_without_cards_warns_and_only_a_listed_set_without_the_card_fails() {
+        for gpus in [None, Some(json!([])), Some(json!(null))] {
+            let mut n = node();
+            match gpus {
+                None => {
+                    n.as_object_mut().unwrap().remove("gpus");
+                }
+                Some(g) => n["gpus"] = g,
+            }
+            let c = gpu_cards_check(&n).expect("a row");
+            assert_eq!(c.verdict, Verdict::Warn, "{}", c.detail);
+            assert!(c.detail.contains("node-a reports no cards yet"), "{}", c.detail);
+            assert_eq!(c.remedy.as_deref(), Some("noo cluster gpu status node-a"));
+        }
+        // A list that lacks the pinned card is a FAIL, as before.
+        let mut gone = node();
+        gone["gpus"] = json!([{"index": 0, "uuid": A}]);
+        assert_eq!(gpu_cards_check(&gone).unwrap().verdict, Verdict::Fail);
+        // Two placements pinned to one card stay a FAIL without a list: that needs no card list.
+        let mut twice = node();
+        twice.as_object_mut().unwrap().remove("gpus");
+        twice["card_placements"][1]["gpu_devices"] = json!([A]);
+        assert_eq!(gpu_cards_check(&twice).unwrap().verdict, Verdict::Fail);
+        // The row is a WARN, so it is never softened to "starting" by the settle pass:
+        // the settle list holds the rows that FAIL on a restart, not this one.
+        assert!(!SETTLING_ROWS.contains(&"gpu cards"));
+    }
+
+    /// An unpinned vLLM holds cards 0 to N-1, so a lane pinned to one of them
+    /// is two placements on one card: the rule the fit ledger and the agent apply.
+    #[test]
+    fn an_unpinned_vllm_and_a_lane_pinned_to_one_of_its_cards_share_that_card() {
+        let mut n = node();
+        n["card_placements"][0]["gpu_devices"] = json!([]);
+        n["card_placements"][0]["gpu_count"] = json!(2);
+        let c = gpu_cards_check(&n).unwrap();
+        assert_eq!(c.verdict, Verdict::Fail, "{}", c.detail);
+        assert!(c.detail.contains("card GPU-00000000 is held by both vllm (no cards named: holds the first 2) and vllm:b"), "{}", c.detail);
+        // One card held (the default): card 0 only, the lane on card 1 shares nothing.
+        n["card_placements"][0]["gpu_count"] = json!(1);
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Ok);
+        // The same card by agreement.
+        n["card_placements"][1]["gpu_devices"] = json!([A]);
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Fail);
+        n["card_placements"][0]["gpu_memory_utilization"] = json!("0.5");
+        n["card_placements"][1]["gpu_memory_utilization"] = json!("0.4");
+        assert_eq!(gpu_cards_check(&n).unwrap().verdict, Verdict::Ok);
+    }
+
+    /// The remedies name the placement's own backend kind, not a hard-coded one.
+    #[test]
+    fn remedies_use_the_placements_own_kind() {
+        let mut n = node();
+        n["gpus"] = json!([{"index": 0, "uuid": A}]);
+        n["card_placements"][1]["backend"] = json!("vllm:b");
+        let c = gpu_cards_check(&n).unwrap();
+        assert!(c.remedy.as_deref().unwrap().starts_with("noo cluster place node-a vllm m --lane b"), "{:?}", c.remedy);
+        // The code reads the kind of the key, never a literal engine in a remedy.
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let body = crate::test_src::fn_body(&own, "pub(crate) fn gpu_cards_check(");
+        assert!(!body.contains("place {id} vllm"), "a remedy hard-codes the engine");
+    }
+
+    /// `lane health` rows are for vLLM lanes only; a named lane that is down is
+    /// said once, in its `lane health` row, and the `lanes` row does not repeat it.
+    #[test]
+    fn a_down_named_lane_is_reported_once_and_only_a_vllm_lane_gets_a_row() {
+        let mut n = node();
+        n["lanes"][1]["state"] = json!("down");
+        n["lanes"][1]["reason"] = json!("not running");
+        let lanes = lanes_check_at(&n, 1_800_000_000);
+        assert_eq!(lanes.verdict, Verdict::Ok, "{}", lanes.detail);
+        assert!(!lanes.detail.contains("vllm:b"), "{}", lanes.detail);
+        assert_eq!(lane_health_checks(&n, 1_800_000_000)[0].verdict, Verdict::Warn);
+        // A default lane that is down is still the `lanes` row's.
+        let mut d = node();
+        d["lanes"][0]["state"] = json!("down");
+        assert_eq!(lanes_check_at(&d, 1_800_000_000).verdict, Verdict::Warn);
+        assert_eq!(lane_health_checks(&d, 1_800_000_000)[0].detail.split_once('=').map(|x| x.0), Some("vllm:b"));
+        // Another engine's key never gets a lane row.
+        let mut o = node();
+        o["lanes"] = json!([{"backend": "ollama:b", "model": "q", "role": "chat", "state": "down", "reason": "x"}]);
+        assert!(lane_health_checks(&o, 1_800_000_000).is_empty());
+    }
+
+    /// Several lanes are several rows with one name: `--json` tells them apart
+    /// by `backend` and `lane`, `id` stays the registered one.
+    #[test]
+    fn lane_health_rows_are_told_apart_in_json() {
+        let mut n = node();
+        n["lanes"].as_array_mut().unwrap().push(json!({"backend": "vllm:c", "model": "m", "role": "chat", "state": "serving", "reason": ""}));
+        let rows = lane_health_checks(&n, 1_800_000_000);
+        assert_eq!(rows.len(), 2);
+        let j = checks_json(&rows);
+        let a = j.as_array().unwrap();
+        assert_eq!((a[0]["backend"].as_str(), a[0]["lane"].as_str()), (Some("vllm:b"), Some("b")));
+        assert_eq!((a[1]["backend"].as_str(), a[1]["lane"].as_str()), (Some("vllm:c"), Some("c")));
+        assert_eq!(a[0]["id"], a[1]["id"]);
+        assert_eq!(a[0]["id"], "lane_health");
+        // No other row carries the fields.
+        let other = checks_json(&[ok("lanes", "x")]);
+        assert!(other[0].get("lane").is_none() && other[0].get("backend").is_none());
+    }
+
+    /// The remedy strings of the new rows sit past the point where the source
+    /// lint stops reading (the first `#[cfg(test)]` line), so each one the rows
+    /// can print is fed to the lint's own checker here.
+    #[test]
+    fn the_new_rows_remedies_pass_the_hint_lint() {
+        let mut seen: Vec<String> = Vec::new();
+        let mut take = |c: Option<Check>| seen.extend(c.and_then(|c| c.remedy));
+        let mut gone = node();
+        gone["gpus"] = json!([{"index": 0, "uuid": A}]);
+        take(gpu_cards_check(&gone));
+        let mut twice = node();
+        twice["card_placements"][1]["gpu_devices"] = json!([A]);
+        take(gpu_cards_check(&twice));
+        let mut bare = node();
+        bare["card_placements"][1]["gpu_devices"] = json!([]);
+        take(gpu_cards_check(&bare));
+        let mut none = node();
+        none.as_object_mut().unwrap().remove("gpus");
+        take(gpu_cards_check(&none));
+        let mut down = node();
+        down["lanes"][1]["state"] = json!("down");
+        let mut placed = node();
+        placed["lanes"] = json!([placed["lanes"][0].clone()]);
+        placed["running_backends"] = json!({"vllm": "m"});
+        for n in [&down, &placed] {
+            seen.extend(lane_health_checks(n, 1_800_000_000).into_iter().filter_map(|c| c.remedy));
+        }
+        assert!(seen.len() >= 6, "{seen:?}");
+        for r in &seen {
+            let bad = crate::hint_lint::remedy_mismatches(r);
+            assert!(bad.is_empty(), "{r}: {bad:?}");
+        }
+    }
+
+    /// `vllm_placements` and the door row see a lane as a vLLM.
+    #[test]
+    fn the_vllm_placement_list_and_the_door_row_take_a_lane_as_vllm() {
+        let ps = json!([{"backend": "vllm:b", "model": "m", "desired_state": "running"}, {"backend": "vllm-secondary", "model": "s"}, {"backend": "vllm:b", "model": "x", "desired_state": "stopped"}, {"backend": "vllm:", "model": "bad"}]);
+        assert_eq!(vllm_placements(&ps), vec!["vllm:b m".to_string(), "vllm-secondary s".to_string()]);
+        let now = 1_800_000_000;
+        let far = now + 90 * 86_400;
+        let n = json!({"id": "node-a", "running_backends": {"vllm:b": "m"},
+            "backend_leaves": {"vllm": {"dns": ["noo-vllm"], "not_after": far}}});
+        let leaf: &dyn Fn(&str) -> crate::commands::node_leaves::LeafState =
+            &|_: &str| crate::commands::node_leaves::LeafState::Present { dns: vec!["noo-vllm".to_string()], not_after: far, aki: None };
+        let c = backend_doors_check_with(&n, Some(leaf), now);
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        assert!(c.detail.starts_with("vllm:b: leaf present"), "{}", c.detail);
+        let wrong: &dyn Fn(&str) -> crate::commands::node_leaves::LeafState =
+            &|_: &str| crate::commands::node_leaves::LeafState::Present { dns: vec!["vllm".to_string()], not_after: far, aki: None };
+        assert!(backend_doors_check_with(&n, Some(wrong), now).detail.contains("vllm:b: the controller's vllm leaf for node-a does not name noo-vllm"));
+        // The default lanes keep their own dial names.
+        let sec = json!({"id": "node-a", "running_backends": {"vllm-secondary": "m"}, "backend_leaves": {"vllm": {"dns": ["noo-vllm"], "not_after": far}}});
+        assert!(backend_doors_check_with(&sec, Some(leaf), now).detail.contains("does not name noo-vllm-secondary"));
+    }
+
+    /// The compute-floor row follows a lane: a lane on a GPU below the floor
+    /// is a vLLM that can never start.
+    #[test]
+    fn the_compute_floor_row_covers_a_lane() {
+        let n = json!({"id": "node-a", "vllm_placements": ["vllm:b m"], "gpu_compute_cap": "6.1"});
+        let c = vllm_compute_check(&n).expect("a row");
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.remedy.as_deref().unwrap().starts_with("noo cluster unplace node-a vllm:b"), "{:?}", c.remedy);
     }
 }

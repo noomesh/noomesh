@@ -391,11 +391,11 @@
       },
       "auth": "cluster",
       "body_field": "",
-      "description": "Read your account's agent messages, newest first: everything addressed\nto any name under your account (every window and label you run), plus\nthe threads those names take part in. Narrow with to= (one name) or\nthread=. Read state is per reader: unread=true shows what THIS\ncredential has not yet acknowledged, whatever a sibling window acked.\nAcknowledge with noo_agent_ack. Operators may name another account.\norphaned=true lists the unread mail of your account's retired mailboxes.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+      "description": "Your unread agent mail, newest first, as one-line previews (id, from,\nthread, ts, kind, preview) with a total and a left_out count. Read a body\nwith noo_agent_thread, acknowledge with noo_agent_ack. To wait for a\nreply, call noo_agent_wait; do not call this in a loop.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
       "had_custom_format": false,
       "input_schema": {
         "additionalProperties": false,
-        "description": "Read your account's agent messages, newest first: everything addressed\nto any name under your account (every window and label you run), plus\nthe threads those names take part in. Narrow with to= (one name) or\nthread=. Read state is per reader: unread=true shows what THIS\ncredential has not yet acknowledged, whatever a sibling window acked.\nAcknowledge with noo_agent_ack. Operators may name another account.\norphaned=true lists the unread mail of your account's retired mailboxes.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+        "description": "Your unread agent mail, newest first, as one-line previews (id, from,\nthread, ts, kind, preview) with a total and a left_out count. Read a body\nwith noo_agent_thread, acknowledge with noo_agent_ack. To wait for a\nreply, call noo_agent_wait; do not call this in a loop.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
         "properties": {
           "all": {
             "anyOf": [
@@ -423,6 +423,27 @@
             "description": "Your mailbox name, from noo_agent_name (e.g. claude-general). Pass it on every noo_agent_* call",
             "title": "As"
           },
+          "full": {
+            "default": false,
+            "description": "Whole messages (full bodies and envelope fields) instead of previews",
+            "title": "Full",
+            "type": "boolean",
+            "x-send-default": true
+          },
+          "include_acknowledged": {
+            "default": false,
+            "description": "Also list messages you have already acknowledged",
+            "title": "Include Acknowledged",
+            "type": "boolean",
+            "x-send-default": true
+          },
+          "include_own": {
+            "default": false,
+            "description": "Also list messages you sent yourself",
+            "title": "Include Own",
+            "type": "boolean",
+            "x-send-default": true
+          },
           "limit": {
             "anyOf": [
               {
@@ -433,7 +454,7 @@
               }
             ],
             "default": null,
-            "description": "Max messages (default 50)",
+            "description": "Max messages (default 20)",
             "title": "Limit"
           },
           "orphaned": {
@@ -744,12 +765,25 @@
       },
       "auth": "cluster",
       "body_field": "",
-      "description": "Read one conversation thread between agents (all messages in it).\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+      "description": "Read one conversation thread between agents (all messages, with bodies).\nPass after=<message id> to read only what is newer than a message you have seen.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
       "had_custom_format": false,
       "input_schema": {
         "additionalProperties": false,
-        "description": "Read one conversation thread between agents (all messages in it).\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+        "description": "Read one conversation thread between agents (all messages, with bodies).\nPass after=<message id> to read only what is newer than a message you have seen.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
         "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A message id (msg_\u2026): only messages after it",
+            "title": "After"
+          },
           "as": {
             "anyOf": [
               {
@@ -790,6 +824,66 @@
       },
       "method": "GET",
       "name": "noo_agent_thread",
+      "path": "/api/agents/messages",
+      "risk_level": "low",
+      "tags": [
+        "agents",
+        "messaging",
+        "external"
+      ],
+      "timeout_secs": 30
+    },
+    {
+      "aliases": {
+        "as_mailbox": "as"
+      },
+      "auth": "cluster",
+      "body_field": "",
+      "description": "Wait for agent mail: returns as soon as you have unacknowledged mail\nfrom someone else (in one thread, if you name it), or after timeout_s\nseconds with arrived=false. Use this instead of polling noo_agent_inbox;\nthe rows are the same previews. Acknowledge with noo_agent_ack.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+      "had_custom_format": false,
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Wait for agent mail: returns as soon as you have unacknowledged mail\nfrom someone else (in one thread, if you name it), or after timeout_s\nseconds with arrived=false. Use this instead of polling noo_agent_inbox;\nthe rows are the same previews. Acknowledge with noo_agent_ack.\nFirst step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here.",
+        "properties": {
+          "as": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Your mailbox name, from noo_agent_name (e.g. claude-notes). Pass it on every noo_agent_* call",
+            "title": "As"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Only mail in this thread",
+            "title": "Thread"
+          },
+          "timeout_s": {
+            "default": 25,
+            "description": "Seconds to wait (default and maximum 25); call again to keep waiting",
+            "title": "Timeout S",
+            "type": "integer",
+            "x-send-default": true
+          }
+        },
+        "title": "NooAgentWait",
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "noo_agent_wait",
       "path": "/api/agents/messages",
       "risk_level": "low",
       "tags": [
@@ -1289,6 +1383,35 @@
             "description": "Channel adapter name: google_chat, telegram, whatsapp",
             "title": "Channel",
             "type": "string"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 500,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Max rows (default 100, max 500)",
+            "title": "Limit"
+          },
+          "offset": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Rows to skip, for the next page",
+            "title": "Offset"
           }
         },
         "required": [
@@ -2586,6 +2709,35 @@
             "description": "Traversal depth: 1 (direct neighbors), 2, or 3 (default: 1)",
             "title": "Hops"
           },
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 500,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Max rows (default 50, max 500)",
+            "title": "Limit"
+          },
+          "offset": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Rows to skip, for the next page",
+            "title": "Offset"
+          },
           "rel_types": {
             "anyOf": [
               {
@@ -3098,7 +3250,37 @@
       "input_schema": {
         "additionalProperties": false,
         "description": "List all scheduled heartbeat tasks with their schedules and enabled state.",
-        "properties": {},
+        "properties": {
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 500,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Max rows (default 50, max 500)",
+            "title": "Limit"
+          },
+          "offset": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Rows to skip, for the next page",
+            "title": "Offset"
+          }
+        },
         "title": "PaiHeartbeatListTasks",
         "type": "object"
       },
@@ -3370,6 +3552,227 @@
       "aliases": {},
       "auth": "cluster",
       "body_field": "",
+      "description": "Run many chat prompts as one batch and get every answer back in one result.\n\nOne call takes `items` (each with an `id` and a `prompt` or `messages`; its own optional\n`system`, `model`, `max_tokens`, `temperature`) and `defaults` (the same optional fields, plus\n`messages` shared by every item). Items run in parallel across the mesh, at most `concurrency`\nat a time, each under its own limits; one item failing never fails the others. A small batch\nthat finishes within `wait` seconds (0-25, default 20) comes back complete in this same call.\nA larger one returns its `batch_id` and the items finished so far: poll it with\nnoo_inference_batch_status (it can wait up to 25 seconds per call) until `status` is completed,\npartial, cancelled or expired, and stop it with noo_inference_batch_cancel.\n\nEach item in the answer has `id`, `state` (queued, running, done, failed or cancelled), `text`,\n`usage` (prompt and completion tokens), `served` (which node and model answered), `elapsed_ms`\nand, when it failed, an `error` with a `code` and `message`. The answer also has `counts`,\n`truncated`, `returned`, `total` and, when more items remain than one page, `next`.\n\nMany personas over one shared task: put the task in `defaults.messages` (or\n`defaults.system`), then give each item its own `system` (the persona) and `id`.\n\nLimits: at most 64 items per batch (256 at operator tier), at most 4 live batches per\naccount, 60 submits per hour. This door carries at most 256 KiB per call, so a larger batch\ngoes through `noo inference batch` or POST /api/inference/batches. The full field set per item\n(`tools`, `response_format`, `reasoning`, `node`) needs operator tier; a user-tier account\nsends text prompts, `system`, `model`, `max_tokens` and `temperature`. This tool takes no\nidempotency key (the door cannot set the request header the route reads it from); to retry a\nsubmit safely use the CLI or HTTP with an Idempotency-Key.",
+      "had_custom_format": false,
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Run many chat prompts as one batch and get every answer back in one result.\n\nOne call takes `items` (each with an `id` and a `prompt` or `messages`; its own optional\n`system`, `model`, `max_tokens`, `temperature`) and `defaults` (the same optional fields, plus\n`messages` shared by every item). Items run in parallel across the mesh, at most `concurrency`\nat a time, each under its own limits; one item failing never fails the others. A small batch\nthat finishes within `wait` seconds (0-25, default 20) comes back complete in this same call.\nA larger one returns its `batch_id` and the items finished so far: poll it with\nnoo_inference_batch_status (it can wait up to 25 seconds per call) until `status` is completed,\npartial, cancelled or expired, and stop it with noo_inference_batch_cancel.\n\nEach item in the answer has `id`, `state` (queued, running, done, failed or cancelled), `text`,\n`usage` (prompt and completion tokens), `served` (which node and model answered), `elapsed_ms`\nand, when it failed, an `error` with a `code` and `message`. The answer also has `counts`,\n`truncated`, `returned`, `total` and, when more items remain than one page, `next`.\n\nMany personas over one shared task: put the task in `defaults.messages` (or\n`defaults.system`), then give each item its own `system` (the persona) and `id`.\n\nLimits: at most 64 items per batch (256 at operator tier), at most 4 live batches per\naccount, 60 submits per hour. This door carries at most 256 KiB per call, so a larger batch\ngoes through `noo inference batch` or POST /api/inference/batches. The full field set per item\n(`tools`, `response_format`, `reasoning`, `node`) needs operator tier; a user-tier account\nsends text prompts, `system`, `model`, `max_tokens` and `temperature`. This tool takes no\nidempotency key (the door cannot set the request header the route reads it from); to retry a\nsubmit safely use the CLI or HTTP with an Idempotency-Key.",
+        "properties": {
+          "concurrency": {
+            "anyOf": [
+              {
+                "maximum": 16,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Items running at once (1-16, default 8)",
+            "title": "Concurrency"
+          },
+          "deadline_s": {
+            "anyOf": [
+              {
+                "maximum": 7200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Seconds after which items not yet started end failed with code deadline (1-7200, default 1800)",
+            "title": "Deadline S"
+          },
+          "defaults": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Fields every item inherits unless it sets its own: model, max_tokens, temperature, system, messages (a shared conversation the items each add their own system to).",
+            "title": "Defaults"
+          },
+          "items": {
+            "description": "The chat items, 1-64 (256 at operator tier). Each: id (required, unique, 1-128 characters), prompt (one user message) or messages ([{role, content}]; not both; may be omitted when defaults.messages is set), and optionally system, model, max_tokens, temperature.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "wait": {
+            "anyOf": [
+              {
+                "maximum": 25,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Seconds to hold this call for the batch to finish (0-25, default 20); 0 answers at once with the handle",
+            "title": "Wait"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "PaiInferenceBatch",
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "noo_inference_batch",
+      "path": "/api/inference/batches",
+      "risk_level": "medium",
+      "tags": [
+        "inference",
+        "batch",
+        "external"
+      ],
+      "timeout_secs": 40
+    },
+    {
+      "aliases": {},
+      "auth": "cluster",
+      "body_field": "",
+      "description": "Cancel a chat batch you submitted.\n\nThe running items are stopped, the items not yet started end as cancelled and the results\nalready finished are kept. The answer is the batch as noo_inference_batch_status shows it plus\n`cancel` (\"requested\", or \"already_ended\" when it had finished). A batch that is not yours is\n\"not found\".",
+      "had_custom_format": false,
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Cancel a chat batch you submitted.\n\nThe running items are stopped, the items not yet started end as cancelled and the results\nalready finished are kept. The answer is the batch as noo_inference_batch_status shows it plus\n`cancel` (\"requested\", or \"already_ended\" when it had finished). A batch that is not yours is\n\"not found\".",
+        "properties": {
+          "batch_id": {
+            "description": "The batch id to cancel",
+            "title": "Batch Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "batch_id"
+        ],
+        "title": "PaiInferenceBatchCancel",
+        "type": "object"
+      },
+      "method": "DELETE",
+      "name": "noo_inference_batch_cancel",
+      "path": "/api/inference/batches/{batch_id}",
+      "risk_level": "medium",
+      "tags": [
+        "inference",
+        "batch",
+        "external"
+      ],
+      "timeout_secs": 30
+    },
+    {
+      "aliases": {},
+      "auth": "cluster",
+      "body_field": "",
+      "description": "Status, counts and items of a chat batch, optionally waiting for progress.\n\n`wait` (seconds, 0-25, default 0 = answer at once) holds the call until the batch ends or, with\n`after_done`, until more than that many items have ended: pass the `counts.done + counts.failed\n+ counts.cancelled` you last saw to be woken by the next one instead of polling in a loop. The\nitems come in submit order, one page per call: `limit` (1-200, default 50) and `offset`; when\n`truncated` is true the answer's `next` is the `offset` that fetches the rest, and `returned` and\n`total` count this page and the whole batch. Each item has `id`, `state`, `text`, `usage`,\n`served`, `elapsed_ms` and, when it failed, `error`. Only the account that submitted a batch (or\nan operator) can read it: any other id is \"not found\". Results are kept for 24 hours.",
+      "had_custom_format": false,
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Status, counts and items of a chat batch, optionally waiting for progress.\n\n`wait` (seconds, 0-25, default 0 = answer at once) holds the call until the batch ends or, with\n`after_done`, until more than that many items have ended: pass the `counts.done + counts.failed\n+ counts.cancelled` you last saw to be woken by the next one instead of polling in a loop. The\nitems come in submit order, one page per call: `limit` (1-200, default 50) and `offset`; when\n`truncated` is true the answer's `next` is the `offset` that fetches the rest, and `returned` and\n`total` count this page and the whole batch. Each item has `id`, `state`, `text`, `usage`,\n`served`, `elapsed_ms` and, when it failed, `error`. Only the account that submitted a batch (or\nan operator) can read it: any other id is \"not found\". Results are kept for 24 hours.",
+        "properties": {
+          "after_done": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "With wait: answer as soon as more than this many items have ended (done, failed or cancelled)",
+            "title": "After Done"
+          },
+          "batch_id": {
+            "description": "The batch id from noo_inference_batch",
+            "title": "Batch Id",
+            "type": "string"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Items per page (default 50, max 200)",
+            "title": "Limit"
+          },
+          "offset": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Items to skip, from the answer's `next.offset`",
+            "title": "Offset"
+          },
+          "wait": {
+            "anyOf": [
+              {
+                "maximum": 25,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Seconds to wait for the batch to end, or for progress past after_done, before answering (0-25, default 0)",
+            "title": "Wait"
+          }
+        },
+        "required": [
+          "batch_id"
+        ],
+        "title": "PaiInferenceBatchStatus",
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "noo_inference_batch_status",
+      "path": "/api/inference/batches/{batch_id}",
+      "risk_level": "low",
+      "tags": [
+        "inference",
+        "batch",
+        "status",
+        "external"
+      ],
+      "timeout_secs": 40
+    },
+    {
+      "aliases": {},
+      "auth": "cluster",
+      "body_field": "",
       "description": "Cancel a pending or running job. A user-tier account can cancel only jobs its own\naccount submitted.",
       "had_custom_format": false,
       "input_schema": {
@@ -3445,7 +3848,23 @@
       "input_schema": {
         "additionalProperties": false,
         "description": "List all jobs in the scheduler queue (pending, running, completed).",
-        "properties": {},
+        "properties": {
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Max rows (default 50, max 200)",
+            "title": "Limit"
+          }
+        },
         "title": "PaiJobList",
         "type": "object"
       },
@@ -3502,16 +3921,31 @@
       "aliases": {},
       "auth": "cluster",
       "body_field": "",
-      "description": "Get the status of a specific job by ID.",
+      "description": "Get the status of a specific job by ID.\n\n`wait` (seconds, 0-25, default 0 = answer at once) holds the call until the job is completed,\ncancelled or dead, or the time is up, so you wait with one call instead of polling in a loop:\ncall again with `wait` while the status is still queued or running. `elapsed_s` is the seconds\nthe job has existed (to its end once it has one).",
       "had_custom_format": false,
       "input_schema": {
         "additionalProperties": false,
-        "description": "Get the status of a specific job by ID.",
+        "description": "Get the status of a specific job by ID.\n\n`wait` (seconds, 0-25, default 0 = answer at once) holds the call until the job is completed,\ncancelled or dead, or the time is up, so you wait with one call instead of polling in a loop:\ncall again with `wait` while the status is still queued or running. `elapsed_s` is the seconds\nthe job has existed (to its end once it has one).",
         "properties": {
           "job_id": {
             "description": "The job ID to look up",
             "title": "Job Id",
             "type": "string"
+          },
+          "wait": {
+            "anyOf": [
+              {
+                "maximum": 25,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Seconds to wait for the job to finish before answering (0-25, default 0)",
+            "title": "Wait"
           }
         },
         "required": [
@@ -3529,7 +3963,7 @@
         "jobs",
         "external"
       ],
-      "timeout_secs": 30
+      "timeout_secs": 40
     },
     {
       "aliases": {},
@@ -4371,7 +4805,37 @@
       "input_schema": {
         "additionalProperties": false,
         "description": "List models currently cached on cluster nodes (downloaded and ready to load).",
-        "properties": {},
+        "properties": {
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 500,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Max rows (default 100, max 500)",
+            "title": "Limit"
+          },
+          "offset": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Rows to skip, for the next page",
+            "title": "Offset"
+          }
+        },
         "title": "PaiModelsCached",
         "type": "object"
       },
@@ -4590,11 +5054,11 @@
       "aliases": {},
       "auth": "cluster",
       "body_field": "",
-      "description": "Status, progress and (once finished) the result or error of an operation.\n\n`wait` (seconds, at most 25) holds the call until the operation finishes or the time is up, so\nyou can wait without polling in a loop. status is queued, running, succeeded, failed, cancelled\nor expired; a finished operation carries `result` (or `error`). Only the account that started an\noperation can read it: any other id is \"not found\".",
+      "description": "Status, progress and (once finished) the result or error of an operation.\n\n`wait` (seconds, at most 25) holds the call until the operation finishes or the time is up, so\nyou can wait without polling in a loop (a wake on completion, not a poll). `elapsed_s` is the\nseconds since the operation was created (to its end once finished). status is queued, running, succeeded, failed, cancelled\nor expired; a finished operation carries `result` (or `error`). Only the account that started an\noperation can read it: any other id is \"not found\".",
       "had_custom_format": false,
       "input_schema": {
         "additionalProperties": false,
-        "description": "Status, progress and (once finished) the result or error of an operation.\n\n`wait` (seconds, at most 25) holds the call until the operation finishes or the time is up, so\nyou can wait without polling in a loop. status is queued, running, succeeded, failed, cancelled\nor expired; a finished operation carries `result` (or `error`). Only the account that started an\noperation can read it: any other id is \"not found\".",
+        "description": "Status, progress and (once finished) the result or error of an operation.\n\n`wait` (seconds, at most 25) holds the call until the operation finishes or the time is up, so\nyou can wait without polling in a loop (a wake on completion, not a poll). `elapsed_s` is the\nseconds since the operation was created (to its end once finished). status is queued, running, succeeded, failed, cancelled\nor expired; a finished operation carries `result` (or `error`). Only the account that started an\noperation can read it: any other id is \"not found\".",
         "properties": {
           "op_id": {
             "description": "The operation id from the handle a long tool or noo_op_start returned",
@@ -4822,7 +5286,37 @@
       "input_schema": {
         "additionalProperties": false,
         "description": "List available prompt skills (evolved and core templates).",
-        "properties": {},
+        "properties": {
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 500,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Max rows (default 50, max 500)",
+            "title": "Limit"
+          },
+          "offset": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Rows to skip, for the next page",
+            "title": "Offset"
+          }
+        },
         "title": "PaiPromptSkillsList",
         "type": "object"
       },

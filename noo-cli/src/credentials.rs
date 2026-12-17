@@ -185,12 +185,16 @@ pub fn save(creds: &Credentials) -> Result<PathBuf, String> {
 pub struct FileLock {
     #[allow(dead_code)]
     file: std::fs::File,
+    /// Who holds it, for a caller that has to wait (removed before the lock is let go).
+    #[cfg(unix)]
+    holder: crate::lock_holder::Holding,
 }
 
 #[cfg(unix)]
 impl Drop for FileLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;
+        self.holder.release();
         unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
@@ -227,14 +231,19 @@ pub fn lock_for_refresh(timeout: std::time::Duration) -> Result<FileLock, String
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     set_mode(&path, 0o600)?;
     let fd = file.as_raw_fd();
+    let sidecar = crate::lock_holder::sidecar_for(&path);
+    let mut notice = crate::lock_holder::Notice::new(&sidecar);
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(FileLock { file });
+            let holder = crate::lock_holder::publish(&sidecar);
+            return Ok(FileLock { file, holder });
         }
+        notice.on_wait();
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "another `noo` process has held the refresh lock ({}) for longer than {}s",
+                "{} has held the refresh lock ({}) for longer than {}s",
+                crate::lock_holder::who(&sidecar),
                 path.display(),
                 timeout.as_secs()
             ));
@@ -401,6 +410,32 @@ mod tests {
             Some(h) => std::env::set_var("HOME", h),
             None => std::env::remove_var("HOME"),
         }
+    }
+
+    /// A refresh that cannot take the lock says who holds it, and the record
+    /// goes when the holder lets go.
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_that_times_out_names_the_holder() {
+        let _g = env_lock();
+        let dir = std::env::temp_dir().join(format!("noo-cred-holder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("NOO_CREDENTIALS_FILE", dir.join("credentials.json"));
+        let held = lock_for_refresh(std::time::Duration::from_secs(1)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(lock_for_refresh(std::time::Duration::from_millis(150)).err()).unwrap();
+        });
+        let err = rx.recv().unwrap().expect("a held lock cannot be taken");
+        let record = crate::lock_holder::sidecar_for(&lock_path());
+        assert!(record.is_file(), "the holder wrote its record");
+        drop(held);
+        assert!(!record.exists(), "the record goes with the lock");
+        std::env::remove_var("NOO_CREDENTIALS_FILE");
+        assert!(
+            err.contains(&format!("(pid {}, running", std::process::id())) && err.contains("has held the refresh lock"),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]

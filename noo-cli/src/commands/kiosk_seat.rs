@@ -2849,14 +2849,40 @@ pub(crate) fn seat_did_not_report(name: &str) -> super::cluster_verify::Check {
         Some(format!("on {name}: systemctl list-jobs   (and: journalctl -u noo-seat-sync -n 30)")))
 }
 
+/// Seats staged before the node phase (see [`stage_seats_early`]): the
+/// registry rows and, per seat in the same order, what staging it returned.
+pub(crate) struct EarlySeats {
+    seats: Vec<Value>,
+    staged: Vec<Result<String, String>>,
+}
+
+/// Stage every enrolled seat now and print nothing, so the seat's own sync
+/// timer runs while the nodes roll. The seat's bundle carries the CLI from
+/// the cache and is judged against the controller's new console build, so the
+/// caller runs this after the stack stage and the CLI assets upload. `None`
+/// when there is no registry or no enrolled seat: [`upgrade_seats`] then says
+/// so at its place in the roll.
+pub(crate) fn stage_seats_early(g: &Globals) -> Option<EarlySeats> {
+    let seats = list_seats(g).filter(|s| !s.is_empty())?;
+    let staged = seats.iter().map(|s| stage_seat(g, s)).collect();
+    Some(EarlySeats { seats, staged })
+}
+
 /// The seats stage of `noo upgrade` (after the nodes, or alone with
-/// `--seats`): stage every enrolled seat, wait for all of them together with
-/// the nodes' combined wait, then one verify block per seat. No enrolled
-/// seat: nothing is staged and nothing is printed beyond one line.
-pub(crate) fn upgrade_seats(g: &Globals) -> i32 {
-    let Some(seats) = list_seats(g) else {
-        if !g.json { println!("{}", ui::note("seats: this gateway has no seat registry (an older stack) — skipped")); }
-        return 0;
+/// `--seats`): stage every enrolled seat (unless `early` already did, before
+/// the nodes), wait for all of them together with the nodes' combined wait,
+/// then one verify block per seat. No enrolled seat: nothing is staged and
+/// nothing is printed beyond one line.
+pub(crate) fn upgrade_seats(g: &Globals, early: Option<EarlySeats>) -> i32 {
+    let (seats, early_staged) = match early {
+        Some(e) => (e.seats, Some(e.staged)),
+        None => {
+            let Some(seats) = list_seats(g) else {
+                if !g.json { println!("{}", ui::note("seats: this gateway has no seat registry (an older stack) — skipped")); }
+                return 0;
+            };
+            (seats, None)
+        }
     };
     if seats.is_empty() {
         if !g.json { println!("{}", ui::note("seats: none enrolled (`noo kiosk seat-token <seat>` mints one)")); }
@@ -2866,11 +2892,16 @@ pub(crate) fn upgrade_seats(g: &Globals) -> i32 {
     let mut pending: Vec<super::provision::PendingApply> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut held: Vec<(String, String)> = Vec::new();
+    let mut early_staged = early_staged.map(|v| v.into_iter());
     for s in &seats {
         let name = s["seat_name"].as_str().unwrap_or("?").to_string();
         ui::blank();
         ui::say(&ui::item(&format!("seat {name}")));
-        match stage_seat(g, s) {
+        let staged = match early_staged.as_mut().and_then(|it| it.next()) {
+            Some(r) => r,
+            None => stage_seat(g, s),
+        };
+        match staged {
             Ok(sha) => {
                 ui::say(&ui::sub(&ui::status_line(Glyph::Ok, "staged (CLI + kiosk assets, signed, encrypted to the seat's birth cert)")));
                 pending.push(super::provision::PendingApply { node: name, sha, legacy: false, applier_first: false });

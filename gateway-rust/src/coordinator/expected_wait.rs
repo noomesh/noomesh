@@ -130,6 +130,8 @@ pub fn spawn(state: Arc<AppState>) {
 async fn refresh_tick(state: Arc<AppState>) -> anyhow::Result<()> {
     let rows = crate::repo::request_trace::chat_p50_by_node_backend(&state.db, WINDOW_MINUTES, MIN_SAMPLES).await?;
     set_p50s(rows.into_iter().map(|(node, backend, p50)| ((node, backend), p50)).collect());
+    // Keep the refusal rule independent of the optional pool preference.
+    super::pool_speed::update(crate::repo::request_trace::replica_samples(&state.db).await?);
     Ok(())
 }
 

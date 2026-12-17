@@ -102,6 +102,32 @@ type VRAMCardsProbe interface {
 	DetectVRAMCards() (vramGB float64, cards []float64, err error)
 }
 
+// GPUCardsProbe is the optional identity half of GPUProbe: every card's
+// index, uuid, name and memory. *GPUDetector implements it; a probe that
+// does not reports no list.
+type GPUCardsProbe interface {
+	DetectGPUCards() ([]GPUCard, error)
+}
+
+// ProbeGPUCardsErr is DetectGPUCards when gpu offers it, else (nil, nil).
+// An error means the answer is unknown (timeout, non-zero exit); (nil, nil)
+// is a definite "no list".
+func ProbeGPUCardsErr(gpu GPUProbe) ([]GPUCard, error) {
+	if p, ok := gpu.(GPUCardsProbe); ok {
+		return p.DetectGPUCards()
+	}
+	return nil, nil
+}
+
+// ProbeGPUCards is ProbeGPUCardsErr with an error read as no list.
+func ProbeGPUCards(gpu GPUProbe) []GPUCard {
+	cards, err := ProbeGPUCardsErr(gpu)
+	if err != nil {
+		return nil
+	}
+	return cards
+}
+
 // ProbeVRAMCards is DetectVRAMCards when gpu offers it, else DetectVRAM with
 // no list (one card).
 func ProbeVRAMCards(gpu GPUProbe) (float64, []float64, error) {

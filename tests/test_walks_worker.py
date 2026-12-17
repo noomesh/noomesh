@@ -37,6 +37,8 @@ from noomesh.workers import graph as g
 from noomesh.workers import walks as w
 from noomesh.workers.audience import AUDIENCE_KEY
 
+from ._pg_ext import aensure_extensions
+
 DSN = os.environ.get("NOO_KB_AUDIENCE_TEST_DSN") or os.environ.get("NOO_BROKER_TEST_DSN")
 needs_db = pytest.mark.skipif(
     not DSN, reason="NOO_KB_AUDIENCE_TEST_DSN not set (needs Postgres); see module docstring"
@@ -45,7 +47,6 @@ needs_db = pytest.mark.skipif(
 DIM = 4
 VEC = [0.5, 0.25, 0.125, 0.0625]
 DDL = [
-    "CREATE EXTENSION IF NOT EXISTS vector",
     "CREATE TABLE docs (doc_id uuid PRIMARY KEY, source_uri text, title text, hash text, "
     "created_at timestamptz NOT NULL DEFAULT now(), metadata jsonb)",
     "CREATE TABLE entities (entity_id uuid PRIMARY KEY, canonical_name text NOT NULL, type text NOT NULL)",
@@ -136,6 +137,7 @@ async def rig(monkeypatch):
     await admin.dispose()
     r.engine = create_async_engine(base, connect_args={"options": f"-csearch_path={r.schema},public"})
     async with r.engine.begin() as c:
+        await aensure_extensions(c, "vector")
         for ddl in DDL:
             await c.execute(text(ddl))
         r.doc = str(uuid.uuid4())

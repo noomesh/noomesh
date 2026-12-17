@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 )
 
 // metricsBackends are the backends whose /metrics this route hands back:
@@ -29,7 +31,7 @@ const (
 // reaches this agent, and this agent already reaches its doors.
 func (s *Server) handleBackendMetrics(w http.ResponseWriter, r *http.Request) {
 	b := r.PathValue("backend")
-	if !metricsBackends[b] {
+	if !metricsBackends[backendkey.KindOf(b)] {
 		jsonError(w, http.StatusBadRequest, "unknown_backend", "metrics are served for vllm and vllm-secondary only")
 		return
 	}

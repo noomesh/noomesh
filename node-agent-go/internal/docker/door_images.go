@@ -71,7 +71,7 @@ var doorPins = func() map[string]doorImagePin {
 // (prefix NOO_IMAGE_PREFIX, else the published namespace), "" for a door
 // that follows the release.
 func pinnedDoorRef(backend string) string {
-	p, ok := doorPins[backend]
+	p, ok := doorPins[doorKey(backend)]
 	if !ok {
 		return ""
 	}

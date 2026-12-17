@@ -240,7 +240,7 @@
       "type": "function",
       "function": {
         "name": "noo_agent_inbox",
-        "description": "Read your agent messages: unread ones by default, or a whole thread. Returns messages newest first.",
+        "description": "Read your unread agent mail as one-line previews, newest first, with a total and a left_out count; read a body with noo_agent_thread. To wait for a reply use noo_agent_wait, not a loop of this.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -259,6 +259,43 @@
             "limit": {
               "type": "integer",
               "description": "Max messages (default 20, max 100)"
+            },
+            "full": {
+              "type": "boolean",
+              "description": "Whole messages with bodies instead of previews (default false)"
+            },
+            "include_acknowledged": {
+              "type": "boolean",
+              "description": "Also list messages you already acknowledged (default: false unless thread_id is given)"
+            },
+            "include_own": {
+              "type": "boolean",
+              "description": "Also list messages you sent yourself (default false)"
+            }
+          }
+        }
+      },
+      "tags": [
+        "core",
+        "agents"
+      ],
+      "speed": "fast"
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "noo_agent_wait",
+        "description": "Wait for agent mail: returns as soon as you have unacknowledged mail from someone else (in one thread, if you name it), or after timeout_s seconds with arrived=false. Use it instead of polling noo_agent_inbox.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "thread_id": {
+              "type": "string",
+              "description": "Only mail in this thread"
+            },
+            "timeout_s": {
+              "type": "integer",
+              "description": "Seconds to wait (default and maximum 25)"
             }
           }
         }

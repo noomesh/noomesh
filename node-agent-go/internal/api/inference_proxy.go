@@ -46,6 +46,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	"github.com/noomesh/noomesh/node-agent-go/internal/config"
 	"github.com/noomesh/noomesh/node-agent-go/internal/containerdial"
 	dockerpkg "github.com/noomesh/noomesh/node-agent-go/internal/docker"
@@ -137,6 +138,15 @@ func httpsTransport(cfg *config.Config) *http.Transport {
 // bound named by the caller (the proxy reads it once per request, so its
 // error log names the bound that request actually had).
 func httpsTransportWithFirstByte(cfg *config.Config, firstByte time.Duration) *http.Transport {
+	return httpsTransportNamed(cfg, firstByte, "")
+}
+
+// httpsTransportNamed is httpsTransportWithFirstByte for a door dialled by
+// one name and verified as another: serverName is the certificate name to
+// verify (a vLLM lane's door is dialled by its container name and carries
+// the vllm leaf, which names noo-vllm). "" verifies the dialled host, as
+// every other door does.
+func httpsTransportNamed(cfg *config.Config, firstByte time.Duration, serverName string) *http.Transport {
 	pool, caPath := clusterCAPool(cfg)
 	if pool == nil {
 		caMissingWarn.Do(func() {
@@ -154,6 +164,7 @@ func httpsTransportWithFirstByte(cfg *config.Config, firstByte time.Duration) *h
 		// boundary on a shared/multi-tenant host.
 		RootCAs:            pool,
 		InsecureSkipVerify: false,
+		ServerName:         serverName,
 	}
 	// Present the node leaf. The controller's compose vLLM
 	// (--ssl-cert-reqs 2) and the llama.cpp sidecar (verify = 2) refuse a
@@ -330,7 +341,7 @@ func filterBodyForBackendDropped(body []byte, backendType string) ([]byte, []str
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return body, nil
 	}
-	extras, known := backendExtraKeys[backendType]
+	extras, known := backendExtraKeys[backendkey.KindOf(backendType)]
 	if !known {
 		return body, nil
 	}
@@ -367,12 +378,18 @@ func pickInferenceBackend(
 	headerHint string,
 	bodyHint []byte,
 ) (string, int) {
-	// 1. Honour explicit gateway hint if the backend is actually here.
+	// 1. Honour explicit gateway hint if the backend is actually here. A lane
+	// key ("vllm:b") routes to that lane exactly. A bare kind routes to the
+	// default lane when it runs; with no default lane but named lanes of the
+	// kind running, to the least busy of those that serve the request's model.
 	if headerHint != "" {
 		if _, ok := running[headerHint]; ok {
-			if port, ok2 := dockerpkg.BackendPorts[headerHint]; ok2 {
+			if port := dockerpkg.BackendPort(headerHint); port > 0 {
 				return headerHint, port
 			}
+		}
+		if lane := pickLane(running, headerHint, bodyHint); lane != "" {
+			return lane, dockerpkg.BackendPort(lane)
 		}
 		// Hint missed (gateway thought we had it, we don't) — fall through
 		// to model match rather than refusing. Common cause: node-agent
@@ -380,18 +397,26 @@ func pickInferenceBackend(
 	}
 
 	// 2. Body model match — pick the backend whose loaded model name equals
-	// the request's `model` field exactly.
+	// the request's `model` field exactly. Named lanes are chosen by an
+	// explicit hint or the bare-kind rule above, or here only when no
+	// default-lane backend serves the model.
 	if len(bodyHint) > 0 {
 		var probe struct {
 			Model string `json:"model"`
 		}
 		if err := json.Unmarshal(bodyHint, &probe); err == nil && probe.Model != "" {
 			for bt, m := range running {
+				if backendkey.LaneOf(bt) != "" {
+					continue
+				}
 				if m == probe.Model {
 					if port, ok := dockerpkg.BackendPorts[bt]; ok {
 						return bt, port
 					}
 				}
+			}
+			if lane := leastBusyLane(running, "", probe.Model); lane != "" {
+				return lane, dockerpkg.BackendPort(lane)
 			}
 		}
 	}
@@ -405,6 +430,50 @@ func pickInferenceBackend(
 		}
 	}
 	return "", 0
+}
+
+// pickLane is the bare-kind rule: hint names a kind ("vllm") that has no
+// default lane running, and named lanes of it do. "" when the hint is not a
+// bare kind, the default lane runs, or no lane serves the model.
+func pickLane(running map[string]string, hint string, bodyHint []byte) string {
+	if backendkey.LaneOf(hint) != "" || backendkey.KindOf(hint) != hint {
+		return ""
+	}
+	if _, ok := running[hint]; ok {
+		return ""
+	}
+	var probe struct {
+		Model string `json:"model"`
+	}
+	if len(bodyHint) > 0 {
+		_ = json.Unmarshal(bodyHint, &probe)
+	}
+	return leastBusyLane(running, hint, probe.Model)
+}
+
+// leastBusyLane is the named vllm lane (of kind, or of any when kind is "")
+// with the fewest requests in flight among the running lanes that serve
+// model; ties go to the lane key that sorts first. An empty model or `auto`
+// is served by any lane (the proxy resolves it to the picked lane's own
+// model). "" when none qualifies.
+func leastBusyLane(running map[string]string, kind, model string) string {
+	best, bestN := "", 0
+	for key, served := range running {
+		if backendkey.LaneOf(key) == "" || backendkey.KindOf(key) != "vllm" || dockerpkg.BackendPort(key) <= 0 {
+			continue
+		}
+		if kind != "" && backendkey.KindOf(key) != kind {
+			continue
+		}
+		if model != "" && model != "auto" && served != model {
+			continue
+		}
+		n := occupancy.InFlight(key)
+		if best == "" || n < bestN || (n == bestN && key < best) {
+			best, bestN = key, n
+		}
+	}
+	return best
 }
 
 // handleInferenceProxy reverse-proxies an OpenAI-compat request to the
@@ -547,7 +616,7 @@ func (s *Server) handleInferenceProxy(w http.ResponseWriter, r *http.Request) {
 	// backendFirstByteTimeout answers, and the next request's transport is
 	// built with the new value. No agent restart, no transport to rebuild;
 	// a request already in flight keeps the bound it started with.
-	proxy.Transport = s.inferenceTransport(scheme, firstByte)
+	proxy.Transport = s.inferenceTransportTo(targetURL, scheme, firstByte)
 	// Surface upstream errors as OpenAI-shape JSON instead of the default
 	// plain text "Bad Gateway".
 	//
@@ -625,12 +694,28 @@ func (s *Server) inferenceTarget(ctx context.Context, backendType string, port i
 	return targetURL, scheme
 }
 
+// doorTLSNameOf is the certificate name to verify for a door URL, "" when it
+// is the URL's own host.
+func doorTLSNameOf(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return dockerpkg.DoorTLSName(u.Hostname())
+}
+
 // inferenceTransport is the per-request transport to a local backend:
 // the node-leaf mTLS transport for https, the bridge dialer otherwise, both
 // one-shot and both bounded by firstByte for the response headers.
 func (s *Server) inferenceTransport(scheme string, firstByte time.Duration) *http.Transport {
+	return s.inferenceTransportTo("", scheme, firstByte)
+}
+
+// inferenceTransportTo is inferenceTransport for the door at targetURL: the
+// certificate name to verify follows the door (dockerpkg.DoorTLSName).
+func (s *Server) inferenceTransportTo(targetURL, scheme string, firstByte time.Duration) *http.Transport {
 	if scheme == "https" {
-		return oneShot(httpsTransportWithFirstByte(s.cfg, firstByte))
+		return oneShot(httpsTransportNamed(s.cfg, firstByte, doorTLSNameOf(targetURL)))
 	}
 	return oneShot(withBackendDial(&http.Transport{
 		ResponseHeaderTimeout: firstByte,
@@ -1022,7 +1107,7 @@ func (s *Server) dockerContainerNames(ctx context.Context, native bool) []string
 // port range (~16k loopback connections) and cut the node off the network.
 func (s *Server) backendClient(base string, timeout time.Duration) *http.Client {
 	if strings.HasPrefix(base, "https://") {
-		return &http.Client{Timeout: timeout, Transport: oneShot(httpsTransport(s.cfg))}
+		return &http.Client{Timeout: timeout, Transport: oneShot(httpsTransportNamed(s.cfg, backendFirstByteTimeout(), doorTLSNameOf(base)))}
 	}
 	return &http.Client{Timeout: timeout, Transport: oneShot(withBackendDial(&http.Transport{}))}
 }

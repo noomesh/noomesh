@@ -8,7 +8,7 @@ Does not cover: the Docker stack on THIS host (`noo stack`), or memory and the k
 
 - `noo cluster` is the **fleet**: nodes, their desired state, enrollment and teardown. `noo stack` (Stack & data) is the Docker stack on **this host** — start, stop, rebuild, clean.
 - `noo cluster place` **declares** that a node should run a backend with a model and lets the node-agent converge to it; `noo cluster down` is the older **imperative** stop call and is not remembered across an agent restart.
-- `noo inference run` sends one prompt to the gateway (a plain model call with `--raw`); `noo inference agent` runs the coordinator's full agentic loop (plan, tools, reflect); `noo jobs run` queues the prompt through the scheduler and polls the job. `noo chat` (Agents & channels) is the streaming conversation.
+- `noo inference run` sends one prompt to the gateway (a plain model call with `--raw`); `noo inference agent` runs the coordinator's full agentic loop (plan, tools, reflect); `noo jobs run` queues the prompt through the scheduler and polls the job. `noo inference batch` runs a file of many prompts as one batch, in parallel, and prints every answer. `noo chat` (Agents & channels) is the streaming conversation.
 - `noo models` is the **catalog** (search, info, recommendations, pull through the gateway's Ollama proxy); getting a model onto a **specific node** is `noo cluster ship-model`, `sync-model-files` or a placement.
 - `noo autonomy` is the self-healing engine (condition → action patrols); `noo heartbeat` (Stack & data) is the cron scheduler for user-facing tasks.
 - `noo skills` runs **containerized code** in a sandbox on a node; `noo prompt-skills` (Memory & knowledge) are prompt templates; `noo tools` is the gateway's registry of the tools an agent may call.
@@ -29,6 +29,8 @@ Retired in 0.6.12 (each still answers with its successor instead of "unknown com
 `noo cluster desired <node>` is an alias of `noo cluster show <node>`; `show` ends with the desired config and placements.
 
 `noo cluster show <node>` prints a **Chat context** line per chat model on an Ollama: `running` is the context the daemon runs the model at now (`?` when the node does not report it), `decided` is the one context every chat call to that Ollama asks for (the placement's `OLLAMA_CONTEXT_LENGTH`, else the tier profile's context, capped by the model's ceiling), and `capped` says why memory took it below that, with the numbers. `--json` carries the rows as `chat_contexts`.
+
+`noo cluster show <node>` also prints a **GPUs** table (index, name, memory, shortened uuid) when the node reports its cards, and `--json` carries them as `gpus` with each full `uuid`. An NVIDIA agent sends `gpus` in its heartbeats, read from one `nvidia-smi` query at most once a minute (a probe that errors keeps the last list for up to five minutes; one that answers with no valid list clears it at once) (`index, uuid, name, memory.total`); the list is all or nothing, so a card whose uuid or memory `nvidia-smi` cannot print leaves the node with no list. The gateway keeps the list only when it is well formed (at most 16 cards, each a uuid of the form `GPU-<hex and dashes>`, a name of at most 128 characters and a finite memory), and a heartbeat without `gpus` clears it. A beat sends the held list even when the model or memory probe of that beat failed, and a re-registration of the same node (an agent restart) keeps the stored list until its first heartbeat replaces or clears it. A node on an older agent, a Mac, or a host without `nvidia-smi` shows no GPUs table.
 
 Both the tuned context and the decided one are sized on a **declared basis**: the node's RAM less a 10% headroom, less 2.5 GB for the stack on the controller's own box, less every declared model at its weights' file size plus its cache and overhead. A live memory reading is never used, because Ollama's resident figure leaves out the memory-mapped weights and so reads the box emptier the moment a model loads. The same box with the same placements therefore always gets the same context, loaded or not. On the controller's own box, when the chat model runs in the stack's own Ollama (the agent manages no Ollama there, as on a one-box), the slots counted are the stack's `compose_env` `OLLAMA_EMBED_NUM_PARALLEL`, whatever the placement says, because that daemon never takes a placement's env. The cache per token comes from one table: where config/model-capabilities.json has a row (every model the install wizard offers has one, derived from the model's own layers, KV heads and head size at full attention, or measured), else the architecture the node reports for the model (the agent reads it from Ollama), else an estimate from the weights. The reason line says which. `noo cluster place` prints the context it chose and why; a placement keeps its context when it is placed again with the same model and target, including on upgrade. To re-run the tuner deliberately: `noo cluster place <node> ollama <model> --retune`.
 
@@ -233,6 +235,101 @@ that does not pass `--gpus` is unchanged. An agent older than this feature
 ignores the count and starts vLLM on one card as before, so update the node
 before relying on it.
 
+A vLLM placement can run on cards you name, as a **lane**. A lane is a
+second vLLM engine on one node, with its own container and its own door, bound
+to the cards you give it, so two models serve side by side from one box:
+
+```
+noo cluster show <node>                              # the cards: index, name, memory, uuid
+noo cluster place <node> vllm <model> --lane b --gpu 1
+noo cluster place <node> vllm <model> --lane c --gpu 2,3 --env GPU_MEMORY_UTILIZATION=0.5
+noo cluster unplace <node> vllm:b                    # or: unplace <node> vllm --lane b
+```
+
+`--lane <name>` is 1 to 12 lowercase letters or digits (not `secondary`) and is
+for vLLM only; the placement's backend is `vllm:<name>`, and `vllm` alone stays
+the default lane. `--gpu` takes card indices, GPU UUIDs, or both (`--gpu 0,1`,
+`--gpu 0 --gpu GPU-...`); the gateway turns each index into that card's UUID
+once, when you place, and stores the UUIDs, so a later reordering of the node's
+cards does not move a lane. A named lane must name its cards. The default lane
+may take `--gpu` too, which pins `vllm` to those cards. `--gpus N` asks for a count and lets the node pick; `--gpu` names the cards
+(its length is the count). They are different asks, and passing both is
+refused. A re-place that omits `--gpu` keeps the stored cards.
+
+Lanes are for **vLLM on a Linux node with NVIDIA cards that reports them** in its
+heartbeat (the **GPUs** table of `noo cluster show`; an agent from this
+release on). `noo cluster show` also prints a **Lanes and cards** table, each
+placement bound to cards with its lane and its cards (index and shortened
+UUID, resolved against the node's list; `--json` carries the full UUIDs in each
+placement's `gpu_devices`, and `lane`).
+
+The place is refused with a code and a sentence, before anything is stored,
+and `--force` does not pass any of them (it passes fit verdicts only):
+
+| code | why |
+|---|---|
+| `node_reports_no_cards` | the node's latest heartbeat lists no cards (an older agent, or no NVIDIA card) |
+| `gpu_not_on_node` | an index or UUID the node's card list does not hold |
+| `gpu_duplicate` | the same card named twice (an index and its UUID are one card) |
+| `gpu_selector_invalid` | a `gpu` entry that is not a card index or a `GPU-...` UUID |
+| `lane_not_vllm` | a lane on a backend that is not `vllm` |
+| `lane_needs_gpu` | a named lane with no cards |
+| `gpu_not_for_backend` | `--gpu` on a backend other than `vllm` |
+| `gpu_with_cpu_target` | `--gpu` with a cpu target (`--on cpu`) |
+| `gpu_count_mismatch` | `GPU_COUNT` or `TENSOR_PARALLEL_SIZE` in the env disagrees with the number of cards; leave both unset and the node derives them from the list |
+| `gpu_in_use` | a card another vLLM placement on the node already uses; the message names it. Two share a card only when both set `GPU_MEMORY_UTILIZATION` and the two sum to at most 1.0 (unset counts as 0.9). A vLLM placement with no `--gpu` holds cards `0` to `N-1` (`N` is its `GPU_COUNT`, default 1) |
+| `gpu_unpinned_multi` | a vLLM placement with no `--gpu` that uses more than one GPU, beside a placement bound to named cards (or the reverse): its cards are implicit and could overlap, so name them |
+| `backend_key_invalid` | a backend key that is not `<kind>` or `<kind>:<lane>` |
+
+A model larger than the cards you name (weights known, against
+`GPU_MEMORY_UTILIZATION` times those cards' memory) is a does-not-fit 409
+that `--force` passes, like any fit verdict. The fit also keeps a ledger per
+card when any placement on the node is bound to cards: each vLLM placement
+claims `GPU_MEMORY_UTILIZATION` (default 0.9) of every card it holds (the
+cards it names; with none named, cards `0` to `N-1` for `--gpus N`, default one;
+a vLLM count is a whole number and `all` is refused), and a card claimed beyond
+its memory does not fit. A pin naming a card the node does not report claims no
+card and is judged in the pool. Only vLLM is counted per card: beside a
+card-bound placement, an `ollama` or `llamacpp` placement on the GPU is noted as
+able to load on any card. The refusal names the card and the placements on it, and `noo cluster
+fit <node>` prints one line per card (`--json` adds `cards`). A node with no
+placement bound to cards is budgeted on its GPU pool alone, as before.
+
+The node agent stays the judge. It reads its own live card list and refuses what
+it cannot honour: a refusal is recorded as a start refusal whose text begins
+`backend_lane_refused:`, `gpu_device_refused:`, `gpu_count_refused:` or
+`gpu_device_busy:`, and the engine is not started on other cards. The gateway
+refuses a placement that overlaps any stored one, so it is never more permissive
+than the node on overlap; it cannot see a node workload pinned to a card, or a
+card list that changed since the last heartbeat, which the node does.
+
+**Class routing reaches every lane.** A class candidate `node/vllm` covers
+the default lane and the named vLLM lanes of that node that serve the same
+model; `node/vllm:b` names that one lane (see "Declare what consumers may ask
+for" below). A pool, or a class that already lists the node, spreads over the
+node's second card with no class edit once that lane serves the pool's model. A node is handed a lane row only while its
+latest heartbeat lists cards; if the node goes back to an agent that does not
+report them, the stored rows stay and are withheld from that node until it
+reports cards again, and `unplace` removes them. A lane row that carries no
+cards is never handed to a node, and the node agent refuses a named lane with
+no cards (`backend_lane_refused: a named lane names its cards`), so a lane never
+starts unpinned; a lane already running when its row loses its cards keeps
+running on the cards it started with and the refusal is recorded. A CLI placing
+a lane on a gateway that predates lanes says so and asks for an upgrade.
+
+`noo cluster status` adds a **gpu cards** section for a node with more than one
+card or a named lane: one line per card (index, short UUID, name, memory, the
+lane and model on it or `free`, and `held by <owner>` while it is lent); `--json`
+adds a `cards` array to those nodes, and a single-card node with no lane is
+unchanged. `noo cluster verify` has a `lane health` row for each named lane
+(its detail begins with the full key, `vllm:b=<model>: serving, routed`) and a
+`gpu cards` row that fails when one card is held by two placements (an unpinned
+vLLM holds cards `0` to `N-1`) or a placement's card is missing from the cards
+the node reports, and warns when the node reports no cards yet or a named lane
+has no card. `lane health` appears only for a node with a named vLLM lane; `gpu
+cards` for any node with a card-pinned placement or a named lane. A named lane
+that is down is reported once, in `lane health`. See "Multiple GPUs" in the operator manual.
+
 `noo cluster fit` budgets each placement against its own pool: a gpu
 placement against GPU memory (`vram`, or the `unified` GPU share on Apple
 Silicon), a cpu placement against RAM (on a unified-memory node, the RAM
@@ -304,6 +401,8 @@ noo cluster class list
 noo cluster class set chat-default node-1/vllm mac-1/ollama=gemma4:12b --degraded controller-1/ollama
 noo cluster class set chat-default node-1/vllm mac-1/ollama=gemma4:12b --pool
 noo cluster class unset chat-default
+noo cluster class set chat-default node-1/vllm            # every vLLM lane on node-1
+noo cluster class set chat-default node-1/vllm:b          # that one lane only
 ```
 
 A **model class** is a name a consumer sends as `model` on
@@ -311,7 +410,36 @@ A **model class** is a name a consumer sends as `model` on
 list of `node/backend[=model]` candidates the gateway tries first.
 `node/backend` with no `=model` means the placement's model (a class never
 restates a placement); `--degraded` candidates come after the others. A
-class is a preference, not a fence: when none of its candidates can
+class named after a model is advertised under the spelling its nodes serve
+(`/v1/models` and `class list` show that one spelling, whatever case you
+typed; the first candidate that reports the model decides, else the `=model`
+text, else the name as typed). `class set` prints one note line when the
+advertised spelling differs from the name you gave only by case; requests
+match the name in any case. **Lanes.** A candidate backend is an engine kind or `<kind>:<lane>`. `node-1/vllm`
+means every vLLM lane running on `node-1` (the default lane first, then the
+named lanes by name), each one its own candidate with its own placed model,
+slots, stall and hold state. Without `=model` the candidate covers the default
+lane and the named lanes serving the same model as the default lane (with no
+default lane running, as the first running lane); `=model` covers every lane
+serving that model. A lane serving another model is reached by naming it. `node-1/vllm:b`
+names exactly that lane, running or not when you declare it, and a lane the
+class names this way is that entry alone (its `=model` and `degraded`, at its
+own place in the order), whichever side of `node-1/vllm` it stands on; a malformed key
+(`vllm:`, `vllm:B`, `vllm:secondary`) is refused with
+`class_backend_key_invalid`. The lanes of one node share load: in a `--pool`
+class they are peers like any others (fewest requests in flight, then load); in
+a class without `--pool` the lanes one candidate stands for share that
+candidate's place in the order and take requests by fewest in flight, then lane
+order, while different candidates keep the order you declared; in a derived
+class or the dynamic `chat-default`, lanes of one node and model rank equal and
+the same rule breaks the tie; among lanes of one candidate, a lane its agent
+reports full stands after a sibling with room. A GPU hold or drain of a node
+takes every vLLM lane of the node out of the dynamic `chat-default` and of the
+derived classes at once. A declared class keeps its lanes listed through a hold:
+the held node refuses at its own admission and the request moves to the next
+candidate. A stalled lane stands behind its sibling for five minutes.
+`noo cluster class list` shows each lane as its own row (`node-1/vllm:b=<model>`)
+with the requests the gateway has open to it when there are any. A class is a preference, not a fence: when none of its candidates can
 answer, every other live chat node follows in the dynamic ranking below,
 and a model nothing serves is answered by `chat-default`. With nothing declared, every served model is its own class and
 `chat-default` is **dynamic**: every live chat node in the mesh, whatever
@@ -367,14 +495,17 @@ names the callers, and `noo upgrade --nodes` fixes them. `noo cluster
 verify --controller` has a `model classes` row for candidates that are neither
 running nor pulled where they are declared.
 
-`--pool` turns the list into peers instead of a failover order: each
-request goes to the healthy candidate with the fewest requests the
-gateway has open to it, then the lowest load, so one class spreads across
-several nodes instead of queueing on the first. Pool members may serve
-different models, because declaring the pool says they are
-interchangeable. Failover and `--degraded` still apply. A consumer that
-names a concrete model (`google/gemma-4-12B-…`) still reaches only the
-nodes serving it, so pinning stays available.
+`--pool` spreads work across healthy peers. It normally uses the fewest
+open requests, then the lowest load. Among otherwise equivalent replicas
+of one model on the same engine, an idle peer still beats a busy one.
+Within each group the gateway favors shorter median response times,
+weighted by open requests plus the new one. It caps the advantage at 2×.
+
+Each replica needs eight successful answers with token counts in ten
+minutes, including one in the last two minutes. The medians must differ
+by at least 20% with comparable input and output sizes (within 2×).
+The gateway refreshes this evidence every minute. Without fresh evidence
+it uses the usual ordering. Pins, failover and `--degraded` still apply.
 
 Once the agent has started it, every turn whose model resolves to gpu-2
 runs there: the loop calls the model next door and reaches the cluster
@@ -557,7 +688,7 @@ See [weight-cache.md](../models/weight-cache.md).
 ```sh
 noo inference run "Summarise this in one line: …" -m qwen2.5:7b-instruct
 noo inference agent "Which nodes are idle and why?"
-noo jobs run "…" --priority 8            # queue it; polls every 2 s until terminal
+noo jobs run "…" --priority 8            # queue it; waits on the gateway until terminal
 noo jobs run "…" --async                 # print the id and return
 noo jobs status <job-id> --wait
 noo jobs list --watch
@@ -576,6 +707,67 @@ when it cannot answer — for locality or privacy, or a liveness check;
 restart dispatch; `jobs drain <node>` stops sending a node work while
 its running jobs finish, `undrain` reverses it. `jobs cancel` asks for
 confirmation.
+
+### Run many prompts as one batch
+
+`noo inference batch` takes a JSONL file, one chat item per line, and runs the
+items in parallel across the mesh under the gateway's own limits (see
+[Batch chat inference](../reference/api.md#batch-chat-inference-routesinference_batchrs)).
+A line is a JSON object: `id` (optional; the line number when absent), `prompt`
+or `messages`, and per-item `system`, `model`, `max_tokens`, `temperature`.
+`-` reads standard input; with `--text` each non-blank line is one prompt.
+
+```jsonl
+{"id": "security", "system": "You review code for security flaws.", "prompt": "Review: def f(x): return eval(x)"}
+{"id": "style", "system": "You review code for style.", "prompt": "Review: def f(x): return eval(x)"}
+{"prompt": "Review: def f(x): return eval(x)", "max_tokens": 64}
+```
+
+```sh
+noo inference batch review.jsonl -m qwen2.5:7b-instruct --max-tokens 256
+noo --json inference batch review.jsonl > answers.json
+printf 'one\ntwo\nthree\n' | noo inference batch - --text --system "Answer in one word."
+```
+
+The flags fill the batch's `defaults` (`-m`, `--system`, `--max-tokens`,
+`--temperature`); an item's own fields win. `--concurrency <n>` (1-16, default 8)
+is how many items run at once and `--deadline <secs>` (default 1800) is when
+items not yet started end failed. Without `--no-wait` the command submits,
+and when the batch has not ended follows it with long-polls until it does,
+printing one progress line per change on stderr. Then it prints one block per
+item in input order: the id, its state, which node and model served it and how
+long it took, then the text; a failed item shows its error code and message.
+`--json` prints the route's final answer as one document on stdout, with every
+item (the CLI pages through `next` until the list is whole) and nothing else.
+
+`--no-wait` prints the batch id and returns at once. Pick it up later, or stop it:
+
+```sh
+noo inference batch status <batch_id> --wait    # follow it to its end, print every item
+noo inference batch status <batch_id>           # one read, whatever has finished so far
+noo inference batch cancel <batch_id>           # running items stop, finished results are kept
+```
+
+Ctrl-C while following prints the batch id and these two commands; it does not
+cancel the batch. `--idempotency-key <key>` sends the `Idempotency-Key` header:
+the same key from the same account within 24 hours returns the same batch and
+starts nothing, which also makes a refused submit (`429`, `503`, with
+`Retry-After`) safe to retry; the CLI retries those up to three times when a
+key is set and never otherwise (it says when to retry). A gateway that answers
+`404` for the route needs an upgrade. The CLI checks the item count (256), one
+item's size (256 KiB) and the body (2 MiB) before it sends; a User-tier account
+takes 64 items, and the gateway says so when a file has more.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | every item done |
+| 7 | the batch ended `partial`: some item failed or was cancelled (the finished results are printed) |
+| 8 | the batch ended `cancelled` or `expired` |
+| 2 | bad input: an unreadable file, a line that is not JSON (named by line number, never echoed), a limit exceeded |
+| 3, 4, 5 | gateway unreachable, not signed in or not allowed for your account tier, the gateway refused the call |
+
+`status` and `cancel` use the same codes for a batch that has ended (`cancel`
+itself exits 0 once the request is accepted).
 
 ### Upgrade the fleet's agents
 
@@ -813,7 +1005,10 @@ with `--operation`, else a fresh UUID) and is given the node's next
 `generation`; the output prints both and the exact `release` line. A
 release quotes them (compare-and-set): a release with the wrong pair, a
 stale retry, or a release of a node held by another operation is refused
-(`held_by_other`, naming the current lease) and changes nothing. A hold on
+(`held_by_other`, naming the current lease) and changes nothing; the
+refusal says since when the lease has been held and, when it has one, until
+when (`held for 12 min (since 2026-12-13T10:00:00Z); expires in 53 min (...)`,
+or `no expiry`). A hold on
 a node another operation holds is refused the same way. `--force` on either
 takes over or ends any hold and is audited as a force; a bare
 `noo cluster gpu release <node>` is a force too (the operator's hand). One
@@ -823,6 +1018,61 @@ for the GPU to stay clear for `NOO_GPU_RESUME_AFTER_S`.
 
 An older CLI's bare `hold` (no operation id) still works for an operator:
 it is immediate and a force, and the audit row says `legacy`.
+
+**Lend one card, not the node.** On a node with several cards, `--gpu` (the
+selectors of `noo cluster place --gpu`: card indices or `GPU-...` UUIDs, a
+comma list or repeated) lends only those cards:
+
+```bash
+noo cluster gpu hold node-a --gpu 1 --reason render   # drains and stops only the engines on card 1
+#   ✓ node-a: card 1 held (render) — vllm:b paused; the other cards keep serving
+#   lease: operation 7c1e…, generation 4, drained first
+noo cluster gpu status node-a                         # each card: index, short uuid, name, lane(s), held or free
+noo cluster gpu release node-a --gpu 1                # ends card 1's hold; vllm:b resumes once none of its cards is held
+noo cluster gpu release node-a                        # a force release ends everything held on the node
+```
+
+Every engine whose cards touch the held set yields exactly as a node-wide
+hold yields it (drain first unless `--immediate`, the same stop, the same
+lease, the same `held_by_other`, `drain_timeout` and `transition_in_progress`
+refusals); an engine on other cards keeps serving and keeps taking traffic,
+and the gateway takes only the lanes the agent reports yielded out of
+routing. An engine that uses no GPU is never held, gated or refused by a card hold.
+A GPU engine started with no cards named sits on cards `0..N-1` for vLLM's
+`GPU_COUNT` N (default one), and on every card when its GPU count is `all`
+(llama.cpp, and ollama unless `NOO_OLLAMA_GPU_COUNT` is a number): holding
+card 0 yields a count-one engine, and holding card 1 of a node whose only
+engine is that one-card engine yields nothing and still succeeds. A held card is marked held, so a lane naming it is refused to start
+(`gpu_device_held: <uuid>`, a start refusal like `gpu_device_busy`) and
+`noo cluster place` onto it is refused (`gpu_held`, no bypass: `--force` never
+passes a card). A node-wide hold and per-card holds compose (the node-wide hold
+is all cards); an engine resumes only when none of its cards is held, and
+never while the node-wide hold is. Holding a card the same operation already
+holds keeps the lease, and moves the expiry of a user hold, as a node-wide
+hold does; another operation needs `--force`. A card's lease expires on its
+own (per card). While a card is lent, the automatic yield judges the other
+cards only, by each card's own memory: a borrower on the lent card never
+stops an engine on another one (without per-card figures it judges nothing
+until the hold ends). A card released or expired without `--now` does not move the node to
+`yielded`: its engines wait, as a yielded node waits, until that card has
+stayed free of foreign use for `NOO_GPU_RESUME_AFTER_S`, then start. Without per-card figures that wait is judged on the node-wide reading, as on a node without card support. While a card is
+lent, a stalled GPU probe (`probe-timeout`) is not counted as pressure either, since it cannot say which card the work is on; with no card lent it is judged as ever. `release --gpu` quotes `--operation`
+and `--generation` like a node-wide release (a repeat hold that added a card
+prints one release line per generation), or is a force without them; a held card
+that has left the node can still be released by its full UUID;
+`--now` resumes at once. A lane paused by a lent card is paused on purpose: `noo cluster verify`
+does not warn that it is not routed, the `gpu` row reads `1 of 2 cards held
+(card 1, until ...)`, and the stuck-placement alert stays quiet until the hold
+expires. `noo cluster status` reads `1 of 2 GPU cards held`
+for a node whose cards are lent one by one; `gpu mode` stays per node and has no
+`--gpu`.
+
+Refusals: `gpu_not_on_node`, `node_reports_no_cards`, `gpu_selector_invalid`
+and `gpu_duplicate` (as for `place --gpu`, 400), and `gpu_card_hold_unsupported`
+(409) when the node's agent does not advertise single-card holds (an older
+agent, and every Mac): the ask is never widened to the whole node. A gateway
+that predates single-card holds has no `/gpu/cards/hold` route, answers 404, and
+holds nothing.
 
 **One verb for who has the GPU: `gpu mode`.** On a one-GPU node,
 `noo cluster gpu mode <node> [user|mesh]` switches between your own use of
@@ -983,6 +1233,28 @@ drain_started, drained_at}`, plus `workload` for a reservation and
   for <node> is missing from the store: re-provision it`; the roll and add-on
   re-renders print it too. The absorb script (`noo-secrets-absorb-files.sh`)
   takes the same lock.
+- A caller made to wait on a lock is told who holds it. The holder of the
+  secrets store lock, the bus users lock or the credential refresh lock writes
+  a small record to a sidecar file beside the lock (pid, the `noo` subcommand
+  words, start time; never arguments or values; mode 0600) and removes it on
+  release; the store's is `secrets/.env.sops.holder`, which the verify row
+  `secrets not in env` judges: it passes only as a regular, owner-only file of
+  at most 256 bytes holding exactly the three `pid=`, `start=`, `cmd=` lines
+  (`cmd` is `noo` and plain subcommand words); anything else under that name
+  fails the row and is named (the lock file itself stays empty). A
+  waiter prints one line, `waiting for `noo security secrets rotate` (pid 4121,
+  running 38 s)`, then waits as before, and the timeout text names the holder
+  too. The flock stays the only authority: a record whose process is gone, or
+  that sits beside a free lock, is ignored and replaced; with no readable
+  record the text is the plain one. The add-on pins lock and the model cache
+  lock wait as they always did and print the same line after 2 s. The compose
+  lock (`/tmp/noo-compose.lock`, shared by the launcher scripts and
+  `noo-hostd`) keeps its record in `<lock>.holder` (written through a fresh
+  temporary file and a rename, so a link pre-placed in the shared directory is
+  replaced, never followed; read only from a regular file, a few hundred bytes,
+  control characters dropped), prints it when waiting
+  and when giving up, and falls back to a `fuser`/`lsof` lookup only when no
+  record is readable.
 - The bus users file is written by one process at a time. Every render takes
   the install's bus lock (`monitoring/nats/.users.lock`), reads the registry
   and the issued-credential ledger (`monitoring/nats/issued-nodes`) under it,
@@ -1050,8 +1322,8 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo cluster proposals` | `[--status <s>] [--limit <n>]` | List the enrollment proposals agents filed, with each host in full |
 | `noo cluster show` | `<node>` | Show one node in full: hardware, agent version, tier drift, bus principal, roles |
 | `noo cluster forget` | `<node> [--purge-tailscale] [-y\|--yes]` | Remove a dead node's row, KV entry and enrollments; --purge-tailscale drops its device |
-| `noo cluster place` | `<node> <backend\|harness> <model\|auto> [--on cpu\|gpu] [--keep-warm\|--no-keep-warm] [--env KEY=VALUE]... [--kind noo\|claude-code\|copilot\|codex] [--role chat\|embed\|rerank] [--gpus <n>] [--port <port>] [--tls] [--image <image>] [--stopped] [--force] [--retune]` | Declare a backend and model on a node (cpu or gpu), auto-tuned; model auto: harness only |
-| `noo cluster unplace` | `<node> <backend> [--role chat\|embed\|rerank] [--model <model>]` | Remove a placement or one embed model; the agent then stops and removes what it ran |
+| `noo cluster place` | `<node> <backend\|harness> <model\|auto> [--on cpu\|gpu] [--keep-warm\|--no-keep-warm] [--env KEY=VALUE]... [--kind noo\|claude-code\|copilot\|codex] [--role chat\|embed\|rerank] [--gpus <n>] [--lane <name>] [--gpu <index\|uuid>[,...]]... [--port <port>] [--tls] [--image <image>] [--stopped] [--force] [--retune]` | Declare a backend and model on a node (cpu or gpu), auto-tuned; model auto: harness only |
+| `noo cluster unplace` | `<node> <backend> [--lane <name>] [--role chat\|embed\|rerank] [--model <model>]` | Remove a placement or one embed model; the agent then stops and removes what it ran |
 | `noo cluster fit` | `<node> [--with <backend> <model> [--on cpu\|gpu] [--role <role>] [--gpus <n>] [--env KEY=VALUE]...]` | Show whether placements fit a node's GPU memory and RAM, with or without one more |
 | `noo cluster class list` | — | Show the model classes consumers may send as `model`, with candidate placement and health |
 | `noo cluster class set` | `<class> <node>/<backend>[=<model>]... [--degraded <node>/<backend>[=<model>]]... [--alias <name>]... [--pool]` | Declare a model class: failover order, or --pool to share the load; --degraded ones last |
@@ -1064,9 +1336,10 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo cluster logs` | `[<node>] [<service>] [-b\|--backend <backend>] [-n\|--tail <n>]` | Tail logs for a noo-* container or host service (harness, agent) on one node or all |
 | `noo cluster restart-agent` | `<node>` | Ask the gateway to restart a node's node-agent |
 | `noo cluster maintenance` | `<node> on --reason <text> [--until <duration>] \| <node> off \| list` | Mute a known-down node's operator alerts (operator-only); the daily summary still lists it |
-| `noo cluster gpu hold` | `<node> [--reason <text>] [--operation <id>] [--timeout <secs>] [--immediate] [--force]` | Drain, then pause a node's GPU backends, held as an owned lease until released (operator) |
+| `noo cluster gpu hold` | `<node> [--gpu <index\|UUID>[,..]] [--reason <text>] [--operation <id>] [--timeout <secs>] [--immediate] [--force]` | Drain, then pause a node's GPU backends (or those on --gpu cards), held as an owned lease |
 | `noo cluster gpu mode` | `<node> [user\|mesh] [--timeout <secs>] [--immediate] [--for <time>] [--wait <secs>] [--no-wait]` | Show a node's GPU mode, or switch it: user (GPU yours; --for times it) or mesh (vLLM back) |
-| `noo cluster gpu release` | `<node> [--operation <id> --generation <n>] [--force] [--now]` | End a GPU hold by its lease (or any with --force); backends resume when free, or now |
+| `noo cluster gpu release` | `<node> [--gpu <index\|UUID>[,..]] [--operation <id> --generation <n>] [--force] [--now]` | End a GPU hold by lease (or any with --force), whole or per --gpu card; resume when free |
+| `noo cluster gpu status` | `<node>` | Show each GPU card of a node with its lane, and whether it is held, by whom and until when |
 | `noo cluster reserve` | `<addon>/<workload> [--node <node>] [--hand-over <reservation-id>] [--timeout <secs>]` | Reserve a GPU for an add-on workload: drain the pool there, pause it, start the workload |
 | `noo cluster reservations` | — | List the GPU reservations the nodes hold: id, workload, holder, node, state |
 | `noo cluster release` | `<reservation-id> [--force]` | Release a reservation: drain and stop the workload, give the GPU back (holder or --force) |
@@ -1137,13 +1410,16 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 |---|---|---|
 | `noo inference run` | `<prompt> [-m\|--model <model>] [-n\|--node <node> [--strict-node]] [--raw] [-u\|--user <user>] [--max-tokens <n>] [-t\|--temperature <temperature>]` | Run one prompt; --raw skips mesh context (RAG, memory, skills) |
 | `noo inference agent` | `<prompt>` | Run a prompt through the gateway agent runner and print the response |
+| `noo inference batch` | `<file\|-> [-m\|--model <model>] [--system <text>] [--max-tokens <n>] [-t\|--temperature <t>] [--concurrency <n>] [--deadline <secs>] [--text] [--wait \| --no-wait] [--idempotency-key <key>]` | Run a JSONL file of chat items as one batch; exit 0 all done, 7 some failed, 8 cancelled |
+| `noo inference batch status` | `<batch_id> [--wait]` | Show a batch with every item; --wait follows it to its end (same exit codes as batch) |
+| `noo inference batch cancel` | `<batch_id>` | Cancel a batch: running items stop, finished results are kept |
 
 ### `noo jobs` — Job queue & scheduler management
 | Command | Arguments | What it does |
 |---|---|---|
 | `noo jobs list` | `[--limit <n>] [--status <s>] [--node <id>] [-w\|--watch [<secs>]]` | List queued and running jobs from the gateway job queue |
 | `noo jobs run` | `<prompt> [--async] [--priority <n>] [--backend <b>] [--node <id>] [-t <secs>] [--type <type>]` | Submit an inference job and poll until it finishes unless --async |
-| `noo jobs status` | `<job-id> [--wait]` | Show one job record, optionally polling until it reaches a terminal state |
+| `noo jobs status` | `<job-id> [--wait]` | Show one job record; --wait blocks until it finishes |
 | `noo jobs submit` | `[--type <t>] [--priority <n>] [--backend <b>] [--payload <json>]` | Submit a job with a raw JSON payload and print its id (a prompt: jobs run --async) |
 | `noo jobs history` | `[--limit <n>]` | Show recently completed jobs with status and duration |
 | `noo jobs cancel` | `<job-id> [-y]` | Cancel a job; destructive, asks for confirmation (-y) |

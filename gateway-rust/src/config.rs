@@ -317,13 +317,60 @@ pub struct McpConfig {
     pub port: Option<u16>,             // retired: no listener to bind
 }
 
-/// Inference token-budget knobs shared by the Rust agent loop.
+/// Inference token budgets and interactive chat admission.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct InferenceConfig {
+    #[serde(default)]
+    pub chat_slots: u16,                 // per gateway; zero disables admission
+    #[serde(default)]
+    pub chat_weights: HashMap<String, u8>, // authenticated kind/subject -> 1..=8
     #[serde(default)]
     pub vllm_max_model_len: Option<u32>,  // env VLLM_MAX_MODEL_LEN
     #[serde(default)]
     pub vllm_max_tokens: Option<u32>,     // env VLLM_MAX_TOKENS (output reserve)
+    /// Batch chat items that may run at once on this gateway, all batches
+    /// together (`POST /api/inference/batches`). Unset is
+    /// 8; zero turns batch inference off. Read at startup.
+    #[serde(default)]
+    pub batch_slots: Option<u16>,
+    /// How long, in seconds, a caller (by its `user`, else by its prompt's
+    /// leading messages) stays tied to the engine that last served it (chat
+    /// caller affinity). Unset is 600; zero turns the feature off. Read per
+    /// request.
+    #[serde(default)]
+    pub affinity_ttl_secs: Option<u64>,
+    /// How many more requests in flight than the first candidate the
+    /// remembered engine may carry and still be moved ahead of it. Unset is
+    /// 1; values above 8 read as 8. Read per request.
+    #[serde(default)]
+    pub affinity_slack: Option<u8>,
+    /// The least prompt content (bytes hashed, system and tools included)
+    /// a prompt-prefix match must cover to steer a request. Unset is 2048.
+    /// Read per request.
+    #[serde(default)]
+    pub affinity_min_prefix_bytes: Option<u32>,
+}
+
+impl InferenceConfig {
+    /// The affinity memory's lifetime: the configured value, else the default.
+    pub fn affinity_ttl_secs(&self) -> u64 {
+        self.affinity_ttl_secs.unwrap_or(crate::chat_affinity::DEFAULT_TTL_SECS)
+    }
+
+    /// The least hashed content a prompt-prefix match must cover.
+    pub fn affinity_min_prefix_bytes(&self) -> usize {
+        self.affinity_min_prefix_bytes.map(|n| n as usize).unwrap_or(crate::chat_affinity::DEFAULT_MIN_PREFIX_BYTES)
+    }
+
+    /// The affinity load slack: the configured value (at most 8), else the default.
+    pub fn affinity_slack(&self) -> usize {
+        self.affinity_slack.map(usize::from).unwrap_or(crate::chat_affinity::DEFAULT_SLACK).min(crate::chat_affinity::MAX_SLACK)
+    }
+
+    /// The batch gate's slot count: the configured value, else the default.
+    pub fn batch_slots(&self) -> usize {
+        self.batch_slots.map(usize::from).unwrap_or(crate::inference_batch::DEFAULT_BATCH_SLOTS)
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

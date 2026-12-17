@@ -13,7 +13,8 @@
 //!
 //! Flow (identical to the proven script; every deviation is a bug):
 //!   1. --wait: poll the bootstrap-token API until the node's name-bound token
-//!      shows used_at, then settle 20s (prep runs after redemption).
+//!      shows used_at, then settle 20s (prep runs after redemption and reports nothing the
+//!      controller can read, so the settle stays a pause).
 //!   2. Inventory: if the node has no line, resolve ip+user from the redemption
 //!      record and derive the tier from the facts the node REPORTED at
 //!      enrollment (SBC→4, GPU→2, arm→4, else 3 — tier 1 never auto), then
@@ -578,25 +579,68 @@ fn wait_for_enrollment(g: &Globals, a: &ProvisionArgs, site: &ProvSite) {
         // reads as a hang AND lets idle SSH/NAT paths drop the session).
         let mut poll = ui::Poll::start_under(&format!("waiting up to {secs}s for {node}'s enrollment to land"));
         let started = std::time::Instant::now();
-        let deadline = started + std::time::Duration::from_secs(secs);
-        loop {
-            if redemption_record(g, &node).is_some() {
-                poll.done(&format!("{node} enrolled"));
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                drop(poll);
-                fail_guided(g, ExitCode::Generic, "enroll_timeout",
-                    &format!("no redemption for {node} within {secs}s"),
-                    "did the paste run on the node? check `noo cluster bootstrap-token list`",
-                    &[("noo cluster bootstrap-token list", "shows whether the one-liner was redeemed on the node"),
-                      (&format!("noo cluster provision {node} --wait"), "re-run once the paste has run")]);
-            }
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            poll.tick(started.elapsed().as_secs());
+        let seen = poll_event(
+            std::time::Duration::from_secs(secs), STATUS_POLL,
+            &mut || started.elapsed(), &mut |d| std::thread::sleep(d),
+            &mut |elapsed| {
+                if redemption_record(g, &node).is_some() {
+                    return Some(());
+                }
+                poll.tick(elapsed);
+                None
+            });
+        if seen.is_some() {
+            poll.done(&format!("{node} enrolled"));
+        } else {
+            drop(poll);
+            fail_guided(g, ExitCode::Generic, "enroll_timeout",
+                &format!("no redemption for {node} within {secs}s"),
+                "did the paste run on the node? check `noo cluster bootstrap-token list`",
+                &[("noo cluster bootstrap-token list", "shows whether the one-liner was redeemed on the node"),
+                  (&format!("noo cluster provision {node} --wait"), "re-run once the paste has run")]);
         }
         // Prep runs AFTER redemption; the gate must exist before we probe it.
-        std::thread::sleep(std::time::Duration::from_secs(20));
+        // Nothing the controller can read says "prep finished": the node
+        // reports no prep marker, and its first heartbeat only follows an
+        // agent that a `--skip-prep` enrollment never starts. So the settle
+        // stays a pause, not a wait on an event.
+        std::thread::sleep(PREP_SETTLE);
+    }
+}
+
+/// How often the cheap status reads of a provision ask again (the redemption
+/// list, the bundle's status row). Each is a read the gateway answers from a
+/// row it already holds; the narration a person sees is by elapsed minute
+/// (`Poll::tick`), so a faster ask prints no more lines.
+pub(crate) const STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The pause after a redemption lands, before the node is probed: its host
+/// prep runs AFTER the token is redeemed and reports nothing the controller
+/// can read, so this is a settle, not a wait on an event.
+const PREP_SETTLE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long the apply wait waits for the node to pull, apply and report.
+pub(crate) const APPLY_WAIT_SECS: u64 = 600;
+
+/// Ask `probe` (given the elapsed whole seconds) every `step` until it yields
+/// a value or `budget` of elapsed time is spent. The probe runs first, so a
+/// result already there is not slept on; the clock and the sleeper are
+/// injected so a test spends no wall time.
+pub(crate) fn poll_event<T>(
+    budget: std::time::Duration,
+    step: std::time::Duration,
+    clock: &mut dyn FnMut() -> std::time::Duration,
+    sleep: &mut dyn FnMut(std::time::Duration),
+    probe: &mut dyn FnMut(u64) -> Option<T>,
+) -> Option<T> {
+    loop {
+        if let Some(v) = probe(clock().as_secs()) {
+            return Some(v);
+        }
+        if clock() >= budget {
+            return None;
+        }
+        sleep(step);
     }
 }
 
@@ -1982,31 +2026,30 @@ fn await_apply(g: &Globals, a: &ProvisionArgs, m: &ProvMachine, staged: &ProvSta
         format!("staged — waiting for {node} to pull, apply and report (up to 10 min; an idle node polls about every 5)")
     });
     let started = std::time::Instant::now();
-    let deadline = started + std::time::Duration::from_secs(600);
     let mut seen_fetch = false;
-    let mut outcome: Option<(i64, String, Option<String>)> = None;
-    while std::time::Instant::now() < deadline {
-        poll.tick(started.elapsed().as_secs());
-        if let Some(st) = crate::http::get_json_opt(
-            g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
-        {
-            match judge_bundle_status(&st, &staged_sha) {
-                BundleVerdict::Applied { rc, msg, refusal } => {
-                    outcome = Some((rc, msg, refusal));
-                    break;
+    let ended = poll_event(
+        std::time::Duration::from_secs(APPLY_WAIT_SECS), STATUS_POLL,
+        &mut || started.elapsed(), &mut |d| std::thread::sleep(d),
+        &mut |elapsed| {
+            poll.tick(elapsed);
+            if let Some(st) = crate::http::get_json_opt(
+                g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
+            {
+                match judge_bundle_status(&st, &staged_sha) {
+                    BundleVerdict::Applied { rc, msg, refusal } => return Some(Some((rc, msg, refusal))),
+                    BundleVerdict::Fetched if !seen_fetch => {
+                        seen_fetch = true;
+                        poll = ui::Poll::start_under(&format!("{node} fetched the bundle — waiting for decrypt + apply"));
+                    }
+                    BundleVerdict::Fetched | BundleVerdict::Nothing => {}
                 }
-                BundleVerdict::Fetched if !seen_fetch => {
-                    seen_fetch = true;
-                    poll = ui::Poll::start_under(&format!("{node} fetched the bundle — waiting for decrypt + apply"));
-                }
-                BundleVerdict::Fetched | BundleVerdict::Nothing => {}
             }
-        }
-        if legacy_fallback_due(legacy, seen_fetch, started.elapsed().as_secs()) && node_is_online(g, &node) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(10));
-    }
+            if legacy_fallback_due(legacy, seen_fetch, elapsed) && node_is_online(g, &node) {
+                return Some(None);
+            }
+            None
+        });
+    let outcome: Option<(i64, String, Option<String>)> = ended.flatten();
     drop(poll);
     let reprovision = format!("noo cluster provision {node}");
     match outcome {
@@ -2734,6 +2777,17 @@ fn node_runs_asset(status: Option<&serde_json::Value>, kind: &str, asset_sha: &s
     reported_binary_shas(msg).iter().any(|(k, h)| k == kind && h == &asset_sha.to_ascii_lowercase())
 }
 
+/// The CLI's own name from its slot manifest (the signed bundle's JSON), when
+/// it is a plain name; None for anything else (the slot token is then the
+/// only proof considered).
+fn manifest_cli_name(manifest: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(manifest).ok()?;
+    let n = v["name"].as_str()?;
+    let plain = !n.is_empty() && n.len() <= 64 && n.as_bytes()[0].is_ascii_lowercase()
+        && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    plain.then(|| n.to_string())
+}
+
 /// Remove from the bundle the binary kinds the node has proven it already
 /// runs; returns one printed note per omission. Never touches the applier,
 /// fetcher, env, unit, certificate or harness-env kinds. Held back on purpose:
@@ -2760,14 +2814,25 @@ fn drop_proven_binaries(
     }
     // Each vendor CLI goes with its own manifest, slot by slot: the
     // appliers judge every slot on its own, so one proven CLI can stay
-    // home while another rides.
+    // home while another rides. A CLI is proven by its own name (the node
+    // states `vendor/<name>=<sha256>` for every CLI it has, whichever slot
+    // it rode in, even after a bundle that carried none), or by the slot
+    // token a carrying apply prints; both name exactly these bytes. A node
+    // that claimed a sha for bytes it does not hold could only make ITS OWN
+    // next bundle leave that CLI out: the bundle is signed for that node
+    // alone, and a carried CLI is verified against the signed manifest by
+    // the applier whatever the node said before.
     for (cli, manifest) in super::cluster_vendor::VENDOR_SLOTS {
         let Some(sha) = files.iter().find(|(k, _)| *k == cli).map(|(_, b)| sha256_hex(b)) else { continue };
-        if !node_runs_asset(status, cli, &sha) {
+        let name = files.iter().find(|(k, _)| *k == manifest).and_then(|(_, b)| manifest_cli_name(b));
+        let by_name = name.as_deref()
+            .is_some_and(|n| node_runs_asset(status, &super::cluster_vendor::vendor_identity_kind(n), &sha));
+        if !by_name && !node_runs_asset(status, cli, &sha) {
             continue;
         }
         files.retain(|(k, _)| *k != cli && *k != manifest);
-        notes.push(format!("vendor CLI: unchanged since last apply, not carried ({cli}; the node reported running these exact bytes)"));
+        notes.push(format!("{}: unchanged since last apply, not carried (the node reported running these exact bytes)",
+            name.as_deref().unwrap_or("vendor CLI")));
     }
     notes
 }
@@ -5152,7 +5217,11 @@ impl ApplyRefusal {
 /// How one pending node ended.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ApplyEnd {
-    Applied { rc: i64, msg: String, refusal: Option<String> },
+    /// `at` is the instant the post-apply heartbeat is judged from
+    /// ([`crate::commands::cluster_verify::post_apply_since`]): the report's
+    /// own stamp when the status row has one, else the moment this CLI first
+    /// saw the apply reported. `None` where no wait produced it.
+    Applied { rc: i64, msg: String, refusal: Option<String>, at: Option<i64> },
     /// Legacy fetcher: fetched, cannot report, agent online. Not a failure,
     /// and not confirmed either.
     LegacyUnconfirmed,
@@ -5240,12 +5309,14 @@ fn wait_applied_timed_via(
             if let Some(st) = &st {
                 match judge_bundle_status(st, &p.sha) {
                     BundleVerdict::Applied { rc, msg, refusal } => {
+                        let at = Some(crate::commands::cluster_verify::post_apply_since(
+                            st.get("applied_at").and_then(|v| v.as_str()), crate::commands::cluster_verify::now_unix()));
                         say(if rc == 0 {
                             ui::status_line(Glyph::Ok, &format!("{}: applied (exit 0)", p.node))
                         } else {
                             ui::status_line(Glyph::Err, &format!("{}: the applier refused the bundle (exit {rc})", p.node))
                         });
-                        ends[i] = Some(ApplyEnd::Applied { rc, msg, refusal });
+                        ends[i] = Some(ApplyEnd::Applied { rc, msg, refusal, at });
                         took[i] = started.elapsed().as_secs();
                         if live { steps.borrow_mut().advance(); }
                         continue;
@@ -5290,7 +5361,13 @@ fn wait_applied_timed_via(
 /// signing-key adoption marker, and the invariant check. Called by the single
 /// node verb and by the combined wait of `noo upgrade --nodes`.
 pub(crate) fn after_remote_applied(g: &Globals, node: &str, msg: &str) {
-    after_applied(g, node, msg, false);
+    after_applied(g, node, msg, false, &crate::commands::cluster_verify::PostApply::from_now());
+}
+
+/// [`after_remote_applied`] judged from the instant the node's apply was
+/// reported (`post`), not from now.
+pub(crate) fn after_remote_applied_at(g: &Globals, node: &str, msg: &str, post: &crate::commands::cluster_verify::PostApply) {
+    after_applied(g, node, msg, false, post);
 }
 
 /// `after_remote_applied` plus the steps only the controller's own node has:
@@ -5298,10 +5375,16 @@ pub(crate) fn after_remote_applied(g: &Globals, node: &str, msg: &str) {
 /// place those run, whether the node was staged by `cluster provision <me>`
 /// or by the combined wait of `noo upgrade --nodes`.
 pub(crate) fn after_self_applied(g: &Globals, node: &str, msg: &str) {
-    after_applied(g, node, msg, true);
+    after_applied(g, node, msg, true, &crate::commands::cluster_verify::PostApply::from_now());
 }
 
-fn after_applied(g: &Globals, node: &str, msg: &str, self_steps: bool) {
+/// [`after_self_applied`] judged from the instant the node's apply was
+/// reported (`post`), not from now. Its steps run in the same order.
+pub(crate) fn after_self_applied_at(g: &Globals, node: &str, msg: &str, post: &crate::commands::cluster_verify::PostApply) {
+    after_applied(g, node, msg, true, post);
+}
+
+fn after_applied(g: &Globals, node: &str, msg: &str, self_steps: bool, post: &crate::commands::cluster_verify::PostApply) {
     // The POSITIVE check for the bundle-verification lane, read off the
     // APPLIER's own account of what it did rather than off a config file's
     // contents. "I edited the file" was exactly the evidence that failed
@@ -5332,7 +5415,7 @@ fn after_applied(g: &Globals, node: &str, msg: &str, self_steps: bool) {
     // Applied is not done: the node must now satisfy every invariant.
     // Printed, not fatal — the bundle is on the node; what is left is named
     // beside each row.
-    if !crate::commands::cluster_verify::verify_node_after_apply(g, node) {
+    if !crate::commands::cluster_verify::verify_node_after_apply(g, node, post) {
         nnote(&format!("{node}: applied, and an invariant does not hold yet — `noo cluster verify {node}` re-checks"));
     }
 }
@@ -5340,17 +5423,23 @@ fn after_applied(g: &Globals, node: &str, msg: &str, self_steps: bool) {
 fn wait_bundle_fetched(g: &Globals, node: &str, secs: u64) -> bool {
     let start = std::time::Instant::now();
     let mut poll = ui::Poll::start_under(&format!("staged — waiting for {node} to fetch (up to {}m)", secs / 60));
-    while start.elapsed().as_secs() < secs {
-        if let Some(st) = crate::http::get_json_opt(
-            g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
-        {
-            if st.get("fetched_at").and_then(|v| v.as_str()).is_some() {
-                poll.done(&format!("{node} fetched the bundle"));
-                return true;
+    let seen = poll_event(
+        std::time::Duration::from_secs(secs), STATUS_POLL,
+        &mut || start.elapsed(), &mut |d| std::thread::sleep(d),
+        &mut |elapsed| {
+            if let Some(st) = crate::http::get_json_opt(
+                g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
+            {
+                if st.get("fetched_at").and_then(|v| v.as_str()).is_some() {
+                    return Some(());
+                }
             }
-        }
-        poll.tick(start.elapsed().as_secs());
-        std::thread::sleep(std::time::Duration::from_secs(10));
+            poll.tick(elapsed);
+            None
+        });
+    if seen.is_some() {
+        poll.done(&format!("{node} fetched the bundle"));
+        return true;
     }
     false
 }
@@ -7526,7 +7615,7 @@ mod local_lane_tests {
         let mut f = mk();
         let notes = drop_proven_binaries(&mut f, Some(&proven), false, false);
         assert_eq!(names(&f), ["agent-env"], "{notes:?}");
-        assert!(notes.iter().any(|n| n.starts_with("vendor CLI: unchanged")));
+        assert!(notes.iter().any(|n| n.starts_with("vendor CLI: unchanged since last apply, not carried")), "{notes:?}");
         // A CLI the node did not report running: the group rides.
         let other = st(0, "s", "s", &format!("applied: x binary-sha: vendor-cli={}", sha256_hex(b"other")));
         let mut f = mk();
@@ -7541,6 +7630,110 @@ mod local_lane_tests {
             sha256_hex(b"cli2"), sha256_hex(b"stale")));
         drop_proven_binaries(&mut f, Some(&one), false, false);
         assert_eq!(names(&f), ["vendor-cli", "vendor-cli-manifest"]);
+    }
+
+    // ── a vendor CLI the node already has is proven by its name ─────────
+
+    fn cli_manifest_bytes(name: &str, sha: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"name": name, "version": "1.0.0", "sha256": sha, "unpack": "tgz", "entry": "x"})).unwrap()
+    }
+    /// Three CLIs in slots 1..3: codex, copilot, claude-code.
+    fn three_clis() -> Vec<(&'static str, Vec<u8>)> {
+        let mut f: Vec<(&'static str, Vec<u8>)> = vec![("agent-env", b"E".to_vec())];
+        for ((slot, mk), (name, bytes)) in super::super::cluster_vendor::VENDOR_SLOTS
+            .into_iter().zip([("codex", &b"codex-bytes"[..]), ("copilot", b"copilot-bytes"), ("claude-code", b"cc-bytes")])
+        {
+            f.push((slot, bytes.to_vec()));
+            f.push((mk, cli_manifest_bytes(name, &sha256_hex(bytes))));
+        }
+        f
+    }
+    fn kinds<'a>(f: &[(&'a str, Vec<u8>)]) -> Vec<&'a str> { f.iter().map(|(k, _)| *k).collect() }
+    fn states(pairs: &[(&str, &[u8])]) -> String {
+        let t: Vec<String> = pairs.iter().map(|(n, b)| format!("vendor/{n}={}", sha256_hex(b))).collect();
+        format!("applied: agent-env binary-sha: {}", t.join(" "))
+    }
+
+    #[test]
+    fn a_vendor_cli_the_node_states_by_name_is_not_carried() {
+        // Guards the by_name arm of drop_proven_binaries and its printed line.
+        let mut f = three_clis();
+        let proven = st(0, "s", "s", &states(&[("codex", b"codex-bytes"), ("copilot", b"copilot-bytes"), ("claude-code", b"cc-bytes")]));
+        let notes = drop_proven_binaries(&mut f, Some(&proven), false, false);
+        assert_eq!(kinds(&f), ["agent-env"], "{notes:?}");
+        assert_eq!(notes, [
+            "codex: unchanged since last apply, not carried (the node reported running these exact bytes)",
+            "copilot: unchanged since last apply, not carried (the node reported running these exact bytes)",
+            "claude-code: unchanged since last apply, not carried (the node reported running these exact bytes)",
+        ]);
+    }
+
+    #[test]
+    fn the_name_is_the_proof_not_the_slot() {
+        // The node ran codex from slot 3 once; today codex sits in slot 1.
+        let mut f = three_clis();
+        let proven = st(0, "s", "s", &format!("applied: x binary-sha: vendor-cli-3={}", "0".repeat(64)));
+        drop_proven_binaries(&mut f, Some(&proven), false, false);
+        assert_eq!(f.len(), 7, "a stale slot token for other bytes proves nothing");
+        let mut f = three_clis();
+        let proven = st(0, "s", "s", &states(&[("codex", b"codex-bytes")]));
+        drop_proven_binaries(&mut f, Some(&proven), false, false);
+        assert_eq!(kinds(&f), ["agent-env", "vendor-cli-2", "vendor-cli-2-manifest", "vendor-cli-3", "vendor-cli-3-manifest"]);
+    }
+
+    #[test]
+    fn a_vendor_cli_is_carried_without_proof_or_with_a_mismatch_failure_or_stale_report() {
+        // Guards node_runs_asset's conditions as the vendor arm uses them.
+        let all = states(&[("codex", b"codex-bytes"), ("copilot", b"copilot-bytes"), ("claude-code", b"cc-bytes")]);
+        // No status / an applier that states no vendor sha: all ride.
+        let mut f = three_clis();
+        assert!(drop_proven_binaries(&mut f, None, false, false).is_empty());
+        assert_eq!(f.len(), 7);
+        let mut f = three_clis();
+        drop_proven_binaries(&mut f, Some(&st(0, "s", "s", "applied: agent-binary binary-sha: agent-binary=ab")), false, false);
+        assert_eq!(f.len(), 7);
+        // The CLI changed since the node's statement: only that one rides.
+        let mut f = three_clis();
+        f[1].1 = b"codex-v2".to_vec();
+        f[2].1 = cli_manifest_bytes("codex", &sha256_hex(b"codex-v2"));
+        drop_proven_binaries(&mut f, Some(&st(0, "s", "s", &all)), false, false);
+        assert_eq!(kinds(&f), ["agent-env", "vendor-cli", "vendor-cli-manifest"]);
+        // A failed apply: all ride.
+        let mut f = three_clis();
+        drop_proven_binaries(&mut f, Some(&st(65, "s", "s", &all)), false, false);
+        assert_eq!(f.len(), 7);
+        // The report predates the staged bundle (the node re-enrolled since): all ride.
+        let mut f = three_clis();
+        drop_proven_binaries(&mut f, Some(&st(0, "new", "old", &all)), false, false);
+        assert_eq!(f.len(), 7);
+        // A statement under another name proves nothing.
+        let mut f = three_clis();
+        drop_proven_binaries(&mut f, Some(&st(0, "s", "s", &states(&[("other", b"codex-bytes")]))), false, false);
+        assert_eq!(f.len(), 7);
+    }
+
+    #[test]
+    fn two_of_three_vendor_clis_proven_leaves_one_carried_with_its_manifest() {
+        let mut f = three_clis();
+        let proven = st(0, "s", "s", &states(&[("codex", b"codex-bytes"), ("claude-code", b"cc-bytes")]));
+        let notes = drop_proven_binaries(&mut f, Some(&proven), false, false);
+        assert_eq!(kinds(&f), ["agent-env", "vendor-cli-2", "vendor-cli-2-manifest"]);
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].starts_with("codex: unchanged since last apply, not carried"));
+        assert!(notes[1].starts_with("claude-code: unchanged since last apply, not carried"));
+    }
+
+    #[test]
+    fn what_is_carried_is_what_counts_against_the_bundle_budget() {
+        // Guards the budget being a sum over the CLIs a bundle carries: the
+        // CLIs left out by drop_proven_binaries are gone from `files` before
+        // the bundle is signed, so only the carried bytes ride the rail.
+        let mut f = three_clis();
+        let before: usize = f.iter().map(|(_, b)| b.len()).sum();
+        drop_proven_binaries(&mut f, Some(&st(0, "s", "s", &states(&[("codex", b"codex-bytes")]))), false, false);
+        let after: usize = f.iter().map(|(_, b)| b.len()).sum();
+        assert_eq!(before - after, b"codex-bytes".len() + cli_manifest_bytes("codex", &sha256_hex(b"codex-bytes")).len());
+        // The budget itself (a set past it is refused) is held by cluster_vendor's own test.
     }
 
     #[test]
@@ -7664,7 +7857,7 @@ mod upgrade_stages_every_node_before_waiting_tests {
         let verb = super::phase_src::body("await_apply");
         assert!(verb.contains("after_self_applied(g, &node, msg)"), "the single-node verb");
         let settle = crate::test_src::fn_body(&up, "fn settle_end(");
-        assert!(settle.contains("after_self_applied(g, n, &msg)"), "the combined wait");
+        assert!(settle.contains("after_self_applied_at(g, n, &msg, &post)"), "the combined wait");
         for (name, body) in [("provision.rs", prov), ("upgrade.rs", up)] {
             assert_eq!(body.matches("refresh_controller_hostd(").count(), if name == "provision.rs" { 2 } else { 0 },
                 "{name}: the hostd restart is called once (plus its definition), inside after_applied");
@@ -8380,5 +8573,113 @@ mod leaf_carry_tests {
         assert!(body.contains("ca.issue_node_cert(name, host, days, &[\"node-agent\".to_string()], &ts_ip, &role)"),
             "push-nodes mints exactly the host and the tailnet IP");
         assert!(!body.contains("carry_for"), "push-nodes never carries the old set");
+    }
+    /// A simulated clock for the wait loops: the sleeper advances it, so no
+    /// test spends wall time. Returns `(elapsed at return, probes, still waiting lines)`.
+    fn simulate(budget_secs: u64, event_at: Option<u64>) -> (Option<u64>, std::time::Duration, u32, u32) {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let now = Cell::new(Duration::ZERO);
+        let (mut probes, mut lines, mut last_minute) = (0u32, 0u32, 0u64);
+        let got = super::poll_event(
+            Duration::from_secs(budget_secs), super::STATUS_POLL,
+            &mut || now.get(), &mut |d| now.set(now.get() + d),
+            &mut |elapsed| {
+                probes += 1;
+                if event_at.is_some_and(|t| now.get() >= Duration::from_secs(t)) {
+                    return Some(elapsed);
+                }
+                if let Some(m) = crate::progress::minute_line_due(last_minute, elapsed) {
+                    last_minute = m;
+                    lines += 1;
+                }
+                None
+            });
+        (got, now.get(), probes, lines)
+    }
+
+    /// Guards `poll_event` and every `STATUS_POLL` ask (enrollment, apply,
+    /// fetch, cert proof): the wait ends within one short poll of the event.
+    #[test]
+    fn a_status_wait_ends_within_one_poll_of_the_event() {
+        for at in [0u64, 1, 2, 3, 47, 301, 599] {
+            let (got, end, _, _) = simulate(super::APPLY_WAIT_SECS, Some(at));
+            assert!(got.is_some(), "event at {at}s was missed");
+            let end = end.as_secs_f64();
+            assert!(end >= at as f64 && end < at as f64 + super::STATUS_POLL.as_secs_f64(),
+                "event at {at}s, ended at {end}s");
+        }
+        assert!(super::STATUS_POLL.as_secs() <= 3, "a short poll");
+    }
+
+    /// Guards the unchanged caps: the apply wait is 10 minutes, the loop gives
+    /// up when its budget is spent (never early, never a poll late), and an
+    /// event that never comes returns `None` (the caller's own message).
+    #[test]
+    fn a_status_wait_keeps_its_cap_exactly() {
+        assert_eq!(super::APPLY_WAIT_SECS, 600);
+        for budget in [super::APPLY_WAIT_SECS, 60, 5, 0] {
+            let (got, end, _, _) = simulate(budget, None);
+            assert!(got.is_none());
+            assert!(end.as_secs() >= budget && end.as_secs() < budget + super::STATUS_POLL.as_secs().max(1),
+                "budget {budget}s ended at {end:?}");
+        }
+        // A cap of 0 still asks once (`--wait 0` judges the record that is there).
+        assert_eq!(simulate(0, None).2, 1);
+    }
+
+    /// Guards `Poll::tick`'s narration: the `still waiting (Nm)` line comes
+    /// once per elapsed minute, so asking every 3 s prints the lines asking
+    /// every 10 s printed (10 for the 10-minute apply wait).
+    #[test]
+    fn a_faster_poll_prints_no_more_waiting_lines() {
+        let (_, _, probes_fast, lines_fast) = simulate(super::APPLY_WAIT_SECS, None);
+        assert!(probes_fast > 150, "asks about every 3 s: {probes_fast}");
+        let mut lines_old = 0u32;
+        let mut last = 0u64;
+        for t in (0..=super::APPLY_WAIT_SECS).step_by(10) {
+            if let Some(m) = crate::progress::minute_line_due(last, t) {
+                last = m;
+                lines_old += 1;
+            }
+        }
+        assert_eq!(lines_fast, lines_old, "same simulated duration, same lines");
+        assert_eq!(lines_fast, 10);
+    }
+
+    /// Guards `wait_for_enrollment`: the 20 s settle after a redemption is
+    /// STILL a fixed pause, because nothing the controller can read says the
+    /// node's prep finished (no marker, no status row; a first heartbeat
+    /// would never come from a `--skip-prep` enrollment). Only the 10 s
+    /// redemption poll became `STATUS_POLL`. This pins the pause AND the
+    /// comment saying why, so the next change finds the reason first.
+    #[test]
+    fn the_prep_settle_stays_a_pause_and_says_why() {
+        assert_eq!(super::PREP_SETTLE, std::time::Duration::from_secs(20));
+        let raw = include_str!("provision.rs");
+        assert!(raw.contains("reports nothing the controller can read"), "the reason is kept beside the pause");
+        let own = crate::test_src::own_code(raw);
+        let body = crate::test_src::fn_body(&own, "fn wait_for_enrollment(");
+        assert!(body.contains("std::thread::sleep(PREP_SETTLE)"), "{body}");
+        let tail = &body[body.find("fail_guided(").expect("the give-up")..];
+        assert!(tail.contains("sleep(PREP_SETTLE)"), "the settle follows the wait, never replaces it");
+        assert!(body.contains("STATUS_POLL") && !body.contains("from_secs(10)"), "the redemption poll is the short poll");
+    }
+
+    /// Guards the three provision waits and the cert-proof wait: each asks at
+    /// `STATUS_POLL` through `poll_event` and keeps its cap constant.
+    #[test]
+    fn the_status_waits_use_the_short_poll_and_their_caps() {
+        let own = crate::test_src::own_code(include_str!("provision.rs"));
+        for f in ["fn wait_for_enrollment(", "fn await_apply(", "fn wait_bundle_fetched("] {
+            let body = crate::test_src::fn_body(&own, f);
+            assert!(body.contains("poll_event(") && body.contains("STATUS_POLL"), "{f}: {body}");
+            assert!(!body.contains("from_secs(10)"), "{f} polls at a fixed 10 s again: {body}");
+        }
+        let apply = crate::test_src::fn_body(&own, "fn await_apply(");
+        assert!(apply.contains("APPLY_WAIT_SECS") && !apply.contains("from_secs(600)"), "{apply}");
+        let sec = crate::test_src::own_code(include_str!("security_local.rs"));
+        let deliver = crate::test_src::fn_body(&sec, "pub(crate) fn deliver_signed_bundle(");
+        assert!(deliver.contains("CERT_PROOF_WAIT_SECS") && deliver.contains("POLL_STEP") && !deliver.contains("from_secs(10)"), "{deliver}");
     }
 }

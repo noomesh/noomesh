@@ -173,6 +173,27 @@ worker:
 
 # Rust agent-loop token budget (config-graduation phase 2)
 inference:
+  # Optional per-gateway concurrency cap for interactive chat. Zero disables it.
+  chat_slots: 0
+  # Shares under contention, keyed by authenticated kind/subject (1..8).
+  # chat_weights:
+  #   "user/example": 2
+  # Batch chat items (POST /api/inference/batches) that may run at once on this
+  # gateway, all batches together. Default 8; zero turns batch inference off.
+  # Not an env switch; read at startup.
+  # batch_slots: 8
+  # Caller affinity: a request is steered to the engine that last served that
+  # caller, for this many seconds (default 600; zero turns it off): found by
+  # the OpenAI `user` field when sent, else by the prompt's leading messages.
+  # Per gateway process; never overrides a node pin or a declared order. Not
+  # an env switch; read per request.
+  # affinity_ttl_secs: 600
+  # How many more requests in flight than the first candidate that engine may
+  # carry and still be moved ahead of it (default 1, 0 to 8).
+  # affinity_slack: 1
+  # The least prompt content (bytes) a prompt-prefix match must cover to steer
+  # a request that sends no `user` (default 2048).
+  # affinity_min_prefix_bytes: 2048
   vllm_max_model_len: 16384   # env VLLM_MAX_MODEL_LEN
   vllm_max_tokens: 4096       # env VLLM_MAX_TOKENS — output reserve; keep ≥256 for thinking models
 

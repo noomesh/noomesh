@@ -142,14 +142,15 @@ pub fn classify_tool_risk(tool_name: &str, args: &Value) -> RiskLevel {
         | "noo_autonomy_status" | "noo_autonomy_audit"
         | "noo_config_get" | "noo_memory_health"
         | "noo_device_battery" | "web_search"
-        | "noo_agent_inbox" | "noo_agent_ack" | "noo_agent_thread" | "noo_task_done"
+        | "noo_agent_inbox" | "noo_agent_ack" | "noo_agent_thread" | "noo_agent_wait" | "noo_task_done"
         | "noo_task_ask" | "noo_task_status" | "noo_task_wait"
-        | "noo_op_status" | "noo_op_list" => RiskLevel::Low,
+        | "noo_op_status" | "noo_op_list" | "noo_inference_batch_status" => RiskLevel::Low,
 
         // Medium: side effects, external communication, inference
         "noo_python_exec" | "python_tool"
         | "noo_browser" | "browser"
         | "noo_inference" | "noo_agentic_inference"
+        | "noo_inference_batch" | "noo_inference_batch_cancel"
         | "noo_task_delegate"
         | "noo_job_submit" | "noo_job_cancel" | "noo_job_reprioritize"
         | "noo_rag_retag"
@@ -752,6 +753,20 @@ mod tests {
         assert_eq!(classify_tool_risk("noo_memory_search", &args), RiskLevel::Low);
     }
 
+    /// The agent-mail wait is a read of the caller's own mailbox: Low, the
+    /// level of the other mailbox reads (and the lowest level there is).
+    #[test]
+    fn the_agent_mail_wait_is_low_risk_like_the_other_mailbox_reads() {
+        for args in [json!({}), json!({"timeout_secs": 30}), json!({"as": "some-name", "timeout_secs": 5})] {
+            assert_eq!(classify_tool_risk("noo_agent_wait", &args), RiskLevel::Low, "{args}");
+        }
+        for t in ["noo_agent_inbox", "noo_agent_thread"] {
+            assert_eq!(classify_tool_risk(t, &json!({})), RiskLevel::Low, "{t}");
+        }
+        // Sending is the side effect, and it stays gated above the wait.
+        assert!(classify_tool_risk("noo_agent_send", &json!({})) > classify_tool_risk("noo_agent_wait", &json!({})));
+    }
+
     /// PINNED: the model's config tool is High for every section.
     #[test]
     fn config_set_of_the_security_section_is_high() {
@@ -827,6 +842,10 @@ mod tests {
     fn test_inference_tools_are_medium_risk() {
         let args = json!({});
         assert_eq!(classify_tool_risk("noo_inference", &args), RiskLevel::Medium);
+        // A batch submit and cancel spend inference capacity; reading one does not.
+        assert_eq!(classify_tool_risk("noo_inference_batch", &args), RiskLevel::Medium);
+        assert_eq!(classify_tool_risk("noo_inference_batch_cancel", &args), RiskLevel::Medium);
+        assert_eq!(classify_tool_risk("noo_inference_batch_status", &args), RiskLevel::Low);
     }
 
     #[test]

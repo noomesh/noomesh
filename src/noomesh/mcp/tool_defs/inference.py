@@ -4,7 +4,7 @@
 """Inference and coding tools — prompt execution, agentic runs, coding tasks."""
 from __future__ import annotations
 
-from typing import Any, ClassVar, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional
 
 from pydantic import Field
 
@@ -65,6 +65,114 @@ class PaiInference(ToolDef):
         if isinstance(data, dict):
             return data.get("response", data.get("text", str(data)))
         return str(data)
+
+
+@register
+class PaiInferenceBatch(ToolDef):
+    """Run many chat prompts as one batch and get every answer back in one result.
+
+    One call takes `items` (each with an `id` and a `prompt` or `messages`; its own optional
+    `system`, `model`, `max_tokens`, `temperature`) and `defaults` (the same optional fields, plus
+    `messages` shared by every item). Items run in parallel across the mesh, at most `concurrency`
+    at a time, each under its own limits; one item failing never fails the others. A small batch
+    that finishes within `wait` seconds (0-25, default 20) comes back complete in this same call.
+    A larger one returns its `batch_id` and the items finished so far: poll it with
+    noo_inference_batch_status (it can wait up to 25 seconds per call) until `status` is completed,
+    partial, cancelled or expired, and stop it with noo_inference_batch_cancel.
+
+    Each item in the answer has `id`, `state` (queued, running, done, failed or cancelled), `text`,
+    `usage` (prompt and completion tokens), `served` (which node and model answered), `elapsed_ms`
+    and, when it failed, an `error` with a `code` and `message`. The answer also has `counts`,
+    `truncated`, `returned`, `total` and, when more items remain than one page, `next`.
+
+    Many personas over one shared task: put the task in `defaults.messages` (or
+    `defaults.system`), then give each item its own `system` (the persona) and `id`.
+
+    Limits: at most 64 items per batch (256 at operator tier), at most 4 live batches per
+    account, 60 submits per hour. This door carries at most 256 KiB per call, so a larger batch
+    goes through `noo inference batch` or POST /api/inference/batches. The full field set per item
+    (`tools`, `response_format`, `reasoning`, `node`) needs operator tier; a user-tier account
+    sends text prompts, `system`, `model`, `max_tokens` and `temperature`. This tool takes no
+    idempotency key (the door cannot set the request header the route reads it from); to retry a
+    submit safely use the CLI or HTTP with an Idempotency-Key."""
+
+    name: ClassVar[str] = "noo_inference_batch"
+    description: ClassVar[str] = __doc__
+    method: ClassVar[HttpMethod] = HttpMethod.POST
+    path: ClassVar[str] = "/api/inference/batches"
+    tags: ClassVar[List[str]] = ["inference", "batch", "external"]
+    risk_level: ClassVar[RiskLevel] = RiskLevel.MEDIUM
+    # The route holds the call up to `wait` (<= 25 s) before it answers; outlast it.
+    timeout_secs: ClassVar[int] = 40
+
+    items: List[Dict[str, Any]] = Field(description=(
+        "The chat items, 1-64 (256 at operator tier). Each: id (required, unique, 1-128 characters), "
+        "prompt (one user message) or messages ([{role, content}]; not both; may be omitted when "
+        "defaults.messages is set), and optionally system, model, max_tokens, temperature."
+    ))
+    defaults: Optional[Dict[str, Any]] = Field(default=None, description=(
+        "Fields every item inherits unless it sets its own: model, max_tokens, temperature, system, "
+        "messages (a shared conversation the items each add their own system to)."
+    ))
+    concurrency: Optional[int] = Field(default=None, ge=1, le=16, description="Items running at once (1-16, default 8)")
+    deadline_s: Optional[int] = Field(default=None, ge=1, le=7200, description=(
+        "Seconds after which items not yet started end failed with code deadline (1-7200, default 1800)"
+    ))
+    wait: Optional[int] = Field(default=None, ge=0, le=25, description=(
+        "Seconds to hold this call for the batch to finish (0-25, default 20); 0 answers at once with the handle"
+    ))
+
+
+@register
+class PaiInferenceBatchStatus(ToolDef):
+    """Status, counts and items of a chat batch, optionally waiting for progress.
+
+    `wait` (seconds, 0-25, default 0 = answer at once) holds the call until the batch ends or, with
+    `after_done`, until more than that many items have ended: pass the `counts.done + counts.failed
+    + counts.cancelled` you last saw to be woken by the next one instead of polling in a loop. The
+    items come in submit order, one page per call: `limit` (1-200, default 50) and `offset`; when
+    `truncated` is true the answer's `next` is the `offset` that fetches the rest, and `returned` and
+    `total` count this page and the whole batch. Each item has `id`, `state`, `text`, `usage`,
+    `served`, `elapsed_ms` and, when it failed, `error`. Only the account that submitted a batch (or
+    an operator) can read it: any other id is "not found". Results are kept for 24 hours."""
+
+    name: ClassVar[str] = "noo_inference_batch_status"
+    description: ClassVar[str] = __doc__
+    method: ClassVar[HttpMethod] = HttpMethod.GET
+    path: ClassVar[str] = "/api/inference/batches/{batch_id}"
+    # The route holds the request up to `wait` (<= 25s); outlast it.
+    timeout_secs: ClassVar[int] = 40
+    tags: ClassVar[List[str]] = ["inference", "batch", "status", "external"]
+
+    batch_id: str = Field(description="The batch id from noo_inference_batch")
+    wait: Optional[int] = Field(
+        default=None, ge=0, le=25,
+        description="Seconds to wait for the batch to end, or for progress past after_done, before answering (0-25, default 0)",
+    )
+    after_done: Optional[int] = Field(default=None, ge=0, description=(
+        "With wait: answer as soon as more than this many items have ended (done, failed or cancelled)"
+    ))
+    limit: Optional[int] = Field(default=None, ge=1, le=200, description="Items per page (default 50, max 200)")
+    offset: Optional[int] = Field(default=None, ge=0, description="Items to skip, from the answer's `next.offset`")
+
+
+@register
+class PaiInferenceBatchCancel(ToolDef):
+    """Cancel a chat batch you submitted.
+
+    The running items are stopped, the items not yet started end as cancelled and the results
+    already finished are kept. The answer is the batch as noo_inference_batch_status shows it plus
+    `cancel` ("requested", or "already_ended" when it had finished). A batch that is not yours is
+    "not found"."""
+
+    name: ClassVar[str] = "noo_inference_batch_cancel"
+    description: ClassVar[str] = __doc__
+    method: ClassVar[HttpMethod] = HttpMethod.DELETE
+    path: ClassVar[str] = "/api/inference/batches/{batch_id}"
+    tags: ClassVar[List[str]] = ["inference", "batch", "external"]
+    risk_level: ClassVar[RiskLevel] = RiskLevel.MEDIUM
+
+    batch_id: str = Field(description="The batch id to cancel")
 
 
 @register

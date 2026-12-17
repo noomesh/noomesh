@@ -2830,7 +2830,12 @@ fn node_reports_applies(g: &Globals, node: &str) -> bool {
 /// node's noo-fetch timer (60 s + jitter, ~70 s a tick) fetches every 3rd tick
 /// — ~210 s — when no poke lands, so the window is two such cadences.
 pub(crate) const FETCH_WAIT: Duration = Duration::from_secs(420);
-const POLL_STEP: Duration = Duration::from_secs(10);
+/// How long a fetched cert bundle gets to prove itself (the node presents the
+/// new cert, or reports the apply) before the delivery reads "unconfirmed".
+const CERT_PROOF_WAIT_SECS: u64 = 150;
+/// A node too old to report applies is judged by being online only after this long.
+const LEGACY_ONLINE_AFTER_SECS: u64 = 60;
+pub(crate) const POLL_STEP: Duration = crate::commands::provision::STATUS_POLL;
 
 /// Probe every `step` until `probe` yields a value or `total` of waiting is
 /// spent. The probe runs first (a result already there is not slept on) and
@@ -2939,38 +2944,44 @@ pub(crate) fn deliver_signed_bundle(
             // to report an apply, where nothing better exists.
             let legacy_agent = !node_reports_applies(g, node);
             let vstart = Instant::now();
-            while vstart.elapsed() < Duration::from_secs(150) {
-                if let Some(nd) = cluster_node_entry(g, node) {
-                    if let (Some(expect), Some(have)) =
-                        (expected_not_after, nd.get("cert_not_after").and_then(|v| v.as_i64()))
-                    {
-                        if have >= expect - 60 {
-                            return CertDelivery::Verified;
+            let proved = crate::commands::provision::poll_event(
+                Duration::from_secs(CERT_PROOF_WAIT_SECS), POLL_STEP,
+                &mut || vstart.elapsed(), &mut |d| std::thread::sleep(d),
+                &mut |elapsed| {
+                    if let Some(nd) = cluster_node_entry(g, node) {
+                        if let (Some(expect), Some(have)) =
+                            (expected_not_after, nd.get("cert_not_after").and_then(|v| v.as_i64()))
+                        {
+                            if have >= expect - 60 {
+                                return Some(CertDelivery::Verified);
+                            }
                         }
                     }
-                }
-                if applied_ok(g, node) {
-                    return CertDelivery::Applied;
-                }
-                if let Some(why) = crate::http::get_json_opt(
-                    g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
-                    .and_then(|st| apply_refusal(&st, node))
-                {
-                    return CertDelivery::Failed(why);
-                }
-                if legacy_agent
-                    && vstart.elapsed() > Duration::from_secs(60)
-                    && cluster_node_entry(g, node)
-                        .and_then(|nd| {
-                            nd.get("status").and_then(|v| v.as_str()).map(|s| {
-                                s == "online" || s == "busy"
+                    if applied_ok(g, node) {
+                        return Some(CertDelivery::Applied);
+                    }
+                    if let Some(why) = crate::http::get_json_opt(
+                        g, &format!("/api/cluster/provision-bundle/{node}/status"), true, 10)
+                        .and_then(|st| apply_refusal(&st, node))
+                    {
+                        return Some(CertDelivery::Failed(why));
+                    }
+                    if legacy_agent
+                        && elapsed > LEGACY_ONLINE_AFTER_SECS
+                        && cluster_node_entry(g, node)
+                            .and_then(|nd| {
+                                nd.get("status").and_then(|v| v.as_str()).map(|s| {
+                                    s == "online" || s == "busy"
+                                })
                             })
-                        })
-                        .unwrap_or(false)
-                {
-                    return CertDelivery::Collected;
-                }
-                std::thread::sleep(Duration::from_secs(10));
+                            .unwrap_or(false)
+                    {
+                        return Some(CertDelivery::Collected);
+                    }
+                    None
+                });
+            if let Some(d) = proved {
+                return d;
             }
             // `fetched` is true here: the loop above returned `Staged` for a
             // node that never collected. A timeout is still not a success
@@ -6627,6 +6638,24 @@ mod tests {
         assert!(got.is_some());
         assert_eq!(slept, POLL_STEP * 7, "slept only until the report arrived");
         assert!(FETCH_WAIT >= Duration::from_secs(2 * 3 * 70), "two idle cadences at ~70 s/tick");
+    }
+
+    /// Guards `POLL_STEP`/`FETCH_WAIT`/`CERT_PROOF_WAIT_SECS`: the delivery
+    /// waits keep their windows (7 min to fetch, 150 s to prove) and ask at
+    /// the short poll; a report arriving mid-wait is seen within one poll.
+    #[test]
+    fn delivery_waits_keep_their_windows_and_see_a_report_within_one_poll() {
+        assert_eq!(FETCH_WAIT, Duration::from_secs(420));
+        assert_eq!(CERT_PROOF_WAIT_SECS, 150);
+        assert_eq!(POLL_STEP, crate::commands::provision::STATUS_POLL);
+        assert!(POLL_STEP <= Duration::from_secs(3));
+        let slept = std::cell::Cell::new(Duration::ZERO);
+        let appears = Duration::from_secs(100);
+        let got = poll_until(FETCH_WAIT, POLL_STEP, &mut |d| slept.set(slept.get() + d),
+            &mut || (slept.get() >= appears).then_some(()));
+        assert!(got.is_some());
+        let slept = slept.get();
+        assert!(slept >= appears && slept < appears + POLL_STEP, "{slept:?}");
     }
 
     #[test]

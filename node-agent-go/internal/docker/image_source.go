@@ -538,7 +538,7 @@ func (c *Client) PrefetchImages(ctx context.Context, refs []string, placements i
 // merely failed (logged). A wrong answer here only costs a missed or wasted
 // prefetch.
 func BackendImageRef(backend, override, target string) string {
-	spec, ok := backendSpecs[backend]
+	spec, ok := specFor(backend)
 	if !ok {
 		return ""
 	}

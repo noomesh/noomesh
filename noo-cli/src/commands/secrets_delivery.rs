@@ -203,7 +203,7 @@ fn residue_remedy(env_failed: bool, leftovers: &[&String], rm_lock: Option<&str>
     if !leftovers.is_empty() {
         parts.push(format!(
             "shred -u {} — only files that hold a plaintext secret (a passphrase, a `.plain.` file); \
-             the store, its `.bak_*` copies, `rotations.json`, `reveal-audit.log` and the EMPTY owner-only `.env.sops.lock` belong there",
+             the store, its `.bak_*` copies, `rotations.json`, `reveal-audit.log`, a valid `.env.sops.holder` record and the EMPTY owner-only `.env.sops.lock` belong there",
             leftovers.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
         ));
     }
@@ -421,6 +421,12 @@ pub(crate) fn secrets_dir_files(root: &Path) -> Vec<String> {
     if lock_rejection(root).is_none() {
         out.retain(|r| r != &lock_rel);
     }
+    // The holder record beside it is not residue either, but only as exactly
+    // what the writer produces; anything else under that name stays in the list.
+    let holder_rel = format!("secrets/{}", super::secrets::STORE_HOLDER_NAME);
+    if holder_rejection(root).is_none() {
+        out.retain(|r| r != &holder_rel);
+    }
     out.sort();
     out.dedup();
     out
@@ -482,6 +488,59 @@ pub(crate) fn lock_rejection(root: &Path) -> Option<LockRejection> {
         _ => std::fs::symlink_metadata(&dir).map(|d| (d.uid(), 0o600)).unwrap_or((facts.uid, 0o600)),
     };
     lock_verdict(facts, uid, mode)
+}
+
+/// What the row sees of the holder record: its type, size, owner and mode.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HolderFacts {
+    pub regular: bool,
+    pub len: u64,
+    pub uid: u32,
+    pub mode: u32,
+}
+
+/// The holder record's verdict, pure: why it is rejected, None when it is
+/// exactly what the writer produces. It must be a regular file (not a link),
+/// owned by the store's owner, no wider than the store (plus owner write),
+/// at most [`crate::lock_holder::RECORD_MAX_BYTES`] bytes, and its whole
+/// content the three `pid=`/`start=`/`cmd=` lines with a numeric pid and
+/// start and a `cmd` of `noo` and plain subcommand words.
+pub(crate) fn holder_verdict(rec: HolderFacts, text: &str, owner_uid: u32, owner_mode: u32) -> Option<String> {
+    if !rec.regular {
+        return Some("is a link or not a regular file".into());
+    }
+    if rec.len > crate::lock_holder::RECORD_MAX_BYTES as u64 {
+        return Some(format!("is {} bytes, more than a holder record has", rec.len));
+    }
+    if rec.uid != owner_uid {
+        return Some(format!("is owned by uid {} not uid {} (the store's)", rec.uid, owner_uid));
+    }
+    let allowed = (owner_mode & 0o777) | 0o200;
+    if rec.mode & 0o777 & !allowed != 0 {
+        return Some(format!("has mode {:o}, wider than the store's {:o}", rec.mode & 0o777, owner_mode & 0o777));
+    }
+    crate::lock_holder::strict_shape(text).err()
+}
+
+/// Is `secrets/.env.sops.holder` (if present) exactly the record the CLI
+/// writes? None when absent or fine; otherwise why not.
+pub(crate) fn holder_rejection(root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = root.join("secrets");
+    let path = dir.join(super::secrets::STORE_HOLDER_NAME);
+    let m = std::fs::symlink_metadata(&path).ok()?;
+    let facts = HolderFacts { regular: m.file_type().is_file(), len: m.len(), uid: m.uid(), mode: m.mode() };
+    let (uid, mode) = match std::fs::symlink_metadata(dir.join("env.sops")) {
+        Ok(s) if s.file_type().is_file() => (s.uid(), s.mode() & 0o777),
+        _ => std::fs::symlink_metadata(&dir).map(|d| (d.uid(), 0o600)).unwrap_or((facts.uid, 0o600)),
+    };
+    // Read only what the verdict will look at: a regular file within the bound.
+    let text = if facts.regular && facts.len <= crate::lock_holder::RECORD_MAX_BYTES as u64 {
+        std::fs::read_to_string(&path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    holder_verdict(facts, &text, uid, mode)
 }
 
 /// What to do when this account cannot use the docker API: the usual cause
@@ -1629,6 +1688,10 @@ mod tests {
             "secrets/backup_passphrase.txt",
             "secrets/age_backup_passphrase.txt",
             "secrets/.runtime/pgpass",
+            // The holder record is judged by content, not allowed by name.
+            "secrets/.env.sops.holder",
+            "secrets/.env.sops.holder.old",
+            "secrets/env.sops.holder",
             "rotations.json",
         ] {
             assert!(!allowed_in_secrets_dir(bad), "{bad} must be residue");
@@ -2269,6 +2332,87 @@ mod docker_refused_tests {
         assert_eq!(mode & 0o177, 0, "the lock is owner-only: {mode:o}");
     }
 
+    /// The holder record is judged, not allowed by name: a valid one beside an
+    /// empty lock keeps the row clean (also one a dead writer left), and the
+    /// next write replaces then removes it.
+    #[test]
+    fn a_valid_holder_record_beside_an_empty_lock_is_not_residue() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = install("holder");
+        write_through_the_product_path(&root);
+        std::fs::set_permissions(root.join("secrets/env.sops"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let holder = root.join("secrets").join(super::super::secrets::STORE_HOLDER_NAME);
+        assert!(!holder.exists(), "a finished write removes its record");
+        std::fs::write(&holder, "pid=2000000000\nstart=1\ncmd=noo security secrets rotate\n").unwrap();
+        std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::metadata(root.join("secrets/.env.sops.lock")).unwrap().len(), 0, "the lock stays empty");
+        let c = scan(&root);
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        write_through_the_product_path(&root);
+        assert!(!holder.exists());
+        assert_eq!(scan(&root).verdict, Verdict::Ok);
+    }
+
+    /// Anything under the holder's name that is not exactly the record fails the row, naming the file.
+    #[test]
+    fn an_invalid_holder_record_fails_the_row_and_is_named() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = install("holder-bad");
+        write_through_the_product_path(&root);
+        std::fs::set_permissions(root.join("secrets/env.sops"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let holder = root.join("secrets").join(super::super::secrets::STORE_HOLDER_NAME);
+        for (text, mode) in [
+            ("hunter2\n", 0o600),
+            ("pid=1\nstart=2\ncmd=noo a\nextra=1\n", 0o600),
+            ("pid=1\nstart=2\ncmd=noo --token abc\n", 0o600),
+            ("pid=1\nstart=2\ncmd=noo a\n", 0o644),
+        ] {
+            std::fs::write(&holder, text).unwrap();
+            std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(mode)).unwrap();
+            let c = scan(&root);
+            assert_eq!(c.verdict, Verdict::Fail, "{text:?} {mode:o}");
+            assert!(c.detail.contains("secrets/.env.sops.holder"), "{}", c.detail);
+        }
+        // A link is rejected and never read.
+        std::fs::remove_file(&holder).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::write(&elsewhere, "pid=1\nstart=2\ncmd=noo a\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &holder).unwrap();
+        assert_eq!(scan(&root).verdict, Verdict::Fail);
+    }
+
+    fn hfacts(regular: bool, len: u64, uid: u32, mode: u32) -> HolderFacts {
+        HolderFacts { regular, len, uid, mode }
+    }
+
+    const GOOD_RECORD: &str = "pid=4121\nstart=1797156000\ncmd=noo security secrets rotate\n";
+
+    /// The pure verdict: a record the writer produces passes; each way of not being one fails.
+    #[test]
+    fn the_holder_verdict_accepts_the_record_and_nothing_else() {
+        let ok = hfacts(true, GOOD_RECORD.len() as u64, 1000, 0o600);
+        assert_eq!(holder_verdict(ok, GOOD_RECORD, 1000, 0o600), None);
+        // Tighter than the store is fine; a store at 0400 still allows the owner-write 0600.
+        assert_eq!(holder_verdict(hfacts(true, GOOD_RECORD.len() as u64, 1000, 0o400), GOOD_RECORD, 1000, 0o400), None);
+        assert_eq!(holder_verdict(ok, GOOD_RECORD, 1000, 0o400), None);
+        let big = "x".repeat(300);
+        let cases: Vec<(HolderFacts, &str, &str)> = vec![
+            (hfacts(true, 300, 1000, 0o600), big.as_str(), "oversize"),
+            (hfacts(true, GOOD_RECORD.len() as u64, 1000, 0o644), GOOD_RECORD, "mode"),
+            (hfacts(false, GOOD_RECORD.len() as u64, 1000, 0o600), GOOD_RECORD, "a link"),
+            (hfacts(true, GOOD_RECORD.len() as u64, 0, 0o600), GOOD_RECORD, "foreign owner"),
+            (ok, "pid=1\nstart=2\ncmd=noo a\nmore\n", "an extra line"),
+            (ok, "pid=1\nstart=2\ncmd=noo a=b\n", "cmd with ="),
+            (ok, "pid=1\nstart=2\ncmd=noo /usr/bin/x\n", "cmd with a path"),
+            (ok, "pid=1\nstart=2\ncmd=noo --flag\n", "cmd with a flag"),
+            (ok, "pid=a\nstart=2\ncmd=noo a\n", "pid not numeric"),
+            (ok, "just some text\n", "arbitrary text"),
+        ];
+        for (facts, text, why) in cases {
+            assert!(holder_verdict(facts, text, 1000, 0o600).is_some(), "{why} must fail");
+        }
+    }
+
     #[test]
     fn a_nonempty_lock_is_residue_and_is_named() {
         let root = install("nonempty");
@@ -2311,7 +2455,7 @@ mod docker_refused_tests {
     fn any_other_stray_file_still_fails_beside_a_good_lock() {
         let root = install("stray");
         write_through_the_product_path(&root);
-        for name in [".env.sops.lock.old", "env.sops.plain", ".lock", "env.sops.lock", "notes.txt"] {
+        for name in [".env.sops.lock.old", "env.sops.plain", ".lock", "env.sops.lock", "notes.txt", ".env.sops.holder.4242.tmp"] {
             let f = root.join("secrets").join(name);
             std::fs::write(&f, "").unwrap();
             let c = scan(&root);

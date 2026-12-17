@@ -56,7 +56,7 @@ use std::time::Duration;
 /// The agent-mail tools that take `as`. The trust tools are deliberately
 /// absent: a stated name must not let one window rewrite who may instruct
 /// another.
-pub const AS_TOOLS: &[&str] = &["noo_agent_inbox", "noo_agent_send", "noo_agent_ack", "noo_agent_thread", "noo_agent_whoami"];
+pub const AS_TOOLS: &[&str] = &["noo_agent_inbox", "noo_agent_send", "noo_agent_ack", "noo_agent_thread", "noo_agent_wait", "noo_agent_whoami"];
 
 /// The tool that registers a conversation's mailbox.
 pub const NAME_TOOL: &str = "noo_agent_name";
@@ -67,7 +67,7 @@ pub const NOT_YOURS: &str = "`as` names a mailbox of your own account only (as=\
 
 /// What both doors tell every client, in `server/discover` and legacy
 /// `initialize`: the one place a hookless client learns the protocol.
-pub const MAILBOX_INSTRUCTIONS: &str = "Agent mail: call noo_agent_name once with session=<a stable id you keep for this conversation> (and name=<a durable name> if you want one); it returns your mailbox name. Pass as=<that name> on every noo_agent_* call. The same session id later resumes the same mailbox and its unread mail; with no session id you get a one-shot mailbox that retires after 24 h.";
+pub const MAILBOX_INSTRUCTIONS: &str = "Agent mail: call noo_agent_name once with session=<a stable id you keep for this conversation> (and name=<a durable name> if you want one); it returns your mailbox name. Pass as=<that name> on every noo_agent_* call. The same session id later resumes the same mailbox and its unread mail; with no session id you get a one-shot mailbox that retires after 24 h. To wait for a reply call noo_agent_wait; do not poll noo_agent_inbox.";
 
 /// The lifecycle windows, from settings (`noo_settings` row → env →
 /// default). Read per use, so a change applies without a restart.

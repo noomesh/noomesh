@@ -230,6 +230,9 @@ type Reporter struct {
 	// gpuProbeErr is the last GPU-probe error that was logged, so a probe
 	// that keeps failing the same way warns once per change, not every beat.
 	gpuProbeErr string
+
+	// gpuCards holds the card list the beat reports (gpu_cards_cache.go).
+	gpuCards gpuCardsCache
 }
 
 // NewReporter creates a heartbeat reporter.
@@ -419,6 +422,12 @@ func (r *Reporter) SetLogShipState(f func() map[string]any) { r.logShipState = f
 // SetGPUContention installs the shared-GPU yield reporter, echoed on
 // registration and every heartbeat as `gpu_contention`.
 func (r *Reporter) SetGPUContention(f func() any) { r.gpuContention = f }
+
+// CachedGPUCards is the card list the beat last reported, read without
+// probing: nil until a beat has probed it, and after it has failed for longer
+// than the cache holds a list. The shared-GPU yield takes its cards from here,
+// so there is one card query on the node and nothing in the yield spawns one.
+func (r *Reporter) CachedGPUCards() []hardware.GPUCard { return r.gpuCards.peek() }
 
 func (r *Reporter) gpuContentionReport() any {
 	if r.gpuContention == nil {
@@ -757,6 +766,14 @@ func (r *Reporter) SendHeartbeat() {
 			payload["gpu_vram_gb"] = gpuCards
 			payload["vram_total_gb"] = hardware.SumVRAM(gpuCards)
 		}
+	}
+	// gpus: each card's index, uuid, name and vram_gb, from the card cache
+	// (last good list kept while a probe fails). Sent whether or not the
+	// model/VRAM probe above answered, so one failed probe does not drop the
+	// cards. Omitted when the list is absent (no nvidia-smi, a line that did
+	// not parse, an older agent); the gateway then shows no cards.
+	if cards := r.gpuCards.get(r.gpu); len(cards) > 0 {
+		payload["gpus"] = cards
 	}
 	addLoad(payload, m)
 	if m.MemUsedGB == nil {

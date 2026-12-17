@@ -24,6 +24,7 @@ import (
 	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/client"
 
+	"github.com/noomesh/noomesh/node-agent-go/internal/backendkey"
 	nodeconfig "github.com/noomesh/noomesh/node-agent-go/internal/config"
 	"github.com/noomesh/noomesh/node-agent-go/internal/refusals"
 )
@@ -144,12 +145,16 @@ var backendDoors = map[string]backendDoor{
 // SidecarFor returns the stunnel service name fronting a backend ("" when
 // the backend serves TLS natively or is not fronted).
 func SidecarFor(backend string) string {
-	return backendDoors[backend].Sidecar
+	d, _ := doorFor(backend)
+	return d.Sidecar
 }
 
 // SidecarContainerFor returns the sidecar container name for a fronted
 // backend, "" otherwise.
 func SidecarContainerFor(backend string) string {
+	if lane, ok := vllmLane(backend); ok {
+		return LaneDoorName(lane)
+	}
 	if sc := SidecarFor(backend); sc != "" {
 		return StunnelContainerPrefix + sc
 	}
@@ -157,12 +162,21 @@ func SidecarContainerFor(backend string) string {
 }
 
 // DoorPort returns the port a backend's door listens on (0 = no door).
-func DoorPort(backend string) int { return backendDoors[backend].Port }
+func DoorPort(backend string) int {
+	d, _ := doorFor(backend)
+	return d.Port
+}
 
 // doorDialHost is the name a caller dials a backend's door by, and so the
 // name its leaf must carry: the door's alias, else its sidecar's container
 // name, else the backend's own (a native listener).
 func doorDialHost(backend string) string {
+	if lane, ok := vllmLane(backend); ok {
+		// Not the alias noo-vllm: Docker DNS answers an alias with every
+		// door that carries it. A lane door is dialled by its own name and
+		// verified as noo-vllm (DoorTLSName).
+		return LaneDoorName(lane)
+	}
 	door := backendDoors[backend]
 	switch {
 	case door.Alias != "":
@@ -282,12 +296,12 @@ func (c *Client) readDeclaredTLS(ctx context.Context) *declaredTLS {
 			continue
 		}
 		name := strings.TrimPrefix(ctr.Names[0], "/")
-		if b := sidecarBackend(name); b != "" {
+		if b := sidecarBackendOf(ctr); b != "" {
 			d.sidecars[b] = true
 			sidecarIDs[ctr.ID] = name
 			continue
 		}
-		key := backendKeyFromName(name)
+		key := backendKeyOf(ctr)
 		if key == "" {
 			continue
 		}
@@ -295,7 +309,7 @@ func (c *Client) readDeclaredTLS(ctx context.Context) *declaredTLS {
 		if SidecarFor(key) != "" {
 			engines[key] = ctr
 		}
-		if key != "vllm" && key != "vllm-secondary" {
+		if !backendkey.IsVLLM(key) {
 			continue
 		}
 		res, err := c.docker.ContainerInspect(ctx, ctr.ID, client.ContainerInspectOptions{})
@@ -309,7 +323,7 @@ func (c *Client) readDeclaredTLS(ctx context.Context) *declaredTLS {
 	// The plaintext-door row: a running backend that should have a door
 	// (backendDoors) and declares none. Loud on the node's heartbeat and
 	// in `noo cluster verify`, cleared the moment the door appears.
-	for key := range backendDoors {
+	for _, key := range doorKeysToJudge(d) {
 		if d.known[key] && d.sidecars[key] && SidecarFor(key) != "" {
 			c.judgeFrontedEngine(ctx, d, key, engines[key], sidecarIDs)
 			continue
@@ -326,6 +340,34 @@ func (c *Client) readDeclaredTLS(ctx context.Context) *declaredTLS {
 				" leaf under $NOO_PKI_DIR (backend_start/backend_tls rows say if it is missing)")
 	}
 	return d
+}
+
+// doorKeysToJudge is every backend key whose door readDeclaredTLS judges: the
+// door table's, each named lane whose engine runs, and each named lane that
+// has a backend_door row recorded: a lane that was stopped, reaped or
+// unplaced is judged once more (not known, so its row is cleared) rather
+// than left standing because nothing lists its engine any longer.
+func doorKeysToJudge(d *declaredTLS) []string {
+	keys := make([]string, 0, len(backendDoors)+len(d.known))
+	for key := range backendDoors {
+		keys = append(keys, key)
+	}
+	seen := map[string]bool{}
+	add := func(key string) {
+		if _, ok := vllmLane(key); ok && !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	for key := range d.known {
+		add(key)
+	}
+	for _, r := range refusals.List() {
+		if r.Scope == "backend_door" {
+			add(r.Target)
+		}
+	}
+	return keys
 }
 
 // judgeFrontedEngine records (or clears) the backend_door row for an
@@ -439,7 +481,7 @@ func backendDialURL(backend string, d *declaredTLS) string {
 			return u
 		}
 	}
-	door, hasDoor := backendDoors[backend]
+	door, hasDoor := doorFor(backend)
 	if !hasDoor {
 		port := BackendPorts[backend]
 		if port == 0 {
@@ -773,7 +815,7 @@ func (c *Client) RunningBackends(ctx context.Context) (map[string]string, error)
 		// its inspect failed the WHOLE call, and the proxy answered 503
 		// docker_unavailable (132 first-attempt failures in 7 days, the
 		// latest "inspecting container zealous_neumann").
-		key := backendKeyFromName(name)
+		key := backendKeyOf(ctr)
 		if key == "" {
 			continue
 		}
@@ -792,7 +834,9 @@ func (c *Client) RunningBackends(ctx context.Context) (map[string]string, error)
 		envMap := parseEnv(inspect.Config.Env)
 		cmdArgs := inspect.Config.Cmd
 
-		switch key {
+		// By KIND, so a lane reports its own model under its own full key
+		// ("vllm:b") and the default key's entry is never written for it.
+		switch backendkey.KindOf(key) {
 		case "vllm", "vllm-secondary":
 			model := firstNonEmpty(envMap["MODEL_NAME"], envMap["VLLM_MODEL"])
 			if model == "" {
@@ -888,8 +932,7 @@ func (c *Client) BackendLabels(ctx context.Context, label string) (map[string]st
 		if len(ctr.Names) == 0 {
 			continue
 		}
-		name := strings.TrimPrefix(ctr.Names[0], "/")
-		key := backendKeyFromName(name)
+		key := backendKeyOf(ctr)
 		if key == "" {
 			continue
 		}
@@ -916,7 +959,7 @@ func (c *Client) FloatingBackendImages(ctx context.Context) (map[string]string, 
 		if len(ctr.Names) == 0 {
 			continue
 		}
-		key := backendKeyFromName(strings.TrimPrefix(ctr.Names[0], "/"))
+		key := backendKeyOf(ctr)
 		if key == "" {
 			continue
 		}
@@ -1204,7 +1247,7 @@ func (c *Client) RemoveStackImages(ctx context.Context) (int, error) {
 // PullProfile pulls the Docker image for a backend.
 // The profile name maps to a backend spec whose image we pull.
 func (c *Client) PullProfile(ctx context.Context, profile string) error {
-	spec, ok := backendSpecs[profile]
+	spec, ok := specFor(profile)
 	if !ok {
 		return fmt.Errorf("unknown profile: %s", profile)
 	}

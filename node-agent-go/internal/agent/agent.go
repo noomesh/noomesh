@@ -12,11 +12,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/noomesh/noomesh/node-agent-go/internal/diskreclaim"
 	"github.com/noomesh/noomesh/node-agent-go/internal/stopdrain"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -394,7 +396,16 @@ func (a *Agent) Run() error {
 	gpuyield.SetDefault(gy)
 	a.hb.SetGPUContention(func() any { return gy.Report() })
 	gy.SetDrainer(occupancyDrainer{})
+	// The yield's card list is the heartbeat's own cached one: no second
+	// nvidia-smi caller, and nothing in the yield waits on a card query.
+	gy.SetCards(func() ([]hardware.GPUCard, error) {
+		if cards := a.hb.CachedGPUCards(); len(cards) > 0 {
+			return cards, nil
+		}
+		return nil, errors.New("the card list has not been reported yet")
+	})
 	a.server.SetGPUHold(gy.Hold, gy.Release)
+	a.server.SetGPUCards(func() []api.GPUCardMetric { return gpuCardMetrics(a.hb.CachedGPUCards(), gy.Report()) })
 	// The node-held tunnel (followup i131 phase 2): dial the controller
 	// outbound so streaming and bulk calls need no inbound connection.
 	// Never fatal; the heartbeat advertises it only while it is up.
@@ -410,12 +421,12 @@ func (a *Agent) Run() error {
 		// The container name is `noo-<backend>`, which is the same mapping
 		// the inference proxy uses to address it.
 		wd.SetServingProbe(func(ctx context.Context, container string) bool {
-			backend := strings.TrimPrefix(container, "noo-")
+			backend := a.docker.ServingProbeKey(ctx, container)
 			base := a.docker.BackendDialURL(ctx, backend)
 			if base == "" {
 				return false
 			}
-			return backendAnswers(ctx, a.http, base)
+			return backendAnswers(ctx, clientForDoor(a.http, base), base)
 		})
 		a.server.SetGPUWatch(func() any { return wd.State() })
 		go wd.Run(ctx)
@@ -848,6 +859,34 @@ func (a *Agent) shutdown() {
 // disagrees. The bar is deliberately low — any HTTP response at all, including
 // a 404, proves a server is listening and handling requests. Only a transport
 // failure counts as "not serving".
+// clientForDoor is c, or a copy of it that verifies the certificate name a
+// lane door carries when base is one (a lane door is dialled by its container
+// name and verified as noo-vllm; dockerpkg.DoorTLSName).
+func clientForDoor(c *http.Client, base string) *http.Client {
+	u, err := url.Parse(base)
+	if err != nil || c == nil {
+		return c
+	}
+	name := dockerpkg.DoorTLSName(u.Hostname())
+	if name == "" {
+		return c
+	}
+	t, ok := c.Transport.(*http.Transport)
+	if !ok {
+		return c
+	}
+	t = t.Clone()
+	if t.TLSClientConfig == nil {
+		t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		t.TLSClientConfig = t.TLSClientConfig.Clone()
+	}
+	t.TLSClientConfig.ServerName = name
+	cc := *c
+	cc.Transport = t
+	return &cc
+}
+
 func backendAnswers(ctx context.Context, client *http.Client, base string) bool {
 	for _, path := range []string{"/v1/models", "/health"} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+path, nil)
@@ -1178,4 +1217,19 @@ func (a *Agent) drainOnStop() {
 			slog.Warn("agent_stop_drain record not written", "error", err)
 		}
 	}
+}
+
+// gpuCardMetrics is the card list the metrics page reports: each cached card,
+// held while a per-card hold names it or the whole node is held.
+func gpuCardMetrics(cards []hardware.GPUCard, gc gpuyield.Contention) []api.GPUCardMetric {
+	nodeWide := gc.State == gpuyield.StateHeld || gc.State == gpuyield.StateDraining
+	held := map[string]bool{}
+	for _, h := range gc.HeldCards {
+		held[h.UUID] = true
+	}
+	out := make([]api.GPUCardMetric, 0, len(cards))
+	for _, c := range cards {
+		out = append(out, api.GPUCardMetric{Index: c.Index, UUID: c.UUID, Name: c.Name, VRAMGB: c.VRAMGB, Held: nodeWide || held[c.UUID]})
+	}
+	return out
 }

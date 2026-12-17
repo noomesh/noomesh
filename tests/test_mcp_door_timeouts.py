@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PROVIDER = ROOT / "gateway-rust/src/memory/provider.rs"
 OPS = ROOT / "gateway-rust/src/ops.rs"
 OPS_ROUTES = ROOT / "gateway-rust/src/routes/ops.rs"
+BATCH = ROOT / "gateway-rust/src/inference_batch.rs"
 MANIFESTS = ("gateway-rust/mcp-tools.json", "gateway-rust/mcp-tools-local.json")
 
 #: Routes that wait on a worker for a long time. Each must be either
@@ -137,3 +138,52 @@ def test_the_entity_cleanup_tool_says_it_only_previews_and_makes_no_false_claim(
     assert "ONLY PREVIEWS" in d and "noo graph entity-cleanup --apply" in d and "refused" in d
     assert "operator key is refused" not in d
     assert "refused over MCP" in tool["input_schema"]["properties"]["apply"]["description"]
+
+
+def _batch_max_wait() -> int:
+    m = re.search(r"pub const MAX_WAIT_SECS: u64 = (\d+);", BATCH.read_text())
+    assert m, "MAX_WAIT_SECS not found in gateway-rust/src/inference_batch.rs"
+    return int(m.group(1))
+
+
+def _batch_const(name: str) -> int:
+    m = re.search(rf"pub const {name}: i64 = (\d+);", BATCH.read_text())
+    assert m, f"{name} not found in gateway-rust/src/inference_batch.rs"
+    return int(m.group(1))
+
+
+def test_batch_tools_are_on_both_doors_with_the_routes_and_the_poll_timeout():
+    """The three batch tools reach the JWT-lane routes from both doors. The submit holds the call up to
+    `wait` and the status read up to `wait`, both bounded by the route's MAX_WAIT_SECS, so the door
+    outlasts that bound; the routes' own paging numbers are what the tool declares."""
+    want = {
+        "noo_inference_batch": ("POST", "/api/inference/batches"),
+        "noo_inference_batch_status": ("GET", "/api/inference/batches/{batch_id}"),
+        "noo_inference_batch_cancel": ("DELETE", "/api/inference/batches/{batch_id}"),
+    }
+    for rel in MANIFESTS:
+        tools = {t["name"]: t for t in json.loads((ROOT / rel).read_text())["tools"]}
+        for name, (method, path) in want.items():
+            assert name in tools, f"{rel} lacks {name}"
+            t = tools[name]
+            assert (t["method"], t["path"]) == (method, path), f"{rel}: {name}"
+            assert "external" in t["tags"] and "batch" in t["tags"], f"{rel}: {name} must be on the user door"
+        for name in ("noo_inference_batch", "noo_inference_batch_status"):
+            assert tools[name]["timeout_secs"] >= _batch_max_wait() + MARGIN, f"{rel}: {name} must outlast the route's wait"
+        props = tools["noo_inference_batch_status"]["input_schema"]["properties"]
+        assert set(props) == {"batch_id", "wait", "after_done", "limit", "offset"}, rel
+        limit = props["limit"]["anyOf"][0]
+        assert limit["maximum"] == _batch_const("MAX_PAGE") and limit["minimum"] == 1, rel
+        assert f"default {_batch_const('DEFAULT_PAGE')}, max {_batch_const('MAX_PAGE')}" in props["limit"]["description"], rel
+        submit = tools["noo_inference_batch"]["input_schema"]
+        assert set(submit["properties"]) == {"items", "defaults", "concurrency", "deadline_s", "wait"}, rel
+        assert submit["required"] == ["items"], rel
+        # The route reads the idempotency key from a header, which a door tool cannot set: no body field.
+        assert "idempotency_key" not in submit["properties"], rel
+        wait = submit["properties"]["wait"]["anyOf"][0]
+        assert (wait["minimum"], wait["maximum"]) == (0, _batch_max_wait()), rel
+        desc = " ".join(tools["noo_inference_batch"]["description"].split())
+        assert "256 KiB" in desc and "operator tier" in desc and "defaults.messages" in desc, rel
+    # The user door serves exactly the external-tagged subset: all three are in it.
+    user = {t["name"] for t in json.loads((ROOT / MANIFESTS[0]).read_text())["tools"]}
+    assert set(want) <= user

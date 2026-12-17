@@ -884,6 +884,7 @@ pub(crate) const NATIVE_TOOLS: &[&str] = &[
     // was given.
     "noo_agent_send",
     "noo_agent_thread",
+    "noo_agent_wait",
     // the model finishes its task.
     "noo_task_done",
     // the model asks its owner a question it cannot go on without (i83 G).
@@ -947,6 +948,7 @@ async fn execute_native(state: &AppState, call: &ToolCall) -> Option<ToolResult>
         "noo_agent_message" | "noo_agent_send" => Some(agent_messaging::native_agent_message(state, call, &args).await),
         "noo_agent_thread" => Some(agent_messaging::native_agent_thread(state, call, &args).await),
         "noo_agent_inbox" => Some(agent_messaging::native_agent_inbox(state, call, &args).await),
+        "noo_agent_wait" => Some(agent_messaging::native_agent_wait(state, call, &args).await),
         "noo_agent_ack" => Some(agent_messaging::native_agent_ack(state, call, &args).await),
         "noo_task_done" => Some(native_task_done(state, call, &args).await),
         "noo_task_ask" => Some(native_task_ask(state, call, &args).await),
@@ -1800,12 +1802,46 @@ pub(crate) mod agent_messaging {
         }
         let mut filter = mine(&me, thread.as_deref(), kind.as_deref(), since, unread_only, limit);
         filter.to = to.as_deref();
-        match crate::repo::agent_messages::list(&state.db, &filter).await {
-            Ok(rows) => {
-                let n = rows.len();
-                ok_result(call, with_untrusted_notice(json!({"messages": rows, "count": n, "as": me.user, "thread": thread})))
+        // What the caller has not acknowledged and did not send, as previews,
+        // unless it asks for more (`unread=false`, a thread read and
+        // `include_acknowledged` bring back what it has acknowledged).
+        let include_own = args.get("include_own").and_then(|v| v.as_bool()).unwrap_or(false);
+        let include_acknowledged = args.get("include_acknowledged").and_then(|v| v.as_bool()).unwrap_or(!unread_only);
+        let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+        filter.inbox = Some(crate::repo::agent_messages::InboxView { me: &me.user, include_own, include_acknowledged });
+        let compact = !full;
+        match crate::agent_mail_lean::read_inbox(&state.db, &filter, compact).await {
+            Ok(mut out) => {
+                out["as"] = json!(me.user);
+                out["thread"] = json!(thread);
+                ok_result(call, with_untrusted_notice(out))
             }
             Err(e) => err_result(call, format!("inbox failed: {e}")),
+        }
+    }
+
+    /// `noo_agent_wait` — the inbox view held open until mail from someone
+    /// else arrives or `timeout_s` passes (at most `WAIT_MAX_SECS`). Bounded
+    /// per account like the MCP doors' wait; ends if the loop's call is dropped.
+    pub(crate) async fn native_agent_wait(state: &AppState, call: &ToolCall, args: &Value) -> ToolResult {
+        let Some(me) = identity() else {
+            return err_result(call, "agent messages need a person behind the loop".into());
+        };
+        let thread = arg_str(args, THREAD_KEYS);
+        let secs = args.get("timeout_s").and_then(|v| v.as_u64()).unwrap_or(crate::agent_mail_lean::WAIT_DEFAULT_SECS);
+        let _slot = match crate::wait::SLOTS.acquire(crate::auth::account_of(&me.user), "end one, or read with noo_agent_inbox") {
+            Ok(s) => s,
+            Err(e) => return err_result(call, e),
+        };
+        let mut filter = mine(&me, thread.as_deref(), None, None, false, crate::agent_mail_lean::DEFAULT_LIMIT);
+        filter.inbox = Some(crate::repo::agent_messages::InboxView { me: &me.user, include_own: false, include_acknowledged: false });
+        match crate::agent_mail_lean::wait_inbox(&state.db, &filter, true, secs).await {
+            Ok(mut out) => {
+                out["as"] = json!(me.user);
+                out["thread"] = json!(thread);
+                ok_result(call, with_untrusted_notice(out))
+            }
+            Err(e) => err_result(call, format!("wait failed: {e}")),
         }
     }
 
@@ -1820,7 +1856,24 @@ pub(crate) mod agent_messaging {
             return err_result(call, "thread is required".into());
         };
         let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50).clamp(1, 500);
-        let filter = mine(&me, Some(&thread), None, None, false, limit);
+        // `after=<message id>`: only what is newer than a message already read.
+        let since = match arg_str(args, &["after"]) {
+            None => None,
+            Some(id) => {
+                // Looked up inside the caller's scope: an unknown id and one
+                // it may not read are the same refusal.
+                let mut probe = mine(&me, None, None, None, false, 1);
+                probe.id = Some(&id);
+                match crate::repo::agent_messages::list(&state.db, &probe).await {
+                    Ok(rows) => match crate::agent_mail_lean::anchor_time(&rows) {
+                        Ok(t) => Some(t),
+                        Err(m) => return err_result(call, m.into()),
+                    },
+                    Err(e) => return err_result(call, format!("thread read failed: {e}")),
+                }
+            }
+        };
+        let filter = mine(&me, Some(&thread), None, since, false, limit);
         match crate::repo::agent_messages::list(&state.db, &filter).await {
             Ok(rows) => {
                 let n = rows.len();
@@ -1888,7 +1941,7 @@ pub(crate) mod agent_messaging {
         /// The names the model is handed all have a native implementation.
         #[test]
         fn every_messaging_tool_in_the_manifest_is_native() {
-            for n in ["noo_agent_send", "noo_agent_inbox", "noo_agent_thread", "noo_agent_ack"] {
+            for n in ["noo_agent_send", "noo_agent_inbox", "noo_agent_thread", "noo_agent_ack", "noo_agent_wait"] {
                 assert!(NATIVE_TOOLS.contains(&n), "{n} falls through to the worker");
             }
         }

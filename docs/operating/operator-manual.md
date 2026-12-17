@@ -204,6 +204,15 @@ than leave a class with nothing serving, names the node, and
 `noo upgrade --nodes` resumes; `--allow-unserved` rolls on without waiting
 ([details](../cli/setup-and-host.md)).
 
+Once the nodes have reported their applies, each is checked against its
+invariants from the moment its own apply was reported: a heartbeat (or
+registration) from the new build that arrived before the check got to the
+node counts at once, and the record it had before the restart is never
+judged. The nodes' checks run together, and print in node order; a node with
+no heartbeat after its apply within 75 s is judged on its last record, with a
+warning. Enrolled kiosk seats are staged before the first node, so they apply
+while the nodes roll, and are reported after them.
+
 After any of the above rolls a node or the stack, `noo cluster verify` is
 the post-upgrade health view: it checks every node and the controller
 against their invariants (version paired with the release, certificate
@@ -367,6 +376,288 @@ Run the drill monthly:
 
 The script ships in the standalone deploy slice under `~/.noo`; from a
 checkout, run `scripts/restore-drill.sh` there instead.
+
+## Sharing interactive chat capacity
+
+Set `inference.chat_slots` in `noomesh.yaml` to the number of concurrent
+interactive chats **per gateway process**. Omit it or set it to zero to
+disable admission control (the default). Size it for the combined concurrency
+your backends sustain. Each gateway reads its settings at startup.
+
+```yaml
+inference:
+  chat_slots: 4
+  chat_weights:
+    "user/example": 3
+```
+
+A single caller can use every free slot. When callers queue together, the
+gateway grants slots in weighted round robin order, oldest request first
+within each caller. In this example, with two continuously queued callers,
+`user/example` receives three starts for each start by an unlisted caller.
+Shares count requests, so long generations can use more GPU time. Existing
+answers keep running, including streams until they finish or disconnect.
+
+Use the authenticated actor kind and subject from request traces joined by
+`/`. Machine keys bound to one user share that user's queue. Give workloads
+distinct principals to schedule them independently. Weights default to one
+and are clamped to 1–8. Requests without a recorded principal share one
+default queue. Request labels cannot select a weight.
+
+The limit covers interactive external, v1 and API chat through the shared
+gateway failover path, including pinned requests. It excludes background
+turns and other inference paths. Each caller can queue 16 requests, up to
+128 total. Overflow or a wait of 15 seconds returns HTTP 429 with
+`Retry-After: 1`. Backend availability checks still apply after admission.
+
+### Lanes of one node
+
+A class candidate `node/vllm` covers the default lane and the named vLLM lanes
+of that node that serve the same model; `node/vllm:b` names a single lane, and
+a lane the class names that way is that entry alone. Each lane is
+its own candidate with its own slots, requests in flight, stall memory and GPU
+hold, so a pool or a class that already lists the node spreads over a second
+card as soon as its lane serves the same model (`noo cluster place <node> vllm
+<model> --lane b --gpu 1`), with no class edit. A node-wide GPU hold or drain
+takes every vLLM lane of the node out of the dynamic `chat-default` and the
+derived classes; a declared class keeps its lanes listed and the held node
+refuses at its own admission, so the request moves to the next candidate. A
+stalled lane stands behind its sibling for five minutes. `noo cluster class list` prints one row per lane. A gateway that
+predates this routes only the default lane, and an agent that predates lanes
+reports none, so nothing changes until both are current.
+
+### Lending one card of a node
+
+A GPU hold can name cards: `noo cluster gpu hold <node> --gpu 1` lends card 1
+and nothing else. Every engine whose cards touch the lent set is drained and
+stopped the way a node-wide hold stops it, with the same lease, expiry and
+refusal when a request is still running at the drain timeout; an engine on
+another card keeps serving and keeps taking traffic, and only the lanes the
+agent reports yielded leave routing. An engine started with no cards named
+sits on cards `0..N-1` for `GPU_COUNT` N (default one), or on every card when
+its GPU count is `all` (llama.cpp; ollama by default), so lending card 0
+yields a count-one engine and lending card 1 of a node whose only engine is
+that single-card one yields nothing: an engine that uses no GPU is never
+held, and the hold still succeeds, and the card is marked held, so a
+lane naming it does not start (`gpu_device_held`) and `noo cluster place` onto
+it is refused (`gpu_held`). `noo cluster gpu release <node> --gpu 1` ends one
+card's hold; a bare `release` (a force) ends everything held on the node. An
+engine resumes only when none of its cards is held, and never while the whole
+node is. While a card is lent the automatic yield judges the other cards
+only, so a borrower on the lent card never stops an engine on another one,
+and a card released without `--now` waits on its own memory before its
+engines start and never moves the node to yielded. `noo cluster gpu status <node>` lists every card with its lane and
+holder. The whole-node `gpu mode` stays per node. A node whose agent
+predates single-card holds is refused (`gpu_card_hold_unsupported`), and a
+gateway that predates them answers 404; neither widens the ask to the whole
+node. Declared classes are unchanged: they rely on the held node's own
+refusal and the next candidate.
+
+### Caller affinity keeps a caller on one engine
+
+A tool loop sends the same long prompt again each round, and the engine that
+served the last round holds it in its prefix cache. A pool (or the several
+lanes of one node's engine) picks by load, so the next round can land on an
+engine that has to read the prompt again. A caller that sends the OpenAI
+`user` field is remembered: after a request is served, the gateway keeps
+which engine (url and backend key) answered; the next request from the same
+caller is ranked as usual and the remembered engine is then moved to the
+front, only when all of these hold:
+
+- it is one of the class's own candidates (never the fallback tier) and stands
+  no worse than the current first by the same notion the batch gate's lane
+  steering uses: not degraded, healthy, available now (not stalled, not thermally
+  hot, a free slot), serving, GPU not shared (the leading part of the pool's
+  own ordering key, so it never lifts an engine the ranking puts behind for
+  another reason than load);
+- it has at most `inference.affinity_slack` (default 1, 0 to 8) more requests
+  in flight than the current first, the slack applying only to an engine that
+  takes concurrent requests (vLLM, or one reporting a free slot; any other
+  engine must be no busier); where the quicker-replica order and the
+  remembered engine differ, affinity wins only within that slack;
+- the class is a pool, or the remembered engine and the first are lanes of one
+  declared candidate (one node's `vllm` and `vllm:b`): the declared order of
+  different candidates is never overridden.
+
+A `node` pin keeps the node (affinity moves only among the pinned node's own
+lanes), a named model keeps its class, and the batch gate's exact-lane steering
+is not touched. The order behind the first candidate is unchanged, and a
+request that fails over updates the memory to the engine that answered.
+
+```yaml
+inference:
+  affinity_ttl_secs: 600   # 0 turns caller affinity off
+  affinity_slack: 1
+  affinity_min_prefix_bytes: 2048
+```
+
+A caller that sends no `user` is followed by the prompt itself: the mesh keeps
+a caller's follow-up request on the engine that already read its prompt, by
+`user` when sent and by the prompt's leading messages otherwise. The gateway
+hashes the caller's identity, class, model, the leading system messages, the
+`tools` and the reasoning settings, then each further message in turn (at most
+64 messages and 256 KiB of content, nothing when the class has one candidate
+of its own tier), and remembers the last two message boundaries against the
+engine that answered; the next round of a tool loop contains the previous
+round's whole request, so it reaches one. The system text and tools alone
+never match, another caller's identical prompt does not, and a match must
+cover `inference.affinity_min_prefix_bytes` (default 2048) of content. The
+same bound, lifetime, slack and pin rules apply, a prompt match wins over a
+`user` entry, and nothing of the prompt is stored or logged, only hashes.
+Log lines carry `affinity_key=user|prefix|none`.
+
+All three keys are read per request. The memory is per gateway process, so a
+restart, or a second gateway, starts empty; it holds at most 50,000 entries (a
+served request leaves up to three: its `user` key and two prompt boundaries;
+the oldest goes first, across all callers) and forgets a caller after the TTL. The key is the
+caller's identity (service key name or account, never a secret) with the
+`user` string, the class and the model, kept as a 128-bit keyed hash; the
+`user` value is not logged. Each `raw_chat_candidates` and `raw_chat_served`
+line carries `affinity=hit|moved|none|skipped_standing|skipped_load`, and
+`noo_chat_affinity_total{result,key}` counts the same for served requests (a
+move another engine overrode, by failover or the expected-wait plan, says
+`overridden`). A `user` that is
+absent, not a string, blank or over 128 bytes earns no `user` entry; with
+`inference.affinity_ttl_secs: 0` every request is routed exactly as without the
+feature. Batch items on the service-key lane may carry `user`;
+a signed-in account's batch cannot choose one.
+
+### Batch chat shares the same backends
+
+`POST /api/inference/batches` (and `/api/external/inference/batches`) runs an
+array of chat items through the same path as a single chat. Set
+`inference.batch_slots` (default 8, `0` turns batches off, read at startup) to
+the number of batch items that may run at once **per gateway process**, all
+batches together:
+
+```yaml
+inference:
+  batch_slots: 8
+```
+
+What keeps batch work off interactive callers:
+
+- A batch item is not interactive: it skips chat admission and the expected-wait
+  refusal, so it never takes a `chat_slots` place and is never sent an
+  expected-wait answer.
+- Each item goes to one lane (a node's backend) of its own class, taken in
+  the order a single chat would try them; the fallback tier is not a lane. Each
+  lane of a node's engine (`vllm`, `vllm:b`) is its own lane here, counted by its
+  full backend key. The lane with the most room gets the item (ties by that
+  order), and the item runs with a non-strict preference for that node so it can
+  still fail over; when the node runs more than one lane of one engine in the
+  class (`vllm` and `vllm:b`, not `vllm` and `ollama`), the item is also steered
+  to the exact lane it was counted on (tried first among lanes that stand as
+  well as it does, the rest stay as failover), so two cards on one node each
+  carry at most their own cap. An item with no model hint, or with a strict
+  node pin, is counted on its lane but placed by the chat path alone. A lane
+  that is stalled, held, draining or not serving is not chosen while another
+  lane is up. Nothing is released when no single lane has room. A lane's cap: a backend that reports its
+  slots gives a batch all but one, so one slot stays free for interactive chat (a
+  single-slot backend gives a batch that one); a backend that reports none counts
+  as 8 for vLLM and 1 for Ollama and llama.cpp. Room is the cap minus the
+  busiest of the backend's own count of open requests, this gateway's, and the
+  items this gate has itself placed on the lane and not yet ended.
+- The gate reads the class table once per pass, and the backend's own count as of
+  that read; within a pass the placed items and this gateway's live count cover the
+  difference.
+- Items are released one at a time, and a released item is given a moment to
+  reach its lane before the next, so a burst does not all land on one node.
+- Each batch runs at most its `concurrency` (default 8, at most 16) items at
+  once, and owners with queued items take turns in weighted round robin, so one
+  caller's large batch does not hold up another's.
+- A busy or restarting backend sends an item back to the queue (up to 3
+  attempts, honouring `Retry-After` up to 30 s).
+- Every item counts against its service key's per-minute request limit when
+  it is released; a key at its limit waits. Before releasing, the gate re-checks at
+  most every 30 seconds that the key or account is still allowed, and cancels the
+  batch (`caller_no_longer_allowed`) when it is not.
+
+A caller has at most 4 live batches and 256 items waiting or running; a batch
+has at most 64 items (256 for an Operator or above on the account path). The
+gate counts this gateway's own items and backend counts, so with several
+gateway processes each applies `batch_slots` itself. A gateway that restarts
+ends its batches: the items still queued or running fail with the code
+`gateway_restarted` (safe to resubmit), finished items keep their results and
+the batch ends `partial`. Results are kept for 24 hours after a batch ends.
+A gateway process holds at most 256 MiB of running batches in memory (a submit over
+it is `503` with `Retry-After`); the shared `defaults` of a batch are stored once.
+Message text never reaches a log line, trace or metric; the gateway logs ids,
+counts, codes and the reference of a refused item.
+
+## Multiple GPUs
+
+A node with more than one NVIDIA card can run more than one vLLM engine, each
+on the cards you give it, and every part of the stack reads the cards the same
+way. This section ties them together; the commands are in `docs/cli/fleet.md`.
+
+- **Cards reported.** The node agent lists each card (index, UUID, name, memory)
+  in its heartbeat; `noo cluster show <node>` prints the **GPUs** table and
+  `noo cluster gpu status <node>` the cards with the lane on each and who holds
+  it. A node whose agent does not report cards has none to name.
+- **Placing a lane on a card.** `noo cluster place <node> vllm <model> --lane b
+  --gpu 1` starts a second vLLM, `vllm:b`, on card 1. The gateway stores the
+  card's UUID, so reordering the node's cards does not move the lane.
+- **Routing across lanes.** A class candidate `node/vllm` covers the default
+  lane and every named lane serving the model; a pool spreads over the cards
+  with no class edit (see "Lanes of one node"). `/api/inference` pinned to a
+  node whose only running chat engine is a named lane serves from that lane:
+  the default lane first, then the lanes in lane-name order.
+- **Lending one card.** `noo cluster gpu hold <node> --gpu 1` lends card 1;
+  engines on the other cards keep serving (see "Lending one card of a node").
+- **Fit per card.** A placement bound to cards is judged against the memory of
+  those cards, less what the other vLLM placements on them already claim: each
+  claims `GPU_MEMORY_UTILIZATION` (default 0.9) of every card it holds. An
+  engine bound to no card holds cards `0` to `N-1` for its count `N`
+  (`GPU_COUNT`, set by `--gpus N`; default one; a vLLM count is a whole number,
+  and a count of `all` is refused for vLLM). A pin naming a card the node does
+  not report claims no card: it is judged in the pool and the report says so.
+  A card that reports no memory is listed with its claims and not judged. A card
+  claimed beyond its memory does not fit and the refusal names the card, for
+  example `card 1 (GPU-1a2b3c4d, T4, 24.0 GB): vllm 21.6 GB + vllm:b 21.6 GB
+  claim 43.2 GB of it: short by 19.2 GB`; a card claimed past its usable
+  memory (memory less the GPU headroom) is tight. The shortfall is the larger of
+  the pool's and the largest card's, not their sum, and the fit screen says
+  which card it is. `--force` passes the verdict as it passes any other. `noo cluster fit <node>` prints one line per card
+  when a placement is bound to cards. A node with no placement bound to cards
+  is judged on its GPU pool alone, as before. Only vLLM is counted per card:
+  `ollama` and `llamacpp` placements (which split a model across every card) are
+  counted in the pool, and beside a card-bound placement the report notes that
+  such an engine may load on any card.
+- **Verify rows.** `noo cluster verify` has a `lane health` row for each named
+  vLLM lane, whose detail begins with the lane's full key (`vllm:b=<model>:
+  serving, routed`; in `--json` each row also carries `backend` and `lane`, and
+  `id` stays `lane_health`): serving or on demand passes, a lane paused by a lent
+  card says so and passes, and any other state warns with `noo cluster show
+  <node>`. A named lane that is down is reported in its `lane health` row only,
+  not again by the `lanes` row. A lane that is placed and not running warns with
+  `noo cluster logs <node> --backend <lane key>`. The `gpu cards` row appears
+  for any node with a card-pinned placement or a named lane. It counts an
+  unpinned vLLM as holding cards `0` to `N-1`, as the fit does, and fails when
+  two placements hold one card (unless both set `GPU_MEMORY_UTILIZATION` and the
+  two sum to at most 1.0) or when a placement is bound to a card missing from a
+  card list the node reports. It warns when the node reports no cards yet (a
+  record between an agent restart and its first heartbeat) and for a named lane
+  that names no card; each has a one-line remedy naming the placement's engine.
+  The `vllm compute` and `backend doors` rows judge a lane as they judge the
+  default lane. A node with no card-pinned placement and no named lane prints
+  none of these rows.
+- **Status.** `noo cluster status` prints a **gpu cards** section for a node
+  with more than one card, or any named lane: one line per card with its index,
+  short UUID, name, memory, the lane and model on it (or `free`, or `-` when the
+  agent does not say) and a `held by` marker; `--json` adds a `cards` array to
+  those nodes. A single-card node with no lane prints exactly what it did.
+  The gateway's `/metrics` carries each lane's vLLM series under
+  `backend="vllm:b"`, and a node agent with more than one card exports, one series per card,
+  `noo_gpu_card_info{node_id,index,uuid,name} 1` (identity, never changing with
+  a hold; the name is printable ASCII, at most 64 characters),
+  `noo_gpu_card_held{node_id,index,uuid}` (1 while the card is lent) and
+  `noo_gpu_card_memory_total_gb{node_id,index,uuid}`.
+
+Limits: vLLM lanes are for Linux nodes with NVIDIA cards (not macOS); one model
+cannot span the cards of different nodes; and a card is isolated only as far as
+the container runtime honours the device request, so a process outside noomesh
+that touches a card is not fenced off by it.
 
 ## Routine checks
 

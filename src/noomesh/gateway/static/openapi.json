@@ -22772,6 +22772,272 @@
           }
         }
       }
+    },
+    "/api/external/inference/batches": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get batches",
+        "description": "[native] A batch of chat items as its submitter sees it (service key, scope `chat`): status, counts and the items; `wait` (at most 25 s) holds the call until the batch ends, or with `after_done` until more items than that have ended. A batch another caller submitted is a 404.",
+        "operationId": "batch_get_external",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Delete batches",
+        "description": "[native] Cancel a batch of chat items (service key, scope `chat`): the runner stops the running items, ends the rest as cancelled and keeps the results already finished. A batch another caller submitted is a 404.",
+        "operationId": "batch_cancel_external",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Create batches",
+        "description": "[native] Submit a batch of chat items (service key, scope `chat`): one call takes an array of items, runs each through the single-chat path under a bound and answers 200 with every item when the batch ends inside `wait` seconds, else 202 with the handle and the first page of the batch's item list.",
+        "operationId": "batch_submit_external",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/external/inference/batches/{batch_id}": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get batches",
+        "description": "[native] A batch of chat items as its submitter sees it (service key, scope `chat`): status, counts and the items; `wait` (at most 25 s) holds the call until the batch ends, or with `after_done` until more items than that have ended. A batch another caller submitted is a 404.",
+        "operationId": "batch_get_external",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Delete batches",
+        "description": "[native] Cancel a batch of chat items (service key, scope `chat`): the runner stops the running items, ends the rest as cancelled and keeps the results already finished. A batch another caller submitted is a 404.",
+        "operationId": "batch_cancel_external",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inference/batches": {
+      "post": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Create batches",
+        "description": "[native] Submit a batch of chat items (User tier and up): one call takes an array of items, runs each through the single-chat path under a bound and answers 200 with every item when the batch ends inside `wait` seconds, else 202 with the handle and the first page of the batch's item list.",
+        "operationId": "batch_submit_user",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inference/batches/{batch_id}": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get batches",
+        "description": "[native] A batch of chat items as its owner sees it (User tier and up; an Operator or above sees any): status, counts and the items; `wait` (at most 25 s) holds the call until the batch ends, or with `after_done` until more items than that have ended. A batch another account submitted is a 404.",
+        "operationId": "batch_get_user",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Delete batches",
+        "description": "[native] Cancel a batch of chat items (User tier and up; an Operator or above may cancel any): the runner stops the running items, ends the rest as cancelled and keeps the results already finished. A batch another account submitted is a 404.",
+        "operationId": "batch_cancel_user",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/nodes/{node_id}/gpu/cards/hold": {
+      "post": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Create hold",
+        "description": "[native] POST /api/cluster/nodes/{node_id}/gpu/cards/hold: the same hold, for the cards the body's `gpu` names (a list of card indices and `GPU-...` UUIDs, the grammar of `noo cluster place --gpu`; required). The node's engines on those cards yield as a node-wide hold yields them (drain first, the same lease, expiry and refusals); engines on other cards keep serving and keep taking traffic. The cards are resolved to UUIDs here and sent to the agent as `gpu_devices`. A node whose agent does not advertise per-card holds is refused (`gpu_card_hold_unsupported`), never widened to the whole node. A gateway that predates per-card holds has no such route, so an older one answers 404 and nothing is held. Operator only; audited as `node_gpu_hold`.",
+        "operationId": "gpu_cards_hold",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/nodes/{node_id}/gpu/cards/release": {
+      "post": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Create release",
+        "description": "[native] POST /api/cluster/nodes/{node_id}/gpu/cards/release: ends the hold on the cards the body's `gpu` names (required; the grammar of a hold's), with the release's own `{operation_id?, generation?, force?, resume?: \"now\"}`: the ids must match each card's lease unless forced, and a body with no `operation_id` is a force of those cards. Each engine resumes when none of its cards is held any more. Operator only; audited as `node_gpu_release`.",
+        "operationId": "gpu_cards_release",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

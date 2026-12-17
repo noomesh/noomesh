@@ -73,7 +73,9 @@
 //! A declared class may be a **pool** (`noo cluster class set … --pool`):
 //! its non-degraded candidates are peers, not a failover order. Each
 //! request goes to the healthy one with the fewest requests this gateway
-//! has in flight to it, then the lowest heartbeat load, then position —
+//! has in flight to it, then the lowest heartbeat load, then position.
+//! Comparable replicas use recent completion times within idle or busy
+//! groups (see `pool_speed`) —
 //! so one class spreads across nodes instead of queueing on the first.
 //! Peers may serve different models (the operator declared them
 //! interchangeable); failover and `--degraded` work as in any class. A
@@ -489,6 +491,19 @@ impl Candidate {
         }
     }
 
+    /// Set the lane rank, for tests outside this module that need a lane in
+    /// a given state.
+    #[cfg(test)]
+    pub fn set_lane_rank(&mut self, rank: u8) {
+        self.lane_rank = rank;
+    }
+
+    /// The lane state's rank (0 serving, then on demand, then unconfirmed):
+    /// the key [`rank_key`] and [`pool_key`] order on.
+    pub fn lane_rank(&self) -> u8 {
+        self.lane_rank
+    }
+
     /// Thermal `critical` or quarantined: out of a dynamic default or a pool
     /// unless nothing else is left. The reason, for the logs.
     pub fn exclusion(&self) -> Option<String> {
@@ -545,7 +560,7 @@ impl ClassTable {
     pub fn ids(&self) -> Vec<String> {
         let mut out: Vec<String> = self.classes.iter().map(|c| c.name.clone()).collect();
         for (a, _) in &self.aliases {
-            if !out.iter().any(|x| x == a) {
+            if !out.iter().any(|x| same_model(x, a)) {
                 out.push(a.clone());
             }
         }
@@ -610,7 +625,7 @@ fn chat_model_for(n: &NodeFacts, placements: &[PlacementRow], backend: &str, rep
 
 /// Lower sorts first: vLLM, then a GPU-backed runtime, then CPU.
 fn engine_rank(backend: &str, gpu: bool) -> u8 {
-    if backend.starts_with("vllm") {
+    if crate::backend_key::is_vllm(backend) {
         0
     } else if gpu {
         1
@@ -677,6 +692,25 @@ pub fn full_rank(c: &Candidate, in_flight: usize) -> u32 {
 /// cannot order these differently.
 pub fn availability_key(c: &Candidate, in_flight: usize, stalled: bool) -> (u8, u8, u32) {
     (if stalled { 1 } else { 0 }, thermal_rank(c.thermal.as_deref()), full_rank(c, in_flight))
+}
+
+/// How well a candidate stands to start a request now, lowest best: the
+/// leading components of [`pool_key`] and [`rank_key`], in their order and
+/// before any in-flight, load, speed, engine or position tie-break:
+/// not degraded, healthy, [`availability_key`], lane state, GPU not shared.
+/// Caller affinity and the batch gate's lane steering may move a candidate
+/// ahead of another only when it stands no worse by this key; a test holds
+/// it to be exactly the leading part of both keys.
+pub type StandingKey = (u8, u8, (u8, u8, u32), u8, u8);
+
+pub fn standing_key(c: &Candidate, in_flight: usize, stalled: bool) -> StandingKey {
+    (
+        if c.degraded { 1 } else { 0 },
+        if c.healthy { 0 } else { 1 },
+        availability_key(c, in_flight, stalled),
+        c.lane_rank,
+        if c.gpu_shared { 1 } else { 0 },
+    )
 }
 
 /// The dynamic default's routing order, lowest first: non-degraded,
@@ -862,6 +896,97 @@ fn candidate(n: &NodeFacts, backend: &str, model: &str, position: usize, degrade
     }
 }
 
+/// The spelling a declared class is advertised under (`/v1/models`,
+/// `noo cluster class list`, routing logs).
+///
+/// One canonical id per model: a class whose `stored` name equals, ignoring
+/// ASCII case and a `:latest` tag ([`norm_model`]), the model its candidates
+/// serve takes the SERVED spelling. Which served spelling wins when the
+/// candidates disagree in case, deterministically:
+///   1. the first candidate, in declared order, that is placed and reports a
+///      model string matching the name (`reported`);
+///   2. else the first candidate's declared or placed model text matching the
+///      name (`texts`, the `=<model>` the operator typed);
+///   3. else the stored name.
+/// A name that is no model id (`chat-default`, `fast`) matches nothing and
+/// keeps its stored spelling exactly.
+pub fn advertised_name(stored: &str, reported: &[Option<String>], texts: &[String]) -> String {
+    reported
+        .iter()
+        .flatten()
+        .find(|m| same_model(m, stored))
+        .or_else(|| texts.iter().find(|m| !m.is_empty() && same_model(m, stored)))
+        .cloned()
+        .unwrap_or_else(|| stored.to_string())
+}
+
+/// `running` in lane order: per engine kind the default lane first, then the
+/// named lanes by name; the kinds keep the order they were reported in. A
+/// node with no named lane comes back exactly as it was.
+fn lanes_in_order(running: &[(String, String)]) -> Vec<&(String, String)> {
+    let mut out: Vec<&(String, String)> = running.iter().collect();
+    out.sort_by_key(|(b, _)| crate::backend_key::lane_of(b).map(str::to_string));
+    out
+}
+
+/// Two candidates that are lanes of one engine kind on one node.
+fn same_engine_on_node(a: &Candidate, b: &Candidate) -> bool {
+    a.node_id == b.node_id && crate::backend_key::kind_of(&a.backend) == crate::backend_key::kind_of(&b.backend)
+}
+
+/// A candidate's place among the lanes of its engine: the default lane
+/// first, then the named lanes by name.
+fn lane_order(c: &Candidate) -> (bool, String) {
+    let lane = crate::backend_key::lane_of(&c.backend);
+    (lane.is_some(), lane.unwrap_or("").to_string())
+}
+
+/// A declared class's candidates with the lanes each stands for, as
+/// `(declared position, candidate, lane covered by a bare kind)`.
+///
+/// `node/vllm` covers the default lane and the node's running named lanes of
+/// that kind that serve the same model, default first, then by lane name;
+/// each is its own candidate on the declared position. With `=model` it
+/// covers every named lane of the kind (the model check is the caller's). The
+/// model to match is the default lane's running model, or, with no default
+/// lane running, the first running lane's. A lane serving another model is
+/// reached by naming it (`node/vllm:b`) or by `=model`. A lane the class
+/// names itself (`node/vllm:b[=model][degraded]`) is the explicit entry's
+/// alone, at its declared position with its attributes, whichever side of the
+/// bare entry it stands on. A lane already listed is not listed again.
+fn expand_declared(nodes: &[NodeFacts], d: &DeclaredClass) -> Vec<(usize, DeclaredCandidate, bool)> {
+    let named = |node: &str, backend: &str| {
+        d.candidates.iter().any(|x| x.node_id == node && x.backend == backend && crate::backend_key::lane_of(&x.backend).is_some())
+    };
+    let mut out: Vec<(usize, DeclaredCandidate, bool)> = Vec::new();
+    for (i, dc) in d.candidates.iter().enumerate() {
+        let bare = crate::backend_key::parse(&dc.backend).is_ok_and(|(_, lane)| lane.is_none());
+        let mut found: Vec<(usize, DeclaredCandidate, bool)> = vec![(i, dc.clone(), false)];
+        if bare {
+            if let Some(n) = nodes.iter().find(|n| n.node_id == dc.node_id) {
+                let lanes: Vec<&(String, String)> =
+                    lanes_in_order(&n.running).into_iter().filter(|(b, _)| crate::backend_key::kind_of(b) == dc.backend).collect();
+                let reference = lanes.iter().find(|(b, _)| b == &dc.backend).or_else(|| lanes.first()).map(|(_, m)| norm_model(m));
+                for (b, m) in lanes {
+                    if crate::backend_key::lane_of(b).is_none() || named(&dc.node_id, b) {
+                        continue;
+                    }
+                    if dc.model.is_none() && reference.as_deref() != Some(norm_model(m).as_str()) {
+                        continue;
+                    }
+                    found.push((i, DeclaredCandidate { backend: b.clone(), ..dc.clone() }, true));
+                }
+            }
+        }
+        for f in found {
+            if !out.iter().any(|(_, o, _)| o.node_id == f.1.node_id && o.backend == f.1.backend) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
 /// Build the class table from facts.
 ///
 /// No configured default model takes part: an undeclared `chat-default` is
@@ -870,8 +995,8 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
     // Every served chat model, as the heartbeats report it.
     let mut served: Vec<Candidate> = Vec::new();
     for n in nodes {
-        for (bt, m) in &n.running {
-            if !INFERENCE_TYPES.contains(&bt.as_str()) || m.is_empty() {
+        for (bt, m) in lanes_in_order(&n.running) {
+            if !INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt)) || m.is_empty() {
                 continue;
             }
             if n.non_chat.iter().any(|b| b == bt) || n.model_missing.iter().any(|b| b == bt) {
@@ -912,8 +1037,16 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
     let mut classes: Vec<Class> = Vec::new();
     for (key, mut cands) in groups {
         cands.sort_by_key(derive_key);
-        for (i, c) in cands.iter_mut().enumerate() {
-            c.position = i;
+        // The lanes of one node's engine share a position: they rank equal
+        // and `rank` orders them by in-flight, then lane order.
+        let mut next = 0;
+        for i in 0..cands.len() {
+            if i > 0 && same_engine_on_node(&cands[i - 1], &cands[i]) && derive_key(&cands[i - 1]) == derive_key(&cands[i]) {
+                cands[i].position = cands[i - 1].position;
+            } else {
+                cands[i].position = next;
+            }
+            next = cands[i].position + 1;
         }
         classes.push(Class { name: spelling[&key].clone(), declared: false, candidates: cands, pool: false, dynamic: false });
     }
@@ -921,7 +1054,11 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
     // Declared classes override a derived class of the same name.
     for d in &decl.classes {
         let mut cands = Vec::with_capacity(d.candidates.len());
-        for (i, dc) in d.candidates.iter().enumerate() {
+        // Per candidate, in declared order: the model string its node
+        // reports right now (None when it is not placed), for
+        // [`advertised_name`].
+        let mut reported: Vec<Option<String>> = Vec::with_capacity(d.candidates.len());
+        for &(i, ref dc, lane_of_kind) in &expand_declared(nodes, d) {
             let placed_model = placements
                 .iter()
                 .filter(|(n, b, _, _)| n == &dc.node_id && b == &dc.backend)
@@ -941,6 +1078,11 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
                 ordered.extend(mine);
                 ordered.into_iter().find_map(|(_, m)| chat_model_for(n, placements, &dc.backend, m))
             });
+            // A named lane a bare declaration covers is a candidate for a
+            // model-qualified one only while it serves that model.
+            if lane_of_kind && dc.model.as_deref().is_some_and(|w| !running_model.as_deref().is_some_and(|m| same_model(w, m))) {
+                continue;
+            }
             let model = dc.model.clone().or(placed_model).or_else(|| running_model.clone()).unwrap_or_default();
             let (status, facts) = match node {
                 Some(n) => {
@@ -974,11 +1116,15 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
                 c.status = CandidateStatus::Unplaced;
                 c.health = lane_why(l);
             }
+            reported.push(if c.status == CandidateStatus::Placed { running_model.clone() } else { None });
             cands.push(c);
         }
-        let class = Class { name: d.name.clone(), declared: true, candidates: cands, pool: d.pool, dynamic: false };
-        // Declared names are stored lowercase; a derived class keeps the
-        // heartbeat's spelling (`google/gemma-4-12B-…`). Same model, one
+        let texts: Vec<String> = cands.iter().map(|c| c.model.clone()).collect();
+        let name = advertised_name(&d.name, &reported, &texts);
+        let class = Class { name, declared: true, candidates: cands, pool: d.pool, dynamic: false };
+        // A declared name may be stored in any case; a class named after its
+        // model is advertised under the spelling the nodes serve
+        // (`google/gemma-4-12B-…`, see [`advertised_name`]). Same model, one
         // class — the declaration replaces the derived one.
         if let Some(existing) = classes.iter_mut().find(|c| same_model(&c.name, &d.name)) {
             *existing = class;
@@ -1001,7 +1147,9 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
     let mut aliases: Vec<(String, String)> = BUILTIN_ALIASES.iter().map(|a| (a.to_string(), CHAT_DEFAULT.to_string())).collect();
     for (a, c) in &decl.aliases {
         if !aliases.iter().any(|(x, _)| x == a) {
-            aliases.push((a.clone(), c.clone()));
+            // An alias names its class under the class's advertised spelling.
+            let target = classes.iter().find(|k| same_model(&k.name, c)).map(|k| k.name.clone()).unwrap_or_else(|| c.clone());
+            aliases.push((a.clone(), target));
         }
     }
     for p in PURPOSE_ALIASES {
@@ -1151,12 +1299,17 @@ pub fn rank<'a>(
         if class.dynamic {
             eligible.sort_by_key(|c| rank_key(c, busy(c), stalled(c)));
         } else {
-            eligible.sort_by_key(|c| pool_key(c, busy(c), stalled(c)));
+            super::pool_speed::order(&mut eligible, busy, stalled);
         }
         out.order = eligible;
     } else {
         let mut v = routable;
-        v.sort_by_key(|c| order_key(c));
+        // Lanes of one declared candidate share its position: they stand
+        // after a stall, then after a lane the agent reports full (every
+        // caller counts, not only this gateway), then fewest in flight, then
+        // lane order. Candidates on different positions keep their declared
+        // order: the position is part of `order_key`, ahead of all of this.
+        v.sort_by_key(|c| (order_key(c), stalled(c), full_rank(c, busy(c)), busy(c), lane_order(c)));
         out.order = v;
     }
     out
@@ -1195,6 +1348,8 @@ pub struct Selection {
     /// `node/backend: reason` for every candidate left out or demoted.
     pub skipped: Vec<String>,
     pub last_resort: bool,
+    /// The class is a declared pool (its candidates are interchangeable).
+    pub pool: bool,
 }
 
 /// Why a request has no candidate.
@@ -1389,7 +1544,7 @@ pub fn select_with(
         c.rank = format!("fallback,{}", rank_reason(&c, busy(f), stalled(f)));
         candidates.push(c);
     }
-    Ok(Selection { class: class.name.clone(), label, candidates, skipped, last_resort: ranked.last_resort })
+    Ok(Selection { class: class.name.clone(), label, candidates, skipped, last_resort: ranked.last_resort, pool: class.pool })
 }
 
 /// Why a pinned node cannot take this request: unknown (422), present
@@ -1451,6 +1606,56 @@ pub fn set_lanes_paused(node_id: &str, backends: &[String]) {
             g.insert(node_id.to_string(), backends.to_vec());
         }
     }
+}
+
+/// Replace the node's marks with `new` only when they are still exactly
+/// `expected` (what the caller judged them by): a hold call that set marks
+/// meanwhile is never overwritten. True when replaced.
+pub fn replace_lanes_if(node_id: &str, expected: &[String], new: &[String]) -> bool {
+    let m = GPU_PAUSED_LANES.get_or_init(Default::default);
+    let Ok(mut g) = m.lock() else { return false };
+    let mut cur = g.get(node_id).cloned().unwrap_or_default();
+    cur.sort();
+    let mut want = expected.to_vec();
+    want.sort();
+    if cur != want {
+        return false;
+    }
+    if new.is_empty() {
+        g.remove(node_id);
+    } else {
+        g.insert(node_id.to_string(), new.to_vec());
+    }
+    true
+}
+
+static GPU_HOLD_GENERATION: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+/// Remember the `gpu_contention.generation` a hold or release answer returned
+/// for the node (the highest seen): the marks that call set belong to it.
+pub fn note_hold_generation(node_id: &str, generation: u64) {
+    let m = GPU_HOLD_GENERATION.get_or_init(Default::default);
+    if let Ok(mut g) = m.lock() {
+        let e = g.entry(node_id.to_string()).or_insert(0);
+        *e = (*e).max(generation);
+    }
+}
+
+/// The generation [`note_hold_generation`] last kept for the node, if any.
+pub fn hold_generation(node_id: &str) -> Option<u64> {
+    GPU_HOLD_GENERATION.get().and_then(|m| m.lock().ok()).and_then(|g| g.get(node_id).copied())
+}
+
+/// The lanes the gateway itself has marked paused on a node (what a hold call
+/// set), sorted; not the heartbeat's own list.
+pub fn lanes_marked(node_id: &str) -> Vec<String> {
+    let mut v = GPU_PAUSED_LANES
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(node_id).cloned())
+        .unwrap_or_default();
+    v.sort();
+    v
 }
 
 /// Is `(node, backend)` kept out of routing by a GPU hold in progress or in
@@ -1743,7 +1948,7 @@ fn unreported_backends(data: &Value, node_id: &str, non_chat: &[(String, String)
         .and_then(Value::as_object)
         .map(|o| {
             o.iter()
-                .filter(|(bt, m)| INFERENCE_TYPES.contains(&bt.as_str()) && m.as_str().is_none_or(str::is_empty))
+                .filter(|(bt, m)| INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt)) && m.as_str().is_none_or(str::is_empty))
                 .filter(|(bt, _)| !non_chat.iter().any(|(n, b)| n == node_id && b == *bt))
                 .filter(|(bt, _)| !warming(bt.as_str()))
                 .map(|(bt, _)| bt.clone())
@@ -2131,7 +2336,7 @@ pub async fn load_declarations(db: &sqlx::PgPool) -> Result<Declarations, sqlx::
     .await?;
     let mut classes: Vec<DeclaredClass> = Vec::new();
     for (class, _pos, node_id, backend, model, degraded, pool) in rows {
-        let c = match classes.iter_mut().find(|c| c.name == class) {
+        let c = match classes.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&class)) {
             Some(c) => c,
             None => {
                 classes.push(DeclaredClass { name: class.clone(), candidates: Vec::new(), pool: false });
@@ -2152,7 +2357,7 @@ pub async fn load_declarations(db: &sqlx::PgPool) -> Result<Declarations, sqlx::
 /// that point at it. One transaction: a half-written class is never read.
 pub async fn save_class(db: &sqlx::PgPool, class: &DeclaredClass, aliases: &[String]) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
-    sqlx::query("DELETE FROM noo_model_classes WHERE class = $1").bind(&class.name).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM noo_model_classes WHERE lower(class) = lower($1)").bind(&class.name).execute(&mut *tx).await?;
     for (i, c) in class.candidates.iter().enumerate() {
         sqlx::query(
             "INSERT INTO noo_model_classes (class, position, node_id, backend, model, degraded, pool, updated_at) \
@@ -2170,7 +2375,7 @@ pub async fn save_class(db: &sqlx::PgPool, class: &DeclaredClass, aliases: &[Str
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query("DELETE FROM noo_model_aliases WHERE class = $1").bind(&class.name).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM noo_model_aliases WHERE lower(class) = lower($1)").bind(&class.name).execute(&mut *tx).await?;
     for a in aliases {
         sqlx::query(
             "INSERT INTO noo_model_aliases (alias, class, updated_at) VALUES ($1, $2, NOW()) \
@@ -2189,8 +2394,8 @@ pub async fn save_class(db: &sqlx::PgPool, class: &DeclaredClass, aliases: &[Str
 /// Remove a class and its aliases. Returns how many candidate rows went.
 pub async fn delete_class(db: &sqlx::PgPool, name: &str) -> Result<u64, sqlx::Error> {
     let mut tx = db.begin().await?;
-    let res = sqlx::query("DELETE FROM noo_model_classes WHERE class = $1").bind(name).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM noo_model_aliases WHERE class = $1").bind(name).execute(&mut *tx).await?;
+    let res = sqlx::query("DELETE FROM noo_model_classes WHERE lower(class) = lower($1)").bind(name).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM noo_model_aliases WHERE lower(class) = lower($1)").bind(name).execute(&mut *tx).await?;
     tx.commit().await?;
     invalidate_cache();
     Ok(res.rows_affected())
@@ -2239,8 +2444,12 @@ pub fn alias_refusal(table: &ClassTable, alias: &str, class: &str) -> Option<Str
 /// a consumer may send, owned by `noomesh`, with the class's candidate and
 /// healthy counts. Never a node id, address or URL.
 pub fn catalogue(table: &ClassTable) -> Vec<Value> {
-    let mut out = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
     for c in &table.classes {
+        // One entry per normalised id, under the advertised spelling.
+        if out.iter().any(|v| v["id"].as_str().is_some_and(|id| same_model(id, &c.name))) {
+            continue;
+        }
         out.push(serde_json::json!({
             "id": c.name,
             "object": "model",
@@ -2249,10 +2458,11 @@ pub fn catalogue(table: &ClassTable) -> Vec<Value> {
         }));
     }
     for (alias, class) in &table.aliases {
-        if out.iter().any(|v| v["id"] == *alias) {
+        if out.iter().any(|v| v["id"].as_str().is_some_and(|id| same_model(id, alias))) {
             continue;
         }
         let (n, h) = table.class(class).map(|c| (c.routable_count(), c.healthy_count())).unwrap_or((0, 0));
+        let class = table.class(class).map(|c| c.name.as_str()).unwrap_or(class.as_str());
         out.push(serde_json::json!({
             "id": alias,
             "object": "model",
@@ -2658,12 +2868,169 @@ mod tests {
         let matching: Vec<&Class> = t.classes.iter().filter(|c| same_model(&c.name, HF)).collect();
         assert_eq!(matching.len(), 1, "one class, not a derived and a declared one: {:?}", t.classes.iter().map(|c| &c.name).collect::<Vec<_>>());
         assert!(matching[0].declared);
+        assert_eq!(matching[0].name, HF, "advertised under the spelling the node serves");
         let c = resolve_hint(&t, Some(HF)).unwrap();
         assert!(c.declared, "the exact pin reaches the declaration");
         assert_eq!(ordered(c, &[]).len(), 2);
         assert_eq!(ordered(c, &[])[1].node_id, "host6");
         let ids = t.ids();
         assert_eq!(ids.iter().filter(|i| same_model(i, HF)).count(), 1, "{ids:?}");
+    }
+
+    // ── one spelling per model ────────────────────────────────────────
+
+    const MIXED: &str = "org/model-12B-it";
+
+    fn dc(node: &str, model: Option<&str>) -> DeclaredCandidate {
+        DeclaredCandidate { node_id: node.into(), backend: "vllm".into(), model: model.map(str::to_string), degraded: false }
+    }
+
+    fn decl_of(name: &str, pool: bool, cands: Vec<DeclaredCandidate>) -> Declarations {
+        Declarations { classes: vec![DeclaredClass { name: name.into(), pool, candidates: cands }], aliases: vec![] }
+    }
+
+    fn ids(t: &ClassTable) -> Vec<String> {
+        catalogue(t).iter().map(|v| v["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// The standing key is the leading part of both ranking keys, whatever the
+    /// candidate's state: affinity and lane steering cannot judge "stands no
+    /// worse" by anything else than dev's own order does.
+    #[test]
+    fn the_standing_key_is_the_leading_part_of_the_pool_and_dynamic_keys() {
+        let slots = |total, in_flight| Some(Slots { in_flight, total, queued: 1 });
+        for degraded in [false, true] {
+            for healthy in [true, false] {
+                for lane_rank in [0u8, 1, 2] {
+                    for shared in [false, true] {
+                        for (sl, busy, stalled, thermal) in [(None, 0, false, None), (slots(2, 2), 0, false, None), (None, 3, true, None), (None, 1, false, Some("serious"))] {
+                            let mut c = Candidate::synthetic("n".into(), "vllm".into(), "m".into(), "https://n.example".into());
+                            c.degraded = degraded;
+                            c.healthy = healthy;
+                            c.lane_rank = lane_rank;
+                            c.gpu_shared = shared;
+                            c.slots = sl;
+                            c.thermal = thermal.map(str::to_string);
+                            let s = standing_key(&c, busy, stalled);
+                            let p = pool_key(&c, busy, stalled);
+                            assert_eq!((p.0, p.1, p.2, p.3, p.4), s);
+                            let r = rank_key(&c, busy, stalled);
+                            assert_eq!((r.0, r.1, r.2, r.3, r.4), s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A serving lane that has just stalled stands behind a free on-demand
+    /// one (availability comes before lane state), and a GPU shared with a
+    /// foreign workload stands behind an unshared one.
+    #[test]
+    fn availability_outranks_lane_state_and_a_shared_gpu_stands_behind() {
+        let mk = || Candidate::synthetic("n".into(), "vllm".into(), "m".into(), "https://n.example".into());
+        let (serving, mut on_demand) = (mk(), mk());
+        on_demand.lane_rank = 1;
+        assert!(standing_key(&serving, 0, true) > standing_key(&on_demand, 0, false), "a stalled serving lane stands behind a free on-demand one");
+        assert!(standing_key(&serving, 0, false) < standing_key(&on_demand, 0, false), "equally available: serving first");
+        let mut shared = mk();
+        shared.gpu_shared = true;
+        assert!(standing_key(&shared, 0, false) > standing_key(&mk(), 0, false));
+    }
+
+    /// The class's pool flag reaches the selection that affinity reads.
+    #[test]
+    fn the_selection_carries_the_classes_pool_flag() {
+        let nodes = vec![
+            node("a", "10.0.0.1", &[("vllm", MIXED)], &[], true, 1, 0.1),
+            node("b", "10.0.0.2", &[("vllm", MIXED)], &[], true, 1, 0.1),
+        ];
+        for pool in [true, false] {
+            let decl = decl_of("duo", pool, vec![dc("a", Some(MIXED)), dc("b", Some(MIXED))]);
+            let t = build_table(&nodes, &[], &decl);
+            let sel = select_with(&t, Some("duo"), None, false, &|_| false, &|_| 0, &|_| false).unwrap();
+            assert_eq!(sel.pool, pool);
+            assert_eq!(sel.pool, t.class("duo").unwrap().pool);
+        }
+    }
+
+    /// A pool stored lowercase whose nodes serve a mixed-case id is
+    /// advertised under the served spelling: one entry, no derived twin, and
+    /// every ASCII case of the id reaches it.
+    #[test]
+    fn a_lowercase_declared_pool_is_advertised_under_the_served_spelling() {
+        let nodes = vec![
+            node("a", "10.0.0.1", &[("vllm", MIXED)], &[], true, 1, 0.1),
+            node("b", "10.0.0.2", &[("vllm", MIXED)], &[], true, 1, 0.1),
+        ];
+        let decl = decl_of(&MIXED.to_ascii_lowercase(), true, vec![dc("a", Some(&MIXED.to_ascii_lowercase())), dc("b", Some(&MIXED.to_ascii_lowercase()))]);
+        let t = build_table(&nodes, &[], &decl);
+        let listed = ids(&t);
+        assert_eq!(listed.iter().filter(|i| same_model(i, MIXED)).count(), 1, "{listed:?}");
+        assert!(listed.iter().any(|i| i == MIXED), "{listed:?}");
+        let entry = catalogue(&t).into_iter().find(|v| v["id"] == MIXED).unwrap();
+        assert_eq!(entry["noo"]["class"], MIXED);
+        assert_eq!(entry["noo"]["declared"], true);
+        assert_eq!(t.classes.iter().filter(|c| same_model(&c.name, MIXED)).count(), 1, "no derived twin");
+        for hint in [MIXED.to_string(), MIXED.to_ascii_lowercase(), MIXED.to_ascii_uppercase()] {
+            let c = resolve_hint(&t, Some(&hint)).unwrap_or_else(|| panic!("{hint} resolves"));
+            assert_eq!(c.name, MIXED);
+            assert!(c.declared && c.pool, "{hint} reaches the declared pool");
+            assert_eq!(class_label(c), MIXED);
+        }
+    }
+
+    /// Candidates that report the id in different cases: the first one in
+    /// declared order that is reporting wins.
+    #[test]
+    fn candidates_disagreeing_in_case_pick_the_first_reporting_in_declared_order() {
+        let upper = "Org/Model-12B-it";
+        let lower = "org/model-12b-it";
+        let nodes = vec![
+            node("a", "10.0.0.1", &[("vllm", upper)], &[], true, 1, 0.1),
+            node("b", "10.0.0.2", &[("vllm", lower)], &[], true, 1, 0.1),
+        ];
+        let ab = build_table(&nodes, &[], &decl_of(lower, false, vec![dc("a", Some(lower)), dc("b", Some(lower))]));
+        assert_eq!(ab.class(lower).unwrap().name, upper);
+        let ba = build_table(&nodes, &[], &decl_of(lower, false, vec![dc("b", Some(lower)), dc("a", Some(lower))]));
+        assert_eq!(ba.class(upper).unwrap().name, lower);
+        // The first candidate is not reporting: the next one that is decides.
+        let only_a = vec![node("a", "10.0.0.1", &[("vllm", upper)], &[], true, 1, 0.1)];
+        let t = build_table(&only_a, &[], &decl_of(lower, false, vec![dc("zz", Some(lower)), dc("a", Some(lower))]));
+        assert_eq!(t.class(lower).unwrap().name, upper);
+        // The same input twice gives the same answer.
+        assert_eq!(ids(&ab), ids(&build_table(&nodes, &[], &decl_of(lower, false, vec![dc("a", Some(lower)), dc("b", Some(lower))]))));
+    }
+
+    /// Nothing reports: the declared `=<model>` text, else the stored name;
+    /// the class still lists.
+    #[test]
+    fn a_class_with_no_live_candidate_falls_back_to_the_declared_text_then_the_stored_name() {
+        let lower = MIXED.to_ascii_lowercase();
+        let t = build_table(&[], &[], &decl_of(&lower, false, vec![dc("a", Some(MIXED))]));
+        assert_eq!(t.class(&lower).unwrap().name, MIXED);
+        assert!(ids(&t).iter().any(|i| i == MIXED), "{:?}", ids(&t));
+        let t = build_table(&[], &[], &decl_of(&lower, false, vec![dc("a", None)]));
+        assert_eq!(t.class(MIXED).unwrap().name, lower);
+        assert!(ids(&t).contains(&lower), "{:?}", ids(&t));
+    }
+
+    /// A name that is no model id keeps its stored spelling; an alias works
+    /// in any case and names the class under its advertised spelling.
+    #[test]
+    fn a_non_model_name_is_untouched_and_an_alias_works_in_any_case() {
+        let nodes = vec![node("a", "10.0.0.1", &[("vllm", MIXED)], &[], true, 1, 0.1)];
+        let mut decl = decl_of("Fast", false, vec![dc("a", Some(MIXED))]);
+        decl.classes.push(DeclaredClass { name: MIXED.to_ascii_lowercase(), pool: false, candidates: vec![dc("a", Some(MIXED))] });
+        decl.aliases = vec![("quick".into(), MIXED.to_ascii_lowercase())];
+        let t = build_table(&nodes, &[], &decl);
+        assert!(t.classes.iter().any(|c| c.name == "Fast"), "stored name kept");
+        assert_eq!(resolve_hint(&t, Some("fast")).unwrap().name, "Fast");
+        assert_eq!(resolve_hint(&t, Some("QUICK")).unwrap().name, MIXED);
+        let quick = catalogue(&t).into_iter().find(|v| v["id"] == "quick").unwrap();
+        assert_eq!(quick["noo"]["class"], MIXED);
+        assert_eq!(advertised_name("chat-default", &[Some(MIXED.into())], &[MIXED.into()]), "chat-default");
+        assert_eq!(advertised_name("x:latest", &[Some("X".into())], &[]), "X", "the :latest rule applies");
     }
 
     // ── pools ────────────────────────────────────────────────────────
@@ -3823,5 +4190,564 @@ mod availability_before_lane_tests {
         let mut hot = free_serving.clone();
         hot.thermal = Some("serious".into());
         assert!(pool_key(&free_on_demand, 0, false) < pool_key(&hot, 0, false), "thermally serious");
+    }
+}
+
+/// Lanes of one node's engine (`vllm`, `vllm:b`) as separate candidates: a
+/// declared `node/vllm` covers every running lane of the kind, the lanes of
+/// one candidate share its position and its load, and each is held, stalled,
+/// counted and slotted by its own full key.
+#[cfg(test)]
+mod lane_routing_tests {
+    use super::*;
+    use serde_json::json;
+
+    const M1: &str = "org/model-a-12B";
+    const M2: &str = "org/model-b-12B";
+
+    fn n(id: &str, ip: &str, running: &[(&str, &str)]) -> NodeFacts {
+        NodeFacts {
+            node_id: id.into(),
+            ip: ip.into(),
+            running: running.iter().map(|(b, m)| (b.to_string(), m.to_string())).collect(),
+            load: Some(0.3),
+            tier: Some(1),
+            gpu: true,
+            heartbeat_age_secs: Some(5.0),
+            inbound_ok: true,
+            ..Default::default()
+        }
+    }
+
+    fn rows(r: &[(&str, &str, &str)]) -> Vec<PlacementRow> {
+        r.iter().map(|(node, b, m)| (node.to_string(), b.to_string(), Some(m.to_string()), "chat".to_string())).collect()
+    }
+
+    fn dcand(node: &str, backend: &str, model: Option<&str>) -> DeclaredCandidate {
+        DeclaredCandidate { node_id: node.into(), backend: backend.into(), model: model.map(str::to_string), degraded: false }
+    }
+
+    fn decl(pool: bool, cands: Vec<DeclaredCandidate>) -> Declarations {
+        Declarations { classes: vec![DeclaredClass { name: "lanes".into(), pool, candidates: cands }], aliases: vec![] }
+    }
+
+    /// `node/backend=model position status`, in the class's own order.
+    fn view(c: &Class) -> Vec<String> {
+        c.candidates
+            .iter()
+            .map(|c| {
+                let st = match c.status {
+                    CandidateStatus::Placed => "placed",
+                    CandidateStatus::Available => "available",
+                    CandidateStatus::Unplaced => "unplaced",
+                };
+                format!("{}/{}={} {} {st}", c.node_id, c.backend, c.model, c.position)
+            })
+            .collect()
+    }
+
+    fn two_lanes(id: &str, ip: &str) -> (NodeFacts, Vec<PlacementRow>) {
+        (n(id, ip, &[("vllm", M1), ("vllm:b", M2)]), rows(&[(id, "vllm", M1), (id, "vllm:b", M2)]))
+    }
+
+    /// Both lanes serve one model, as a second card joining a pool does.
+    fn same_lanes(id: &str, ip: &str) -> (NodeFacts, Vec<PlacementRow>) {
+        (n(id, ip, &[("vllm", M1), ("vllm:b", M1)]), rows(&[(id, "vllm", M1), (id, "vllm:b", M1)]))
+    }
+
+    fn by_backend<'a>(busy: &'a [(&'a str, usize)]) -> impl Fn(&Candidate) -> usize + 'a {
+        move |c: &Candidate| busy.iter().find(|(b, _)| *b == c.backend).map(|(_, n)| *n).unwrap_or(0)
+    }
+
+    fn backends(order: &[&Candidate]) -> Vec<String> {
+        order.iter().map(|c| format!("{}/{}", c.node_id, c.backend)).collect()
+    }
+
+    // A fixture, written out from the unmodified function's behaviour: one
+    // default lane, one degraded candidate that is only available.
+    #[test]
+    fn a_node_with_only_the_default_lane_yields_exactly_the_one_candidate_it_always_did() {
+        let a = n("golden-a", "100.64.0.201", &[("vllm", M1)]);
+        let mut b = n("golden-b", "100.64.0.202", &[("ollama", "gemma4:26b")]);
+        b.load = Some(0.1);
+        b.tier = Some(2);
+        b.available_models = vec!["gemma4:12b".into()];
+        let placements = rows(&[("golden-a", "vllm", M1), ("golden-b", "ollama", "gemma4:26b")]);
+        let declaration = decl(
+            false,
+            vec![dcand("golden-a", "vllm", None), DeclaredCandidate { degraded: true, ..dcand("golden-b", "ollama", Some("gemma4:12b")) }],
+        );
+        let t = build_table(&[a.clone(), b.clone()], &placements, &declaration);
+        let want_a = Candidate {
+            node_id: "golden-a".into(),
+            backend: "vllm".into(),
+            model: M1.into(),
+            declared_model: None,
+            position: 0,
+            degraded: false,
+            status: CandidateStatus::Placed,
+            healthy: true,
+            health: String::new(),
+            load: Some(0.3),
+            url: url_for(&a, "vllm"),
+            tier: Some(1),
+            gpu: true,
+            params_b: quality_of(&a, M1),
+            thermal: None,
+            quarantined: false,
+            gpu_shared: false,
+            slots: None,
+            class_label: String::new(),
+            rank: String::new(),
+            lane_state: None,
+            lane_rank: 0,
+            unplaced_lane: false,
+        };
+        let want_b = Candidate {
+            node_id: "golden-b".into(),
+            backend: "ollama".into(),
+            model: "gemma4:12b".into(),
+            declared_model: Some("gemma4:12b".into()),
+            position: 1,
+            degraded: true,
+            status: CandidateStatus::Available,
+            healthy: true,
+            health: String::new(),
+            load: Some(0.1),
+            url: url_for(&b, "ollama"),
+            tier: Some(2),
+            gpu: true,
+            params_b: quality_of(&b, "gemma4:12b"),
+            thermal: None,
+            quarantined: false,
+            gpu_shared: false,
+            slots: None,
+            class_label: String::new(),
+            rank: String::new(),
+            lane_state: None,
+            lane_rank: 0,
+            unplaced_lane: false,
+        };
+        let class = t.class("lanes").expect("declared");
+        assert_eq!(class.candidates, vec![want_a, want_b]);
+        assert_eq!((class.declared, class.pool, class.dynamic), (true, false, false));
+    }
+
+    #[test]
+    fn a_bare_kind_covers_the_default_lane_then_the_named_lanes_serving_its_model() {
+        let (node, placements) = same_lanes("lane-a", "100.64.0.203");
+        // Declared with the named lane reported first: the order is the lanes', not the report's.
+        let mut node = node;
+        node.running.reverse();
+        let t = build_table(&[node], &placements, &decl(false, vec![dcand("lane-a", "vllm", None)]));
+        assert_eq!(view(t.class("lanes").unwrap()), [format!("lane-a/vllm={M1} 0 placed"), format!("lane-a/vllm:b={M1} 0 placed")]);
+        // A lane serving another model is not covered: it is reached by naming it or by `=model`.
+        let (other, placements) = two_lanes("lane-a2", "100.64.0.231");
+        let t = build_table(&[other], &placements, &decl(false, vec![dcand("lane-a2", "vllm", None)]));
+        assert_eq!(view(t.class("lanes").unwrap()), [format!("lane-a2/vllm={M1} 0 placed")], "lane b serves another model");
+        // The model is compared as the class table spells models, not byte for byte.
+        let mut node = n("lane-a3", "100.64.0.232", &[("vllm", M1), ("vllm:b", "ORG/Model-A-12b")]);
+        node.running.reverse();
+        let t = build_table(&[node], &rows(&[("lane-a3", "vllm", M1), ("lane-a3", "vllm:b", "ORG/Model-A-12b")]), &decl(false, vec![dcand("lane-a3", "vllm", None)]));
+        assert_eq!(t.class("lanes").unwrap().candidates.len(), 2, "the same model in another spelling is the same model");
+        // No default lane running: the first running lane in lane order is the reference.
+        let only = n("lane-a4", "100.64.0.233", &[("vllm:c", M2), ("vllm:b", M1)]);
+        let t = build_table(&[only], &rows(&[("lane-a4", "vllm:c", M2), ("lane-a4", "vllm:b", M1)]), &decl(false, vec![dcand("lane-a4", "vllm", None)]));
+        assert_eq!(view(t.class("lanes").unwrap()), ["lane-a4/vllm= 0 unplaced".to_string(), format!("lane-a4/vllm:b={M1} 0 placed")]);
+    }
+
+    #[test]
+    fn a_model_qualified_bare_kind_keeps_only_the_lanes_serving_that_model() {
+        let (node, placements) = two_lanes("lane-b", "100.64.0.204");
+        let t = build_table(std::slice::from_ref(&node), &placements, &decl(false, vec![dcand("lane-b", "vllm", Some(M1))]));
+        assert_eq!(view(t.class("lanes").unwrap()), [format!("lane-b/vllm={M1} 0 placed")], "lane b serves another model");
+        let t = build_table(std::slice::from_ref(&node), &placements, &decl(false, vec![dcand("lane-b", "vllm", Some(M2))]));
+        // The default lane's own candidate is as it always was (its model is not
+        // what it runs: only available); the named lane serving M2 joins it.
+        assert_eq!(view(t.class("lanes").unwrap()), [format!("lane-b/vllm={M2} 0 unplaced"), format!("lane-b/vllm:b={M2} 0 placed")]);
+    }
+
+    #[test]
+    fn a_named_lane_in_the_declaration_is_exactly_that_lane() {
+        let (node, placements) = two_lanes("lane-c", "100.64.0.205");
+        let t = build_table(std::slice::from_ref(&node), &placements, &decl(false, vec![dcand("lane-c", "vllm:b", None)]));
+        assert_eq!(view(t.class("lanes").unwrap()), [format!("lane-c/vllm:b={M2} 0 placed")]);
+        // With a model: as for any candidate, the declaration says what it expects.
+        let t = build_table(std::slice::from_ref(&node), &placements, &decl(false, vec![dcand("lane-c", "vllm:b", Some(M1))]));
+        let c = &t.class("lanes").unwrap().candidates;
+        assert_eq!((c.len(), c[0].backend.as_str(), c[0].status), (1, "vllm:b", CandidateStatus::Unplaced));
+    }
+
+    #[test]
+    fn a_lane_that_is_not_running_is_a_candidate_that_is_unplaced() {
+        let (node, placements) = two_lanes("lane-d", "100.64.0.206");
+        let t = build_table(std::slice::from_ref(&node), &placements, &decl(false, vec![dcand("lane-d", "vllm:c", None)]));
+        let c = &t.class("lanes").unwrap().candidates;
+        assert_eq!((c.len(), c[0].backend.as_str(), c[0].status), (1, "vllm:c", CandidateStatus::Unplaced));
+        // A bare kind with no default lane running: its own (unplaced) candidate stays, the running lane joins it.
+        let only_b = n("lane-d", "100.64.0.206", &[("vllm:b", M2)]);
+        let t = build_table(&[only_b], &rows(&[("lane-d", "vllm:b", M2)]), &decl(false, vec![dcand("lane-d", "vllm", None)]));
+        assert_eq!(view(t.class("lanes").unwrap()), ["lane-d/vllm= 0 unplaced".to_string(), format!("lane-d/vllm:b={M2} 0 placed")]);
+        assert_eq!(ordered_by(t.class("lanes").unwrap(), &[], &|_| 0).len(), 1, "only the running lane routes");
+    }
+
+    #[test]
+    fn other_kinds_and_a_lane_listed_twice_are_untouched() {
+        let node = n("lane-e", "100.64.0.207", &[("ollama", "gemma4:12b"), ("vllm:b", M2), ("vllm", M1)]);
+        let placements = rows(&[("lane-e", "ollama", "gemma4:12b"), ("lane-e", "vllm:b", M2), ("lane-e", "vllm", M1)]);
+        let t = build_table(std::slice::from_ref(&node), &placements, &decl(false, vec![dcand("lane-e", "ollama", None)]));
+        assert_eq!(view(t.class("lanes").unwrap()), ["lane-e/ollama=gemma4:12b 0 placed".to_string()]);
+        // `vllm:b` named first, then the bare kind that also covers it: once.
+        let t = build_table(std::slice::from_ref(&node), &placements, &decl(false, vec![dcand("lane-e", "vllm:b", None), dcand("lane-e", "vllm", None)]));
+        assert_eq!(view(t.class("lanes").unwrap()), [format!("lane-e/vllm:b={M2} 0 placed"), format!("lane-e/vllm={M1} 1 placed")]);
+    }
+
+    #[test]
+    fn a_pool_splits_across_the_lanes_of_one_node_and_across_nodes() {
+        let (la, pa) = same_lanes("pool-a", "100.64.0.208");
+        let lb = n("pool-b", "100.64.0.209", &[("vllm", M1)]);
+        let mut placements = pa;
+        placements.extend(rows(&[("pool-b", "vllm", M1)]));
+        let t = build_table(&[la, lb], &placements, &decl(true, vec![dcand("pool-a", "vllm", None), dcand("pool-b", "vllm", None)]));
+        let c = t.class("lanes").unwrap();
+        let busy_of = |c: &Candidate| match (c.node_id.as_str(), c.backend.as_str()) {
+            ("pool-a", "vllm") => 2,
+            ("pool-a", "vllm:b") => 0,
+            _ => 1,
+        };
+        // Fewest in flight first; each lane has its own count.
+        assert_eq!(backends(&ordered_by(c, &[], &busy_of)), ["pool-a/vllm:b", "pool-b/vllm", "pool-a/vllm"]);
+        // Idle: one node's lanes stay together in lane order behind the lower load.
+        let idle = backends(&ordered_by(c, &[], &|_| 0));
+        assert_eq!(idle[0..2], ["pool-a/vllm", "pool-a/vllm:b"], "{idle:?}");
+        // Excluding by (url, backend) takes one lane out, not the node's other lane.
+        let (url, b) = (c.candidates[0].url.clone(), "vllm".to_string());
+        assert_eq!(backends(&ordered(c, &[(url, b)])).len(), 2);
+    }
+
+    #[test]
+    fn pool_speed_compares_a_lane_with_its_kind_and_keeps_samples_per_full_key() {
+        use crate::repo::request_trace::ReplicaSample;
+        let sample = |node: &str, backend: &str, ms: i64| ReplicaSample {
+            node: node.into(),
+            backend: backend.into(),
+            model: M1.into(),
+            ms,
+            prompt: 500,
+            completion: 40,
+        };
+        // Case 1: the plain replica on another node is quick, the lanes slow.
+        // Case 2: lane b of the first node is quick, the others slow. Samples
+        // are per (node, backend, model): vllm and vllm:b of one node carry
+        // their own. One update: the snapshot is process-wide.
+        crate::coordinator::pool_speed::update(vec![
+            sample("sp1-a", "vllm", 9000),
+            sample("sp1-a", "vllm:b", 9000),
+            sample("sp1-b", "vllm", 3000),
+            sample("sp2-a", "vllm", 9000),
+            sample("sp2-a", "vllm:b", 3000),
+            sample("sp2-b", "vllm", 9000),
+            sample("sp3-a", "vllm", 9000),
+            sample("sp3-b", "ollama", 3000),
+        ]);
+        let pool = |a: &str, b: &str, b_backend: &str| {
+            let (la, pa) = same_lanes(a, "100.64.0.210");
+            let lb = n(b, "100.64.0.241", &[(b_backend, M1)]);
+            let mut placements = pa;
+            placements.extend(rows(&[(b, b_backend, M1)]));
+            build_table(&[la, lb], &placements, &decl(true, vec![dcand(a, "vllm", None), dcand(b, b_backend, None)]))
+        };
+        let t = pool("sp1-a", "sp1-b", "vllm");
+        // A/vllm, A/vllm:b and B/vllm are one group: the quick one goes first.
+        assert_eq!(backends(&ordered_by(t.class("lanes").unwrap(), &[], &|_| 0)), ["sp1-b/vllm", "sp1-a/vllm", "sp1-a/vllm:b"]);
+        let t = pool("sp2-a", "sp2-b", "vllm");
+        assert_eq!(backends(&ordered_by(t.class("lanes").unwrap(), &[], &|_| 0)), ["sp2-a/vllm:b", "sp2-a/vllm", "sp2-b/vllm"]);
+        // Occupancy still decides ahead of speed: a busy quick lane stands behind an idle slow one.
+        assert_eq!(
+            backends(&ordered_by(t.class("lanes").unwrap(), &[], &by_backend(&[("vllm:b", 1)]))),
+            ["sp2-a/vllm", "sp2-b/vllm", "sp2-a/vllm:b"]
+        );
+        // A different engine kind is never compared: the order is the pool's own.
+        let t = pool("sp3-a", "sp3-b", "ollama");
+        assert_eq!(backends(&ordered_by(t.class("lanes").unwrap(), &[], &|_| 0)), ["sp3-a/vllm", "sp3-a/vllm:b", "sp3-b/ollama"]);
+    }
+
+    // Written from the unmodified base functions (`derive_key`, `pool_key`):
+    // plain keys only, no lane anywhere.
+    #[test]
+    fn derived_and_pool_orders_of_plain_keys_are_the_base_orders() {
+        let m = "gemma4:12b";
+        let mut cpu = n("gold-r", "100.64.0.251", &[("ollama", m)]);
+        cpu.gpu = false;
+        cpu.tier = Some(1);
+        cpu.load = Some(0.1);
+        let mut p = n("gold-p", "100.64.0.252", &[("ollama", m)]);
+        p.tier = Some(1);
+        p.load = Some(0.2);
+        let mut s = n("gold-s", "100.64.0.253", &[("ollama", m)]);
+        s.tier = Some(1);
+        s.load = Some(0.1);
+        let mut q = n("gold-q", "100.64.0.254", &[("vllm", m)]);
+        q.tier = Some(3);
+        q.load = Some(0.8);
+        let nodes = [cpu, p, s, q];
+        let placements = rows(&[("gold-r", "ollama", m), ("gold-p", "ollama", m), ("gold-s", "ollama", m), ("gold-q", "vllm", m)]);
+        let t = build_table(&nodes, &placements, &Declarations::default());
+        // derive_key = (lane_rank, engine_rank, tier, load x100): vLLM first;
+        // then a GPU runtime by tier then load (s .1 before p .2); the CPU one last.
+        let derived = t.class(m).unwrap();
+        let pos = |c: &Class| c.candidates.iter().map(|c| format!("{}/{}@{}", c.node_id, c.backend, c.position)).collect::<Vec<_>>();
+        assert_eq!(pos(derived), ["gold-q/vllm@0", "gold-s/ollama@1", "gold-p/ollama@2", "gold-r/ollama@3"]);
+        let busy_any = |c: &Candidate| if c.node_id == "gold-q" { 9 } else { 0 };
+        assert_eq!(backends(&ordered_by(derived, &[], &busy_any)), ["gold-q/vllm", "gold-s/ollama", "gold-p/ollama", "gold-r/ollama"], "positions differ: the derived order holds under any load");
+
+        // A pool of three plain replicas: pool_key = (degraded, healthy,
+        // (stalled, thermal, full), lane, shared, in_flight, load x100, position).
+        let mk = |id: &str, ip: &str, load: f64| {
+            let mut f = n(id, ip, &[("vllm", M1)]);
+            f.load = Some(load);
+            f
+        };
+        let pool_nodes = [mk("gold-pa", "100.64.0.161", 0.5), mk("gold-pb", "100.64.0.162", 0.2), mk("gold-pc", "100.64.0.163", 0.2)];
+        let pool_rows = rows(&[("gold-pa", "vllm", M1), ("gold-pb", "vllm", M1), ("gold-pc", "vllm", M1)]);
+        let d = decl(true, vec![dcand("gold-pa", "vllm", None), dcand("gold-pb", "vllm", None), dcand("gold-pc", "vllm", None)]);
+        let t = build_table(&pool_nodes, &pool_rows, &d);
+        let c = t.class("lanes").unwrap();
+        fn by<'a>(busy: &'a [(&'a str, usize)]) -> impl Fn(&Candidate) -> usize + 'a {
+            move |c: &Candidate| busy.iter().find(|(id, _)| *id == c.node_id).map(|(_, n)| *n).unwrap_or(0)
+        }
+        // Idle: load, then position (b before c on the load tie).
+        assert_eq!(backends(&ordered_by(c, &[], &|_| 0)), ["gold-pb/vllm", "gold-pc/vllm", "gold-pa/vllm"]);
+        // In flight comes before load: a 0, c 1, b 2.
+        assert_eq!(backends(&ordered_by(c, &[], &by(&[("gold-pb", 2), ("gold-pc", 1)]))), ["gold-pa/vllm", "gold-pc/vllm", "gold-pb/vllm"]);
+        // A stalled replica is after every non-stalled one.
+        let stalled = |c: &Candidate| c.node_id == "gold-pb";
+        assert_eq!(backends(&rank(c, &|_| false, &|_| 0, &stalled).order), ["gold-pc/vllm", "gold-pa/vllm", "gold-pb/vllm"]);
+    }
+
+    #[test]
+    fn in_a_declared_order_class_lanes_share_one_position_and_balance_among_themselves() {
+        let (la, pa) = same_lanes("order-a", "100.64.0.211");
+        let lb = n("order-b", "100.64.0.212", &[("ollama", "gemma4:12b")]);
+        let mut placements = pa;
+        placements.extend(rows(&[("order-b", "ollama", "gemma4:12b")]));
+        let t = build_table(&[la, lb], &placements, &decl(false, vec![dcand("order-a", "vllm", None), dcand("order-b", "ollama", None)]));
+        let c = t.class("lanes").unwrap();
+        assert_eq!(c.candidates.iter().map(|c| c.position).collect::<Vec<_>>(), [0, 0, 1]);
+        assert!(!c.pool);
+        let order = |busy: &[(&str, usize)]| backends(&rank(c, &|_| false, &by_backend(busy), &|_| false).order);
+        // Equal: default lane, then the named lane, then the next declared candidate.
+        assert_eq!(order(&[]), ["order-a/vllm", "order-a/vllm:b", "order-b/ollama"]);
+        // The lane with fewer in flight goes first; the next declared candidate stays after both.
+        assert_eq!(order(&[("vllm", 3)]), ["order-a/vllm:b", "order-a/vllm", "order-b/ollama"]);
+        assert_eq!(order(&[("vllm", 9), ("vllm:b", 9), ("ollama", 0)]), ["order-a/vllm", "order-a/vllm:b", "order-b/ollama"]);
+        // A stalled lane stands behind its sibling whatever the counts.
+        let stalled = |c: &Candidate| c.backend == "vllm";
+        assert_eq!(backends(&rank(c, &|_| false, &by_backend(&[("vllm:b", 5)]), &stalled).order), ["order-a/vllm:b", "order-a/vllm", "order-b/ollama"]);
+    }
+
+    #[test]
+    fn a_lane_the_agent_reports_full_stands_after_a_sibling_with_room() {
+        // The default lane is full from callers this gateway cannot see: its
+        // own count is 0, the agent's is the whole slot count.
+        let rec = json!({"id": "full-lane-node", "ip_address": "100.64.0.237", "last_heartbeat": 1000.0,
+            "running_backends": {"vllm": M1, "vllm:b": M1},
+            "backend_containers": {
+                "vllm": {"running": true, "serving": true, "in_flight": 4, "slots": 4, "queued": 1},
+                "vllm:b": {"running": true, "serving": true, "in_flight": 1, "slots": 4, "queued": 0}}});
+        let f = node_facts_from_kv("full-lane-node", &rec, &[], 1005.0);
+        let other = n("full-lane-other", "100.64.0.238", &[("vllm", M1)]);
+        let mut placements = rows(&[("full-lane-node", "vllm", M1), ("full-lane-node", "vllm:b", M1)]);
+        placements.extend(rows(&[("full-lane-other", "vllm", M1)]));
+        let d = decl(false, vec![dcand("full-lane-node", "vllm", None), dcand("full-lane-other", "vllm", None)]);
+        let t = build_table(&[f, other], &placements, &d);
+        let c = t.class("lanes").unwrap();
+        // One position, so the full lane stands after its sibling; the next declared candidate stays after both.
+        let got = backends(&rank(c, &|_| false, &|_| 0, &|_| false).order);
+        assert_eq!(got, ["full-lane-node/vllm:b", "full-lane-node/vllm", "full-lane-other/vllm"]);
+        // Free on both: lane order, as before. (A sibling with room beats a full one whatever the in-flight counts.)
+        let by = by_backend(&[("vllm:b", 3)]);
+        assert_eq!(backends(&rank(c, &|_| false, &by, &|_| false).order)[..2], ["full-lane-node/vllm:b", "full-lane-node/vllm"]);
+    }
+
+    #[test]
+    fn declared_candidates_on_different_positions_keep_their_declared_order_under_any_load() {
+        let (la, pa) = same_lanes("keep-a", "100.64.0.213");
+        let lb = n("keep-b", "100.64.0.214", &[("vllm", M1)]);
+        let mut placements = pa;
+        placements.extend(rows(&[("keep-b", "vllm", M1)]));
+        let d = decl(false, vec![dcand("keep-b", "vllm", None), dcand("keep-a", "vllm", None)]);
+        let t = build_table(&[la, lb], &placements, &d);
+        let c = t.class("lanes").unwrap();
+        for busy in [vec![], vec![("vllm", 7)], vec![("vllm:b", 7)]] {
+            let got = backends(&rank(c, &|_| false, &by_backend(&busy), &|_| false).order);
+            assert_eq!(got[0], "keep-b/vllm", "{busy:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn dynamic_and_derived_lanes_of_one_node_and_model_tie_break_on_in_flight_then_lane_order() {
+        let node = n("dyn-a", "100.64.0.215", &[("vllm:b", M1), ("vllm", M1)]);
+        let placements = rows(&[("dyn-a", "vllm", M1), ("dyn-a", "vllm:b", M1)]);
+        let t = build_table(&[node], &placements, &Declarations::default());
+        // The dynamic default: lane order when idle, the less busy lane first otherwise.
+        let dynamic = t.class(CHAT_DEFAULT).unwrap();
+        assert!(dynamic.dynamic);
+        let order = |c: &Class, busy: &[(&str, usize)]| backends(&rank(c, &|_| false, &by_backend(busy), &|_| false).order);
+        assert_eq!(order(dynamic, &[]), ["dyn-a/vllm", "dyn-a/vllm:b"]);
+        assert_eq!(order(dynamic, &[("vllm", 1)]), ["dyn-a/vllm:b", "dyn-a/vllm"]);
+        // The model's derived class: both lanes on one position.
+        let derived = t.class(M1).unwrap();
+        assert_eq!(derived.candidates.iter().map(|c| c.position).collect::<Vec<_>>(), [0, 0]);
+        assert_eq!(order(derived, &[]), ["dyn-a/vllm", "dyn-a/vllm:b"]);
+        assert_eq!(order(derived, &[("vllm", 2)]), ["dyn-a/vllm:b", "dyn-a/vllm"]);
+        // Another node's engine of the same model still has a position of its own.
+        let other = n("dyn-b", "100.64.0.216", &[("vllm", M1)]);
+        let both = rows(&[("dyn-a", "vllm", M1), ("dyn-a", "vllm:b", M1), ("dyn-b", "vllm", M1)]);
+        let t = build_table(&[n("dyn-a", "100.64.0.215", &[("vllm", M1), ("vllm:b", M1)]), other], &both, &Declarations::default());
+        let positions: Vec<usize> = t.class(M1).unwrap().candidates.iter().map(|c| c.position).collect();
+        assert_eq!(positions, [0, 0, 1], "the other node's candidate is after the lanes");
+    }
+
+    #[test]
+    fn a_ticket_stall_and_slot_count_belong_to_one_lane() {
+        // In flight: a ticket on lane b is not a request on the default lane.
+        let url = "https://192.0.2.91:8081";
+        let ticket = InFlight::open(url, "vllm:b");
+        assert_eq!((in_flight(url, "vllm:b"), in_flight(url, "vllm")), (1, 0));
+        drop(ticket);
+        // Stalled: one lane at a time.
+        let (la, pa) = same_lanes("stall-lane-node", "100.64.0.217");
+        let t = build_table(&[la], &pa, &decl(true, vec![dcand("stall-lane-node", "vllm", None)]));
+        let url = t.class("lanes").unwrap().candidates[0].url.clone();
+        note_stall(&url, "vllm:b");
+        assert!(recently_stalled(&url, "vllm:b") && !recently_stalled(&url, "vllm"));
+        let sel = select(&t, Some("lanes"), None, false, &|_| false).expect("selects");
+        assert_eq!(sel.candidates.iter().map(|c| c.backend.as_str()).collect::<Vec<_>>(), ["vllm", "vllm:b"], "the stalled lane stands behind its sibling");
+        assert!(sel.skipped.iter().any(|s| s.contains("vllm:b") && s.contains("stalled")), "{:?}", sel.skipped);
+        assert!(!sel.skipped.iter().any(|s| s.ends_with("/vllm: stalled in the last 300s (demoted)")), "{:?}", sel.skipped);
+        // Slots: each lane's own occupancy from its own `backend_containers` entry.
+        let rec = json!({"id": "slot-lane-node", "ip_address": "100.64.0.218", "last_heartbeat": 1000.0,
+            "running_backends": {"vllm": M1, "vllm:b": M1},
+            "backend_containers": {
+                "vllm": {"running": true, "serving": true, "in_flight": 4, "slots": 4, "queued": 2},
+                "vllm:b": {"running": true, "serving": true, "in_flight": 0, "slots": 4, "queued": 0}}});
+        let f = node_facts_from_kv("slot-lane-node", &rec, &[], 1005.0);
+        let t = build_table(std::slice::from_ref(&f), &[], &Declarations::default());
+        let by: Vec<(String, Option<Slots>)> = t.class(CHAT_DEFAULT).unwrap().candidates.iter().map(|c| (c.backend.clone(), c.slots)).collect();
+        assert!(by.contains(&("vllm".into(), Some(Slots { in_flight: 4, total: 4, queued: 2 }))), "{by:?}");
+        assert!(by.contains(&("vllm:b".into(), Some(Slots { in_flight: 0, total: 4, queued: 0 }))), "{by:?}");
+        // The full lane ranks after the free one in the dynamic default.
+        let order = rank(t.class(CHAT_DEFAULT).unwrap(), &|_| false, &|_| 0, &|_| false).order;
+        assert_eq!(backends(&order), ["slot-lane-node/vllm:b", "slot-lane-node/vllm"]);
+    }
+
+    #[test]
+    fn a_held_lane_is_skipped_and_a_node_wide_hold_takes_every_lane() {
+        let (la, pa) = two_lanes("held-lane-node", "100.64.0.219");
+        let served = |t: &ClassTable| -> Vec<String> {
+            t.class(CHAT_DEFAULT).map(|c| c.candidates.iter().map(|c| c.backend.clone()).collect()).unwrap_or_default()
+        };
+        let with = |paused: &[&str]| {
+            let mut f = la.clone();
+            f.paused_backends = paused.iter().map(|s| s.to_string()).collect();
+            build_table(&[f], &pa, &Declarations::default())
+        };
+        assert_eq!(served(&with(&["vllm:b"])), ["vllm"], "lane b held, the default keeps serving");
+        assert_eq!(served(&with(&["vllm"])), ["vllm:b"], "and the other way round");
+        assert!(served(&with(&["vllm", "vllm:b"])).is_empty(), "the node-wide hold's paused list names every lane");
+        // The gateway's own marks, before the heartbeat says so.
+        let id = "held-lane-node";
+        set_lanes_paused(id, &["vllm:b".to_string()]);
+        assert!(lane_held(id, "vllm:b") && !lane_held(id, "vllm"));
+        assert_eq!(served(&with(&[])), ["vllm"]);
+        set_lanes_paused(id, &["vllm".to_string(), "vllm:b".to_string()]);
+        assert!(served(&with(&[])).is_empty());
+        set_lanes_paused(id, &[]);
+        set_node_draining(id, true);
+        assert!(lane_held(id, "vllm") && lane_held(id, "vllm:b") && served(&with(&[])).is_empty(), "a drain holds every lane");
+        set_node_draining(id, false);
+        assert_eq!(served(&with(&[])).len(), 2, "released");
+    }
+
+    // The hold marks take lanes out of the dynamic default and the derived
+    // classes. A declared class never reads them: its lanes stay listed and a
+    // held node refuses at its own admission, where the request fails over.
+    #[test]
+    fn a_declared_class_keeps_its_lanes_listed_through_a_hold_and_a_drain() {
+        let (la, pa) = same_lanes("held-decl-node", "100.64.0.234");
+        let id = "held-decl-node";
+        let listed = |f: NodeFacts| {
+            let t = build_table(&[f], &pa, &decl(false, vec![dcand(id, "vllm", None)]));
+            view(t.class("lanes").unwrap())
+        };
+        let all = [format!("{id}/vllm={M1} 0 placed"), format!("{id}/vllm:b={M1} 0 placed")];
+        assert_eq!(listed(la.clone()), all);
+        let mut paused = la.clone();
+        paused.paused_backends = vec!["vllm".into(), "vllm:b".into()];
+        assert_eq!(listed(paused), all, "the heartbeat's paused list does not take a declared candidate out");
+        set_node_draining(id, true);
+        assert_eq!(listed(la.clone()), all, "a drain does not either");
+        // The dynamic default and the derived class of the same facts do drop them.
+        assert!(build_table(std::slice::from_ref(&la), &pa, &Declarations::default()).class(CHAT_DEFAULT).is_none());
+        assert!(build_table(&[la], &pa, &Declarations::default()).class(M1).is_none());
+        set_node_draining(id, false);
+    }
+
+    #[test]
+    fn an_explicit_lane_entry_wins_over_the_bare_kinds_expansion_in_either_order() {
+        let id = "explicit-node";
+        let (node, placements) = same_lanes(id, "100.64.0.235");
+        let bare = dcand(id, "vllm", None);
+        let degraded_b = DeclaredCandidate { degraded: true, ..dcand(id, "vllm:b", None) };
+        let other = n("explicit-other", "100.64.0.236", &[("vllm", M1)]);
+        let mut placements = placements;
+        placements.extend(rows(&[("explicit-other", "vllm", M1)]));
+        let nodes = [node, other];
+        let table = |cands: Vec<DeclaredCandidate>| build_table(&nodes, &placements, &decl(false, cands));
+        let shape = |t: &ClassTable| {
+            t.class("lanes").unwrap().candidates.iter().map(|c| format!("{}/{}@{}{}", c.node_id, c.backend, c.position, if c.degraded { " degraded" } else { "" })).collect::<Vec<_>>()
+        };
+        // Bare first: lane b is the explicit entry's, once, degraded, on its own position.
+        let t = table(vec![bare.clone(), dcand("explicit-other", "vllm", None), degraded_b.clone()]);
+        assert_eq!(shape(&t), [format!("{id}/vllm@0"), "explicit-other/vllm@1".to_string(), format!("{id}/vllm:b@2 degraded")]);
+        // Explicit first: the same candidate, on its earlier position, and the bare entry covers no lane b.
+        let t = table(vec![degraded_b.clone(), bare.clone(), dcand("explicit-other", "vllm", None)]);
+        assert_eq!(shape(&t), [format!("{id}/vllm:b@0 degraded"), format!("{id}/vllm@1"), "explicit-other/vllm@2".to_string()]);
+        // The explicit entry's model qualifier is the lane's expectation.
+        let t = table(vec![bare, DeclaredCandidate { model: Some(M2.into()), ..dcand(id, "vllm:b", None) }]);
+        let c = &t.class("lanes").unwrap().candidates;
+        assert_eq!((c.len(), c[1].backend.as_str(), c[1].declared_model.as_deref(), c[1].status), (2, "vllm:b", Some(M2), CandidateStatus::Unplaced));
+    }
+
+    #[test]
+    fn a_lane_key_ranks_and_filters_as_its_kind_and_a_malformed_key_is_no_engine() {
+        assert_eq!(engine_rank("vllm", true), 0);
+        assert_eq!(engine_rank("vllm:b", false), 0);
+        assert_eq!(engine_rank("vllm-secondary", false), 0);
+        assert_eq!(engine_rank("ollama", true), 1);
+        assert_eq!(engine_rank("vllm:", true), 1, "a malformed key names no engine");
+        let node = n("kind-lane-node", "100.64.0.220", &[("vllm:b", M1), ("vllm:", M1), ("vllm:B", M1)]);
+        let t = build_table(std::slice::from_ref(&node), &[], &Declarations::default());
+        let all: Vec<&str> = t.class(CHAT_DEFAULT).unwrap().candidates.iter().map(|c| c.backend.as_str()).collect();
+        assert_eq!(all, ["vllm:b"], "{all:?}");
+        // A lane that lists no model is `unreported` like any backend.
+        let rec = json!({"id": "kind-lane-node", "running_backends": {"vllm:b": "", "vllm": M1}});
+        assert_eq!(node_facts_from_kv("kind-lane-node", &rec, &[], 0.0).unreported, ["vllm:b"]);
+    }
+
+    #[test]
+    fn the_touched_classes_functions_name_no_engine_on_a_backend_variable() {
+        use crate::test_src::{fn_body, own_code};
+        let code = own_code(include_str!("classes.rs"));
+        for marker in ["fn engine_rank(", "pub fn build_table(", "fn unreported_backends(", "fn expand_declared(", "fn lanes_in_order(", "pub fn rank<'a>("] {
+            let body = fn_body(&code, marker);
+            for pat in ["starts_with(\"vllm", "== \"vllm", "== \"ollama", "== \"llamacpp", "!= \"vllm", "INFERENCE_TYPES.contains(&bt.as_str())", "INFERENCE_TYPES.contains(&c.backend"] {
+                assert!(!body.contains(pat), "{marker} compares a backend with an engine name: {pat}");
+            }
+        }
+        assert!(fn_body(&code, "fn engine_rank(").contains("crate::backend_key::is_vllm(backend)"));
+        assert!(fn_body(&code, "pub fn build_table(").contains("INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt))"));
+        assert!(fn_body(&code, "fn unreported_backends(").contains("INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt))"));
     }
 }

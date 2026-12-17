@@ -1308,6 +1308,20 @@ fn check(hint: &str, synopsis: &str) -> Verdict {
     check_args(&stripped[l..], synopsis)
 }
 
+/// The commands in `text` (a remedy line starting `noo `/`pai `) that the usage
+/// table refuses, formatted; empty when every one is accepted. For a row whose
+/// remedy strings sit past the first `#[cfg(test)]` line of its file, where the
+/// source walk does not read, so a test can feed each printed remedy here.
+pub(crate) fn remedy_mismatches(text: &str) -> Vec<String> {
+    normalize_hint(text)
+        .iter()
+        .filter_map(|cmd| match check_one(cmd) {
+            (Verdict::Mismatch(k), syntax) => Some(format!("{}  \"{text}\"  synopsis: {}", k.label(), syntax.unwrap_or(""))),
+            _ => None,
+        })
+        .collect()
+}
+
 fn is_allowed(file: &str, text: &str, hit: &mut [bool]) -> bool {
     for (i, (f, sub, _why)) in ALLOWED.iter().enumerate() {
         if *f == file && text.contains(sub) {

@@ -1078,13 +1078,47 @@ async fn job_history(
 #[derive(Deserialize, Default)]
 struct GetJobParams {
     vectors: Option<String>,
+    /// Seconds (at most `ops::MAX_WAIT_SECS`) to hold the request until the job is terminal.
+    wait: Option<u64>,
+}
+
+/// How often a job wait re-reads the hash when no wake arrives: what finds a
+/// job another gateway instance finished.
+const JOB_WAIT_FALLBACK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Is a job read finished for a waiter's purpose: its status is one of the
+/// scheduler's terminal states, or the job is gone (nothing to wait for).
+fn job_wait_done(job: &Option<std::collections::HashMap<String, String>>) -> bool {
+    job.as_ref().is_none_or(job_is_terminal)
+}
+
+/// Is the job's status one of the scheduler's terminal states.
+fn job_is_terminal(map: &std::collections::HashMap<String, String>) -> bool {
+    crate::scheduler_engine::TERMINAL_STATES.contains(&map.get("status").map(String::as_str).unwrap_or(""))
+}
+
+/// Whole seconds a job has existed: creation to its completion once terminal,
+/// to `now` while live. `None` when a timestamp is missing or unreadable, or
+/// the end precedes the start.
+fn job_elapsed_s(map: &std::collections::HashMap<String, String>, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    let parse = |k: &str| {
+        chrono::DateTime::parse_from_rfc3339(map.get(k)?.trim()).ok().map(|t| t.with_timezone(&chrono::Utc))
+    };
+    let created = parse("created_at")?;
+    let terminal = job_is_terminal(map);
+    let end = if terminal { parse("completed_at")? } else { now };
+    let secs = (end - created).num_seconds();
+    (secs >= 0).then_some(secs)
 }
 
 /// Get a single job by ID.
 ///
-/// GET /api/jobs/{job_id}[?vectors=1]
+/// GET /api/jobs/{job_id}[?vectors=1][&wait=<0..25>]
 ///
-/// Reads the job hash from Redis. Returns 404 if not found.
+/// Reads the job hash from Redis. Returns 404 if not found. `wait` holds the
+/// request until the job is in a terminal state or the seconds pass (visibility
+/// is decided first, so an invisible id is answered at once; the wait takes one
+/// of the account's open-wait slots and re-reads only this id).
 /// Mirrors Python `JobScheduler.get_job()`.
 ///
 /// For a completed `embed_batch` job, `?vectors=1` adds `"vectors"`: the
@@ -1117,6 +1151,26 @@ async fn get_job(
             ) {
                 return Err(AppError::NotFound("Job not found".into()));
             }
+            let mut map = map;
+            let secs = params.wait.unwrap_or(0).min(crate::ops::MAX_WAIT_SECS);
+            if secs > 0 && !job_is_terminal(&map) {
+                let who = requester.as_ref().map(|Extension(r)| account_of(&r.sub).to_string()).unwrap_or_else(|| "cluster".to_string());
+                let _slot = crate::wait::SLOTS
+                    .acquire(&who, "end one, or read the job without wait")
+                    .map_err(|msg| AppError::TooManyRequests { msg, retry_after_secs: 5 })?;
+                let key_ref = &key;
+                let fetch = move || async move { Ok::<_, String>(redis.hgetall(key_ref).await) };
+                let (latest, _, _) = crate::wait::wait_until(
+                    fetch,
+                    job_wait_done,
+                    std::time::Duration::from_secs(secs),
+                    JOB_WAIT_FALLBACK,
+                    crate::wait::job_finished(),
+                )
+                .await
+                .map_err(AppError::Internal)?;
+                map = latest.ok_or_else(|| AppError::NotFound("Job not found".into()))?;
+            }
             let mut job = serde_json::Map::new();
             for (k, v) in &map {
                 if k == "payload" {
@@ -1127,6 +1181,9 @@ async fn get_job(
                 } else {
                     job.insert(k.clone(), json!(v));
                 }
+            }
+            if let Some(secs) = job_elapsed_s(&map, chrono::Utc::now()) {
+                job.insert("elapsed_s".to_string(), json!(secs));
             }
             if crate::embed_jobs::wants_vectors(params.vectors.as_deref())
                 && crate::embed_jobs::is_embed_job(&map)
@@ -1239,6 +1296,8 @@ async fn cancel_job(
 
     // Remove from active set
     redis.srem(JOB_ACTIVE_SET, &job_id).await;
+    // The job is terminal now: wake the waits on it.
+    crate::wait::job_finished().notify_waiters();
 
     // Remove from node's job set if dispatched
     let node_id = map.get("node_id").map(|s| s.as_str()).unwrap_or("");
@@ -5678,5 +5737,61 @@ mod pki_status_live_nodes_tests {
         let late = nodes.iter().find(|n| n["node_id"] == "late").expect("late listed");
         let path = late["cert"]["path"].as_str().expect("cert path");
         assert!(path.starts_with(pki.live.to_str().expect("utf-8")), "read from the live mount: {path}");
+    }
+
+    // ── Job status wait ─────────────────────────────────────────────
+
+    fn job(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn a_job_wait_ends_on_the_schedulers_terminal_states_only() {
+        for s in crate::scheduler_engine::TERMINAL_STATES {
+            assert!(job_wait_done(&Some(job(&[("status", s)]))), "{s}");
+        }
+        for s in ["queued", "dispatched", "running", ""] {
+            assert!(!job_wait_done(&Some(job(&[("status", s)]))), "{s}");
+        }
+        assert!(!job_wait_done(&Some(job(&[]))), "no status is not terminal");
+        assert!(job_wait_done(&None), "a job that is gone has nothing to wait for");
+    }
+
+    #[test]
+    fn a_job_reports_the_seconds_it_has_existed() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:01:00Z").unwrap().with_timezone(&chrono::Utc);
+        let live = job(&[("status", "running"), ("created_at", "2026-12-01T10:00:00+00:00"), ("completed_at", "")]);
+        assert_eq!(job_elapsed_s(&live, now), Some(60), "a live job counts to now");
+        let done = job(&[("status", "completed"), ("created_at", "2026-12-01T10:00:00+00:00"), ("completed_at", "2026-12-01T10:00:07+00:00")]);
+        assert_eq!(job_elapsed_s(&done, now), Some(7), "a finished job counts to its end");
+        let no_end = job(&[("status", "dead"), ("created_at", "2026-12-01T10:00:00+00:00"), ("completed_at", "")]);
+        assert_eq!(job_elapsed_s(&no_end, now), None, "a finished job with no end time is not computable");
+        assert_eq!(job_elapsed_s(&job(&[("status", "running")]), now), None, "no start time");
+        let backwards = job(&[("status", "completed"), ("created_at", "2026-12-01T10:00:09+00:00"), ("completed_at", "2026-12-01T10:00:07+00:00")]);
+        assert_eq!(job_elapsed_s(&backwards, now), None);
+    }
+
+    /// An invisible or unknown job is answered before any slot is taken or
+    /// any waiting starts: the visibility check comes first.
+    #[test]
+    fn the_job_route_checks_visibility_then_takes_a_slot_then_waits() {
+        let own = crate::test_src::own_code(include_str!("admin.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn get_job(");
+        let visible = body.find("job_visible(").expect("visibility check");
+        let slot = body.find("SLOTS").expect("slot");
+        let wait = body.find("wait_until(").expect("wait");
+        assert!(visible < slot && slot < wait, "visibility, then the slot, then the wait");
+        assert!(body.find("Job not found").unwrap() < slot, "the not-found answer comes before any waiting");
+        assert!(body.contains("hgetall(key_ref)"), "the wait re-reads only this job's hash");
+    }
+
+    #[test]
+    fn a_job_is_woken_where_it_becomes_terminal() {
+        let engine = crate::test_src::own_code(include_str!("../scheduler_engine.rs"));
+        let term = crate::test_src::fn_body(&engine, "pub async fn terminalize(");
+        assert!(term.contains("job_finished().notify_waiters()"), "terminalize wakes the waits");
+        let admin = crate::test_src::own_code(include_str!("admin.rs"));
+        let cancel = crate::test_src::fn_body(&admin, "async fn cancel_job(");
+        assert!(cancel.contains("job_finished().notify_waiters()"), "cancel wakes the waits");
     }
 }

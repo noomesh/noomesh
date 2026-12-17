@@ -1327,8 +1327,9 @@ mod tests {
     #[test]
     fn unread_and_ack_are_per_reader() {
         let repo = crate::test_src::own_code(include_str!("../repo/agent_messages.rs"));
-        let list = crate::test_src::fn_body(&repo, "pub async fn list(");
-        assert!(list.contains("noo_agent_message_reads") && list.contains("x.reader ="),
+        let list = crate::test_src::fn_body(&repo, "fn list_plan<'a>(");
+        let acked = crate::test_src::fn_body(&repo, "fn acked_expr(");
+        assert!(list.contains("acked_expr(") && acked.contains("noo_agent_message_reads") && acked.contains("x.reader ="),
             "unread must be computed from the per-reader reads table");
         let ack = crate::test_src::fn_body(&repo, "pub async fn mark_read(");
         assert!(ack.contains("INSERT INTO noo_agent_message_reads"),
@@ -1431,6 +1432,88 @@ mod tests {
         assert_eq!(p2["accounts"][0]["short_lived"][0]["listed"].as_array().unwrap().len(), 2);
     }
 
+    fn lq(query: &str) -> ListQuery {
+        serde_urlencoded::from_str(query).expect("query parses")
+    }
+
+    /// What the MCP door sends for `noo_agent_inbox` with no arguments.
+    #[test]
+    fn the_door_defaults_ask_for_the_lean_view() {
+        let q = lq("full=false&include_acknowledged=false&include_own=false");
+        let v = inbox_view(&q, true, Some("alice/claude-a")).expect("a mailbox view");
+        assert_eq!((v.include_own, v.include_acknowledged, q.full), (false, false, Some(false)));
+        // each flag lifts exactly its own exclusion
+        let v = inbox_view(&lq("include_acknowledged=true&include_own=false"), true, Some("alice/claude-a")).unwrap();
+        assert_eq!((v.include_own, v.include_acknowledged), (false, true));
+        let v = inbox_view(&lq("include_acknowledged=false&include_own=true"), true, Some("alice/claude-a")).unwrap();
+        assert_eq!((v.include_own, v.include_acknowledged), (true, false));
+    }
+
+    /// HTTP clients that send none of the new parameters get what they always got.
+    #[test]
+    fn a_plain_request_keeps_the_whole_record() {
+        assert_eq!(inbox_view(&lq("limit=5&unread=true"), true, Some("alice/claude-a")), None);
+        assert_eq!(inbox_view(&lq(""), true, Some("alice/claude-a")), None);
+        // `unread=true` beside a flag still means not-acknowledged
+        let v = inbox_view(&lq("unread=true&include_own=true"), true, Some("alice/claude-a")).unwrap();
+        assert_eq!((v.include_own, v.include_acknowledged), (true, false));
+    }
+
+    #[test]
+    fn a_wait_is_always_the_strict_view_whatever_the_flags_say() {
+        let v = inbox_view(&lq("timeout_s=10&include_own=true&include_acknowledged=true"), true, Some("alice/claude-a")).unwrap();
+        assert_eq!((v.include_own, v.include_acknowledged), (false, false));
+    }
+
+    /// Other scopes list as asked: the view is of the caller's own mailbox.
+    #[test]
+    fn only_the_callers_own_scope_has_a_mailbox_view() {
+        let q = lq("include_own=false&include_acknowledged=false");
+        assert_eq!(inbox_view(&q, false, Some("alice/claude-a")), None, "all=true / agent= keep their scope");
+        assert_eq!(inbox_view(&q, true, None), None, "no name to read as");
+    }
+
+    /// A wait on someone else's mailbox is refused, not narrowed.
+    #[test]
+    fn a_wait_on_another_mailbox_is_refused() {
+        let ok = |q: &str, widen, node, reader| wait_refusal(&lq(q), widen, node, reader);
+        assert_eq!(ok("timeout_s=10", false, false, true), None, "your own mailbox");
+        assert_eq!(ok("timeout_s=10&thread=thr_a", false, false, true), None, "a thread of it");
+        for q in ["timeout_s=10&to=bob%2Fclaude-b", "timeout_s=10&agent=bob%2Fclaude-b", "timeout_s=10&all=true", "timeout_s=10&orphaned=true"] {
+            assert!(ok(q, false, false, true).is_some(), "{q}");
+        }
+        assert!(ok("timeout_s=10", true, false, true).is_some(), "widened scope");
+        assert!(ok("timeout_s=10", false, true, true).is_some(), "a node reads its agents, not a mailbox");
+        assert!(ok("timeout_s=10", false, false, false).is_some(), "no identity of its own");
+        assert_eq!(ok("to=bob%2Fclaude-b", false, false, true), None, "a plain read is not a wait");
+    }
+
+    /// The route refuses before it waits, takes its slot before it waits, and
+    /// the wait answers through the shared view.
+    /// `after=` finds its anchor inside the caller's scope and has one
+    /// refusal, so an id that exists elsewhere cannot be told from one that does not.
+    #[test]
+    fn the_after_anchor_is_looked_up_in_scope_with_one_refusal() {
+        let own = crate::test_src::own_code(include_str!("agents.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn messages_list(");
+        let anchor = &body[body.find("q.after.as_deref()").expect("after")..];
+        let probe = anchor.find("id: Some(id)").expect("the id is a filter on the scoped lookup");
+        let scope = anchor[..probe].rfind("owner,").expect("the lookup carries the owner scope");
+        assert!(scope < probe);
+        assert!(anchor.contains("anchor_time(&rows)"), "one refusal for both cases");
+        assert!(!body.contains("repo::agent_messages::get("), "no unscoped fetch by id in the list route");
+    }
+
+    #[test]
+    fn the_list_route_checks_scope_then_takes_a_slot_then_waits() {
+        let own = crate::test_src::own_code(include_str!("agents.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn messages_list(");
+        let refuse = body.find("wait_refusal(").expect("scope check");
+        let slot = body.find("SLOTS.acquire(").expect("slot");
+        let wait = body.find("wait_inbox(").expect("wait");
+        assert!(refuse < slot && slot < wait, "scope, then slot, then the wait");
+    }
+
     #[test]
     fn the_messages_list_echoes_the_filter_it_applied() {
         let f = crate::repo::agent_messages::Filter {
@@ -1448,6 +1531,8 @@ mod tests {
             unread_only: false,
             reader: Some("owner/claude-x"),
             limit: 50,
+            inbox: None,
+            id: None,
             orphans: crate::repo::agent_messages::OrphanView::Hide,
         };
         assert_eq!(super::applied_filter(&f), json!({"scope": "own: owner", "limit": 50}));
@@ -2499,6 +2584,19 @@ struct ListQuery {
     /// (migration 119): only that mail, across every name of the account.
     #[serde(default)]
     orphaned: bool,
+    /// Mailbox view (all three omitted = the whole record, as always).
+    /// `full=false` answers compact rows (`agent_mail_lean`); `full=true`
+    /// keeps whole envelopes.
+    full: Option<bool>,
+    /// Keep messages this reader has already acknowledged (default true).
+    include_acknowledged: Option<bool>,
+    /// Keep messages the reader sent itself (default true).
+    include_own: Option<bool>,
+    /// Only messages after this message id (a thread read since the last one).
+    after: Option<String>,
+    /// Hold the request up to this many seconds for unacknowledged mail from
+    /// someone else (`noo_agent_wait`); implies the mailbox view.
+    timeout_s: Option<u64>,
 }
 
 /// Does this list call see the whole system (`true`) or only the caller's
@@ -2596,6 +2694,33 @@ async fn archive_export(
         })
 }
 
+/// Why a wait cannot run, if it cannot: it is on the caller's OWN mailbox,
+/// so no other scope (`all`, `agent`, `to`, the orphaned view, a node's
+/// agents) and no caller without a name of its own to read as. The same
+/// scope rule the inbox applies, refused rather than narrowed.
+fn wait_refusal(q: &ListQuery, widen: bool, is_node: bool, has_reader: bool) -> Option<&'static str> {
+    let other_scope = widen || q.all || q.orphaned || q.agent.is_some() || q.to.is_some() || is_node || !has_reader;
+    (q.timeout_s.is_some() && other_scope).then_some("a wait is on your own mailbox: omit agent, to and all")
+}
+
+/// The mailbox view this read asks for, if any: what `me` has not
+/// acknowledged and did not send, with each exclusion lifted by its flag. A
+/// wait is always the strict view. Only the caller's own scope has one; a
+/// read that names another scope (`all`, `agent`, a node's agents) lists that
+/// scope's mail as asked. `unread=true` still means "not acknowledged".
+fn inbox_view<'a>(q: &ListQuery, own_scope: bool, me: Option<&'a str>) -> Option<crate::repo::agent_messages::InboxView<'a>> {
+    let waiting = q.timeout_s.is_some();
+    let asked = waiting || q.include_acknowledged.is_some() || q.include_own.is_some();
+    match (asked, own_scope, me) {
+        (true, true, Some(me)) => Some(crate::repo::agent_messages::InboxView {
+            me,
+            include_own: !waiting && q.include_own.unwrap_or(true),
+            include_acknowledged: !waiting && q.include_acknowledged.unwrap_or(true) && !q.unread,
+        }),
+        _ => None,
+    }
+}
+
 /// GET /api/agents/messages — list, newest first. Non-privileged callers
 /// see only messages they sent or received.
 async fn messages_list(
@@ -2638,12 +2763,37 @@ async fn messages_list(
         owner = Some(own.as_str());
         (None, None)
     };
-    let since = q
+    let mut since = q
         .since
         .as_deref()
         .map(|s| chrono::DateTime::parse_from_rfc3339(s).map(|t| t.with_timezone(&chrono::Utc)))
         .transpose()
         .map_err(|e| AppError::BadRequest(format!("since: {e}")))?;
+    if let Some(id) = q.after.as_deref() {
+        // The anchor is looked up INSIDE the caller's scope (the one the
+        // listing below applies), so an id that is not there and an id the
+        // caller may not read are the same empty answer and the same refusal.
+        let probe = crate::repo::agent_messages::Filter {
+            agent,
+            owner,
+            node_prefix,
+            id: Some(id),
+            limit: 1,
+            orphans: crate::repo::agent_messages::OrphanView::Hide,
+            ..Default::default()
+        };
+        let rows = crate::repo::agent_messages::list(&state.db, &probe)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let after = crate::agent_mail_lean::anchor_time(&rows).map_err(|m| AppError::BadRequest(m.into()))?;
+        since = Some(since.map_or(after, |s| s.max(after)));
+    }
+    let waiting = q.timeout_s.is_some();
+    if let Some(why) = wait_refusal(&q, widen, who.node.is_some(), reader.is_some()) {
+        return Err(AppError::Forbidden(why.into()));
+    }
+    let view = inbox_view(&q, owner.is_some(), reader.as_deref());
+    let compact = q.full.map_or(waiting, |f| !f);
     let filter = crate::repo::agent_messages::Filter {
         agent,
         owner,
@@ -2660,9 +2810,27 @@ async fn messages_list(
         // Unread is per reader: this caller's own acks
         // decide it, whatever a sibling window has done.
         reader: reader.as_deref(),
-        limit: q.limit.unwrap_or(50),
+        limit: q.limit.unwrap_or(if compact || view.is_some() { crate::agent_mail_lean::DEFAULT_LIMIT } else { 50 }),
+        inbox: view,
+        id: None,
         orphans: crate::repo::agent_messages::OrphanView::Hide,
     };
+    if let Some(secs) = q.timeout_s {
+        // One account holds a bounded number of waits; the slot is freed when
+        // the wait ends or the client disconnects and this future is dropped.
+        let key = who.account().unwrap_or_else(|| who.label.clone());
+        let _slot = crate::wait::SLOTS.acquire(&key, "end one, or read with noo_agent_inbox").map_err(|msg| AppError::TooManyRequests { msg, retry_after_secs: 5 })?;
+        let mut out = crate::agent_mail_lean::wait_inbox(&state.db, &filter, compact, secs)
+            .await
+            .map_err(AppError::Internal)?;
+        out["filter"] = applied_filter(&filter);
+        return Ok(Json(out));
+    }
+    if compact || view.is_some() {
+        let mut out = crate::agent_mail_lean::read_inbox(&state.db, &filter, compact).await.map_err(AppError::Internal)?;
+        out["filter"] = applied_filter(&filter);
+        return Ok(Json(out));
+    }
     let rows = crate::repo::agent_messages::list(&state.db, &filter)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -2726,6 +2894,10 @@ fn applied_filter(f: &crate::repo::agent_messages::Filter<'_>) -> Value {
     }
     if f.unread_only {
         out.insert("unread".into(), json!(true));
+    }
+    if let Some(v) = &f.inbox {
+        out.insert("include_acknowledged".into(), json!(v.include_acknowledged));
+        out.insert("include_own".into(), json!(v.include_own));
     }
     out.insert("limit".into(), json!(f.limit));
     Value::Object(out)

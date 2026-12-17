@@ -118,6 +118,7 @@ mod google_auth;
 mod connections;
 mod integrations;
 mod host_daemon;
+mod door_limits;
 mod door_signin;
 mod mcp_external;
 mod mcp_local;
@@ -150,10 +151,14 @@ mod agent_meta_loop;
 mod audit;
 mod audit_partition;
 mod agent_mail_archive;
+mod agent_mail_lean;
+mod wait;
 mod audit_integrity;
 mod audit_chain;
 mod audit_head_export;
 mod audit_verify;
+mod backend_key;
+mod lane_devices;
 mod backend_metrics;
 mod audit_context;
 mod audit_spool;
@@ -203,6 +208,7 @@ mod loop_health;
 mod measured;
 mod redis_or_unavailable;
 mod ops;
+mod inference_batch;
 mod erasure_archive;
 mod agent_roles;
 mod workflows;
@@ -216,6 +222,7 @@ mod mesh;
 mod metrics;
 mod middleware;
 mod model_capabilities;
+mod chat_affinity;
 mod chat_context;
 mod context_cut;
 mod node_tier;
@@ -719,6 +726,9 @@ async fn main() -> Result<()> {
     // Asynchronous operations: fail this instance's orphaned runs, then sweep
     // (heartbeats, lost runs, expiry). See ops.rs.
     ops::spawn(state.clone());
+    // Batch chat inference: the gate and runner, this instance's orphans failed
+    // at boot, and the sweeper (heartbeats, lost batches, expiry).
+    inference_batch::spawn(state.clone());
     // The erasure archive keeps an erased user's copy 30 days, then purges it daily.
     erasure_archive::spawn(state.clone());
     // Bounds noo_autonomy_audit (90 days), daily.
