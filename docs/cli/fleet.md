@@ -704,7 +704,9 @@ does and the CLI says so (`! answered by <model> — <node> could not:
 when it cannot answer — for locality or privacy, or a liveness check;
 `inference agent` runs the coordinator loop with tools and waits up to
 300 s for the answer (`--timeout` changes that). A job that ends in any state other than `completed` exits
-1. `jobs scheduler` shows dispatch counters; `jobs pause`/`resume` stop and
+1. A submitted job is dispatched without waiting for the scheduler tick (a
+resume, an undrain or a finished job also wakes it; the 2 s tick remains the
+fallback). `jobs scheduler` shows dispatch counters; `jobs pause`/`resume` stop and
 restart dispatch; `jobs drain <node>` stops sending a node work while
 its running jobs finish, `undrain` reverses it. `jobs cancel` asks for
 confirmation.
