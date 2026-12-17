@@ -812,6 +812,16 @@ there).
 `provision` renders them empty; a `false`/`0`/`no`/`off` value **refuses
 the agent's start**, naming the line, like `NOO_MTLS_NODES`.
 
+**What the controller sees after a change.** A reconcile pass that started
+or stopped a backend, or recorded a new start refusal, asks the heartbeat for
+one beat at the end of the pass, so `running_backends` and the start refusals
+that `noo cluster status`, `noo cluster verify` and placement show follow in
+about a second instead of at the next interval beat. A start of Ollama waits
+for its door to answer first; no beat goes out before the engine does. The
+reporter keeps at least 2 s between a beat and the next one it is asked for,
+so a burst of changes is one extra beat. A pass that changed nothing sends
+none, and the interval beat (`HEARTBEAT_INTERVAL`, 30 s) is unchanged.
+
 ### Removing a backend after an unplace
 
 The agent removes a backend container only after an explicit unplace, never

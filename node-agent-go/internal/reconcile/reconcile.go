@@ -207,6 +207,10 @@ type Reconciler struct {
 	// nwChanged runs after each node workload converge (the heartbeat Kick);
 	// nil = nothing (tests).
 	nwChanged func()
+	// backendsChanged runs once at the end of a pass that changed the set or
+	// state of the running backends, and once when a started backend first
+	// answers (the agent's heartbeat Kick). nil = no kick.
+	backendsChanged func()
 	// leafFired: the workloads the leaf watch already nudged for, per arrival.
 	leafMu    sync.Mutex
 	leafFired map[string]bool
@@ -651,6 +655,8 @@ func (r *Reconciler) nudgeWhenReady(ctx context.Context, backend, model string, 
 			slog.Info("reconcile.backend_ready_nudge", "backend", backend, "model", model,
 				"detail", "a backend this agent started answers; reconciling now instead of at the next tick")
 			r.Nudge()
+			// The engine answers now: the controller's view follows.
+			r.kickBackends()
 			return
 		}
 		if !time.Now().Add(every).Before(deadline) {
@@ -715,6 +721,10 @@ type tick struct {
 	// reapConfirmed: the unplace tombstones this read may act on
 	// (observeUnplaced: two consecutive good reads, not the first).
 	reapConfirmed []unplacedTombstone
+	// changed: this pass stopped a backend or started one that has no
+	// readiness probe (see noteBackendChange). An ollama start is not marked:
+	// it kicks when its door answers (nudgeWhenReady).
+	changed bool
 }
 
 // phase is one step of a reconcile pass. It returns false to end the pass
@@ -760,11 +770,58 @@ var reconcilePhases = []phase{
 // the next tick retries.
 func (r *Reconciler) Once(ctx context.Context) {
 	t := &tick{}
+	refusedBefore := standingStartRefusals()
+	defer func() { r.kickIfBackendsChanged(t, refusedBefore) }()
 	for _, ph := range reconcilePhases {
 		if !ph.run(r, ctx, t) {
 			return
 		}
 	}
+}
+
+// SetBackendsChanged installs what runs when a pass changed the running
+// backends: the agent's heartbeat Kick, so the controller's view
+// (running_backends, a start refusal) follows in about a second, not up to a
+// beat interval later. The reporter's kick floor coalesces bursts.
+func (r *Reconciler) SetBackendsChanged(f func()) { r.backendsChanged = f }
+
+// kickBackends asks for a heartbeat now (non-blocking, coalescing).
+func (r *Reconciler) kickBackends() {
+	if f := r.backendsChanged; f != nil {
+		f()
+	}
+}
+
+// noteBackendChange records that this pass stopped a backend or started one.
+func (t *tick) noteBackendChange() { t.changed = true }
+
+// kickIfBackendsChanged is the end of a pass: one kick when the pass stopped
+// or started a backend, or recorded a backend start refusal that is new or
+// has a new reason. A pass that changed nothing never kicks.
+func (r *Reconciler) kickIfBackendsChanged(t *tick, refusedBefore map[string]string) {
+	changed := t.changed
+	if !changed {
+		for target, why := range standingStartRefusals() {
+			if was, ok := refusedBefore[target]; !ok || was != why {
+				changed = true
+				break
+			}
+		}
+	}
+	if changed {
+		r.kickBackends()
+	}
+}
+
+// standingStartRefusals is the standing backend_start refusals, target to reason.
+func standingStartRefusals() map[string]string {
+	out := map[string]string{}
+	for _, f := range refusals.List() {
+		if f.Scope == "backend_start" {
+			out[f.Target] = f.Reason
+		}
+	}
+	return out
 }
 
 func (r *Reconciler) fetchDesired(ctx context.Context, t *tick) bool {
@@ -1058,6 +1115,8 @@ func (r *Reconciler) convergeContainer(ctx context.Context, t *tick, p placement
 			slog.Info("reconcile.stopping_backend", "backend", p.Backend)
 			if err := r.stopBackend(ctx, p.Backend); err != nil {
 				slog.Warn("reconcile.stop_failed", "backend", p.Backend, "error", err)
+			} else {
+				t.noteBackendChange()
 			}
 		}
 	case "running":
@@ -1275,6 +1334,8 @@ func (r *Reconciler) convergeContainer(ctx context.Context, t *tick, p placement
 			if err := r.stopBackend(ctx, p.Backend); err != nil {
 				slog.Warn("reconcile.stop_failed",
 					"backend", p.Backend, "error", err)
+			} else {
+				t.noteBackendChange()
 			}
 			return
 		}
@@ -1360,6 +1421,11 @@ func (r *Reconciler) convergeContainer(ctx context.Context, t *tick, p placement
 			return
 		}
 		r.backendStarted(ctx, p.Backend, p.Model)
+		if p.Backend != "ollama" {
+			// No readiness probe for this engine: the container is up, which
+			// is what the controller's view shows. Ollama kicks when it answers.
+			t.noteBackendChange()
+		}
 	}
 }
 

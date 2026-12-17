@@ -265,6 +265,7 @@ func (r *Reconciler) reapUnplacedBackends(ctx context.Context, t *tick) bool {
 			continue
 		}
 		backendreap.RecordReaped(a.backend, a.unplacedAt, r.reapClock())
+		t.noteBackendChange()
 	}
 	return true
 }
