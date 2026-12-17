@@ -453,9 +453,10 @@ thermal-`critical` node is left out unless nothing else is. Nodes come and
 go: a busy, hot or offline node drops out and rejoins on its own. The
 yaml's `cluster.backends.<x>.model` (what onboarding put on the local
 backend) is a placement hint and does not narrow this. With no live chat
-lane yet (the first ~30 s after a placement), unpinned chat falls back to the
+lane yet (right after a placement, until the node reports it), unpinned chat falls back to the
 static Ollama (`services.ollama_url`), which is sent the placed chat model
 when it holds it and the yaml's model only when no chat model is placed.
+A placement change (`place` or `unplace`) takes effect in routing at once.
 Declaring `chat-default` puts your list ahead of the dynamic pool; `class list`
 prints `chat-default: dynamic (all live chat nodes)` or `declared`, and
 `noo cluster verify --controller` has a `default chat` row listing the live

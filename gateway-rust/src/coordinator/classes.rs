@@ -2206,13 +2206,29 @@ pub fn invalidate_cache() {
     }
 }
 
+/// Forget every copy of the placement table the router keeps (this class
+/// table's and the non-chat purpose map's): called after a placement is
+/// written or removed, so a placement change takes effect in routing at once.
+/// The copies are per gateway process, like [`invalidate_cache`].
+pub fn invalidate_placement_caches() {
+    invalidate_cache();
+    super::backend::invalidate_non_chat_cache();
+}
+
+/// The cached declarations and placements while they are within the TTL.
+fn cached_copy() -> Option<(Declarations, Vec<PlacementRow>)> {
+    let g = cache().lock().ok()?;
+    let c = g.as_ref()?;
+    if c.at.elapsed() < CACHE_TTL {
+        Some((c.decl.clone(), c.placements.clone()))
+    } else {
+        None
+    }
+}
+
 async fn declared_and_placements(state: &AppState) -> Result<(Declarations, Vec<PlacementRow>)> {
-    if let Ok(g) = cache().lock() {
-        if let Some(c) = g.as_ref() {
-            if c.at.elapsed() < CACHE_TTL {
-                return Ok((c.decl.clone(), c.placements.clone()));
-            }
-        }
+    if let Some(hit) = cached_copy() {
+        return Ok(hit);
     }
     let fresh = async {
         let decl = load_declarations(&state.db).await?;
@@ -4749,5 +4765,74 @@ mod lane_routing_tests {
         assert!(fn_body(&code, "fn engine_rank(").contains("crate::backend_key::is_vllm(backend)"));
         assert!(fn_body(&code, "pub fn build_table(").contains("INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt))"));
         assert!(fn_body(&code, "fn unreported_backends(").contains("INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt))"));
+    }
+}
+
+/// The placement-table cache: a resolve right after a placement write or
+/// removal must read the table, not the copy up to one TTL old.
+#[cfg(test)]
+mod placement_cache_tests {
+    use super::*;
+
+    // The cache is process-wide; these tests take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    fn seed(placements: Vec<PlacementRow>) {
+        *cache().lock().unwrap() = Some(Cached { at: Instant::now(), decl: Declarations::default(), placements });
+    }
+
+    fn row(node: &str, backend: &str, model: &str) -> PlacementRow {
+        (node.to_string(), backend.to_string(), Some(model.to_string()), "chat".to_string())
+    }
+
+    #[test]
+    fn a_fresh_copy_is_served_until_a_placement_change_forgets_it() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        seed(vec![row("node_a", "ollama", "m1")]);
+        let hit = cached_copy().expect("a copy within the TTL is served");
+        assert_eq!(hit.1, vec![row("node_a", "ollama", "m1")]);
+        // A removed placement: the next resolve reads the table, not the copy.
+        invalidate_placement_caches();
+        assert!(cached_copy().is_none(), "after a removal the router does not wait out the TTL");
+        // A new placement is seen the same way after a write.
+        seed(vec![]);
+        assert_eq!(cached_copy().expect("served").1, Vec::<PlacementRow>::new());
+        invalidate_placement_caches();
+        assert!(cached_copy().is_none(), "after a write the next resolve reloads");
+    }
+
+    #[test]
+    fn an_expired_copy_is_not_served() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        *cache().lock().unwrap() = Some(Cached {
+            at: Instant::now().checked_sub(CACHE_TTL + Duration::from_secs(1)).expect("a past instant"),
+            decl: Declarations::default(),
+            placements: vec![],
+        });
+        assert!(cached_copy().is_none());
+        invalidate_cache();
+    }
+
+    #[test]
+    fn the_placement_writers_forget_the_copies_after_the_commit() {
+        use crate::test_src::{fn_body, own_code};
+        let routes = own_code(include_str!("../routes/cluster.rs"));
+        for (marker, commit) in [
+            ("async fn placement_put(", "tx.commit()"),
+            ("async fn placement_delete(", "tx.commit()"),
+        ] {
+            let body = fn_body(&routes, marker);
+            let at = body.find("crate::coordinator::classes::invalidate_placement_caches()").unwrap_or_else(|| panic!("{marker} does not forget the placement caches"));
+            let committed = body.find(commit).expect("the commit");
+            assert!(committed < at, "{marker}: forget after the commit, not before");
+            assert!(at < body.find("Ok(Json(").expect("the response"), "{marker}: forget before the response");
+        }
+        let forget = fn_body(&routes, "async fn node_forget(");
+        let del = forget.find("DELETE FROM noo_backend_placements WHERE node_id = $1").expect("the placement delete");
+        let at = forget.find("crate::coordinator::classes::invalidate_placement_caches()").expect("node removal forgets the placement caches");
+        assert!(del < at, "forget after the placements are deleted");
+        let own = own_code(include_str!("classes.rs"));
+        let both = fn_body(&own, "pub fn invalidate_placement_caches(");
+        assert!(both.contains("invalidate_cache()") && both.contains("invalidate_non_chat_cache()"));
     }
 }

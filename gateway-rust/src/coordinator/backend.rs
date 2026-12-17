@@ -1147,6 +1147,30 @@ pub async fn resolve_backend_for_model(state: &AppState, requested_model: Option
     resolve_backend_excluding(state, requested_model, &[]).await
 }
 
+const NON_CHAT_CACHE_TTL: Duration = Duration::from_secs(30);
+static NON_CHAT_CACHE: OnceLock<Mutex<Option<(Instant, HashSet<(String, String)>)>>> = OnceLock::new();
+
+fn non_chat_cache() -> &'static Mutex<Option<(Instant, HashSet<(String, String)>)>> {
+    NON_CHAT_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// The purpose map while it is within its TTL, else `None`.
+fn non_chat_cached_copy() -> Option<HashSet<(String, String)>> {
+    let guard = non_chat_cache().lock().ok()?;
+    match guard.as_ref() {
+        Some((at, set)) if at.elapsed() < NON_CHAT_CACHE_TTL => Some(set.clone()),
+        _ => None,
+    }
+}
+
+/// Forget the purpose map: called after a placement is written or removed, so
+/// a role change is seen by the next request, not one TTL later.
+pub(crate) fn invalidate_non_chat_cache() {
+    if let Ok(mut g) = non_chat_cache().lock() {
+        *g = None;
+    }
+}
+
 /// (node_id, backend_type) pairs whose placement declares a non-chat role.
 ///
 /// Sourced from desired state (`noo_backend_placements.role`), NOT from what
@@ -1155,21 +1179,15 @@ pub async fn resolve_backend_for_model(state: &AppState, requested_model: Option
 /// also means no node-agent change and no fleet roll to make this work.
 ///
 /// Cached briefly — this sits on the inference hot path and roles change at
-/// operator speed, not request speed. A stale entry costs at most one
-/// CACHE_TTL window of the old routing behaviour.
+/// operator speed, not request speed. A placement write or removal forgets
+/// it ([`invalidate_non_chat_cache`]); a stale entry otherwise costs at most
+/// one TTL window of the old routing behaviour.
 pub(crate) async fn non_chat_backends(state: &AppState) -> Result<HashSet<(String, String)>> {
-    const CACHE_TTL: Duration = Duration::from_secs(30);
-    static CACHE: OnceLock<Mutex<Option<(Instant, HashSet<(String, String)>)>>> = OnceLock::new();
-
-    let cell = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cell.lock() {
-        if let Some((at, ref set)) = *guard {
-            if at.elapsed() < CACHE_TTL {
-                return Ok(set.clone());
-            }
-        }
+    if let Some(set) = non_chat_cached_copy() {
+        return Ok(set);
     }
 
+    let cell = non_chat_cache();
     let fetched = crate::repo::cluster::placements_non_chat(&state.db).await;
     let cached = cell
         .lock()
@@ -2573,5 +2591,20 @@ mod static_placed_default_tests {
         let choose = body.find("static_model_for(target_model, placed.as_deref(), &default_model, held.as_deref())").expect("the choice");
         let resolved = body.find("source = \"static_ollama_url\", from = from.as_str()").expect("logged with its source");
         assert!(choose < resolved);
+    }
+}
+
+/// The non-chat purpose map follows a placement change at once.
+#[cfg(test)]
+mod purpose_map_cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_placement_change_forgets_the_purpose_map() {
+        let set: HashSet<(String, String)> = [("node_a".to_string(), "ollama".to_string())].into_iter().collect();
+        *non_chat_cache().lock().unwrap() = Some((Instant::now(), set.clone()));
+        assert_eq!(non_chat_cached_copy(), Some(set), "within the TTL the copy is served");
+        invalidate_non_chat_cache();
+        assert_eq!(non_chat_cached_copy(), None, "after a placement change the next request reads the table");
     }
 }
