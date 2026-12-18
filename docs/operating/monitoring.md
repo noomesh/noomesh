@@ -360,10 +360,15 @@ cooldown dedup when one goes quiet) do not go through Alertmanager: the
 gateway's autonomy engine sends them to your chat channel directly. See
 `GET /api/agent/loops` for current loop liveness.
 
-Kiosk seats are watched the same way (`seat_watch`, every minute, from the
-heartbeat each seat already sends). `seat_display_down` fires when a seat's
-display has not been running for 5 minutes (a roll or bundle apply that
-restarts it sooner never pages). It names the repair (`kiosk seat-sync
+Kiosk seats are watched the same way (`seat_watch`, every minute by default,
+from the heartbeat each seat already sends). `seat_display_down` fires when a
+seat's display has not been running for 5 minutes by default (a roll or bundle
+apply that restarts it sooner never pages). The look interval and the 5 minutes
+are the `alerts.seat_watch_interval_secs` and `alerts.seat_display_debounce_secs`
+settings ([config reference](../reference/config.md#alerts--how-long-two-alerts-wait-gateway)):
+a shorter debounce raises a "display down" alert during every routine roll,
+and a very long one silently turns the alert off, so the gateway keeps it
+between 15 s and 30 min. It names the repair (`kiosk seat-sync
 --migrate`, as root on the seat), and its **Next** is `noo cluster verify
 <seat>`, which prints the exact command. `seat_silent` fires when a seat has
 not reported for 10 minutes; while it is
@@ -372,6 +377,15 @@ Both are persisting: one message at onset, reminders at 4, 12 and 24 hours
 and then daily, and one "running again" / "reporting again" line when the
 seat recovers. A gateway restart does not resend an onset that was already
 sent.
+
+A placement that is meant to be running and that its node reports not running
+raises one `placement.stuck` alert once it has been missing for 15 minutes by
+default; the loop that looks runs every 5 minutes by default. They are the
+`alerts.placement_stuck_after_secs` and `alerts.placement_stuck_interval_secs`
+settings (same reference section). A shorter window pages for a placement
+that is only pulling a large image; the gateway keeps it between 1 minute and
+2 hours and never shorter than the loop's own period. A restart of the gateway
+applies a change to any of the four.
 
 ### What a channel alert carries, and what stays in the logs
 

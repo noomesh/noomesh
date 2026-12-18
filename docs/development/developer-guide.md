@@ -472,6 +472,15 @@ prints the full `COUNTS` table as the tree has it, but paste it only after
 lowering counts: a regenerate that raises one is the change the test exists to
 stop. The CLI's polls are not covered by either test.
 
+A timer that is also an operator setting (a key in `noomesh.yaml`, such as the
+`alerts` section) keeps its default pinned: the `default_*` function in
+`config.rs` that gives the default is a `NAMED` row, keyed on that function's
+name, so a longer default fails and a shorter one says to lower the pin. The
+setting's bounds are clamped where it is read, in constants named without the
+guard's timer keywords (`LOWEST` and `HIGHEST`, not `MIN_INTERVAL`): they are
+limits on a setting, not timers, and a keyword in the name would count them as
+timers. Say in the doc what a value too short and a value too long each cost.
+
 ### Pin a vendor CLI
 
 The controller stages each foreign harness kind's vendor CLI (Claude Code,
