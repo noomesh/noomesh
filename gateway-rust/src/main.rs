@@ -73,6 +73,8 @@ mod harness_main;
 mod tasks;
 #[cfg(test)]
 mod test_src;
+#[cfg(test)]
+mod timer_ratchet;
 mod task_budget;
 mod task_context;
 mod task_events;
