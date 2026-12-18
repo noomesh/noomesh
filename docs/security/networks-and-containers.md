@@ -151,6 +151,19 @@ publish or subscribe to the feed; a test in `noo-cli` renders those grants
 and fails if one ever contains `feed.`. Rendering again is not needed for the
 feed.
 
+Which writes announce: a placement written or removed, a node forgotten, a
+class or alias written or removed, and a job that is queued, cancelled,
+finished, resumed or undrained. The writer passes the fixed id `any`, never a
+name from the request (a class or alias name may hold `/`, which an id may
+not), so an id carries no request data and a message is never refused for it.
+The receiving process runs the same action the writer ran in its own process:
+drop the cached placement and class tables, or wake the dispatcher. The
+writer's own process acts first, synchronously, before the request returns,
+whether or not the bus is up; the message is queued afterwards and is dropped
+and counted when the queue is full or the bus is down. Another process then
+catches up when its 30 s cache expires or on the next 2 s dispatch tick, and
+runs every action once when its bus connection returns.
+
 ## Backend doors
 
 Every inference backend sits behind a stunnel sidecar that requires a client certificate from the cluster CA

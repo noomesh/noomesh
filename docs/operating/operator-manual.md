@@ -589,6 +589,22 @@ it is `503` with `Retry-After`); the shared `defaults` of a batch are stored onc
 Message text never reaches a log line, trace or metric; the gateway logs ids,
 counts, codes and the reference of a refused item.
 
+### A change on one gateway process reaches the others
+
+A placement change (`place`, `unplace`, forgetting a node), a class or alias
+edit and a job that becomes dispatchable (a submit, a cancel, a finished job,
+`jobs resume`, `jobs undrain`) are announced on the gateways' change feed. The
+process that handled the write acts at once, before the request returns; every
+other gateway process drops its cached placement and class tables, or runs a
+dispatch pass, as soon as the message arrives (a bus hop, then one read of the
+database), instead of waiting out the 30 s cache or the 2 s tick. Those timers
+stay as the fallback: with the bus down the write still takes effect on the
+process that handled it, the other processes catch up when their copy expires,
+and every process re-reads everything once when the bus reconnects.
+`noo_feed_published_total`, `noo_feed_received_total`, `noo_feed_dropped_total`
+and `noo_feed_resync_total` show it
+([metrics](monitoring.md)).
+
 ## Multiple GPUs
 
 A node with more than one NVIDIA card can run more than one vLLM engine, each
