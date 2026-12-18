@@ -362,7 +362,7 @@ impl Feed {
     /// `max(previous + 1, now)`: strictly rising within this process.
     fn next_version(&self) -> u64 {
         let now = unix_ms();
-        let prev = self.version.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| Some((p + 1).max(now)));
+        let prev = self.version.try_update(Ordering::Relaxed, Ordering::Relaxed, |p| Some((p + 1).max(now)));
         prev.map(|p| (p + 1).max(now)).unwrap_or(now)
     }
 
