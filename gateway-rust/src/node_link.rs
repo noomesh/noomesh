@@ -64,6 +64,32 @@ pub const AGENT_PORT: u16 = 8081;
 /// offers. Absent = an older agent = the HTTPS listener only.
 pub(crate) const TRANSPORTS_FIELD: &str = "control_transports";
 
+/// Heartbeat / node-record field naming the identity modes an agent can
+/// forward to a bridged MCP server (`["signed"]`). Absent or without
+/// `signed` = an older agent: it would drop the caller assertion, so a call
+/// that needs one is not sent to it.
+pub(crate) const MCP_FORWARD_IDENTITY_FIELD: &str = "mcp_forward_identity";
+
+/// The modes a heartbeat / registration body reports, normalised to the one
+/// this gateway acts on: `["signed"]` when the body names it, else `[]`.
+/// Written on every beat, so an agent rolled back to a build that does not
+/// say loses it at once.
+pub(crate) fn reported_mcp_forward_identity(body: &Value) -> Value {
+    if forwards_signed_identity(body) {
+        json!(["signed"])
+    } else {
+        json!([])
+    }
+}
+
+/// Does this body or node record say the agent forwards `signed` identity?
+pub(crate) fn forwards_signed_identity(record: &Value) -> bool {
+    record
+        .get(MCP_FORWARD_IDENTITY_FIELD)
+        .and_then(Value::as_array)
+        .is_some_and(|modes| modes.iter().any(|m| m.as_str() == Some("signed")))
+}
+
 /// What the gateway records for an agent that has not said (an old one).
 pub(crate) fn default_transports() -> Value {
     json!({"https_listener": true, "nats_rpc": false, "tunnel": false})
@@ -111,6 +137,9 @@ pub struct NodeLink {
     bus: Option<async_nats::Client>,
     /// The node's record says it holds a tunnel to this gateway.
     tunnel: bool,
+    /// The node's record says its agent forwards a signed caller assertion
+    /// to a bridged MCP server.
+    mcp_forwards_signed_identity: bool,
 }
 
 impl NodeLink {
@@ -176,7 +205,7 @@ impl NodeLink {
     }
 
     fn with_node(base: String, node_id: &str) -> Self {
-        Self { base, node_id: Some(node_id.to_string()), auth: Auth::Node, nats_rpc: false, bus: None, tunnel: false }
+        Self { base, node_id: Some(node_id.to_string()), auth: Auth::Node, nats_rpc: false, bus: None, tunnel: false, mcp_forwards_signed_identity: false }
     }
 
     /// Read what the node says it offers from its record. `nats_rpc` needs a
@@ -200,7 +229,14 @@ impl NodeLink {
             .and_then(Value::as_bool)
             .unwrap_or(false)
             && self.node_id.is_some();
+        self.mcp_forwards_signed_identity = forwards_signed_identity(record);
         self
+    }
+
+    /// Does the node's record say its agent forwards a signed caller
+    /// assertion? A link built without a record (an address alone) says no.
+    pub fn forwards_signed_identity(&self) -> bool {
+        self.mcp_forwards_signed_identity
     }
 
     /// The agent of `node_id` at its registered address `ip`
@@ -218,7 +254,7 @@ impl NodeLink {
     /// comparing a backend URL with a node's address, never to dial a node
     /// by (that is [`NodeLink::for_node_ip`] / [`NodeLink::for_node`]).
     pub fn for_ip(ip: &str) -> Self {
-        Self { base: format!("https://{ip}:{AGENT_PORT}"), node_id: None, auth: Auth::Node, nats_rpc: false, bus: None, tunnel: false }
+        Self { base: format!("https://{ip}:{AGENT_PORT}"), node_id: None, auth: Auth::Node, nats_rpc: false, bus: None, tunnel: false, mcp_forwards_signed_identity: false }
     }
 
     /// The agent at an address the caller already holds (a record's
@@ -228,7 +264,7 @@ impl NodeLink {
     /// attached for it.
     pub fn for_base(url: &str) -> Self {
         let base = if crate::routes::cluster::dialable_agent_url(url, "") { url.to_string() } else { String::new() };
-        Self { base, node_id: None, auth: Auth::Node, nats_rpc: false, bus: None, tunnel: false }
+        Self { base, node_id: None, auth: Auth::Node, nats_rpc: false, bus: None, tunnel: false, mcp_forwards_signed_identity: false }
     }
 
     /// `for_base` without the rule, for tests whose stand-in agent is a
@@ -236,7 +272,7 @@ impl NodeLink {
     /// that nothing outside tests calls it).
     #[cfg(test)]
     pub(crate) fn for_test_base(url: &str) -> Self {
-        Self { base: url.to_string(), node_id: None, auth: Auth::Node, nats_rpc: false, bus: None, tunnel: false }
+        Self { base: url.to_string(), node_id: None, auth: Auth::Node, nats_rpc: false, bus: None, tunnel: false, mcp_forwards_signed_identity: false }
     }
 
     /// The controller's own agent: `NOO_SELF_AGENT_URL`, else derived from
@@ -248,7 +284,7 @@ impl NodeLink {
 
     /// The controller's own agent at a known address.
     pub(crate) fn self_agent_at(base: String) -> Self {
-        Self { base, node_id: None, auth: Auth::SelfAgent, nats_rpc: false, bus: None, tunnel: false }
+        Self { base, node_id: None, auth: Auth::SelfAgent, nats_rpc: false, bus: None, tunnel: false, mcp_forwards_signed_identity: false }
     }
 
     /// The agent's base URL. Empty for a node reached only over its
@@ -1210,5 +1246,50 @@ mod no_live_tunnel_tests {
         assert!(early["detail"].as_str().unwrap().contains("started 20s ago"));
         let late = no_live_tunnel(1_000, 1_100);
         assert_eq!((late["checked"].as_bool(), late["ok"].as_bool(), late["reason"].as_str()), (Some(true), Some(false), Some("no_live_tunnel")));
+    }
+}
+
+/// The identity modes an agent forwards to a bridged MCP server: read from
+/// the node's record, absent for an older agent.
+#[cfg(test)]
+mod mcp_forward_identity_tests {
+    use super::*;
+
+    /// A record that says `signed` makes a link that forwards it; absent,
+    /// empty, another value or the wrong shape does not. Mutation: invert the
+    /// test, or read the wrong field.
+    #[test]
+    fn only_a_record_that_says_signed_forwards_it() {
+        let with = |v: Value| json!({"ip_address": "10.0.0.9", MCP_FORWARD_IDENTITY_FIELD: v});
+        assert!(NodeLink::from_record("node_a", Some(&with(json!(["signed"])))).unwrap().forwards_signed_identity());
+        assert!(NodeLink::from_record("node_a", Some(&with(json!(["headers", "signed"])))).unwrap().forwards_signed_identity());
+        for no in [json!([]), json!(["headers"]), json!("signed"), json!(true), json!(null)] {
+            assert!(!NodeLink::from_record("node_a", Some(&with(no.clone()))).unwrap().forwards_signed_identity(), "{no}");
+        }
+        let old = json!({"ip_address": "10.0.0.9"});
+        assert!(!NodeLink::from_record("node_a", Some(&old)).unwrap().forwards_signed_identity(), "an older agent says nothing");
+        assert!(!NodeLink::for_ip("10.0.0.9").forwards_signed_identity(), "a link with no record does not");
+    }
+
+    /// The beat is normalised to `["signed"]` or `[]`, so a body cannot
+    /// store anything else. Mutation: copy the body's value through.
+    #[test]
+    fn the_beat_is_normalised() {
+        assert_eq!(reported_mcp_forward_identity(&json!({MCP_FORWARD_IDENTITY_FIELD: ["signed", "x"]})), json!(["signed"]));
+        assert_eq!(reported_mcp_forward_identity(&json!({MCP_FORWARD_IDENTITY_FIELD: ["x"]})), json!([]));
+        assert_eq!(reported_mcp_forward_identity(&json!({})), json!([]));
+        assert_eq!(MCP_FORWARD_IDENTITY_FIELD, "mcp_forward_identity");
+    }
+
+    /// Both places the gateway writes the record take the field from the
+    /// body on every beat. Mutation: drop either write.
+    #[test]
+    fn both_record_writes_carry_the_field() {
+        let own = crate::test_src::own_code(include_str!("routes/cluster.rs"));
+        assert_eq!(
+            own.matches("data[crate::node_link::MCP_FORWARD_IDENTITY_FIELD] = crate::node_link::reported_mcp_forward_identity(&body);").count(),
+            2,
+            "registration and heartbeat both write the field"
+        );
     }
 }

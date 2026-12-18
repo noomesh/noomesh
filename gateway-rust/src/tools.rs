@@ -742,7 +742,7 @@ pub async fn execute_tool(
         };
         if let Some((server, tool)) = crate::mcp_bridge::split_name(&call.name, &ids) {
             let user = crate::mcp_bridge::current_caller();
-            let mut result = match crate::mcp_bridge::call(state, user.as_deref(), &server, &tool, &call.arguments).await {
+            let mut result = match crate::mcp_bridge::call(state, user.as_deref(), &server, &tool, &call.arguments, &crate::mcp_bridge::Origin { door: crate::caller_assertion::Door::Chat, consumer: None }).await {
                 Ok(output) => ToolResult { name: call.name.clone(), tool_call_id: call.id.clone(), success: true, output, error: None },
                 Err(e) => ToolResult { name: call.name.clone(), tool_call_id: call.id.clone(), success: false, output: String::new(), error: Some(e) },
             };
