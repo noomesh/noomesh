@@ -113,6 +113,13 @@ struct Payload {
     origin: String,
 }
 
+/// The id for a change that names nothing in particular. Every listener
+/// ignores the id (it re-reads the state), and the ids a request supplies (a
+/// class or alias name may hold `/`, a node name is not checked) need not fit
+/// [`valid_id`], so a writer announces with this and a message is never dropped
+/// for its id.
+pub const ANY: &str = "any";
+
 /// An id a message may carry: a node id, a class or alias name, a job id.
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -509,6 +516,39 @@ async fn subscriber(state: Arc<AppState>, feed: &'static Feed) {
     }
 }
 
+/// Test seam: what this process does when another process announces
+/// `kind`/`id`: the incoming checks, then the default listener table, on a
+/// private feed (no bus, no process-wide state). `true` when the listeners ran.
+#[cfg(test)]
+pub(crate) fn hear_from_another_process(kind: Kind, id: &str) -> bool {
+    let f = Feed::new("this-process".to_string(), 1);
+    register_into(&f.listeners);
+    let payload = encode(kind, id, 1, "another-process").expect("a valid message encodes");
+    match f.handle_incoming(&kind.subject(), &payload, Instant::now()) {
+        Incoming::Run(k, id) => {
+            f.listeners.run(k, &id);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Test seam: a write on this process, with the default listener table and no
+/// publisher draining the queue (a bus that is down). Returns how many
+/// messages were dropped for their id.
+#[cfg(test)]
+pub(crate) fn change_here_with_no_bus(kind: Kind, id: &str) -> u64 {
+    let f = Feed::new("this-process".to_string(), 1);
+    register_into(&f.listeners);
+    f.changed(kind, id);
+    counter_of(&f, M_DROPPED, "bad_id")
+}
+
+#[cfg(test)]
+fn counter_of(f: &Feed, metric: &'static str, label: &'static str) -> u64 {
+    f.counters.cells.lock().unwrap().get(&(metric, label)).copied().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,5 +795,59 @@ mod tests {
         }
         let enqueue = fn_body(&own, "fn enqueue(");
         assert!(enqueue.contains("try_send(") && !enqueue.contains(".await") && !enqueue.contains("blocking_send"));
+    }
+
+    #[test]
+    fn the_neutral_id_passes_validation() {
+        assert!(valid_id(ANY));
+        assert!(encode(Kind::Class, ANY, 1, "tok").is_some());
+        // A real class name can hold `/` and is not a valid id: that is why
+        // the writers announce with ANY.
+        assert!(!valid_id("org/model-alias"));
+    }
+
+    #[test]
+    fn the_listener_table_maps_each_kind_to_its_action() {
+        let own = own_code(include_str!("feed.rs"));
+        let body = fn_body(&own, "fn register_into(");
+        let caches = body.find("invalidate_placement_caches()").expect("the cache listener");
+        let wake = body.find("wake_dispatch()").expect("the dispatch listener");
+        for kind in ["Kind::Placement", "Kind::Class", "Kind::Node"] {
+            let at = body.find(kind).unwrap_or_else(|| panic!("{kind} has no listener"));
+            assert!(at < caches, "{kind} is registered with the cache listener");
+        }
+        let job = body.find("Kind::Job").expect("the job listener");
+        assert!(caches < job && job < wake, "Job is registered with the dispatch wake");
+        assert!(body.contains("l.add(Kind::Job, |_| crate::scheduler_engine::wake_dispatch())"));
+    }
+
+    /// Outside the feed's own listener table, nothing calls the cache
+    /// invalidation or the dispatch wake: a writer announces on the feed, which
+    /// runs them here and in every other process.
+    #[test]
+    fn no_writer_calls_the_listener_actions_directly() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for e in std::fs::read_dir(dir).expect("src dir") {
+                let p = e.expect("entry").path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let rel = p.strip_prefix(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap().to_string_lossy().replace('\\', "/");
+                    out.push((rel, own_code(&std::fs::read_to_string(&p).expect("read"))));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 50, "the walk found the tree");
+        for (rel, code) in &files {
+            if rel == "feed.rs" {
+                continue;
+            }
+            // The definitions are not calls.
+            let code = code.replace("fn invalidate_placement_caches(", "").replace("fn wake_dispatch(", "");
+            assert!(!code.contains("invalidate_placement_caches("), "{rel} calls invalidate_placement_caches directly: announce with feed::changed");
+            assert!(!code.contains("wake_dispatch("), "{rel} calls wake_dispatch directly: announce with feed::changed");
+        }
     }
 }
