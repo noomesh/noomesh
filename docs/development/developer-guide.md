@@ -472,6 +472,14 @@ prints the full `COUNTS` table as the tree has it, but paste it only after
 lowering counts: a regenerate that raises one is the change the test exists to
 stop. The CLI's polls are not covered by either test.
 
+A timer that is also an operator setting (the node agent's Ollama re-verify,
+`NOO_OLLAMA_VERIFY_EVERY_S`) keeps its shipped default pinned in `NAMED`, so
+the pin stays at the value an unset node runs. Its limits are bounds on a
+setting, not timers: name them without the timer keywords above (`...LowestSecs`,
+`...HighestSecs`), declare the key in the node-local `Keys` with a range check,
+document it in the node's local file section, and never add it to the rendered
+agent env, whose older appliers refuse a key they do not know.
+
 ### Pin a vendor CLI
 
 The controller stages each foreign harness kind's vendor CLI (Claude Code,

@@ -568,7 +568,9 @@ converges within seconds and 5 min is the fallback; for an ollama placement
 the agent also re-runs as soon as the container it started answers and again
 when a model import finishes, so `noo cluster verify`'s `ollama models` row
 reads verified about a minute after `place`, plus the import and its first
-byte check); `--stopped` records it without starting, `--port`/`--tls`/`--image`
+byte check; after that the node re-verifies each model every 10 minutes unless
+its `NOO_OLLAMA_VERIFY_EVERY_S`, 30 to 3600 seconds in the node's local file,
+says otherwise, see [Ollama models are verified against the controller](../security/node-agent.md#ollama-models-are-verified-against-the-controller)); `--stopped` records it without starting, `--port`/`--tls`/`--image`
 pin the container. `desired` shows the node's config row (ip, tier, ssh
 user, data root, models dir, GPU override) and its placements
 (`backend | model | port | tls | desired`). `unplace` removes the record,
