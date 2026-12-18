@@ -2198,8 +2198,10 @@ fn cache() -> &'static Mutex<Option<Cached>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Forget the cached declarations — called by the write handlers so a
-/// `class set` is visible on the next request, not 30 s later.
+/// Forget the cached declarations. The class and alias writers announce on the
+/// feed (`Kind::Class`), whose listener runs [`invalidate_placement_caches`]
+/// here and in every other gateway process, so a `class set` is visible on the
+/// next request, not 30 s later.
 pub fn invalidate_cache() {
     if let Ok(mut g) = cache().lock() {
         *g = None;
@@ -2209,7 +2211,10 @@ pub fn invalidate_cache() {
 /// Forget every copy of the placement table the router keeps (this class
 /// table's and the non-chat purpose map's): called after a placement is
 /// written or removed, so a placement change takes effect in routing at once.
-/// The copies are per gateway process, like [`invalidate_cache`].
+/// The copies are per gateway process: the writers do not call this, they
+/// announce on the change feed, whose default listener for placement, class
+/// and node changes is this function, run in this process before the writer
+/// returns and in every other process when the message arrives.
 pub fn invalidate_placement_caches() {
     invalidate_cache();
     super::backend::invalidate_non_chat_cache();
@@ -2403,7 +2408,7 @@ pub async fn save_class(db: &sqlx::PgPool, class: &DeclaredClass, aliases: &[Str
         .await?;
     }
     tx.commit().await?;
-    invalidate_cache();
+    crate::feed::changed(crate::feed::Kind::Class, crate::feed::ANY);
     Ok(())
 }
 
@@ -2413,7 +2418,7 @@ pub async fn delete_class(db: &sqlx::PgPool, name: &str) -> Result<u64, sqlx::Er
     let res = sqlx::query("DELETE FROM noo_model_classes WHERE lower(class) = lower($1)").bind(name).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM noo_model_aliases WHERE lower(class) = lower($1)").bind(name).execute(&mut *tx).await?;
     tx.commit().await?;
-    invalidate_cache();
+    crate::feed::changed(crate::feed::Kind::Class, crate::feed::ANY);
     Ok(res.rows_affected())
 }
 
@@ -2429,14 +2434,14 @@ pub async fn save_alias(db: &sqlx::PgPool, alias: &str, class: &str) -> Result<(
     .bind(class)
     .execute(db)
     .await?;
-    invalidate_cache();
+    crate::feed::changed(crate::feed::Kind::Class, crate::feed::ANY);
     Ok(())
 }
 
 /// Forget one alias. A purpose alias then means `chat-default` again.
 pub async fn delete_alias(db: &sqlx::PgPool, alias: &str) -> Result<bool, sqlx::Error> {
     let res = sqlx::query("DELETE FROM noo_model_aliases WHERE lower(alias) = lower($1)").bind(alias).execute(db).await?;
-    invalidate_cache();
+    crate::feed::changed(crate::feed::Kind::Class, crate::feed::ANY);
     Ok(res.rows_affected() > 0)
 }
 
@@ -4814,25 +4819,75 @@ mod placement_cache_tests {
     }
 
     #[test]
-    fn the_placement_writers_forget_the_copies_after_the_commit() {
+    fn the_placement_writers_announce_the_change_after_the_commit() {
         use crate::test_src::{fn_body, own_code};
         let routes = own_code(include_str!("../routes/cluster.rs"));
+        let announce = "crate::feed::changed(crate::feed::Kind::Placement, crate::feed::ANY)";
         for (marker, commit) in [
             ("async fn placement_put(", "tx.commit()"),
             ("async fn placement_delete(", "tx.commit()"),
         ] {
             let body = fn_body(&routes, marker);
-            let at = body.find("crate::coordinator::classes::invalidate_placement_caches()").unwrap_or_else(|| panic!("{marker} does not forget the placement caches"));
+            let at = body.find(announce).unwrap_or_else(|| panic!("{marker} does not announce the placement change"));
             let committed = body.find(commit).expect("the commit");
-            assert!(committed < at, "{marker}: forget after the commit, not before");
-            assert!(at < body.find("Ok(Json(").expect("the response"), "{marker}: forget before the response");
+            assert!(committed < at, "{marker}: announce after the commit, not before");
+            assert!(at < body.find("Ok(Json(").expect("the response"), "{marker}: announce before the response");
+            assert_eq!(body.matches("crate::feed::changed(").count(), 1, "{marker}: one announcement");
         }
         let forget = fn_body(&routes, "async fn node_forget(");
         let del = forget.find("DELETE FROM noo_backend_placements WHERE node_id = $1").expect("the placement delete");
-        let at = forget.find("crate::coordinator::classes::invalidate_placement_caches()").expect("node removal forgets the placement caches");
-        assert!(del < at, "forget after the placements are deleted");
+        let at = forget.find("crate::feed::changed(crate::feed::Kind::Node, crate::feed::ANY)").expect("node removal announces the change");
+        assert!(del < at, "announce after the placements are deleted");
         let own = own_code(include_str!("classes.rs"));
         let both = fn_body(&own, "pub fn invalidate_placement_caches(");
         assert!(both.contains("invalidate_cache()") && both.contains("invalidate_non_chat_cache()"));
+    }
+
+    /// Every class and alias writer announces `Kind::Class` after its write
+    /// has committed, and no longer calls the local invalidation itself.
+    #[test]
+    fn the_class_and_alias_writers_announce_the_change_after_the_write() {
+        use crate::test_src::{fn_body, own_code};
+        let own = own_code(include_str!("classes.rs"));
+        let announce = "crate::feed::changed(crate::feed::Kind::Class, crate::feed::ANY)";
+        for (marker, write) in [
+            ("pub async fn save_class(", "tx.commit()"),
+            ("pub async fn delete_class(", "tx.commit()"),
+            ("pub async fn save_alias(", ".execute(db)"),
+            ("pub async fn delete_alias(", ".execute(db)"),
+        ] {
+            let body = fn_body(&own, marker);
+            let at = body.find(announce).unwrap_or_else(|| panic!("{marker} does not announce the class change"));
+            assert!(body.find(write).expect("the write") < at, "{marker}: announce after the write");
+            assert!(!body.contains("invalidate_cache()"), "{marker}: the local forget is the feed listener's job");
+        }
+    }
+
+    /// A message from another process runs the default listener: the cached
+    /// copy is forgotten for a placement, class or node change.
+    #[test]
+    fn a_placement_class_or_node_message_from_another_process_forgets_the_copy() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        for kind in [crate::feed::Kind::Placement, crate::feed::Kind::Class, crate::feed::Kind::Node] {
+            seed(vec![row("node_a", "ollama", "m1")]);
+            assert!(cached_copy().is_some());
+            assert!(crate::feed::hear_from_another_process(kind, crate::feed::ANY), "{} message runs the listeners", kind.as_str());
+            assert!(cached_copy().is_none(), "{} message forgets the cached copy", kind.as_str());
+        }
+        invalidate_cache();
+    }
+
+    /// With no bus (nothing drains the queue) a change on this process still
+    /// forgets this process's copy, before the call returns; so does a change
+    /// whose id cannot be published.
+    #[test]
+    fn a_change_with_the_bus_down_or_an_unpublishable_id_still_forgets_the_local_copy() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        seed(vec![row("node_a", "ollama", "m1")]);
+        assert_eq!(crate::feed::change_here_with_no_bus(crate::feed::Kind::Placement, crate::feed::ANY), 0);
+        assert!(cached_copy().is_none(), "the local copy is forgotten with no bus");
+        seed(vec![row("node_a", "ollama", "m1")]);
+        assert_eq!(crate::feed::change_here_with_no_bus(crate::feed::Kind::Class, "org/model alias"), 1, "the id is refused for the wire");
+        assert!(cached_copy().is_none(), "the local copy is forgotten whatever the id");
     }
 }

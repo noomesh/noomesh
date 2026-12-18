@@ -456,7 +456,7 @@ backend) is a placement hint and does not narrow this. With no live chat
 lane yet (right after a placement, until the node reports it), unpinned chat falls back to the
 static Ollama (`services.ollama_url`), which is sent the placed chat model
 when it holds it and the yaml's model only when no chat model is placed.
-A placement change (`place` or `unplace`) takes effect in routing at once.
+A placement change (`place` or `unplace`) takes effect in routing at once, in every gateway process: the one that handled it forgets its cached tables before it answers, and it announces the change on the gateways' change feed so the others forget theirs. With the bus down the other processes catch up when their 30 s copy expires.
 Declaring `chat-default` puts your list ahead of the dynamic pool; `class list`
 prints `chat-default: dynamic (all live chat nodes)` or `declared`, and
 `noo cluster verify --controller` has a `default chat` row listing the live
@@ -707,8 +707,9 @@ when it cannot answer — for locality or privacy, or a liveness check;
 `inference agent` runs the coordinator loop with tools and waits up to
 300 s for the answer (`--timeout` changes that). A job that ends in any state other than `completed` exits
 1. A submitted job is dispatched without waiting for the scheduler tick (a
-resume, an undrain or a finished job also wakes it; the 2 s tick remains the
-fallback). `jobs scheduler` shows dispatch counters; `jobs pause`/`resume` stop and
+resume, an undrain or a finished job also wakes it, on every gateway process
+through the change feed; the 2 s tick remains the fallback when the bus is
+down). `jobs scheduler` shows dispatch counters; `jobs pause`/`resume` stop and
 restart dispatch; `jobs drain <node>` stops sending a node work while
 its running jobs finish, `undrain` reverses it. `jobs cancel` asks for
 confirmation.

@@ -140,9 +140,12 @@ const WAKE_COALESCE: Duration = Duration::from_millis(100);
 
 /// Ask the dispatch loop to run a pass now rather than at its next tick:
 /// called after a job is queued, and when something frees a job to go (a job
-/// finishing, a resume, an undrain). In-process: another gateway instance's
-/// queue entry is found on the tick. A wake with nothing dispatchable is one
-/// cheap pass, then the loop waits again.
+/// finishing, a resume, an undrain). In-process: the writers do not call it,
+/// they announce `Kind::Job` on the change feed, whose default listener is this
+/// function, run in the writer's process at once and in every other gateway
+/// process when the message arrives; with the bus down another process finds
+/// the queue entry on the tick. A wake with nothing dispatchable is one cheap
+/// pass, then the loop waits again.
 pub fn wake_dispatch() {
     DISPATCH_WAKE.notify_one();
 }
@@ -755,7 +758,7 @@ pub async fn terminalize(state: &AppState, job_id: &str, status: &str, result: &
     // Terminal in Redis: wake the waits on a job (they re-read the hash).
     crate::wait::job_finished().notify_waiters();
     // A terminal job frees its slot: a queued job may now be dispatchable.
-    wake_dispatch();
+    crate::feed::changed(crate::feed::Kind::Job, crate::feed::ANY);
 
     // Durable copy. Redis history is capped at 1000 entries and does not
     // survive a flush; this row is what makes "what ran, when, did it
@@ -1573,20 +1576,53 @@ mod dispatch_wake_tests {
         assert!(own.contains("redis.sismember(DRAINED_KEY, &c.id)"), "a drained node is skipped when placing");
     }
 
-    /// The wake sites: a queued job, a freed slot, a resume, an undrain.
+    /// The announce sites: a queued job, a freed slot, a resume, an undrain
+    /// each announce `Kind::Job` on the feed, and none calls the wake itself.
     #[test]
-    fn the_wake_is_called_where_a_job_becomes_dispatchable() {
+    fn the_job_announcement_is_made_where_a_job_becomes_dispatchable() {
         let own = crate::test_src::own_code(include_str!("scheduler_engine.rs"));
         let admin = crate::test_src::own_code(include_str!("routes/admin.rs"));
+        let announce = "crate::feed::changed(crate::feed::Kind::Job, crate::feed::ANY)";
         let submit = crate::test_src::fn_body(&admin, "pub(crate) async fn submit_job_to_redis(");
         let queued = submit.find("redis.zadd(JOB_QUEUE_KEY").expect("the enqueue");
-        let woke = submit.find("crate::scheduler_engine::wake_dispatch()").expect("submit wakes the dispatcher");
-        assert!(queued < woke, "the wake follows the enqueue");
+        let woke = submit.find(announce).expect("submit announces the job");
+        assert!(queued < woke, "the announcement follows the enqueue");
         assert!(woke < submit.find("Some(job_id)").expect("the return"));
-        for marker in ["async fn scheduler_resume(", "async fn scheduler_undrain("] {
-            assert!(crate::test_src::fn_body(&admin, marker).contains("crate::scheduler_engine::wake_dispatch()"), "{marker} wakes the dispatcher");
+        for marker in ["async fn scheduler_resume(", "async fn scheduler_undrain(", "async fn cancel_job("] {
+            let body = crate::test_src::fn_body(&admin, marker);
+            assert!(body.contains(announce), "{marker} announces the job change");
+            assert!(!body.contains("wake_dispatch("), "{marker}: the wake is the feed listener's job");
         }
-        assert!(crate::test_src::fn_body(&admin, "async fn cancel_job(").contains("crate::scheduler_engine::wake_dispatch()"), "cancel frees a slot");
-        assert!(crate::test_src::fn_body(&own, "pub async fn terminalize(").contains("wake_dispatch()"), "a terminal job frees a slot");
+        let cancel = crate::test_src::fn_body(&admin, "async fn cancel_job(");
+        assert!(cancel.find("redis.zrem(JOB_QUEUE_KEY").expect("the dequeue") < cancel.find(announce).unwrap(), "cancel announces after it frees the slot");
+        let terminal = crate::test_src::fn_body(&own, "pub async fn terminalize(");
+        assert!(terminal.contains(announce), "a terminal job announces that a slot is free");
+        assert!(!submit.contains("wake_dispatch("));
+        assert!(!terminal.contains("wake_dispatch("));
+    }
+
+    /// A job message from another process wakes this process's dispatcher; one
+    /// test, because the wake is one process-wide permit.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_message_from_another_process_wakes_the_dispatcher() {
+        let ready = |d: Duration| async move { tokio::time::timeout(d, DISPATCH_WAKE.notified()).await.is_ok() };
+        // Drop any wake already stored, so only the message can make one.
+        let _ = ready(Duration::ZERO).await;
+        assert!(!ready(Duration::from_millis(10)).await, "nothing woke the dispatcher");
+        assert!(crate::feed::hear_from_another_process(crate::feed::Kind::Job, crate::feed::ANY));
+        assert!(ready(Duration::ZERO).await, "the job message woke the dispatcher");
+        // A placement message is not a job message.
+        let _ = ready(Duration::ZERO).await;
+        assert!(crate::feed::hear_from_another_process(crate::feed::Kind::Placement, crate::feed::ANY));
+        assert!(!ready(Duration::from_millis(10)).await, "a placement message does not wake the dispatcher");
+        // A job change on this process with the bus down (nothing drains the
+        // queue) still wakes the local dispatcher, also when its id cannot be
+        // published.
+        let _ = ready(Duration::ZERO).await;
+        assert_eq!(crate::feed::change_here_with_no_bus(crate::feed::Kind::Job, crate::feed::ANY), 0);
+        assert!(ready(Duration::ZERO).await, "the local wake ran with no bus");
+        let _ = ready(Duration::ZERO).await;
+        assert_eq!(crate::feed::change_here_with_no_bus(crate::feed::Kind::Job, "bad id/x"), 1);
+        assert!(ready(Duration::ZERO).await, "the local wake ran whatever the id");
     }
 }

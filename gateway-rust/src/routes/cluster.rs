@@ -1512,7 +1512,7 @@ async fn node_forget(
         .execute(&state.db)
         .await?
         .rows_affected();
-    crate::coordinator::classes::invalidate_placement_caches();
+    crate::feed::changed(crate::feed::Kind::Node, crate::feed::ANY);
     // The node's redeemed enrollments go with the row. They are what
     // `noo cluster provision` resolves a node from and what `noo upgrade
     // --nodes` enumerates; left live, a forgotten node kept being restaged
@@ -6864,9 +6864,10 @@ async fn placement_put(
         .map_err(|e| AppError::Internal(format!("placement upsert: unplace record: {e}")))?;
     tx.commit().await.map_err(|e| AppError::Internal(format!("placement upsert: {e}")))?;
     crate::role_capability::invalidate();
-    // Routing reads a cached copy of the placement table: forget it, so the
-    // next request sees this placement.
-    crate::coordinator::classes::invalidate_placement_caches();
+    // Routing reads a cached copy of the placement table: announce the change.
+    // This process forgets its copy before `changed` returns, so the next
+    // request sees this placement; every other gateway process forgets its own.
+    crate::feed::changed(crate::feed::Kind::Placement, crate::feed::ANY);
 
     tracing::info!(node = %node_id, backend = %backend, role = %role, desired = %desired, "placement_updated");
     nudge_reconcile(state.clone(), node_id.clone());
@@ -6954,9 +6955,9 @@ async fn placement_delete(
     }
     tx.commit().await.map_err(|e| AppError::Internal(format!("placement delete: {e}")))?;
     crate::role_capability::invalidate();
-    // Routing stops using the removed placement at once, not when its cached
-    // copy expires.
-    crate::coordinator::classes::invalidate_placement_caches();
+    // Routing stops using the removed placement at once, in every gateway
+    // process, not when its cached copy expires.
+    crate::feed::changed(crate::feed::Kind::Placement, crate::feed::ANY);
     if !removed.is_empty() {
         tracing::info!(node = %node_id, backend = %backend, roles = ?tombstone_roles(&removed), unplaced_at = %unplaced_at, by = %by, "placement_unplaced");
     }
