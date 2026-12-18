@@ -64,6 +64,7 @@ mod authz;
 mod birth_proof;
 mod bus;
 mod bus_principal;
+mod feed;
 mod harness_fit;
 mod harness_kinds;
 mod harness_profile;
@@ -594,6 +595,12 @@ async fn main() -> Result<()> {
             }
         });
     }
+
+    // The change feed: listeners first, then the subscriber, publisher and
+    // reconnect resync. Nothing publishes to it yet except through
+    // `feed::changed`; a message from another process is acted on.
+    feed::register_defaults();
+    feed::spawn(state.clone());
 
     // Drain noo_nats_dlq — recovers fire-and-forget publishes that exhausted
     // the in-process retry budget. Concurrent-safe via SELECT FOR UPDATE

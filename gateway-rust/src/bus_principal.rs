@@ -795,6 +795,9 @@ mod publish_sites {
         "embed_jobs.rs",
         "autonomy_loop.rs",
         "bus.rs",
+        // The change feed: publishes only `feed.changed.<kind>` (the kind is a
+        // fixed enum), never `worker.*`.
+        "feed.rs",
     ];
 
     fn src_dir() -> PathBuf {

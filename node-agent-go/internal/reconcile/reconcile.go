@@ -553,7 +553,7 @@ func (r *Reconciler) Run(ctx context.Context) {
 	settle, stopSettle := settleTimer(started, time.Now())
 	defer stopSettle()
 
-	t := time.NewTicker(defaultInterval)
+	t := time.NewTicker(r.ollamaVerify.tickInterval())
 	defer t.Stop()
 	for {
 		select {

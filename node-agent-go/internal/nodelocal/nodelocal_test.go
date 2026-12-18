@@ -251,6 +251,52 @@ func TestTuningKeysHoldTheirShapes(t *testing.T) {
 	expect(t, "NOO_AGENT_TUNNEL", []string{"off", "1"}, []string{"later"})
 }
 
+// The Ollama re-verify cadence is a tuning key (not a trust declaration), in
+// whole seconds from the lowest to the highest limit, ends included.
+func TestOllamaVerifyEveryIsATuningKeyWithinLimits(t *testing.T) {
+	r, ok := Keys[OllamaVerifyKey]
+	if !ok || r.kind != tuning || OllamaVerifyKey != "NOO_OLLAMA_VERIFY_EVERY_S" {
+		t.Fatalf("%q not a tuning key: %+v", OllamaVerifyKey, r)
+	}
+	if OllamaVerifyLowestSecs != 30 || OllamaVerifyHighestSecs != 3600 {
+		t.Fatalf("limits are %d..%d, want 30..3600", OllamaVerifyLowestSecs, OllamaVerifyHighestSecs)
+	}
+	expect(t, OllamaVerifyKey, []string{"30", "600", "3600"}, []string{"29", "3601", "0", "-1", "soon", "1e3", "60.5", ""})
+}
+
+// A good value is applied; a refused one is named in the report (key, why,
+// not a trust key) and leaves the agent's default: the file is not refused
+// whole and nothing is fatal.
+func TestOllamaVerifyEveryDeclaredAndRefused(t *testing.T) {
+	env := fakeEnv{}
+	r := run(t, "NOO_OLLAMA_VERIFY_EVERY_S=30\n", env)
+	if env[OllamaVerifyKey] != "30" || declared(r) != OllamaVerifyKey+"@local file" || len(r.Refused) != 0 {
+		t.Fatalf("%+v %v", r, env)
+	}
+	for _, bad := range []string{"10", "7200", "often"} {
+		env := fakeEnv{}
+		r := run(t, "NOO_OLLAMA_VERIFY_EVERY_S="+bad+"\nNOO_GPU_YIELD=off\n", env)
+		if _, set := env[OllamaVerifyKey]; set || len(r.Refused) != 1 || r.Refused[0].Key != OllamaVerifyKey ||
+			r.Refused[0].Trust || r.Refused[0].Why == "" || r.State != "read" || env["NOO_GPU_YIELD"] != "off" {
+			t.Fatalf("%q: %+v %v", bad, r, env)
+		}
+	}
+}
+
+// An agent that does not know the key (a previous release) takes only the
+// names in its Keys: the line is ignored and named, never an error.
+func TestAKeyThisAgentDoesNotKnowIsIgnoredAndNamed(t *testing.T) {
+	saved := Keys[OllamaVerifyKey]
+	delete(Keys, OllamaVerifyKey)
+	t.Cleanup(func() { Keys[OllamaVerifyKey] = saved })
+	env := fakeEnv{}
+	r := run(t, "NOO_OLLAMA_VERIFY_EVERY_S=30\nNOO_GPU_YIELD=off\n", env)
+	if _, set := env[OllamaVerifyKey]; set || len(r.Refused) != 0 || r.State != "read" ||
+		strings.Join(r.Ignored, ",") != OllamaVerifyKey || env["NOO_GPU_YIELD"] != "off" {
+		t.Fatalf("%+v %v", r, env)
+	}
+}
+
 // A good declaration is applied as written.
 func TestAGoodDeclarationIsApplied(t *testing.T) {
 	env := fakeEnv{}
