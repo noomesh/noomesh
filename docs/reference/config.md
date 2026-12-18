@@ -252,6 +252,19 @@ For search that reliably runs, pick another provider:
 | `timeout` | `NOO_MCP_TIMEOUT` | `120` | tool-call timeout (s) |
 | `tools_filter` | `NOO_MCP_TOOLS` | `all` | comma list of tool names, or `all` |
 
+Files a bridged server's tool returns are kept by the gateway under
+`/data/cache/mcp-files` (directories `0700`, files `0600`, one directory per
+account named by a hash of the account). These limits are fixed in this
+release, not settings:
+
+| Limit | Value |
+|---|---|
+| one file | 1 GiB |
+| per account, held at once | 4 GiB |
+| per account, receiving at once | 2 files |
+| files in one tool result | 4 |
+| kept for | 6 hours, then deleted by a sweep every 5 minutes (the `mcp_files_janitor` loop) |
+
 ### `cluster` — backends and placement (gateway + workers)
 
 | Key | Default | Purpose |

@@ -231,6 +231,40 @@ Notes on the URL:
   install and only the direct `:8080` URL will work. Check with
   `sudo tailscale serve status` on the controller.
 
+## Files a bridged tool returns
+
+A tool on a bridged MCP server can hand back a file instead of text, by naming
+it in an MCP `resource_link` item of its result. The gateway does not pass the
+link on (it is an address only the hosting node can reach). It takes the bytes
+through the mesh and gives you a handle in the result text:
+
+```
+[file mf_0123456789abcdef0123456789abcdef: 5242880 bytes, sha256 <hex>. Download it with GET /mcp/user?file=mf_0123456789abcdef0123456789abcdef and the same key; it is kept for 6 hours]
+```
+
+Download it with the key that made the call:
+
+```bash
+curl -s --cacert "${NOO_PKI_DIR:-$HOME/.config/mesh/pki}/ca.crt" \
+  -H "Authorization: Bearer $NOO_MCP_KEY" -o out.bin \
+  "https://<controller>:8080/mcp/user?file=mf_0123456789abcdef0123456789abcdef"
+```
+
+What to know:
+
+| | |
+|---|---|
+| Who can fetch | only the account the call ran for. Another account, an operator and a narrowed ("View as") session all get the same `404` as an id that never existed or has expired: the answer does not say which |
+| How long | 6 hours from the call, then the bytes are deleted |
+| Limits | 1 GiB a file, 4 GiB and two transfers at a time per account, four files per result. Over a limit the result text says `[file not stored: …]` with the reason and nothing is kept |
+| What you get | opaque bytes, always a download (`Content-Disposition: attachment`, `nosniff`), never rendered. The server's suggested file name is reduced to letters, digits, `.`, `_` and `-`; check the `sha256` yourself |
+| Not covered yet | `Range` and resume, a fetch from the operator door, and content embedded in the result (`image`, `audio`, embedded resources are still `[… content omitted]`) |
+
+A call made with no account behind it (a scheduled internal run) stores
+nothing and says so.
+
+**For a server author.** Return `{"type": "resource_link", "uri": "<https address on your own origin>", "name": "<suggested file name>"}`. The node fetches the address with your registered headers, so a download behind the same secret works. Only an address with your registered URL's scheme, host and port is fetched; a redirect is not followed and nothing is sent anywhere else. Send a `Content-Length` when you know it, so an over-limit file is refused before any byte moves.
+
 ## Do I have to do this every time?
 
 No. Each piece is one-time, and each is stored where it survives restarts and

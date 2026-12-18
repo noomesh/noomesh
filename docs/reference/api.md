@@ -1333,7 +1333,16 @@ A client with no loop of its own (a CLI harness, your own MCP client) reaches ta
 | `:8080` | `POST /mcp/user` | a key that names a user (`POST /api/security/service-keys/self` mints your own, optionally `{"name": "laptop"}` for one key per client, at most 20 active per account; `noo mcp external-setup` prints the recipe); the call runs under that user's own JWT | the external door, opened by `NOO_MCP_EXTERNAL_ENABLED` (off: `404`); serves the curated user manifest (`gateway-rust/mcp-tools.json`, 37 tools) plus the seven task tools (below). The key needs the `mcp` scope and must be bound to a user (`403` otherwise) |
 
 Both speak streamable-HTTP JSON-RPC (`POST` only: `GET` and `DELETE` are
-`405`; a request body over 256 KiB is refused). Identity is re-resolved from
+`405`, except `GET /mcp/user?file=<id>`, the download of a returned file below; a request body over 256 KiB is refused).
+
+**`GET /mcp/user?file=<id>`** downloads a file a bridged server's tool returned
+to the key's own account (see [Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns)).
+The same key as the calls, authenticated on every request. `200` streams the
+bytes as `application/octet-stream` with `Content-Disposition: attachment`,
+`X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store` and
+`X-Noo-File-Sha256`; every other outcome (an id that never existed, expired, or
+belongs to another account) is the same `404` with the same body. A GET with no
+`file` parameter is still `405`. Identity is re-resolved from
 the key on every call, so a revoked or narrowed key stops at once. They do
 **not** serve the same registry: the user door (`/mcp/user`) embeds
 `gateway-rust/mcp-tools.json` (37 tools), and the operator door

@@ -127,6 +127,7 @@ mod mcp_external;
 mod mcp_local;
 mod mcp_user_tasks;
 mod mcp_bridge;
+mod mcp_files;
 mod mcp_protocol;
 mod confine;
 mod entity_cleanup_task;
@@ -757,6 +758,7 @@ async fn main() -> Result<()> {
     // dispatch loop: this process is the only publisher of
     // tasks.dispatch.* — see scheduler_engine.rs.
     scheduler_engine::spawn(state.clone());
+    mcp_files::spawn(state.clone());
     scheduler_completions::spawn(state.clone());
     // Google Chat inbound (Pub/Sub pull). No-op unless
     // GOOGLE_CHAT_PUBSUB_SUBSCRIPTION is set.

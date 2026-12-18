@@ -1180,6 +1180,22 @@ A node with no Docker runs no node-local MCP server at all, and says so by
 name on the refusals channel. Register it as `streamable_http` and give the
 node a URL to dial instead.
 
+### Files a server returns
+
+`POST /api/mcp/{server}/fetch` (controller only, like the call route) opens a
+file a server named in a result and streams it back. The body is
+`{"uri": ..., "max_bytes": ...}`. The address must have the scheme, host and
+port of the URL the server was registered with and no userinfo; it is checked
+before anything is sent, because the request carries the server's own headers,
+which hold its secrets. A redirect is not followed. The reply is always
+`application/octet-stream` (the server's own type is not forwarded), a file
+over `max_bytes` is refused by its declared length or cut off by aborting the
+reply so the reader sees a failed transfer, and error text never repeats the
+address, which can carry a token. A node-local (contained) server cannot serve
+files through this route and says so. The controller keeps what it receives
+for six hours, in a private directory only the gateway can read, and deletes it
+(see [Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns)).
+
 ## Model weights
 
 A GGUF preseed from the controller's weight cache proceeds only when the
