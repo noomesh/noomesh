@@ -65,6 +65,11 @@ one small warm request before it reports the backend ready. The engine flags
 are unchanged, no root-owned files land in the data root, and the warm request
 is bounded and never blocks readiness: a failure only logs a warning (#546).
 
+Events wake, state decides, timers resync: a change should reach the part
+that acts on it by an event, the part re-reads the state before it acts, and a
+timer stays only as the fallback for a lost event. A new or longer timer needs
+a class and a reason ("Add a timer" in the [developer guide](developer-guide.md)).
+
 ## P6. Clean and clear
 
 One summary line. Every error carries its remedy. Records say what is true.
