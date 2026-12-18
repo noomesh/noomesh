@@ -57,9 +57,9 @@ const MAX_ORIGIN_LEN: usize = 64;
 pub const QUEUE_CAPACITY: usize = 256;
 /// A listener for one kind runs at most once per this many milliseconds for
 /// incoming messages; a trailing run covers what arrived inside the window.
-pub const COALESCE_MS: u64 = 100;
+pub const COALESCE: Duration = Duration::from_millis(100);
 /// Seconds between attempts to subscribe when the subscribe failed or ended.
-pub const SUBSCRIBE_RETRY_SECS: u64 = 30;
+pub const SUBSCRIBE_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// The payload schema version.
 const PAYLOAD_VERSION: u8 = 1;
 
@@ -352,7 +352,7 @@ impl Feed {
             origin,
             version: AtomicU64::new(0),
             listeners: Listeners::default(),
-            coalescer: Coalescer::new(Duration::from_millis(COALESCE_MS)),
+            coalescer: Coalescer::new(COALESCE),
             counters: Counters::default(),
             tx,
             rx: Mutex::new(Some(rx)),
@@ -505,7 +505,7 @@ async fn subscriber(state: Arc<AppState>, feed: &'static Feed) {
             }
             Err(e) => tracing::warn!(error = %e, "feed.subscribe_failed — retrying"),
         }
-        tokio::time::sleep(Duration::from_secs(SUBSCRIBE_RETRY_SECS)).await;
+        tokio::time::sleep(SUBSCRIBE_RETRY_DELAY).await;
     }
 }
 
@@ -562,7 +562,7 @@ mod tests {
                 Incoming::Dropped(r) => panic!("dropped: {r}"),
             }
         }
-        let trailing = usize::from(f.coalescer.take_trailing(Kind::Placement, now + Duration::from_millis(COALESCE_MS)).is_some());
+        let trailing = usize::from(f.coalescer.take_trailing(Kind::Placement, now + COALESCE).is_some());
         assert_eq!((run, defer), (1, 1), "one run now, one trailing run scheduled");
         assert_eq!(absorbed, 998);
         assert_eq!(run + trailing, 2, "a thousand messages cost two passes");
@@ -570,7 +570,7 @@ mod tests {
         let job = wire(Kind::Job, "j1", OTHER);
         assert!(matches!(f.handle_incoming("feed.changed.job", &job, now), Incoming::Run(..)));
         // After the window, the next message runs at once again.
-        let later = now + Duration::from_millis(COALESCE_MS * 2);
+        let later = now + COALESCE * 2;
         assert!(matches!(f.handle_incoming("feed.changed.placement", &payload, later), Incoming::Run(..)));
     }
 
