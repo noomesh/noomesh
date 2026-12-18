@@ -1091,3 +1091,24 @@ func TestFirstHeartbeatAfterRestartReportsSeededHeldModel(t *testing.T) {
 		}
 	})
 }
+
+// Every beat AND the registration advertise the identity-forwarding modes
+// for bridged MCP servers; absence reads as "cannot" to the gateway.
+func TestReporter_HeartbeatAdvertisesMcpForwardIdentity(t *testing.T) {
+	var payload map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&payload)
+		w.WriteHeader(200)
+	}))
+	defer server.Close()
+	t.Setenv("NOO_PKI_DIR", t.TempDir())
+	r := newTestReporter(t, server.URL, nil)
+	for _, send := range []func(){func() { r.SendHeartbeat() }, func() { r.Register(hardware.Capabilities{CPUCores: 1}, "192.168.1.10") }} {
+		payload = nil
+		send()
+		got, ok := payload["mcp_forward_identity"].([]any)
+		if !ok || len(got) != 1 || got[0] != "signed" {
+			t.Fatalf("mcp_forward_identity = %#v, want [\"signed\"]", payload["mcp_forward_identity"])
+		}
+	}
+}
