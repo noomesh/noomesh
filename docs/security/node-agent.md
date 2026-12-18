@@ -227,6 +227,11 @@ and treats 45 s of silence as the node being gone. `start` already returns at
 once over HTTPS; over the bus its eventual outcome is also published on its
 event stream.
 
+The gateways' change feed (`feed.changed.*`) is not one of these ops and a
+node has no grant on it: it can neither publish nor subscribe, so a node
+cannot wake another gateway process or hear that one did. See
+[the change feed is the gateway's alone](networks-and-containers.md#the-change-feed-is-the-gateways-alone).
+
 ### Two gates, and why there are two
 
 1. **The bus.** nats-server permissions (`noo cluster nats-users render`): a

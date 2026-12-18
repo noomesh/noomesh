@@ -132,6 +132,25 @@ leaves it unable to pull, with nothing logged on either side.
 See [security-release-upgrade.md](../operating/runbooks/security-release-upgrade.md) (step C2) for
 the full bus rollout and the credential rotation that follows a render.
 
+#### The change feed is the gateway's alone
+
+Gateway processes tell each other that something they wrote is worth
+re-reading on `feed.changed.<kind>` (`placement`, `class`, `node`, `job`), on
+core NATS only: the subject is outside every JetStream stream, so nothing is
+stored. A message carries a kind, an id of up to 128 characters of
+`A-Z a-z 0-9 . _ : -`, a version hint, and a random per-process token, in at
+most 512 bytes. It carries no model names, config, content or secrets, and
+nobody acts on its content: the receiver drops a cache or runs a pass and
+reads the state again, so a forged or replayed message costs one cache drop
+or one extra pass. The receiver drops anything oversize, unparseable, of an
+unknown kind, with a bad id, or carrying its own token.
+
+Only the gateway principal's grant (`>`) covers `feed.>`. The node, worker
+and add-on grants are allow-lists that do not name it, so none of them can
+publish or subscribe to the feed; a test in `noo-cli` renders those grants
+and fails if one ever contains `feed.`. Rendering again is not needed for the
+feed.
+
 ## Backend doors
 
 Every inference backend sits behind a stunnel sidecar that requires a client certificate from the cluster CA

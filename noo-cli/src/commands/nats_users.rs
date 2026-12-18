@@ -2168,6 +2168,20 @@ pub fn cluster_nats_creds_rotate(g: &Globals, args: &[String]) -> Result<i32, Un
 mod tests {
     use super::*;
 
+    /// The gateways' change feed (`feed.changed.*`) is published and heard by
+    /// the gateway principal alone. The other roles are allow-lists, so the
+    /// subject is denied to them by omission; this keeps a later edit from
+    /// adding it.
+    #[test]
+    fn node_worker_and_addon_permissions_do_not_grant_feed() {
+        for (role, id) in [(Role::Node, "node_a"), (Role::Worker, "worker"), (Role::Addon, "some-addon")] {
+            let block = perms_for(role, id, &[]);
+            assert!(!block.contains("feed."), "{role:?} grants the change feed: {block}");
+        }
+        // The check can fail: the gateway's `>` is how it reaches the feed.
+        assert!(perms_for(Role::Gateway, "ctrl", &[]).contains("\">\""));
+    }
+
     /// i77's NATS half of "a seat can never obtain node credentials": the bus
     /// principals come from the NODE registry (`/api/cluster/nodes`) and the
     /// two controller principals, and nothing else. A kiosk seat lives in its
