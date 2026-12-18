@@ -1211,9 +1211,29 @@ starts` row shows the refusal until the verified file is shipped (`noo
 cluster sync-model-files <node> -m <model>`); a container already running
 keeps running until its next start; with no manifest, or an unreachable
 controller and no proof of a mismatch, the agent logs a WARN and llama.cpp
-loads the local file; Ollama models are checked every 10 to 15 minutes (on the agent's 5-minute reconcile tick, once 10 minutes have passed since the model's last check) and at backend start,
+loads the local file; Ollama models are checked every 10 to 15 minutes (on the agent's 5-minute reconcile tick, once 10 minutes have passed since the model's last check; the interval is the node's `NOO_OLLAMA_VERIFY_EVERY_S`, below) and at backend start,
 repaired from the controller, and refused only when the repair fails (native
 Ollama on a Mac is report-only), a hand pull is not.
+
+**How often a model is re-verified** is a tuning setting on the node:
+`NOO_OLLAMA_VERIFY_EVERY_S`, in whole seconds, from `30` to `3600`; unset, it
+is `600` (10 minutes). Declare it in the node's local file,
+`/etc/noo-node-agent.local.env`, and restart the agent (the agent reads it
+once, at start). A model is due once that long has passed since its last
+check. The reconcile pass that runs the checks ticks every 5 minutes, or every
+half of this setting when that is shorter, so at the default the tick is still
+5 minutes and a model is checked within 1.5 times the setting. A check that has
+run longer than the setting lets the next model's check start beside it.
+
+The trade-off: a shorter value notices a damaged or replaced model file sooner,
+at the cost of more disk reads (a check of unchanged blobs is a stat and one
+controller lookup, but the first check after an upgrade, or of a changed file,
+hashes the whole model). The floor exists because hashing a large model every
+few seconds is heavy disk work; the ceiling because a damaged file would go
+unnoticed for too long. A value below `30`, above `3600`, or not a whole number
+is refused: the default stands, the agent starts, and the `node-local` row of
+`noo cluster verify` names the refusal. A previous release of the agent does
+not know the key: it ignores the line and names it, and keeps `600`.
 
 Put models on a node with `noo models pull` (or `noo cluster
 sync-model-files` for GGUF), or run a hand download as the store's owner.
@@ -2227,7 +2247,10 @@ and takes only these keys, by name:
   `NOO_IMAGE_REGISTRY_FALLBACK`;
 - **tuning:** `NOO_GPU_YIELD`, `NOO_GPU_YIELD_FOREIGN_MB`,
   `NOO_GPU_YIELD_AFTER_S`, `NOO_GPU_RESUME_AFTER_S`, `NOO_GPU_TIMEOUT_GRACE_S`,
-  `NOO_LOG_SHIP`, `NOO_LOG_SHIP_UNITS`, `NOO_AGENT_TUNNEL`.
+  `NOO_LOG_SHIP`, `NOO_LOG_SHIP_UNITS`, `NOO_AGENT_TUNNEL`,
+  `NOO_OLLAMA_VERIFY_EVERY_S` (how often a served Ollama model is re-verified,
+  in whole seconds from 30 to 3600; unset, 600; see
+  [Ollama models are verified against the controller](#ollama-models-are-verified-against-the-controller)).
 
 Any other name in the file is ignored and named: the file can never set a
 controller-owned value such as the cluster secret or the bind address.
