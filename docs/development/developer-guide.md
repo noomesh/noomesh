@@ -472,13 +472,20 @@ prints the full `COUNTS` table as the tree has it, but paste it only after
 lowering counts: a regenerate that raises one is the change the test exists to
 stop. The CLI's polls are not covered by either test.
 
-A timer that is also an operator setting (the node agent's Ollama re-verify,
-`NOO_OLLAMA_VERIFY_EVERY_S`) keeps its shipped default pinned in `NAMED`, so
-the pin stays at the value an unset node runs. Its limits are bounds on a
-setting, not timers: name them without the timer keywords above (`...LowestSecs`,
-`...HighestSecs`), declare the key in the node-local `Keys` with a range check,
-document it in the node's local file section, and never add it to the rendered
-agent env, whose older appliers refuse a key they do not know.
+A timer that is also an operator setting keeps its shipped default pinned in
+`NAMED`, so the pin stays at the value an unset install runs. On the gateway
+the setting is a key in `noomesh.yaml` (such as the `alerts` section): the
+`default_*` function in `config.rs` that gives the default is the `NAMED` row,
+keyed on that function's name, and the bounds are clamped where the value is
+read. On the node agent it is a node-local key (the Ollama re-verify,
+`NOO_OLLAMA_VERIFY_EVERY_S`): declare it in the node-local `Keys` with a range
+check, document it in the node's local file section, and never add it to the
+rendered agent env, whose older appliers refuse a key they do not know. Either
+way the limits are bounds on a setting, not timers: name them without the timer
+keywords above (`LOWEST` and `HIGHEST` in Rust, `...LowestSecs` and
+`...HighestSecs` in Go, not `MIN_INTERVAL`), because a keyword in the name
+counts them as timers. Say in the doc what a value too short and a value too
+long each cost.
 
 ### Pin a vendor CLI
 

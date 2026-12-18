@@ -15,7 +15,9 @@
 //! This loop compares every `running` placement against what its node
 //! reports, remembers how long each has been missing, and raises ONE
 //! `placement.stuck` through the operator-alert funnel once it has been
-//! missing for [`STUCK_AFTER_SECS`]. The funnel dedups per (kind, target) and
+//! missing for the stuck window (`alerts.placement_stuck_after_secs`, 900 s by
+//! default; `alerts.placement_stuck_interval_secs` is how often it looks, 300 s
+//! by default). The funnel dedups per (kind, target) and
 //! the channel gets a general line, the command, and a ref id; the node's own
 //! reason (`pull image …: unauthorized`) is logged under that ref, never sent.
 //!
@@ -36,10 +38,9 @@ use serde_json::Value;
 
 use crate::state::AppState;
 
-/// The node-agent reconciles every five minutes; three missed rounds is
-/// "stuck", one is "pulling a large image".
-const STUCK_AFTER_SECS: u64 = 900;
-const INTERVAL_SECS: u64 = 300;
+// The node-agent reconciles every five minutes; three missed rounds is
+// "stuck", one is "pulling a large image". That is why the defaults are 900 s
+// and 300 s; both are the `alerts` settings (`config::AlertsConfig`).
 const STARTUP_GRACE_SECS: u64 = 180;
 /// A stuck placement is a standing condition, not an event stream.
 const ALERT_COOLDOWN_SECS: i64 = 21_600;
@@ -222,6 +223,14 @@ fn refusal_reason(node: &Value, backend: &str) -> Option<String> {
     })
 }
 
+/// The window in words: `15 minutes` at the default, `a minute` below two.
+fn window_words(after_secs: u64) -> String {
+    match after_secs / 60 {
+        0 | 1 => "a minute".to_string(),
+        m => format!("{m} minutes"),
+    }
+}
+
 pub async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
     // A DB failure is the loop's error (logged by the managed loop) and
     // leaves every clock where it was: an unreadable table is not "all
@@ -253,9 +262,10 @@ pub async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
             None => true,
         }
     });
+    let after = state.config.alerts.placement_stuck_after_secs();
     let stuck = {
         let mut c = clock().lock().unwrap_or_else(|p| p.into_inner());
-        c.observe(now, &missing, STUCK_AFTER_SECS)
+        c.observe(now, &missing, after)
     };
     for m in stuck {
         let node = nodes.iter().find(|n| n["id"].as_str() == Some(m.node.as_str()));
@@ -269,10 +279,10 @@ pub async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
                 "placement.stuck",
                 &format!("{}:{}", m.node, m.backend),
                 format!(
-                    "Placement '{}' on node '{}' is meant to be running and has not been for over {} minutes.",
+                    "Placement '{}' on node '{}' is meant to be running and has not been for over {}.",
                     m.backend,
                     m.node,
-                    STUCK_AFTER_SECS / 60
+                    window_words(after)
                 ),
             )
             .detail(format!("node reports: {reason}"))
@@ -288,7 +298,7 @@ pub async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
 }
 
 pub fn spawn(state: Arc<AppState>) {
-    crate::managed_loop::ManagedLoop::new("placement_stuck", INTERVAL_SECS)
+    crate::managed_loop::ManagedLoop::new("placement_stuck", state.config.alerts.placement_stuck_interval_secs())
         .startup_grace(STARTUP_GRACE_SECS)
         .spawn(state, move |state| async move { tick(&state).await });
 }
@@ -447,6 +457,45 @@ mod tests {
         assert!(c.observe(2500, std::slice::from_ref(&m), 900).is_empty());
         assert!(c.observe(3300, std::slice::from_ref(&m), 900).is_empty());
         assert_eq!(c.observe(3400, std::slice::from_ref(&m), 900), vec![m]);
+    }
+
+    /// With no `alerts` section the window and the loop are the old 900 s and
+    /// 300 s, and the message still says 15 minutes.
+    #[test]
+    fn the_defaults_are_the_old_window_and_period() {
+        let a = crate::config::AlertsConfig::default();
+        assert_eq!((a.placement_stuck_after_secs(), a.placement_stuck_interval_secs()), (900, 300));
+        assert_eq!(window_words(a.placement_stuck_after_secs()), "15 minutes");
+        assert_eq!(window_words(60), "a minute");
+        assert_eq!(window_words(7200), "120 minutes");
+    }
+
+    /// A short window pages at that window: missing for 60 s with `after` 60
+    /// is stuck, 59 s is not, and the clock still restarts after a recovery.
+    #[test]
+    fn a_short_window_is_stuck_at_the_window() {
+        let m = Missing { node: "node_a".into(), backend: "vllm".into() };
+        let a: crate::config::AlertsConfig =
+            serde_yaml::from_str("placement_stuck_interval_secs: 30\nplacement_stuck_after_secs: 60\n").unwrap();
+        let after = a.placement_stuck_after_secs();
+        assert_eq!(after, 60);
+        let mut c = Clock::default();
+        assert!(c.observe(1000, std::slice::from_ref(&m), after).is_empty());
+        assert!(c.observe(1059, std::slice::from_ref(&m), after).is_empty());
+        assert_eq!(c.observe(1060, std::slice::from_ref(&m), after), vec![m.clone()]);
+        assert!(c.observe(1100, &[], after).is_empty());
+        assert!(c.observe(1130, std::slice::from_ref(&m), after).is_empty(), "recovery restarted the clock");
+    }
+
+    /// The loop's period and the window are read from the setting.
+    #[test]
+    fn the_loop_period_and_the_window_come_from_the_settings() {
+        let code = crate::test_src::own_code(include_str!("placement_stuck.rs"));
+        let spawn = crate::test_src::fn_body(&code, "pub fn spawn(");
+        assert!(spawn.contains("ManagedLoop::new(\"placement_stuck\", state.config.alerts.placement_stuck_interval_secs())"), "{spawn}");
+        let tick = crate::test_src::fn_body(&code, "pub async fn tick(");
+        assert!(tick.contains("state.config.alerts.placement_stuck_after_secs()"), "{tick}");
+        assert!(tick.contains("c.observe(now, &missing, after)"), "{tick}");
     }
 
     #[test]
