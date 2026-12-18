@@ -18,7 +18,8 @@
 //! its standard reminders, and one "fine again" line on recovery.
 //!
 //! - `seat_display_down`: the heartbeat is fresh and the display has not
-//!   been `active` for [`DEBOUNCE_SECS`]. A bundle apply, the watchdog and
+//!   been `active` for the debounce (`alerts.seat_display_debounce_secs`,
+//!   300 s by default). A bundle apply, the watchdog and
 //!   a reboot all pass through `activating` for seconds; those never page.
 //!   The predicate is verify's own (`seat_checks`, the `display` row), so
 //!   the alert and the row cannot disagree.
@@ -39,12 +40,12 @@ use serde_json::Value;
 use crate::operator_alert::OperatorAlert;
 use crate::state::AppState;
 
-/// How often to look. One query over a handful of rows.
-const INTERVAL_SECS: u64 = 60;
+// How often to look (one query over a handful of rows) and how long a display
+// may be down before it pages (longer than any restart a roll, a bundle apply
+// or the kiosk watchdog makes) are the `alerts` settings
+// (`config::AlertsConfig`, defaults 60 s and 300 s). The constants below mirror
+// another component's contract and stay constants.
 const STARTUP_GRACE_SECS: u64 = 90;
-/// A display down this long pages. Longer than any restart a roll, a
-/// bundle apply or the kiosk watchdog makes.
-pub const DEBOUNCE_SECS: i64 = 300;
 /// A heartbeat older than this is not used to judge the display (verify's
 /// `SEAT_HEARTBEAT_MAX_AGE_SECS`: the seat posts every 60 s).
 pub const FRESH_SECS: i64 = 180;
@@ -111,19 +112,20 @@ pub enum Act {
     Raise,
     /// The condition is over: close it (a message only if it was announced).
     Clear,
-    /// Down, but not for [`DEBOUNCE_SECS`] yet.
+    /// Down, but not for the debounce yet.
     Wait,
     /// Unknown: leave an open condition open.
     Leave,
 }
 
 /// The display decision. `first_bad` is when this process first saw the
-/// display down (the debounce clock); `open` is whether the funnel holds an
+/// display down (the debounce clock); `debounce_secs` is how long it may stay
+/// down before it pages (the `alerts` setting, already clamped); `open` is whether the funnel holds an
 /// announced condition for this seat (survives a restart).
-pub fn display_act(seen: &Seen, first_bad: Option<i64>, open: bool, now: i64) -> Act {
+pub fn display_act(seen: &Seen, first_bad: Option<i64>, open: bool, now: i64, debounce_secs: i64) -> Act {
     match seen {
         Seen::DisplayDown(_) => {
-            if open || now - first_bad.unwrap_or(now) >= DEBOUNCE_SECS {
+            if open || now - first_bad.unwrap_or(now) >= debounce_secs {
                 Act::Raise
             } else {
                 Act::Wait
@@ -217,12 +219,13 @@ pub async fn tick(state: &Arc<AppState>) {
         }
     };
     let now = jiff::Timestamp::now().as_second();
+    let debounce = state.config.alerts.seat_display_debounce_secs();
     for (seat, last_seen, hb, revoked) in rows {
         let seen = seat_condition(hb.as_ref(), last_seen.map(|t| t.timestamp()), revoked, now);
         let prev = first_bad_map().lock().ok().and_then(|m| m.get(&seat).copied());
         let open = matches!(seen, Seen::DisplayDown(_))
             && crate::operator_alert::condition_open(state, KIND_DISPLAY, &seat).await;
-        match display_act(&seen, prev, open, now) {
+        match display_act(&seen, prev, open, now, debounce) {
             Act::Raise => {
                 let unit = match &seen {
                     Seen::DisplayDown(u) => u.as_str(),
@@ -263,7 +266,7 @@ pub async fn tick(state: &Arc<AppState>) {
 }
 
 pub fn spawn(state: Arc<AppState>) {
-    crate::managed_loop::ManagedLoop::new("seat_watch", INTERVAL_SECS)
+    crate::managed_loop::ManagedLoop::new("seat_watch", state.config.alerts.seat_watch_interval_secs())
         .startup_grace(STARTUP_GRACE_SECS)
         .spawn(state, move |state| async move {
             tick(&state).await;
@@ -279,6 +282,11 @@ mod tests {
 
     const T0: i64 = 1_800_000_000;
 
+    /// The debounce a config with no `alerts` section gives.
+    fn deb() -> i64 {
+        crate::config::AlertsConfig::default().seat_display_debounce_secs()
+    }
+
     fn hb(unit: &str) -> Value {
         json!({"kiosk_display": unit, "kiosk_serve": "active", "kiosk_bins": "home", "console_build": "stack-v0.6.25"})
     }
@@ -293,7 +301,7 @@ mod tests {
         for &(off, unit) in samples {
             let now = T0 + off;
             let seen = seat_condition(Some(&hb(unit)), Some(now - 20), false, now);
-            let a = display_act(&seen, first, open && matches!(seen, Seen::DisplayDown(_)), now);
+            let a = display_act(&seen, first, open && matches!(seen, Seen::DisplayDown(_)), now, deb());
             if a == Act::Raise {
                 open = true;
             }
@@ -338,8 +346,8 @@ mod tests {
         // schedule, given the remembered state, answers Quiet.
         let now = T0 + 3600;
         let seen = seat_condition(Some(&hb("activating")), Some(now - 30), false, now);
-        assert_eq!(display_act(&seen, None, true, now), Act::Raise);
-        assert_eq!(display_act(&seen, None, false, now), Act::Wait, "not announced: the debounce starts over");
+        assert_eq!(display_act(&seen, None, true, now, deb()), Act::Raise);
+        assert_eq!(display_act(&seen, None, false, now, deb()), Act::Wait, "not announced: the debounce starts over");
         let remembered = PersistState {
             kind: KIND_DISPLAY.into(),
             target: "lobby".into(),
@@ -377,19 +385,19 @@ mod tests {
         let now = T0;
         let silent = seat_condition(Some(&hb("activating")), Some(now - 900), false, now);
         assert_eq!(silent_act(&silent), Act::Raise);
-        assert_eq!(display_act(&silent, Some(now - 900), true, now), Act::Leave, "unknown display: an open alert stays open");
+        assert_eq!(display_act(&silent, Some(now - 900), true, now, deb()), Act::Leave, "unknown display: an open alert stays open");
         assert_eq!(next_first_bad(&silent, Some(now - 900), now), Some(now - 900));
         let stale = seat_condition(Some(&hb("active")), Some(now - 300), false, now);
-        assert_eq!((display_act(&stale, None, false, now), silent_act(&stale)), (Act::Leave, Act::Clear));
+        assert_eq!((display_act(&stale, None, false, now, deb()), silent_act(&stale)), (Act::Leave, Act::Clear));
         let back = seat_condition(Some(&hb("active")), Some(now - 10), false, now);
-        assert_eq!((display_act(&back, None, false, now), silent_act(&back)), (Act::Clear, Act::Clear));
+        assert_eq!((display_act(&back, None, false, now, deb()), silent_act(&back)), (Act::Clear, Act::Clear));
         assert_eq!(silent_act(&Seen::Unheard), Act::Leave);
     }
 
     #[test]
     fn a_revoked_seat_closes_both_conditions() {
         let gone = seat_condition(Some(&hb("activating")), Some(T0 - 5000), true, T0);
-        assert_eq!((display_act(&gone, Some(T0 - 5000), true, T0), silent_act(&gone)), (Act::Clear, Act::Clear));
+        assert_eq!((display_act(&gone, Some(T0 - 5000), true, T0, deb()), silent_act(&gone)), (Act::Clear, Act::Clear));
         assert_eq!(next_first_bad(&gone, Some(T0 - 5000), T0), None);
     }
 
@@ -410,6 +418,38 @@ mod tests {
             let r = crate::egress::system(&alert, "R-test");
             assert!(r.as_str().contains("Next: `noo cluster verify lobby`") && !r.as_str().contains(crate::egress::MASK), "{}", r.as_str());
         }
+    }
+
+    /// With no `alerts` section the display pages at the same 300 s as before.
+    #[test]
+    fn the_default_debounce_is_five_minutes() {
+        assert_eq!(deb(), 300);
+        let down = Seen::DisplayDown("activating".into());
+        assert_eq!(display_act(&down, Some(T0 - 299), false, T0, deb()), Act::Wait);
+        assert_eq!(display_act(&down, Some(T0 - 300), false, T0, deb()), Act::Raise);
+    }
+
+    /// A shorter debounce moves the line: raise at 30 s, wait at 29 s.
+    #[test]
+    fn the_debounce_is_the_setting() {
+        let down = Seen::DisplayDown("activating".into());
+        assert_eq!(display_act(&down, Some(T0 - 29), false, T0, 30), Act::Wait);
+        assert_eq!(display_act(&down, Some(T0 - 30), false, T0, 30), Act::Raise);
+        assert_eq!(display_act(&down, Some(T0 - 30), false, T0, 60), Act::Wait, "a longer one waits longer");
+    }
+
+    /// The loop's period is the configured one, and `ManagedLoop` hands that
+    /// same number to `loop_health::record_tick`, so the liveness monitor
+    /// scales with it; the debounce is read from the setting on every pass.
+    #[test]
+    fn the_loop_period_and_the_debounce_come_from_the_settings() {
+        let code = crate::test_src::own_code(include_str!("seat_watch.rs"));
+        let spawn = crate::test_src::fn_body(&code, "pub fn spawn(");
+        assert!(spawn.contains("ManagedLoop::new(\"seat_watch\", state.config.alerts.seat_watch_interval_secs())"), "{spawn}");
+        let tick = crate::test_src::fn_body(&code, "pub async fn tick(");
+        assert!(tick.contains("state.config.alerts.seat_display_debounce_secs()"), "{tick}");
+        let a: crate::config::AlertsConfig = serde_yaml::from_str("seat_watch_interval_secs: 10\nseat_display_debounce_secs: 30\n").unwrap();
+        assert_eq!((a.seat_watch_interval_secs(), a.seat_display_debounce_secs()), (10, 30));
     }
 
     #[test]
