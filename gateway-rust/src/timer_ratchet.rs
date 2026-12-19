@@ -70,6 +70,7 @@ const NAMED: &[Named] = &[
     ("coordinator/classes.rs", "HEARTBEAT_INTERVAL_SECS", 30.0, "Protocol", "the node heartbeat period the routing health rule is measured in; a node agent's default"),
     ("feed.rs", "COALESCE", 0.1, "Debounce", "a burst of change messages for one kind becomes one listener run plus one trailing run"),
     ("feed.rs", "SUBSCRIBE_RETRY_DELAY", 30.0, "Backoff", "the change-feed subscribe is retried this often when it fails or ends; messages are not replayed, so a reconnect resync covers the gap"),
+    ("mcp_files.rs", "JANITOR_INTERVAL_SECS", 300.0, "Resync", "removes returned files past their retention; the passing of time is not an event, and readers already refuse an expired file, so this only frees the bytes"),
     ("mesh/gossip.rs", "ANNOUNCE_INTERVAL", 30.0, "Resync", "a node's resource announce is a periodic hint, not an event"),
     ("mesh/gossip.rs", "PEER_TTL_SECS", 90.0, "Protocol", "a peer that has not announced for this long is dropped; three announce periods"),
     ("mesh/gossip.rs", "PRUNE_INTERVAL", 60.0, "Resync", "how often silent peers are swept out of the table"),

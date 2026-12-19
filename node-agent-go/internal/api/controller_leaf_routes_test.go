@@ -51,6 +51,7 @@ var gatewayCalledRoutes = append([]struct{ method, path string }{
 	{"GET", "/logs/containers"},
 	{"GET", "/logs/noo-gateway"},
 	{"POST", "/api/mcp/x/call"},
+	{"POST", "/api/mcp/x/fetch"},
 	{"POST", "/api/device/screenshot"},
 	{"POST", "/gpu/hold"},
 	{"POST", "/gpu/release"},
