@@ -1196,6 +1196,35 @@ A node with no Docker runs no node-local MCP server at all, and says so by
 name on the refusals channel. Register it as `streamable_http` and give the
 node a URL to dial instead.
 
+### Files a server returns
+
+`POST /api/mcp/{server}/fetch` (controller only, like the call route) opens a
+file a server named in a result and streams it back. The body is
+`{"uri": ..., "max_bytes": ...}`. The address must have the scheme, host and
+port of the URL the server was registered with and no userinfo; it is checked
+before anything is sent, because the request carries the server's own headers,
+which hold its secrets. A redirect is not followed. The reply is always
+`application/octet-stream` (the server's own type is not forwarded), a file
+over `max_bytes` is refused by its declared length or cut off by aborting the
+reply so the reader sees a failed transfer, and error text never repeats the
+address, which can carry a token. A node-local (contained) server cannot serve
+files through this route and says so. The controller keeps what it receives for the
+retention the operator set (7 days by default), in a private directory only the
+gateway can read (0700 per account, files 0600, each read back after it is made),
+and deletes it. The directory can be network storage the operator chooses
+([putting bridged-server files on network storage](../operating/runbooks/bridged-server-files-on-network-storage.md));
+the gateway never changes the owner or mode of that directory itself, only of
+the account directories and files it makes inside it. Only the owning account's
+key can download a file. See
+[Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns).
+
+**Bounds worth knowing.** A transfer reserves its declared length (the per-file
+limit when none was declared) in its account's budget before a file is made,
+and gives it back on every exit path, so concurrent transfers in one gateway
+process cannot together pass the account total. The count is per gateway
+process; one controller runs one. A request that is cancelled mid-transfer can
+leave a partial file, which the sweep removes after an hour.
+
 ## Model weights
 
 A GGUF preseed from the controller's weight cache proceeds only when the

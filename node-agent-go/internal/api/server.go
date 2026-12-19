@@ -414,6 +414,7 @@ func (s *Server) registerRoutes() {
 	// calls a tool through the node that hosts the server; only the
 	// controller may (it is the one that placed it).
 	s.mux.Handle("POST /api/mcp/{server}/call", ctrlMW(http.HandlerFunc(s.handleMCPCall)))
+	s.mux.Handle("POST /api/mcp/{server}/fetch", ctrlMW(http.HandlerFunc(s.handleMCPFetch)))
 	s.mux.Handle("GET /api/mcp/servers", ctrlMW(http.HandlerFunc(s.handleMCPServers)))
 	s.mux.Handle("POST /api/device/camera_capture", ctrlMW(http.HandlerFunc(s.handleDeviceCamera)))
 	s.mux.Handle("POST /api/device/location", ctrlMW(http.HandlerFunc(s.handleDeviceLocation)))

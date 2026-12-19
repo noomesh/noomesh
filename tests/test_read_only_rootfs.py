@@ -133,12 +133,15 @@ def test_the_dev_source_overlays_stay_readable_mounts(svcs):
 # unless it is added here on purpose: the gateway's rootfs is read-only, so its
 # mounts are the whole of what it can change. 2026-11-13 (noomesh#1129
 # follow-up): the `prometheus-sd` view at /run/noo-prom-sd, where it only READS
-# nvidia-exporter's announcement before fetching it.
+# nvidia-exporter's announcement before fetching it. `/mcp-files` is where the
+# gateway keeps files a bridged MCP server's tool returns when the operator set
+# MCP_FILES_DIR (an empty named volume it does not write to otherwise).
 GATEWAY_WRITABLE_MOUNTS = {
     "/app/noomesh.yaml",
     "/app/docker-compose.override.yml",
     "/app/prompts",
     "/data",
+    "/mcp-files",
     "/root/.claude",
     "/var/run/noo-spool",
 }

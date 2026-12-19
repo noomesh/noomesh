@@ -154,11 +154,36 @@ pub fn router() -> Router<Arc<AppState>> {
         // session teardown; this door has neither (spec 2026-07-28 → 405).
         .route(
             "/mcp/user",
-            post(handle).get(mcp_protocol::method_not_allowed).delete(mcp_protocol::method_not_allowed),
+            post(handle).get(door_get).delete(mcp_protocol::method_not_allowed),
         )
         // A JSON-RPC call is small. The default 2 MiB body is a free
         // amplifier for an authenticated-but-hostile client.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_RPC_BODY))
+}
+
+/// `GET /mcp/user?file=<id>`: the download of a file a bridged server's tool
+/// returned to this key's account. A GET without `file` is the standalone
+/// stream this door does not have (405), as before. The key is authenticated
+/// exactly as for a call, and only the bound account's own files are served.
+#[derive(Deserialize)]
+struct DoorGet {
+    file: Option<String>,
+}
+
+async fn door_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<DoorGet>,
+) -> Response {
+    let Some(id) = q.file else { return mcp_protocol::method_not_allowed().await };
+    if !enabled() {
+        return rpc_http_error(StatusCode::NOT_FOUND, "external MCP door is disabled (set NOO_MCP_EXTERNAL_ENABLED=1)");
+    }
+    let caller = match authenticate(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    crate::mcp_files::serve(&state, &caller.user, &id).await
 }
 
 // ───────────────────────────── identity ─────────────────────────────

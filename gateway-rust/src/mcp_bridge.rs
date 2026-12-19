@@ -418,9 +418,16 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 // Not retried on the next node: the call may have run.
-                let out = crate::upstream_body::json_2xx(resp, &format!("'{server}' on {node}"))
-                    .await
-                    .and_then(|body| flatten_result(&body));
+                let parsed = crate::upstream_body::json_2xx(resp, &format!("'{server}' on {node}")).await;
+                // A file the server named becomes a handle in the caller's
+                // storage before the result is flattened to text.
+                let out = match parsed {
+                    Ok(body) => {
+                        let body = crate::mcp_files::adopt_links(&crate::mcp_files::Settings::current(state), &link, user, server, body).await;
+                        flatten_result(&body)
+                    }
+                    Err(e) => Err(e),
+                };
                 record(state, server, tool, user, out.is_ok(), started, &meta).await;
                 return out;
             }
