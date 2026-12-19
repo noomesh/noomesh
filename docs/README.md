@@ -88,6 +88,7 @@ the binary's own usage table by `scripts/gen-cli-docs.py`.
 | [operating/runbooks/data-root-recovery.md](operating/runbooks/data-root-recovery.md) | The data disk is missing, unreadable or replaced: the launchers and hostd refuse to start the stack (no empty-database initdb), how to bring the disk back, when to re-record |
 | [operating/runbooks/at-rest-migrate.md](operating/runbooks/at-rest-migrate.md) | Moving an existing controller's state onto the encrypted state volume (i10a): what migrate will and will not do, the steps, going back, and deleting the old plaintext |
 | [operating/runbooks/backup-restore-secrets.md](operating/runbooks/backup-restore-secrets.md) | The two recovery artifacts, the restore drill, restoring a database or a whole controller, scheduled backups, passphrase rotation |
+| [operating/runbooks/bridged-server-files-on-network-storage.md](operating/runbooks/bridged-server-files-on-network-storage.md) | Keeping the files a bridged MCP server's tool returns on a network share: the directory and its permissions, the one setting, what the gateway needs from the share, the start-up log line, cleanup |
 | [operating/runbooks/nats-isolation.md](operating/runbooks/nats-isolation.md) | Moved: the node's NATS grants and their upgrade order are in security/networks-and-containers.md |
 | [operating/runbooks/host-updates.md](operating/runbooks/host-updates.md) | Updating the OS without taking the mesh down: everyday vs platform packages, the hold command, canary → soak → controller, the pre-reboot check, and recovering a controller that does not boot |
 | [operating/runbooks/security-release-upgrade.md](operating/runbooks/security-release-upgrade.md) | Taking an existing controller and fleet onto the posture-review release: the prerequisites that must precede the tag, the deploy, the posture, bus, agent and signing-key rollout after it, and a probe-by-probe verification checklist |
@@ -124,6 +125,7 @@ the binary's own usage table by `scripts/gen-cli-docs.py`.
 |----------|-------------|
 | [development/principles.md](development/principles.md) | The eight engineering principles a review asks about (least privilege, secure by default, fail loud, one behaviour, fast, clean and clear, who runs changes, proof), each with an example, and how to cite them as P1–P8 |
 | [development/developer-guide.md](development/developer-guide.md) | Build, test and extend noomesh: repository layout, the toolchain per tree (cargo in Docker, go test, pytest), the test suite, and the extension points (MCP tools, skills, worker handlers, backends, CLI commands, routes) |
+| [development/bridged-servers.md](development/bridged-servers.md) | Bridged MCP servers that need to know who is calling: the signed caller assertion (claims, 60-second lifetime, where the key is, what it does not prove), when a call is refused, and how a server verifies it |
 | [development/addons.md](development/addons.md) | Building an add-on: the declaration row, the route manifest the gateway proxies from, the drift check that belongs in your repo, and what presence/refusal/entitlement you get for free |
 
 ## Reference

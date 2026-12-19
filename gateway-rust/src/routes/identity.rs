@@ -243,10 +243,12 @@ pub fn router() -> Router<Arc<AppState>> {
         // reads it BEFORE it holds a credential, which is what discovery
         // is for.
         .route("/.well-known/oauth-authorization-server", get(metadata))
-        // The public key set. Served whenever the add-on is on, even with
-        // no key configured — then it is an empty `keys` array, which is a
-        // valid JWKS meaning "this issuer publishes none". A 404 would be
-        // indistinguishable from a misrouted request.
+        // The public key set. Served always, with the add-on on or off:
+        // a bridged server verifies the caller assertion against it, and
+        // that does not depend on the exchange. With no key configured it
+        // is an empty `keys` array, which is a valid JWKS meaning "this
+        // issuer publishes none"; a 404 would be indistinguishable from a
+        // misrouted request.
         // Literal, not `jwks::JWKS_PATH`: the OpenAPI generator reads
         // route strings, and a constant here is invisible to it — the
         // path lands in the spec as a "phantom" with no route. Same rule
@@ -255,19 +257,23 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/.well-known/jwks.json", get(jwks))
 }
 
-/// `GET /.well-known/jwks.json` — the public half of the exchange's
-/// signing key.
+/// `GET /.well-known/jwks.json` — the public half of the signing key.
 ///
 /// Public by definition: a verifier fetches this before it holds any
-/// credential, and everything in it is safe to hand to anyone. Gated on
-/// the add-on for the same reason discovery is — an install without the
-/// exchange has no keys to talk about.
+/// credential, and everything in it is safe to hand to anyone. Not gated on
+/// the add-on: the exchange's agent tokens and the caller assertion a bridged
+/// MCP server receives are both verified against it. Cacheable for an hour,
+/// the lifetime a verifier may keep it.
 async fn jwks() -> Response {
-    if !crate::addons::identity_enabled() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    Json(crate::jwks::jwks_document()).into_response()
+    (
+        [(axum::http::header::CACHE_CONTROL, JWKS_CACHE_CONTROL)],
+        Json(crate::jwks::jwks_document()),
+    )
+        .into_response()
 }
+
+/// The cache lifetime a verifier may keep the key set for.
+const JWKS_CACHE_CONTROL: &str = "public, max-age=3600";
 
 /// `GET /.well-known/oauth-authorization-server` — RFC 8414 metadata.
 ///
@@ -947,6 +953,21 @@ mod tests {
             claims(&mint(None)).cnf.is_none(),
             "no client certificate means no binding — not an empty one"
         );
+    }
+
+    /// The key set is served with the add-on off: a bridged server verifies
+    /// the caller assertion against it, whatever the exchange is doing.
+    /// Metadata discovery stays gated. Pinned as source for the same reason
+    /// as the test below.
+    #[test]
+    fn the_key_set_is_served_whatever_the_addon_says_and_is_cacheable() {
+        let own = crate::test_src::own_code(include_str!("identity.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn jwks(");
+        assert!(!body.contains("identity_enabled"), "the key set must not be gated on the add-on");
+        assert!(body.contains("CACHE_CONTROL") && body.contains("jwks_document()"));
+        assert!(JWKS_CACHE_CONTROL.contains("max-age=3600") && JWKS_CACHE_CONTROL.starts_with("public"));
+        let meta = crate::test_src::fn_body(&own, "async fn metadata(");
+        assert!(meta.contains("identity_enabled()"), "discovery stays gated");
     }
 
     #[test]

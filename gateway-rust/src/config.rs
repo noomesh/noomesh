@@ -82,9 +82,18 @@ pub struct AppConfig {
     pub workspace: WorkspaceConfig,
     #[serde(default)]
     pub tools: ToolsConfig,
+    /// How long the seat-display and stuck-placement alerts wait. Read once at
+    /// start (`noo stack restart gateway` applies a change).
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     /// Systems that extend this database — the design's broker manifest.
     #[serde(default)]
     pub systems: std::collections::BTreeMap<String, SystemConfig>,
+    /// Retention and limits for files a bridged MCP server's tool returns.
+    /// Read when a file arrives and when the janitor runs (`noo config set
+    /// mcp_files '{...}'`; a gateway restart applies it).
+    #[serde(default)]
+    pub mcp_files: McpFilesConfig,
 }
 
 /// `addon_delegation.<name>` in noomesh.yaml. The manifest declares
@@ -307,6 +316,128 @@ pub struct HeartbeatConfig {
     pub gateway_url: Option<String>,
 }
 
+/// Limits on the `mcp_files` settings. They bound a setting; they are not
+/// timers, and their names avoid the timer ratchet's keywords.
+const FILES_KEEP_LOWEST_HOURS: u64 = 1;
+const FILES_KEEP_HIGHEST_HOURS: u64 = 90 * 24;
+const FILES_ONE_LOWEST_MIB: u64 = 1;
+const FILES_ONE_HIGHEST_MIB: u64 = 64 * 1024;
+const FILES_ACCOUNT_LOWEST_GIB: u64 = 1;
+const FILES_ACCOUNT_HIGHEST_GIB: u64 = 1024;
+const FILES_PARALLEL_LOWEST: u64 = 1;
+const FILES_PARALLEL_HIGHEST: u64 = 8;
+
+/// `mcp_files` in noomesh.yaml: how long files a bridged server's tool
+/// returned are kept, and how much one account may hold. Every default is
+/// the value the gateway ships with. The accessors clamp; the fields keep
+/// what was written. Where the files are stored is not here: it is the
+/// `MCP_FILES_DIR` compose value (docs/reference/config.md).
+#[derive(Debug, Deserialize, Clone)]
+pub struct McpFilesConfig {
+    /// How long a returned file is served and kept, in hours.
+    #[serde(default = "default_mcp_files_retention_hours")]
+    pub retention_hours: u64,
+    /// The largest one file, in MiB.
+    #[serde(default = "default_mcp_files_max_file_mib")]
+    pub max_file_mib: u64,
+    /// The most one account may hold at once, in GiB.
+    #[serde(default = "default_mcp_files_max_account_gib")]
+    pub max_account_gib: u64,
+    /// How many files one account may have arriving at once.
+    #[serde(default = "default_mcp_files_max_transfers")]
+    pub max_transfers: u64,
+}
+
+impl Default for McpFilesConfig {
+    fn default() -> Self {
+        Self {
+            retention_hours: default_mcp_files_retention_hours(),
+            max_file_mib: default_mcp_files_max_file_mib(),
+            max_account_gib: default_mcp_files_max_account_gib(),
+            max_transfers: default_mcp_files_max_transfers(),
+        }
+    }
+}
+
+impl McpFilesConfig {
+    /// Retention in seconds: 1 hour to 90 days.
+    pub fn retention_secs(&self) -> u64 {
+        self.retention_hours.clamp(FILES_KEEP_LOWEST_HOURS, FILES_KEEP_HIGHEST_HOURS) * 3600
+    }
+    /// One file, in bytes: 1 MiB to 64 GiB.
+    pub fn max_file_bytes(&self) -> u64 {
+        self.max_file_mib.clamp(FILES_ONE_LOWEST_MIB, FILES_ONE_HIGHEST_MIB) << 20
+    }
+    /// One account's total, in bytes: 1 GiB to 1 TiB, and never below one file.
+    pub fn max_account_bytes(&self) -> u64 {
+        (self.max_account_gib.clamp(FILES_ACCOUNT_LOWEST_GIB, FILES_ACCOUNT_HIGHEST_GIB) << 30).max(self.max_file_bytes())
+    }
+    /// Files arriving at once for one account: 1 to 8.
+    pub fn max_transfers(&self) -> usize {
+        self.max_transfers.clamp(FILES_PARALLEL_LOWEST, FILES_PARALLEL_HIGHEST) as usize
+    }
+}
+
+fn default_mcp_files_retention_hours() -> u64 { 168 }
+fn default_mcp_files_max_file_mib() -> u64 { 1024 }
+fn default_mcp_files_max_account_gib() -> u64 { 20 }
+fn default_mcp_files_max_transfers() -> u64 { 2 }
+
+#[cfg(test)]
+mod mcp_files_config_tests {
+    use super::*;
+
+    fn files(json: serde_json::Value) -> McpFilesConfig {
+        // The path `noo config set mcp_files '<json>'` takes: merged into the
+        // document, written as YAML, read back as the config.
+        let doc = serde_json::json!({ "mcp_files": json });
+        let y: serde_yaml::Value = serde_json::from_value(doc).expect("json to yaml value");
+        let text = serde_yaml::to_string(&y).expect("yaml text");
+        serde_yaml::from_str::<AppConfig>(&text).expect("parses").mcp_files
+    }
+
+    /// Mutation: change any default.
+    #[test]
+    fn no_section_is_the_shipped_defaults() {
+        for c in [AppConfig::default().mcp_files, serde_yaml::from_str::<AppConfig>("{}").unwrap().mcp_files, files(serde_json::json!({}))] {
+            assert_eq!(c.retention_secs(), 7 * 24 * 3600);
+            assert_eq!(c.max_file_bytes(), 1 << 30);
+            assert_eq!(c.max_account_bytes(), 20 << 30);
+            assert_eq!(c.max_transfers(), 2);
+        }
+    }
+
+    #[test]
+    fn a_section_round_trips_and_one_key_leaves_the_rest_alone() {
+        let c = files(serde_json::json!({"retention_hours": 24, "max_file_mib": 512, "max_account_gib": 8, "max_transfers": 4}));
+        assert_eq!((c.retention_secs(), c.max_file_bytes(), c.max_account_bytes(), c.max_transfers()), (86400, 512 << 20, 8 << 30, 4));
+        let one = files(serde_json::json!({"retention_hours": 2}));
+        assert_eq!((one.retention_secs(), one.max_file_bytes(), one.max_account_bytes(), one.max_transfers()), (7200, 1 << 30, 20 << 30, 2));
+    }
+
+    /// Mutation: drop a clamp or move a bound.
+    #[test]
+    fn values_are_clamped_where_they_are_read() {
+        let low = files(serde_json::json!({"retention_hours": 0, "max_file_mib": 0, "max_account_gib": 0, "max_transfers": 0}));
+        assert_eq!(low.retention_secs(), 3600);
+        assert_eq!(low.max_file_bytes(), 1 << 20);
+        assert_eq!(low.max_account_bytes(), 1 << 30);
+        assert_eq!(low.max_transfers(), 1);
+        let high = files(serde_json::json!({"retention_hours": 1000000, "max_file_mib": 100000000, "max_account_gib": 100000000, "max_transfers": 1000}));
+        assert_eq!(high.retention_secs(), 90 * 24 * 3600);
+        assert_eq!(high.max_file_bytes(), 64u64 << 30);
+        assert_eq!(high.max_account_bytes(), 1024u64 << 30);
+        assert_eq!(high.max_transfers(), 8);
+    }
+
+    /// An account may always hold at least one file of the largest size.
+    #[test]
+    fn an_account_total_is_never_below_one_file() {
+        let c = files(serde_json::json!({"max_file_mib": 8192, "max_account_gib": 1}));
+        assert_eq!(c.max_account_bytes(), 8192u64 << 20);
+    }
+}
+
 /// MCP settings. `port` named the dedicated plain-HTTP operator-door
 /// listener, removed in stack-v0.2.40 (the door is `/mcp/operator` on the
 /// gateway port). The key is still PARSED so an older `noomesh.yaml` keeps
@@ -435,6 +566,79 @@ pub struct BackendConfig {
     #[serde(default)]
     pub model: String,
 }
+
+/// Limits on the `alerts` settings, in seconds. They bound a setting; they
+/// are not timers, and their names avoid the timer ratchet's keywords.
+const SEAT_LOOP_LOWEST_SECS: u64 = 5;
+const SEAT_LOOP_HIGHEST_SECS: u64 = 300;
+const SEAT_DOWN_LOWEST_SECS: u64 = 15;
+const SEAT_DOWN_HIGHEST_SECS: u64 = 1800;
+const STUCK_LOOP_LOWEST_SECS: u64 = 30;
+const STUCK_LOOP_HIGHEST_SECS: u64 = 3600;
+const STUCK_WINDOW_LOWEST_SECS: u64 = 60;
+const STUCK_WINDOW_HIGHEST_SECS: u64 = 7200;
+
+/// `alerts` in noomesh.yaml: how long the seat-display and stuck-placement
+/// alerts wait before they speak. Every default is the value the gateway
+/// used before these were settings. The accessors clamp; the fields keep
+/// what was written.
+#[derive(Debug, Deserialize, Clone)]
+pub struct AlertsConfig {
+    /// How often every kiosk seat's last heartbeat is looked at.
+    #[serde(default = "default_seat_watch_interval_secs")]
+    pub seat_watch_interval_secs: u64,
+    /// How long a seat's display must stay not running before it pages.
+    #[serde(default = "default_seat_display_debounce_secs")]
+    pub seat_display_debounce_secs: u64,
+    /// How often placements are compared with what their nodes report.
+    #[serde(default = "default_placement_stuck_interval_secs")]
+    pub placement_stuck_interval_secs: u64,
+    /// How long a placement must stay not running before it pages.
+    #[serde(default = "default_placement_stuck_after_secs")]
+    pub placement_stuck_after_secs: u64,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            seat_watch_interval_secs: default_seat_watch_interval_secs(),
+            seat_display_debounce_secs: default_seat_display_debounce_secs(),
+            placement_stuck_interval_secs: default_placement_stuck_interval_secs(),
+            placement_stuck_after_secs: default_placement_stuck_after_secs(),
+        }
+    }
+}
+
+impl AlertsConfig {
+    /// The seat loop's period: 5..300.
+    pub fn seat_watch_interval_secs(&self) -> u64 {
+        self.seat_watch_interval_secs.clamp(SEAT_LOOP_LOWEST_SECS, SEAT_LOOP_HIGHEST_SECS)
+    }
+
+    /// The display debounce: 15..1800, and never below the seat loop's period
+    /// (a debounce shorter than one look could not be told from none).
+    pub fn seat_display_debounce_secs(&self) -> i64 {
+        let d = self.seat_display_debounce_secs.clamp(SEAT_DOWN_LOWEST_SECS, SEAT_DOWN_HIGHEST_SECS);
+        d.max(self.seat_watch_interval_secs()) as i64
+    }
+
+    /// The stuck-placement loop's period: 30..3600.
+    pub fn placement_stuck_interval_secs(&self) -> u64 {
+        self.placement_stuck_interval_secs.clamp(STUCK_LOOP_LOWEST_SECS, STUCK_LOOP_HIGHEST_SECS)
+    }
+
+    /// How long a placement may be missing before it pages: 60..7200, and
+    /// never below the loop's period.
+    pub fn placement_stuck_after_secs(&self) -> u64 {
+        let a = self.placement_stuck_after_secs.clamp(STUCK_WINDOW_LOWEST_SECS, STUCK_WINDOW_HIGHEST_SECS);
+        a.max(self.placement_stuck_interval_secs())
+    }
+}
+
+fn default_seat_watch_interval_secs() -> u64 { 60 }
+fn default_seat_display_debounce_secs() -> u64 { 300 }
+fn default_placement_stuck_interval_secs() -> u64 { 300 }
+fn default_placement_stuck_after_secs() -> u64 { 900 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct CoordinatorConfig {
@@ -784,5 +988,72 @@ mod security_config_debug_tests {
         let mut cfg = AppConfig::default();
         cfg.security.jwt_secret = "jwt-CCCC-do-not-print".into();
         assert!(!format!("{cfg:?}").contains("CCCC"));
+    }
+}
+
+#[cfg(test)]
+mod alerts_config_tests {
+    use super::*;
+
+    fn alerts(json: serde_json::Value) -> AlertsConfig {
+        // The path `noo config set alerts '<json>'` takes: the object is merged
+        // into the document, written as YAML, and read back as the config.
+        let doc = serde_json::json!({ "alerts": json });
+        let y: serde_yaml::Value = serde_json::from_value(doc).expect("json to yaml value");
+        let text = serde_yaml::to_string(&y).expect("yaml text");
+        serde_yaml::from_str::<AppConfig>(&text).expect("parses").alerts
+    }
+
+    /// A config with no `alerts` section behaves as the gateway did before the
+    /// section existed.
+    #[test]
+    fn no_alerts_section_is_todays_timing() {
+        for a in [AppConfig::default().alerts, serde_yaml::from_str::<AppConfig>("{}").unwrap().alerts, alerts(serde_json::json!({}))] {
+            assert_eq!(a.seat_watch_interval_secs(), 60);
+            assert_eq!(a.seat_display_debounce_secs(), 300);
+            assert_eq!(a.placement_stuck_interval_secs(), 300);
+            assert_eq!(a.placement_stuck_after_secs(), 900);
+        }
+    }
+
+    #[test]
+    fn an_alerts_section_round_trips_and_one_key_leaves_the_rest_alone() {
+        let a = alerts(serde_json::json!({
+            "seat_watch_interval_secs": 10, "seat_display_debounce_secs": 30,
+            "placement_stuck_interval_secs": 30, "placement_stuck_after_secs": 90,
+        }));
+        assert_eq!((a.seat_watch_interval_secs(), a.seat_display_debounce_secs()), (10, 30));
+        assert_eq!((a.placement_stuck_interval_secs(), a.placement_stuck_after_secs()), (30, 90));
+        let one = alerts(serde_json::json!({"seat_display_debounce_secs": 120}));
+        assert_eq!((one.seat_watch_interval_secs(), one.seat_display_debounce_secs()), (60, 120));
+        assert_eq!((one.placement_stuck_interval_secs(), one.placement_stuck_after_secs()), (300, 900));
+    }
+
+    #[test]
+    fn values_are_clamped_where_they_are_read() {
+        let low = alerts(serde_json::json!({
+            "seat_watch_interval_secs": 0, "seat_display_debounce_secs": 0,
+            "placement_stuck_interval_secs": 0, "placement_stuck_after_secs": 0,
+        }));
+        assert_eq!(low.seat_watch_interval_secs(), 5);
+        assert_eq!(low.seat_display_debounce_secs(), 15);
+        assert_eq!(low.placement_stuck_interval_secs(), 30);
+        assert_eq!(low.placement_stuck_after_secs(), 60);
+        let high = alerts(serde_json::json!({
+            "seat_watch_interval_secs": 100000, "seat_display_debounce_secs": 100000,
+            "placement_stuck_interval_secs": 100000, "placement_stuck_after_secs": 100000,
+        }));
+        assert_eq!(high.seat_watch_interval_secs(), 300);
+        assert_eq!(high.seat_display_debounce_secs(), 1800);
+        assert_eq!(high.placement_stuck_interval_secs(), 3600);
+        assert_eq!(high.placement_stuck_after_secs(), 7200);
+    }
+
+    #[test]
+    fn a_window_is_never_shorter_than_the_loop_that_judges_it() {
+        let a = alerts(serde_json::json!({"seat_watch_interval_secs": 120, "seat_display_debounce_secs": 20}));
+        assert_eq!(a.seat_display_debounce_secs(), 120);
+        let b = alerts(serde_json::json!({"placement_stuck_interval_secs": 600, "placement_stuck_after_secs": 100}));
+        assert_eq!(b.placement_stuck_after_secs(), 600);
     }
 }

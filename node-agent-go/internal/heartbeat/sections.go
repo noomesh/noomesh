@@ -42,6 +42,10 @@ var misaddressedReport = auth.MisaddressedFrom
 
 // The sections both a registration and a heartbeat carry. Each field is
 // assembled here and nowhere else.
+// McpForwardIdentityField is the payload key listing the identity-forwarding
+// modes this agent supports for bridged MCP servers.
+const McpForwardIdentityField = "mcp_forward_identity"
+
 var (
 	secAppVersion = payloadSection{name: "appVersion", add: func(r *Reporter, p map[string]any) {
 		// Which node-agent binary this node is running, so the controller can
@@ -79,6 +83,10 @@ var (
 		// receiving the bearer — both roll orders stay safe.
 		p["controller_leaf_only"] = auth.ControllerLeafOnly(r.cfg)
 		p["control_transports"] = r.controlTransports()
+		// This agent forwards a gateway-signed caller assertion to a bridged
+		// MCP server on its tools/call. An agent without the field reads as
+		// "cannot", so the gateway refuses a signed call to it.
+		p[McpForwardIdentityField] = []string{"signed"}
 		// This agent refuses a call addressed to another node (X-Noo-Node),
 		// and whether it currently refuses a header-less controller call
 		// (the desired-config flag the controller sends once it read the

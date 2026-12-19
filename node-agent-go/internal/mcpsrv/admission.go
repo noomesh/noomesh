@@ -91,11 +91,59 @@ func ScrubbedEnv(resolved map[string]string, contained bool) []string {
 	return out
 }
 
-var (
-	secretsOnce sync.Once
-	secretsMap  map[string]string
-	secretsErr  error
-)
+// secretsCache holds the parsed secrets file with the stat it was parsed
+// from. The next lookup stats the file again and re-reads it only when the
+// file's identity (inode), modification time or size differs, so a line
+// added by `noo node mcp-secret set` is seen by the next placement start or
+// retry with no watcher and no restart.
+type secretsCache struct {
+	mu     sync.Mutex
+	path   string
+	info   os.FileInfo // nil: the file was missing at the last look
+	loaded bool
+	m      map[string]string
+	err    error
+}
+
+var secrets secretsCache
+
+// get returns the secrets map for `path`, re-reading when the file changed.
+// A read error is not cached against a file that later changes: the error is
+// tied to the stat it was seen at, so a file that becomes readable (a new
+// inode, mtime or size) is read again on the next lookup.
+func (c *secretsCache) get(path string) (map[string]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			info = nil
+		} else {
+			c.path, c.info, c.loaded, c.m, c.err = path, nil, false, nil, statErr
+			return nil, statErr
+		}
+	}
+	if c.loaded && c.path == path && sameStat(c.info, info) {
+		return c.m, c.err
+	}
+	if info == nil {
+		c.path, c.info, c.loaded, c.m, c.err = path, nil, true, map[string]string{}, nil
+		return c.m, nil
+	}
+	m, err := readSecretsFile(path)
+	c.path, c.info, c.loaded, c.m, c.err = path, info, true, m, err
+	return m, err
+}
+
+// sameStat reports whether two stats describe the same file in the same
+// state: same inode, modification time and size. Both nil (missing) is the
+// same; one nil is not.
+func sameStat(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size()
+}
 
 // secretsPath is the node-local MCP secrets file in effect.
 func secretsPath() string {
@@ -113,17 +161,28 @@ func secretsPath() string {
 // "unresolved secret reference" message, which names what is missing. That
 // is a better failure than resolving the name against the agent's env and
 // shipping the fleet secret to whatever URL the placement named.
+//
+// The file is checked by a stat on every lookup and re-read only when it
+// changed (see secretsCache), so `noo node mcp-secret set` takes effect on
+// the next placement start or retry without restarting the agent. An
+// unreadable file reads as "no secrets" (the placement then reports the
+// unresolved names) and is read again as soon as it changes.
 func SecretLookup(name string) (string, bool) {
-	secretsOnce.Do(func() { secretsMap, secretsErr = readSecretsFile(secretsPath()) })
-	if secretsErr != nil {
+	m, err := secrets.get(secretsPath())
+	if err != nil {
 		return "", false
 	}
-	v, ok := secretsMap[name]
+	v, ok := m[name]
 	return v, ok
 }
 
-// ResetSecretsCache re-reads the secrets file on the next lookup. Tests only.
-func ResetSecretsCache() { secretsOnce = sync.Once{} }
+// ResetSecretsCache drops what was read, so the next lookup reads the file
+// again whatever its stat says. Tests only.
+func ResetSecretsCache() {
+	secrets.mu.Lock()
+	defer secrets.mu.Unlock()
+	secrets.path, secrets.info, secrets.loaded, secrets.m, secrets.err = "", nil, false, nil, nil
+}
 
 // readSecretsFile parses a minimal dotenv: KEY=VALUE lines, '#' comments,
 // blank lines. No expansion, no `export`, no quotes stripped beyond one

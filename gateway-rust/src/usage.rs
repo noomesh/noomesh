@@ -98,7 +98,25 @@ pub fn record(
     prompt_tokens: u32,
     completion_tokens: u32,
 ) {
-    spawn_record(db, node_id, backend, model, source, actor, None, prompt_tokens, completion_tokens);
+    spawn_record(db, node_id, backend, model, source, actor, None, prompt_tokens, completion_tokens, None);
+}
+
+/// [`record`] for an answer that may carry the prompt tokens the engine
+/// served from its prefix cache: the count goes on the request's trace row.
+/// `None` is "the engine did not say" and leaves the trace's column NULL.
+#[allow(clippy::too_many_arguments)]
+pub fn record_cached(
+    db: sqlx::PgPool,
+    node_id: Option<String>,
+    backend: String,
+    model: String,
+    source: &'static str,
+    actor: UsageActor,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    cached_prompt_tokens: Option<u32>,
+) {
+    spawn_record(db, node_id, backend, model, source, actor, None, prompt_tokens, completion_tokens, cached_prompt_tokens);
 }
 
 /// The `source` of a row a task's NATIVE loop spent (i83 G): one row per
@@ -182,6 +200,7 @@ pub fn record_harness(
         Some(kind),
         prompt_tokens,
         completion_tokens,
+        None,
     );
 }
 
@@ -196,6 +215,7 @@ fn spawn_record(
     harness_kind: Option<String>,
     prompt_tokens: u32,
     completion_tokens: u32,
+    cached_prompt_tokens: Option<u32>,
 ) {
     if prompt_tokens == 0 && completion_tokens == 0 {
         return;
@@ -204,6 +224,9 @@ fn spawn_record(
     // Read before the spawn: the request's trace is a task-local and does
     // not cross it.
     crate::request_trace::note_usage(node_id.as_deref(), &backend, &model, prompt_tokens, completion_tokens);
+    if let Some(n) = cached_prompt_tokens {
+        crate::request_trace::note_cached_prompt_tokens(n);
+    }
     let trace_id = crate::request_trace::current_trace_id();
     tokio::spawn(async move {
         let node_id = match node_id {
@@ -351,9 +374,21 @@ pub fn usage_from_frame(v: &Value) -> Option<(u32, u32)> {
     None
 }
 
-/// Scan a chunk of SSE / NDJSON text for the last parseable usage frame.
+/// The prompt tokens the engine served from its prefix cache, from one
+/// OpenAI-style frame: `usage.prompt_tokens_details.cached_tokens`. vLLM
+/// sends it when started with `--enable-prompt-tokens-details`. `None` when
+/// the frame does not say (no details, a null, another dialect): absent is
+/// never 0.
+pub fn cached_tokens_from_frame(v: &Value) -> Option<u32> {
+    v.pointer("/usage/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .map(|u| u.min(u32::MAX as u64) as u32)
+}
+
+/// Scan a chunk of SSE / NDJSON text for the last parseable usage frame,
+/// with the cached prompt tokens that same frame reported (if any).
 /// Lines may be `data: {...}` (SSE) or bare `{...}` (ollama NDJSON).
-pub fn last_usage_in_text(text: &str) -> Option<(u32, u32)> {
+pub fn last_usage_detail_in_text(text: &str) -> Option<(u32, u32, Option<u32>)> {
     let mut found = None;
     for line in text.lines() {
         let line = line.trim();
@@ -362,8 +397,8 @@ pub fn last_usage_in_text(text: &str) -> Option<(u32, u32)> {
             continue;
         }
         if let Ok(v) = serde_json::from_str::<Value>(payload) {
-            if let Some(u) = usage_from_frame(&v) {
-                found = Some(u);
+            if let Some((p, c)) = usage_from_frame(&v) {
+                found = Some((p, c, cached_tokens_from_frame(&v)));
             }
         }
     }
@@ -385,6 +420,49 @@ pub struct StreamUsageCtx {
     /// Boxed: it rides in `raw_chat::Outcome::Stream`, and clippy keeps that
     /// enum's variants within 200 bytes of each other.
     pub cut: Option<Box<crate::context_cut::CutWatch>>,
+    /// Where the chat token counters are kept ([`CHAT_PROMPT_TOKENS`],
+    /// [`CHAT_CACHED_PROMPT_TOKENS`]); `None` on a path that does not count.
+    pub chat_counters: Option<ChatCounters>,
+}
+
+/// The counter of prompt tokens served on the chat path.
+pub const CHAT_PROMPT_TOKENS: &str = "noo_chat_prompt_tokens_total";
+/// The counter of those prompt tokens the engine served from its prefix
+/// cache. Counted only for an answer that reported the figure, so against
+/// [`CHAT_PROMPT_TOKENS`] it reads as a hit share only for an engine that
+/// reports it on every answer.
+pub const CHAT_CACHED_PROMPT_TOKENS: &str = "noo_chat_cached_prompt_tokens_total";
+
+/// What the chat token counters need beyond the tokens: the registry and
+/// what caller affinity did to the request (`hit`, `moved`, `none`, …: the
+/// `result` of `noo_chat_affinity_total`).
+#[derive(Clone)]
+pub struct ChatCounters {
+    pub metrics: std::sync::Arc<crate::metrics::MetricsState>,
+    pub affinity: &'static str,
+}
+
+impl std::fmt::Debug for ChatCounters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatCounters").field("affinity", &self.affinity).finish_non_exhaustive()
+    }
+}
+
+impl ChatCounters {
+    /// Count one answer's prompt tokens, and its cached prompt tokens when it
+    /// reported them. Labels: the backend's kind (`vllm`, not the lane key),
+    /// the node and the affinity result; never a caller (cardinality).
+    pub async fn count(&self, node: Option<&str>, backend: &str, prompt_tokens: u32, cached: Option<u32>) {
+        let labels = std::collections::HashMap::from([
+            ("backend".to_string(), crate::backend_key::kind_of(backend).to_string()),
+            ("node".to_string(), node.unwrap_or("unknown").to_string()),
+            ("result".to_string(), self.affinity.to_string()),
+        ]);
+        self.metrics.inc_counter(CHAT_PROMPT_TOKENS, Some(&labels), u64::from(prompt_tokens)).await;
+        if let Some(n) = cached {
+            self.metrics.inc_counter(CHAT_CACHED_PROMPT_TOKENS, Some(&labels), u64::from(n)).await;
+        }
+    }
 }
 
 /// Wrap a byte stream so the last usage frame seen is recorded when the
@@ -422,6 +500,9 @@ struct FrameScanner {
     /// A frame can be split across chunks; keep the unterminated tail.
     carry: String,
     last: Option<(u32, u32)>,
+    /// The cached prompt tokens the last usage frame reported, if it did.
+    /// Set with `last`; kept after [`FrameScanner::finish`] takes it.
+    last_cached: Option<u32>,
     /// The node agent's `: queued…` comments were seen.
     queued: bool,
     /// The queue ended (a line other than `: queued…` followed them).
@@ -475,8 +556,9 @@ impl FrameScanner {
         // Scan complete lines; keep the trailing partial one for next time.
         let complete_upto = self.carry.rfind('\n').map(|i| i + 1).unwrap_or(0);
         if complete_upto > 0 {
-            if let Some(u) = last_usage_in_text(&self.carry[..complete_upto]) {
-                self.last = Some(u);
+            if let Some((p, c, cached)) = last_usage_detail_in_text(&self.carry[..complete_upto]) {
+                self.last = Some((p, c));
+                self.last_cached = cached;
             }
             if !self.first_token {
                 for line in self.carry[..complete_upto].lines() {
@@ -515,8 +597,9 @@ impl FrameScanner {
 
     /// The final line often has no trailing newline.
     fn finish(&mut self) -> Option<(u32, u32)> {
-        if let Some(u) = last_usage_in_text(&self.carry) {
-            self.last = Some(u);
+        if let Some((p, c, cached)) = last_usage_detail_in_text(&self.carry) {
+            self.last = Some((p, c));
+            self.last_cached = cached;
         }
         self.carry.clear();
         self.last.take()
@@ -542,8 +625,15 @@ impl Drop for UsageTap {
                     }
                 }
             }
+            let cached = self.scanner.last_cached;
+            if let Some(counters) = self.ctx.chat_counters.clone() {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let (node, backend) = (self.ctx.node_id.clone(), self.ctx.backend.clone());
+                    rt.spawn(async move { counters.count(node.as_deref(), &backend, p, cached).await });
+                }
+            }
             crate::request_trace::with_recorder(self.trace.clone(), || {
-                record(
+                record_cached(
                     self.ctx.db.clone(),
                     self.ctx.node_id.clone(),
                     self.ctx.backend.clone(),
@@ -552,6 +642,7 @@ impl Drop for UsageTap {
                     self.ctx.actor.clone(),
                     p,
                     c,
+                    cached,
                 )
             });
         }
@@ -778,11 +869,11 @@ mod tests {
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n\
                     data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n\
                     data: [DONE]\n\n";
-        assert_eq!(last_usage_in_text(body), Some((5, 1)));
+        assert_eq!(last_usage_detail_in_text(body), Some((5, 1, None)));
         // ollama NDJSON, no `data:` prefix.
         let nd = "{\"message\":{\"content\":\"x\"},\"done\":false}\n{\"done\":true,\"prompt_eval_count\":2,\"eval_count\":8}\n";
-        assert_eq!(last_usage_in_text(nd), Some((2, 8)));
-        assert_eq!(last_usage_in_text("data: [DONE]\n"), None);
+        assert_eq!(last_usage_detail_in_text(nd), Some((2, 8, None)));
+        assert_eq!(last_usage_detail_in_text("data: [DONE]\n"), None);
     }
 
     /// A frame split across two chunks must still be seen once whole.
@@ -879,5 +970,120 @@ mod first_token_tests {
         sc.observe(HI.as_bytes());
         sc.observe(b"data: {\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7}}\n\ndata: [DONE]\n");
         assert_eq!(sc.finish(), Some((5, 7)));
+    }
+}
+
+/// The prompt tokens an engine served from its prefix cache
+/// (`usage.prompt_tokens_details.cached_tokens`): read when the engine says
+/// it, absent (never 0) when it does not, counted per backend kind, node and
+/// affinity result.
+#[cfg(test)]
+mod cached_tokens_tests {
+    use super::*;
+    use serde_json::json;
+
+    const WITH: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":96}}}\n\n";
+    const WITHOUT: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":9}}\n\n";
+
+    #[test]
+    fn a_frame_with_prompt_token_details_gives_the_cached_count() {
+        let v = json!({"usage": {"prompt_tokens": 120, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 96}}});
+        assert_eq!(usage_from_frame(&v), Some((120, 9)), "the totals are read as before");
+        assert_eq!(cached_tokens_from_frame(&v), Some(96));
+        let zero = json!({"usage": {"prompt_tokens": 5, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 0}}});
+        assert_eq!(cached_tokens_from_frame(&zero), Some(0), "a reported zero is a zero");
+    }
+
+    #[test]
+    fn a_frame_without_the_field_gives_none_not_zero() {
+        for v in [
+            json!({"usage": {"prompt_tokens": 5, "completion_tokens": 1}}),
+            json!({"usage": {"prompt_tokens": 5, "completion_tokens": 1, "prompt_tokens_details": null}}),
+            json!({"usage": {"prompt_tokens": 5, "completion_tokens": 1, "prompt_tokens_details": {}}}),
+            json!({"usage": {"prompt_tokens": 5, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": null}}}),
+            json!({"usage": null}),
+            json!({"prompt_eval_count": 2, "eval_count": 8}),
+        ] {
+            assert_eq!(cached_tokens_from_frame(&v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn the_streams_final_usage_chunk_carries_the_cached_count() {
+        let mut sc = FrameScanner::default();
+        sc.observe(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n");
+        sc.observe(WITH.as_bytes());
+        sc.observe(b"data: [DONE]\n\n");
+        assert_eq!(sc.finish(), Some((120, 9)));
+        assert_eq!(sc.last_cached, Some(96));
+    }
+
+    #[test]
+    fn a_stream_whose_usage_chunk_has_no_details_leaves_the_count_absent() {
+        let mut sc = FrameScanner::default();
+        sc.observe(WITHOUT.as_bytes());
+        assert_eq!(sc.finish(), Some((120, 9)));
+        assert_eq!(sc.last_cached, None);
+        // The count is the LAST usage frame's own: a later frame without it clears it.
+        let mut sc = FrameScanner::default();
+        sc.observe(WITH.as_bytes());
+        sc.observe(WITHOUT.as_bytes());
+        assert_eq!(sc.finish(), Some((120, 9)));
+        assert_eq!(sc.last_cached, None);
+    }
+
+    #[test]
+    fn an_unterminated_final_usage_chunk_is_read_at_finish() {
+        let mut sc = FrameScanner::default();
+        sc.observe(WITH.trim_end().as_bytes());
+        assert_eq!(sc.finish(), Some((120, 9)));
+        assert_eq!(sc.last_cached, Some(96));
+    }
+
+    #[tokio::test]
+    async fn the_counters_are_labelled_by_backend_kind_node_and_affinity_and_never_by_caller() {
+        let metrics = std::sync::Arc::new(crate::metrics::MetricsState::new());
+        let c = ChatCounters { metrics: metrics.clone(), affinity: "hit" };
+        c.count(Some("node-a"), "vllm:b", 120, Some(96)).await;
+        c.count(Some("node-a"), "vllm:b", 80, None).await;
+        c.count(None, "ollama", 7, None).await;
+        let out = metrics.render().await;
+        let line = |name: &str, labels: &str| out.lines().find(|l| l.starts_with(name) && l.contains(labels)).map(str::to_string);
+        let p = line(CHAT_PROMPT_TOKENS, "node=\"node-a\"").expect("prompt counter");
+        assert!(p.contains("backend=\"vllm\"") && p.contains("result=\"hit\"") && p.ends_with(" 200"), "{p}");
+        let k = line(CHAT_CACHED_PROMPT_TOKENS, "node=\"node-a\"").expect("cached counter");
+        assert!(k.ends_with(" 96"), "only the answer that reported it adds: {k}");
+        let o = line(CHAT_PROMPT_TOKENS, "backend=\"ollama\"").expect("ollama prompt counter");
+        assert!(o.contains("node=\"unknown\"") && o.ends_with(" 7"), "{o}");
+        assert!(line(CHAT_CACHED_PROMPT_TOKENS, "backend=\"ollama\"").is_none(), "a backend that never said has no cached series");
+        for l in out.lines().filter(|l| l.starts_with("noo_chat_")) {
+            assert!(!l.contains("user=") && !l.contains("consumer=") && !l.contains("actor="), "{l}");
+        }
+    }
+
+    /// The tap hands every chunk on untouched, `prompt_tokens_details` included.
+    #[tokio::test]
+    async fn the_stream_reaches_the_client_with_its_prompt_token_details() {
+        use futures::StreamExt as _;
+        let frames: Vec<Result<Bytes, std::io::Error>> = vec![Ok(Bytes::from_static(WITH.as_bytes())), Ok(Bytes::from_static(b"data: [DONE]\n\n"))];
+        let ctx = StreamUsageCtx {
+            db: sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(300))
+                .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+                .expect("lazy pool"),
+            node_id: None,
+            backend: "vllm".into(),
+            model: "m".into(),
+            source: "api",
+            actor: UsageActor::unknown(),
+            cut: None,
+            chat_counters: Some(ChatCounters { metrics: std::sync::Arc::new(crate::metrics::MetricsState::new()), affinity: "none" }),
+        };
+        let got: Vec<u8> = tap_stream(futures::stream::iter(frames), ctx)
+            .map(|c| c.expect("chunk"))
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert_eq!(String::from_utf8(got).unwrap(), format!("{WITH}data: [DONE]\n\n"));
     }
 }

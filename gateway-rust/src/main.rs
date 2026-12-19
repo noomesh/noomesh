@@ -64,6 +64,7 @@ mod authz;
 mod birth_proof;
 mod bus;
 mod bus_principal;
+mod feed;
 mod harness_fit;
 mod harness_kinds;
 mod harness_profile;
@@ -72,6 +73,8 @@ mod harness_main;
 mod tasks;
 #[cfg(test)]
 mod test_src;
+#[cfg(test)]
+mod timer_ratchet;
 mod task_budget;
 mod task_context;
 mod task_events;
@@ -124,6 +127,7 @@ mod mcp_external;
 mod mcp_local;
 mod mcp_user_tasks;
 mod mcp_bridge;
+mod mcp_files;
 mod mcp_protocol;
 mod confine;
 mod entity_cleanup_task;
@@ -144,6 +148,7 @@ mod addon_ui;
 mod addon_console;
 mod addon_ws;
 mod addon_delegation;
+mod caller_assertion;
 mod addon_registry;
 mod google_drive;
 mod agent_activities;
@@ -593,6 +598,12 @@ async fn main() -> Result<()> {
         });
     }
 
+    // The change feed: listeners first, then the subscriber, publisher and
+    // reconnect resync. Nothing publishes to it yet except through
+    // `feed::changed`; a message from another process is acted on.
+    feed::register_defaults();
+    feed::spawn(state.clone());
+
     // Drain noo_nats_dlq — recovers fire-and-forget publishes that exhausted
     // the in-process retry budget. Concurrent-safe via SELECT FOR UPDATE
     // SKIP LOCKED; multiple gateway replicas can run this without contention.
@@ -748,6 +759,7 @@ async fn main() -> Result<()> {
     // dispatch loop: this process is the only publisher of
     // tasks.dispatch.* — see scheduler_engine.rs.
     scheduler_engine::spawn(state.clone());
+    mcp_files::spawn(state.clone());
     scheduler_completions::spawn(state.clone());
     // Google Chat inbound (Pub/Sub pull). No-op unless
     // GOOGLE_CHAT_PUBSUB_SUBSCRIPTION is set.

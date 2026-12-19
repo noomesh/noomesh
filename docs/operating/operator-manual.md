@@ -516,7 +516,11 @@ caller's identity (service key name or account, never a secret) with the
 line carries `affinity=hit|moved|none|skipped_standing|skipped_load`, and
 `noo_chat_affinity_total{result,key}` counts the same for served requests (a
 move another engine overrode, by failover or the expected-wait plan, says
-`overridden`). A `user` that is
+`overridden`). `noo_chat_prompt_tokens_total` and
+`noo_chat_cached_prompt_tokens_total{backend,node,result}` count the prompt
+tokens and those the engine served from its prefix cache, per affinity result,
+and a request's trace row carries the cached count (`cached_prompt_tokens`), so
+same-engine routing can be judged by cache reuse. A `user` that is
 absent, not a string, blank or over 128 bytes earns no `user` entry; with
 `inference.affinity_ttl_secs: 0` every request is routed exactly as without the
 feature. Batch items on the service-key lane may carry `user`;
@@ -584,6 +588,22 @@ A gateway process holds at most 256 MiB of running batches in memory (a submit o
 it is `503` with `Retry-After`); the shared `defaults` of a batch are stored once.
 Message text never reaches a log line, trace or metric; the gateway logs ids,
 counts, codes and the reference of a refused item.
+
+### A change on one gateway process reaches the others
+
+A placement change (`place`, `unplace`, forgetting a node), a class or alias
+edit and a job that becomes dispatchable (a submit, a cancel, a finished job,
+`jobs resume`, `jobs undrain`) are announced on the gateways' change feed. The
+process that handled the write acts at once, before the request returns; every
+other gateway process drops its cached placement and class tables, or runs a
+dispatch pass, as soon as the message arrives (a bus hop, then one read of the
+database), instead of waiting out the 30 s cache or the 2 s tick. Those timers
+stay as the fallback: with the bus down the write still takes effect on the
+process that handled it, the other processes catch up when their copy expires,
+and every process re-reads everything once when the bus reconnects.
+`noo_feed_published_total`, `noo_feed_received_total`, `noo_feed_dropped_total`
+and `noo_feed_resync_total` show it
+([metrics](monitoring.md)).
 
 ## Multiple GPUs
 

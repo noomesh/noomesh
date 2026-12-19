@@ -378,7 +378,7 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    fn this() -> Node {
+    pub(crate) fn this() -> Node {
         Node {
             // SAFETY: geteuid has no preconditions.
             euid: unsafe { libc::geteuid() },

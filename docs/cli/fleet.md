@@ -453,9 +453,10 @@ thermal-`critical` node is left out unless nothing else is. Nodes come and
 go: a busy, hot or offline node drops out and rejoins on its own. The
 yaml's `cluster.backends.<x>.model` (what onboarding put on the local
 backend) is a placement hint and does not narrow this. With no live chat
-lane yet (the first ~30 s after a placement), unpinned chat falls back to the
+lane yet (right after a placement, until the node reports it), unpinned chat falls back to the
 static Ollama (`services.ollama_url`), which is sent the placed chat model
 when it holds it and the yaml's model only when no chat model is placed.
+A placement change (`place` or `unplace`) takes effect in routing at once, in every gateway process: the one that handled it forgets its cached tables before it answers, and it announces the change on the gateways' change feed so the others forget theirs. With the bus down the other processes catch up when their 30 s copy expires.
 Declaring `chat-default` puts your list ahead of the dynamic pool; `class list`
 prints `chat-default: dynamic (all live chat nodes)` or `declared`, and
 `noo cluster verify --controller` has a `default chat` row listing the live
@@ -567,7 +568,9 @@ converges within seconds and 5 min is the fallback; for an ollama placement
 the agent also re-runs as soon as the container it started answers and again
 when a model import finishes, so `noo cluster verify`'s `ollama models` row
 reads verified about a minute after `place`, plus the import and its first
-byte check); `--stopped` records it without starting, `--port`/`--tls`/`--image`
+byte check; after that the node re-verifies each model every 10 minutes unless
+its `NOO_OLLAMA_VERIFY_EVERY_S`, 30 to 3600 seconds in the node's local file,
+says otherwise, see [Ollama models are verified against the controller](../security/node-agent.md#ollama-models-are-verified-against-the-controller)); `--stopped` records it without starting, `--port`/`--tls`/`--image`
 pin the container. `desired` shows the node's config row (ip, tier, ssh
 user, data root, models dir, GPU override) and its placements
 (`backend | model | port | tls | desired`). `unplace` removes the record,
@@ -703,7 +706,10 @@ does and the CLI says so (`! answered by <model> — <node> could not:
 when it cannot answer — for locality or privacy, or a liveness check;
 `inference agent` runs the coordinator loop with tools and waits up to
 300 s for the answer (`--timeout` changes that). A job that ends in any state other than `completed` exits
-1. `jobs scheduler` shows dispatch counters; `jobs pause`/`resume` stop and
+1. A submitted job is dispatched without waiting for the scheduler tick (a
+resume, an undrain or a finished job also wakes it, on every gateway process
+through the change feed; the 2 s tick remains the fallback when the bus is
+down). `jobs scheduler` shows dispatch counters; `jobs pause`/`resume` stop and
 restart dispatch; `jobs drain <node>` stops sending a node work while
 its running jobs finish, `undrain` reverses it. `jobs cancel` asks for
 confirmation.

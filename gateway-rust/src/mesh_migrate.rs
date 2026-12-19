@@ -2611,7 +2611,53 @@ BEGIN
     END IF;
 END $$
 "#,
+}, Migration {
+    revision: REQUEST_TRACE_CACHED_TOKENS_REVISION,
+    down_revision: Some(PLACEMENT_GPU_DEVICES_REVISION),
+    // The prompt tokens an engine served from its prefix cache, on each
+    // request's trace row. Nullable with no default: NULL means "the engine
+    // did not say" (an engine without prompt-token details, a backend with no
+    // prefix cache), never 0. Additive: one column, no rewrite, the table's
+    // grants cover it.
+    sql: r#"
+ALTER TABLE noo_request_trace ADD COLUMN IF NOT EXISTS cached_prompt_tokens bigint;
+"#,
+}, Migration {
+    revision: MCP_FORWARD_IDENTITY_REVISION,
+    down_revision: Some(REQUEST_TRACE_CACHED_TOKENS_REVISION),
+    // Whether a bridged MCP server is sent a signed statement of who is
+    // calling (`none` | `signed`; `headers` is allowed by the constraint so a
+    // later mode needs none, and refused by the API), and the audit columns
+    // for each call: the id the token carries, the door, the mode and the
+    // account name that was asserted. Existing servers read `none`; existing
+    // call rows read NULL / `none`. The calls table keeps its INSERT-only
+    // grant: the row is written once, after the call.
+    sql: r#"
+ALTER TABLE noo_mcp_servers ADD COLUMN IF NOT EXISTS forward_identity text NOT NULL DEFAULT 'none';
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'noo_mcp_servers_forward_identity_check') THEN
+        ALTER TABLE noo_mcp_servers ADD CONSTRAINT noo_mcp_servers_forward_identity_check
+            CHECK (forward_identity IN ('none', 'signed', 'headers'));
+    END IF;
+END $$;
+ALTER TABLE noo_mcp_calls ADD COLUMN IF NOT EXISTS request_id uuid;
+ALTER TABLE noo_mcp_calls ADD COLUMN IF NOT EXISTS door text;
+ALTER TABLE noo_mcp_calls ADD COLUMN IF NOT EXISTS forward_mode text NOT NULL DEFAULT 'none';
+ALTER TABLE noo_mcp_calls ADD COLUMN IF NOT EXISTS forwarded_sub text;
+CREATE UNIQUE INDEX IF NOT EXISTS noo_mcp_calls_request_id_idx ON noo_mcp_calls (request_id) WHERE request_id IS NOT NULL;
+"#,
 }];
+
+/// The bridged-server identity mode and the call audit columns, on the
+/// request trace's cached tokens (128): numbered at the end of the chain. A
+/// constant so a renumber at rebase is one line.
+pub const MCP_FORWARD_IDENTITY_REVISION: &str = "129_mcp_forward_identity";
+
+/// `cached_prompt_tokens` on the request trace, on the placement card list
+/// (127): numbered at the end of the chain. A constant so a renumber at
+/// rebase is one line.
+pub const REQUEST_TRACE_CACHED_TOKENS_REVISION: &str = "128_request_trace_cached_tokens";
 
 /// The cards a placement is bound to (`gpu_devices`), on the batch tables
 /// (126). THE ONE PLACE this id is written: a renumber at rebase is this
@@ -4500,21 +4546,62 @@ mod request_trace_ttft_migration_tests {
         }
     }
 
-    /// The placement card list: the chain head, on the batch tables
+    /// The placement card list, on the batch tables
     /// (126); one nullable jsonb column, NULL for every existing row, no
     /// rewrite.
     #[test]
-    fn placement_gpu_devices_is_the_head_and_only_adds_a_nullable_column() {
+    fn placement_gpu_devices_only_adds_a_nullable_column() {
         let m = MIGRATIONS.iter().find(|m| m.revision == PLACEMENT_GPU_DEVICES_REVISION).expect("in the chain");
         assert_eq!(m.revision, "127_placement_gpu_devices");
         assert!(m.revision.len() <= VERSION_COLUMN_LEN);
         assert_eq!(m.down_revision, Some(INFERENCE_BATCHES_REVISION));
-        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(PLACEMENT_GPU_DEVICES_REVISION), "the chain head");
+        assert_eq!(MIGRATIONS.iter().find(|n| n.down_revision == Some(PLACEMENT_GPU_DEVICES_REVISION)).map(|n| n.revision), Some(REQUEST_TRACE_CACHED_TOKENS_REVISION));
         assert!(m.sql.contains("ALTER TABLE noo_backend_placements ADD COLUMN IF NOT EXISTS gpu_devices jsonb;"));
         assert!(m.sql.contains("to_regclass('noo_backend_placements') IS NOT NULL"));
         assert_eq!(m.sql.matches("ADD COLUMN").count(), 1, "one column");
         for banned in ["DEFAULT", "NOT NULL DEFAULT", "DROP", "DELETE", "UPDATE"] {
             assert!(!m.sql.contains(banned), "{banned}: a nullable column, no row rewritten");
+        }
+    }
+
+    /// The cached prompt token count on the request trace, on
+    /// the placement card list (127); one nullable bigint, NULL for every
+    /// existing row, no rewrite.
+    #[test]
+    fn request_trace_cached_tokens_only_adds_a_nullable_column() {
+        let m = MIGRATIONS.iter().find(|m| m.revision == REQUEST_TRACE_CACHED_TOKENS_REVISION).expect("in the chain");
+        assert_eq!(m.revision, "128_request_trace_cached_tokens");
+        assert!(m.revision.len() <= VERSION_COLUMN_LEN);
+        assert_eq!(m.down_revision, Some(PLACEMENT_GPU_DEVICES_REVISION));
+        assert_eq!(MIGRATIONS.iter().find(|n| n.down_revision == Some(REQUEST_TRACE_CACHED_TOKENS_REVISION)).map(|n| n.revision), Some(MCP_FORWARD_IDENTITY_REVISION));
+        assert!(m.sql.contains("ALTER TABLE noo_request_trace ADD COLUMN IF NOT EXISTS cached_prompt_tokens bigint;"));
+        assert_eq!(m.sql.matches("ADD COLUMN").count(), 1, "one column");
+        for banned in ["DEFAULT", "NOT NULL", "DROP", "DELETE", "UPDATE"] {
+            assert!(!m.sql.contains(banned), "{banned}: a nullable column, no row rewritten");
+        }
+    }
+
+    /// The bridged-server identity mode and the call audit columns: the chain
+    /// head. Adds only: columns guarded by IF NOT EXISTS, defaults that read
+    /// `none`, the mode constrained to the three words, and one partial unique
+    /// index on the call's request id. No grant changes: the calls table
+    /// stays INSERT-only.
+    #[test]
+    fn mcp_forward_identity_is_the_head_and_only_adds() {
+        let m = MIGRATIONS.iter().find(|m| m.revision == MCP_FORWARD_IDENTITY_REVISION).expect("in the chain");
+        assert_eq!(m.revision, "129_mcp_forward_identity");
+        assert!(m.revision.len() <= VERSION_COLUMN_LEN);
+        assert_eq!(m.down_revision, Some(REQUEST_TRACE_CACHED_TOKENS_REVISION));
+        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(MCP_FORWARD_IDENTITY_REVISION), "the chain head");
+        assert!(m.sql.contains("forward_identity text NOT NULL DEFAULT 'none'"));
+        assert!(m.sql.contains("CHECK (forward_identity IN ('none', 'signed', 'headers'))"));
+        assert!(m.sql.contains("forward_mode text NOT NULL DEFAULT 'none'"));
+        for col in ["request_id uuid", "door text", "forwarded_sub text"] {
+            assert!(m.sql.contains(&format!("ADD COLUMN IF NOT EXISTS {col}")), "{col}");
+        }
+        assert!(m.sql.contains("CREATE UNIQUE INDEX IF NOT EXISTS noo_mcp_calls_request_id_idx ON noo_mcp_calls (request_id) WHERE request_id IS NOT NULL;"));
+        for banned in ["DROP", "DELETE", "UPDATE ", "GRANT", "REVOKE"] {
+            assert!(!m.sql.contains(banned), "{banned}: this migration only adds");
         }
     }
 

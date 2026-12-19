@@ -438,6 +438,55 @@ you add it to the public allow-list in `auth.rs` — do not. Use the shared
 HTTP clients from `tls.rs` for anything outbound
 and `sqlx::query!` (then `scripts/sqlx-prepare.sh`) for SQL.
 
+### Add a timer
+
+A polling timer is a place a change is seen late. Prefer to wake on the event
+that carries the change; keep a timer only as the fallback that catches a lost
+event. The rule is: events wake, state decides, timers resync (see
+[principles](principles.md), P5).
+
+Two tests hold the line, and each fails when a timer is added or lengthened
+without a decision:
+
+- `gateway-rust/src/timer_ratchet.rs` reads every gateway source file outside
+  tests (comments and `#[cfg(test)]` items skipped) and counts `sleep(`,
+  `interval(` and `interval_at(` calls plus timer-named constants (names
+  holding `INTERVAL`, `TTL`, `POLL`, `TICK`, `EVERY`, `DELAY`, `PERIOD`,
+  `BACKOFF`, `GRACE`, `DEBOUNCE`, `SPACING`, `STALE`, `THRESHOLD`,
+  `COALESCE` or `RESYNC`).
+- `node-agent-go/internal/timerratchet/ratchet_test.go` does the same for the
+  node agent: `time.Sleep`, `NewTicker`, `time.Tick`, `time.NewTimer`,
+  `time.After`, `time.AfterFunc` and timer-named constants.
+
+Each has two tiers. A timer in `NAMED` is keyed by file and name and carries a
+pinned value, a class (`Debounce`, `Backoff`, `Resync`, `ExternalPoll` or
+`Protocol`) and a one-line reason. A longer value fails, a name that is gone
+fails as stale, and an empty class or reason fails; a shorter value passes and
+the output says to lower the pin. Every other timer is counted per file in
+`COUNTS`, and a new site in a file, or a file not listed, fails.
+
+To add a timer: first ask whether an event can wake the work instead. If a
+timer is right, add it to `NAMED` with a class and a reason that says what the
+timer catches and what wakes the work in the normal case. The failing test
+prints the full `COUNTS` table as the tree has it, but paste it only after
+lowering counts: a regenerate that raises one is the change the test exists to
+stop. The CLI's polls are not covered by either test.
+
+A timer that is also an operator setting keeps its shipped default pinned in
+`NAMED`, so the pin stays at the value an unset install runs. On the gateway
+the setting is a key in `noomesh.yaml` (such as the `alerts` section): the
+`default_*` function in `config.rs` that gives the default is the `NAMED` row,
+keyed on that function's name, and the bounds are clamped where the value is
+read. On the node agent it is a node-local key (the Ollama re-verify,
+`NOO_OLLAMA_VERIFY_EVERY_S`): declare it in the node-local `Keys` with a range
+check, document it in the node's local file section, and never add it to the
+rendered agent env, whose older appliers refuse a key they do not know. Either
+way the limits are bounds on a setting, not timers: name them without the timer
+keywords above (`LOWEST` and `HIGHEST` in Rust, `...LowestSecs` and
+`...HighestSecs` in Go, not `MIN_INTERVAL`), because a keyword in the name
+counts them as timers. Say in the doc what a value too short and a value too
+long each cost.
+
 ### Pin a vendor CLI
 
 The controller stages each foreign harness kind's vendor CLI (Claude Code,

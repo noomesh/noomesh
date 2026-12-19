@@ -93,7 +93,20 @@ var Keys = map[string]rule{
 	"NOO_LOG_SHIP":             {kind: tuning, check: oneOf("0", "1", "on", "off", "true", "false", "yes", "no")},
 	"NOO_LOG_SHIP_UNITS":       {kind: tuning, check: checkUnits},
 	"NOO_AGENT_TUNNEL":         {kind: tuning, check: oneOf("0", "1", "on", "off", "true", "false", "yes", "no")},
+	// How often a served Ollama model is re-checked, in seconds (the reconcile
+	// loop reads it at start). The range is the limits of the setting.
+	OllamaVerifyKey: {kind: tuning, check: checkSecs(OllamaVerifyLowestSecs, OllamaVerifyHighestSecs)},
 }
+
+// OllamaVerifyKey is the tuning key for the Ollama re-verify cadence, and the
+// two limits a value must lie between (whole seconds): below the lowest, a
+// large model is hashed too often; above the highest, a damaged model file
+// goes unnoticed for too long.
+const (
+	OllamaVerifyKey         = "NOO_OLLAMA_VERIFY_EVERY_S"
+	OllamaVerifyLowestSecs  = 30
+	OllamaVerifyHighestSecs = 3600
+)
 
 // Refusal is one key the file declared and the agent did not apply.
 type Refusal struct {
@@ -457,6 +470,17 @@ func checkCount(v string) error {
 		return fmt.Errorf("must be a whole number from 0 to 10000000")
 	}
 	return nil
+}
+
+// checkSecs holds a whole number of seconds between lo and hi, both included.
+func checkSecs(lo, hi int) func(string) error {
+	return func(v string) error {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < lo || n > hi {
+			return fmt.Errorf("must be a whole number of seconds from %d to %d", lo, hi)
+		}
+		return nil
+	}
 }
 
 var unitName = regexp.MustCompile(`^[A-Za-z0-9@._-]+$`)
