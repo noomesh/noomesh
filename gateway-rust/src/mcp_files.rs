@@ -24,19 +24,32 @@
 //! - **Limits hold before and while bytes arrive.** A declared length over the
 //!   per-file limit is refused before a file is created; an undeclared one is
 //!   counted as it streams and cut off at the limit. A refused or failed
-//!   transfer removes its partial file.
+//!   transfer removes its partial file. Each transfer RESERVES its bytes in
+//!   the account's budget before it starts and gives them back on every exit
+//!   path, so two transfers cannot together exceed the account's total.
 //! - **Bytes are opaque.** They are served as `application/octet-stream`, as
 //!   an attachment, with `nosniff`, and are never rendered. A name the server
 //!   supplies is reduced to `[A-Za-z0-9._-]` and only ever appears in the
 //!   download header; it never touches a path.
 //! - **Files expire and are deleted**, by the janitor below, together with
 //!   stray partial files.
-//! - **Nothing is world-readable**: directories are 0700 and files 0600.
+//! - **Nothing is world-readable**: account directories are 0700 and files
+//!   0600, and the mode is read back after it is created; a directory that
+//!   cannot keep a file private refuses the store and keeps nothing.
+//!
+//! The storage directory may be network storage. Nothing here assumes
+//! `chown` works (a root-squashed export refuses it), and nothing changes the
+//! mode or owner of the storage directory itself: only the account
+//! directories and files made inside it. Every file is written under a
+//! temporary name and renamed inside its own directory, which is atomic on
+//! NFS. A `.nfs*` leftover that a network filesystem keeps for a file still
+//! open elsewhere is not one of ours and is left alone.
 //!
 //! Logs carry ids and sizes, never content and never a server-supplied name.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -50,12 +63,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::audit::{AuditEvent, AuditKind};
 
-/// Where files are kept: under the gateway's own cache directory, which the
-/// launchers create and hand to the gateway's uid.
+/// Where files are kept when nothing says otherwise: under the gateway's own
+/// cache directory, which the launchers create and hand to the gateway's uid.
 pub const DEFAULT_ROOT: &str = "/data/cache/mcp-files";
 
-/// How long a stored file is served.
-pub const RETAIN_SECS: u64 = 6 * 60 * 60;
+/// The environment value that points the gateway at the mounted storage
+/// directory. Compose sets it to the in-container mount point only when the
+/// operator has set `MCP_FILES_DIR`; unset or empty means [`DEFAULT_ROOT`].
+pub const ROOT_ENV: &str = "NOO_MCP_FILES_DIR";
 
 /// How often expired files are swept away.
 pub const JANITOR_INTERVAL_SECS: u64 = 300;
@@ -66,20 +81,56 @@ const ORPHAN_AGE_SECS: u64 = 60 * 60;
 /// The most files one tool result may hand over.
 pub const MAX_FILES_PER_CALL: usize = 4;
 
-/// What one account may hold.
-#[derive(Debug, Clone, Copy)]
-pub struct Limits {
+/// What one account may hold, and for how long.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Policy {
     pub file_bytes: u64,
     pub account_bytes: u64,
     pub account_inflight: usize,
+    pub retain_secs: u64,
 }
 
-/// The shipped limits: 1 GiB a file, 4 GiB and two transfers at a time per
-/// account.
-pub const LIMITS: Limits = Limits { file_bytes: 1 << 30, account_bytes: 4 << 30, account_inflight: 2 };
+impl Policy {
+    /// The shipped values (the `mcp_files` defaults).
+    pub const DEFAULTS: Policy = Policy { file_bytes: 1 << 30, account_bytes: 20 << 30, account_inflight: 2, retain_secs: 7 * 24 * 3600 };
+
+    fn from_config(c: &crate::config::McpFilesConfig) -> Policy {
+        Policy {
+            file_bytes: c.max_file_bytes(),
+            account_bytes: c.max_account_bytes(),
+            account_inflight: c.max_transfers(),
+            retain_secs: c.retention_secs(),
+        }
+    }
+}
+
+/// Where files are kept and the policy they are kept under.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub root: PathBuf,
+    pub policy: Policy,
+}
+
+impl Settings {
+    /// From the config section and the mounted-directory value.
+    pub fn new(cfg: &crate::config::McpFilesConfig, root: Option<&str>) -> Settings {
+        let root = root.map(str::trim).filter(|r| !r.is_empty()).unwrap_or(DEFAULT_ROOT);
+        Settings { root: PathBuf::from(root), policy: Policy::from_config(cfg) }
+    }
+
+    /// The settings this gateway runs with.
+    pub fn current(state: &crate::state::AppState) -> Settings {
+        Settings::new(&state.config.mcp_files, std::env::var(ROOT_ENV).ok().as_deref())
+    }
+}
+
+/// The hours a policy keeps a file, for the text a person reads.
+pub fn retain_hours(p: &Policy) -> u64 {
+    p.retain_secs.div_ceil(3600)
+}
 
 /// The one refusal for a fetch that does not succeed, whatever the reason.
-pub const NOT_FOUND: &str = "no such file for this account; it may have expired (files are kept for 6 hours)";
+pub const NOT_FOUND: &str = "no such file for this account; it may have expired";
 
 fn too_big(limit: u64) -> String {
     format!(
@@ -88,12 +139,16 @@ fn too_big(limit: u64) -> String {
     )
 }
 
-fn over_quota(limit: u64) -> String {
+fn over_quota(p: &Policy) -> String {
     format!(
         "this account already holds as many returned files as it may ({} MiB); they are removed {} hours after they are made",
-        limit >> 20,
-        RETAIN_SECS / 3600
+        p.account_bytes >> 20,
+        retain_hours(p)
     )
+}
+
+fn not_private(what: &str) -> String {
+    format!("the storage directory does not keep {what} private, so nothing was stored; ask the operator to check its permissions")
 }
 
 pub fn now_unix() -> u64 {
@@ -122,13 +177,13 @@ pub struct Stored {
 }
 
 /// The text that replaces a `resource_link` in the result the caller reads.
-pub fn handle_text(s: &Stored) -> String {
+pub fn handle_text(s: &Stored, p: &Policy) -> String {
     format!(
         "[file {id}: {size} bytes, sha256 {sha}. Download it with GET /mcp/user?file={id} and the same key; it is kept for {h} hours]",
         id = s.id,
         size = s.size,
         sha = s.sha256,
-        h = RETAIN_SECS / 3600
+        h = retain_hours(p)
     )
 }
 
@@ -168,45 +223,135 @@ pub fn owner_dir(root: &Path, owner: &str) -> PathBuf {
     root.join(format!("o_{}", hex::encode(&hash[..16])))
 }
 
-async fn private_dir(p: &Path) -> Result<(), String> {
+fn mode_of(m: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    m.mode() & 0o777
+}
+
+/// Make `dir` (and a missing parent) if it is not there. A directory made
+/// here is 0700; one that already exists is left exactly as it is.
+async fn make_dir(dir: &Path) -> Result<(), String> {
     tokio::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(p)
+        .create(dir)
         .await
-        .map_err(|e| format!("the controller cannot keep files here: {e}"))
+        .map_err(|e| format!("the storage directory is not writable by the gateway: {e}"))
 }
 
-async fn create_private(p: &Path) -> std::io::Result<tokio::fs::File> {
-    tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).await
+/// An account directory: made 0700 if missing, then read back. One that is
+/// group- or world-accessible refuses the store (nothing is changed on it).
+async fn account_dir(root: &Path, owner: &str) -> Result<PathBuf, String> {
+    make_dir(root).await?;
+    let dir = owner_dir(root, owner);
+    make_dir(&dir).await?;
+    let m = tokio::fs::metadata(&dir).await.map_err(|e| format!("the storage directory cannot be read: {e}"))?;
+    if !m.is_dir() || mode_of(&m) & 0o077 != 0 {
+        return Err(not_private("an account's files"));
+    }
+    Ok(dir)
 }
 
-/// Bytes held and transfers in flight in one owner directory.
-async fn usage(dir: &Path) -> (u64, usize) {
+/// A new file, 0600, read back. A file the directory made group- or
+/// world-accessible is removed and the store refused.
+async fn create_private(p: &Path) -> Result<tokio::fs::File, String> {
+    let f = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(p)
+        .await
+        .map_err(|e| format!("the storage directory is not writable by the gateway: {e}"))?;
+    let m = f.metadata().await.map_err(|e| format!("the storage directory cannot be read: {e}"))?;
+    if mode_of(&m) & 0o077 != 0 {
+        drop(f);
+        let _ = tokio::fs::remove_file(p).await;
+        return Err(not_private("a file"));
+    }
+    Ok(f)
+}
+
+/// Whether files can be stored in `root` now: a probe file is made 0600 and
+/// removed. Used at start and by the janitor's first look.
+pub async fn probe(root: &Path) -> Result<(), String> {
+    make_dir(root).await?;
+    let p = root.join(format!(".probe-{}", uuid::Uuid::new_v4().simple()));
+    let f = create_private(&p).await?;
+    drop(f);
+    let _ = tokio::fs::remove_file(&p).await;
+    Ok(())
+}
+
+/// Bytes held (finished files only; files still arriving are counted by their
+/// reservation).
+async fn held_bytes(dir: &Path) -> u64 {
     let mut used = 0u64;
-    let mut inflight = 0usize;
-    let Ok(mut rd) = tokio::fs::read_dir(dir).await else { return (0, 0) };
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else { return 0 };
     while let Ok(Some(e)) = rd.next_entry().await {
-        let name = e.file_name().to_string_lossy().to_string();
-        let is_part = name.ends_with(".part");
-        if !(is_part || name.ends_with(".bin")) {
+        if !e.file_name().to_string_lossy().ends_with(".bin") {
             continue;
         }
         if let Ok(m) = e.metadata().await {
             used = used.saturating_add(m.len());
         }
-        if is_part {
-            inflight += 1;
+    }
+    used
+}
+
+/// What this process has promised to transfers still arriving, per account
+/// directory: how many, and how many bytes.
+fn reservations() -> &'static Mutex<HashMap<PathBuf, (usize, u64)>> {
+    static R: OnceLock<Mutex<HashMap<PathBuf, (usize, u64)>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A transfer's place in its account's budget. Taken before any file is made
+/// and given back when this value is dropped, on every exit path including a
+/// cancelled request.
+struct Reservation {
+    dir: PathBuf,
+    bytes: u64,
+}
+
+impl Reservation {
+    /// Take `bytes` of the account's budget, or say why not. `held` is what
+    /// the account's finished files already use.
+    fn take(dir: &Path, bytes: u64, held: u64, p: &Policy) -> Result<Reservation, String> {
+        let mut map = reservations().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(dir.to_path_buf()).or_insert((0, 0));
+        if entry.0 >= p.account_inflight {
+            return Err("this account already has files being received; try again when they finish".to_string());
+        }
+        if held.saturating_add(entry.1).saturating_add(bytes) > p.account_bytes {
+            return Err(over_quota(p));
+        }
+        entry.0 += 1;
+        entry.1 += bytes;
+        Ok(Reservation { dir: dir.to_path_buf(), bytes })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut map = reservations().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.dir) {
+            entry.0 = entry.0.saturating_sub(1);
+            entry.1 = entry.1.saturating_sub(self.bytes);
+            if entry.0 == 0 {
+                map.remove(&self.dir);
+            }
         }
     }
-    (used, inflight)
 }
 
 /// Stream `body` into a new private file for `owner`.
 ///
-/// `declared` is the length the sender announced, when it did. On any failure
-/// (a limit, a broken stream, a length that does not match) the partial file
-/// is removed and the reason is returned; nothing is left behind.
+/// `declared` is the length the sender announced, when it did. A transfer
+/// reserves that many bytes (the per-file limit when none was announced)
+/// before any file is made. On any failure (a limit, a broken stream, a
+/// length that does not match, a directory that cannot keep the file
+/// private) the partial file is removed and the reason is returned; nothing
+/// is left behind.
 #[allow(clippy::too_many_arguments)]
 pub async fn ingest_stream<S>(
     root: &Path,
@@ -216,39 +361,30 @@ pub async fn ingest_stream<S>(
     declared: Option<u64>,
     mut body: S,
     now: u64,
-    limits: Limits,
+    policy: Policy,
 ) -> Result<Stored, String>
 where
     S: Stream<Item = Result<Bytes, String>> + Unpin,
 {
-    if declared.is_some_and(|n| n > limits.file_bytes) {
-        return Err(too_big(limits.file_bytes));
+    if declared.is_some_and(|n| n > policy.file_bytes) {
+        return Err(too_big(policy.file_bytes));
     }
-    let dir = owner_dir(root, owner);
-    private_dir(root).await?;
-    private_dir(&dir).await?;
-    let (used, inflight) = usage(&dir).await;
-    if inflight >= limits.account_inflight {
-        return Err("this account already has files being received; try again when they finish".to_string());
-    }
-    if declared.is_some_and(|n| used.saturating_add(n) > limits.account_bytes) {
-        return Err(over_quota(limits.account_bytes));
-    }
+    let dir = account_dir(root, owner).await?;
+    let held = held_bytes(&dir).await;
+    let reserve = declared.unwrap_or(policy.file_bytes);
+    let _slot = Reservation::take(&dir, reserve, held, &policy)?;
     let id = new_id();
     let part = dir.join(format!("{id}.part"));
     let bin = dir.join(format!("{id}.bin"));
-    let mut file = create_private(&part).await.map_err(|e| format!("the controller cannot keep files here: {e}"))?;
+    let mut file = create_private(&part).await?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let outcome = async {
         while let Some(chunk) = body.next().await {
             let chunk = chunk?;
             written += chunk.len() as u64;
-            if written > limits.file_bytes {
-                return Err(too_big(limits.file_bytes));
-            }
-            if used.saturating_add(written) > limits.account_bytes {
-                return Err(over_quota(limits.account_bytes));
+            if written > reserve {
+                return Err(if declared.is_some() { "the transfer sent more than it declared".to_string() } else { too_big(policy.file_bytes) });
             }
             hasher.update(&chunk);
             file.write_all(&chunk).await.map_err(|e| format!("the controller cannot write the file: {e}"))?;
@@ -276,14 +412,14 @@ where
         server: server.to_string(),
         size: written,
         sha256: sha256.clone(),
-        expires_at: now.saturating_add(RETAIN_SECS),
+        expires_at: now.saturating_add(policy.retain_secs),
         name: name.and_then(safe_name),
     };
     let tmp = dir.join(format!("{id}.tmp"));
     let meta_path = dir.join(format!("{id}.meta"));
     let wrote = async {
         let bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-        let mut f = create_private(&tmp).await.map_err(|e| e.to_string())?;
+        let mut f = create_private(&tmp).await?;
         f.write_all(&bytes).await.map_err(|e| e.to_string())?;
         f.flush().await.map_err(|e| e.to_string())?;
         drop(f);
@@ -363,8 +499,8 @@ pub async fn serve_in(root: &Path, user: &str, id: &str, now: u64) -> Response {
 /// `GET /mcp/user?file=<id>`: the user door has already resolved `user` from
 /// the presented key. Only the account that owns the file is served.
 pub async fn serve(state: &crate::state::AppState, user: &str, id: &str) -> Response {
-    let root = Path::new(DEFAULT_ROOT);
-    match open_for(root, user, id, now_unix()).await {
+    let settings = Settings::current(state);
+    match open_for(&settings.root, user, id, now_unix()).await {
         Some((meta, file)) => {
             crate::audit::record(
                 &state.db,
@@ -381,7 +517,7 @@ pub async fn serve(state: &crate::state::AppState, user: &str, id: &str) -> Resp
 /// Take every `resource_link` in a tool result into the caller's storage and
 /// replace each with text carrying its handle (or the reason it was not
 /// kept). Other content is left as it is.
-pub async fn adopt_links(link: &crate::node_link::NodeLink, user: Option<&str>, server: &str, mut body: Value) -> Value {
+pub async fn adopt_links(settings: &Settings, link: &crate::node_link::NodeLink, user: Option<&str>, server: &str, mut body: Value) -> Value {
     let n = body.get("content").and_then(Value::as_array).map_or(0, Vec::len);
     let mut taken = 0usize;
     for i in 0..n {
@@ -393,20 +529,20 @@ pub async fn adopt_links(link: &crate::node_link::NodeLink, user: Option<&str>, 
             refused(&format!("a result may hand over at most {MAX_FILES_PER_CALL} files"))
         } else {
             taken += 1;
-            store_one(link, user, server, &item).await
+            store_one(settings, link, user, server, &item).await
         };
         body["content"][i] = json!({ "type": "text", "text": text });
     }
     body
 }
 
-async fn store_one(link: &crate::node_link::NodeLink, user: Option<&str>, server: &str, item: &Value) -> String {
+async fn store_one(settings: &Settings, link: &crate::node_link::NodeLink, user: Option<&str>, server: &str, item: &Value) -> String {
     let Some(owner) = user else { return refused("no account is attached to this call") };
     let Some(uri) = item.get("uri").and_then(Value::as_str) else { return refused("the result named no address") };
     let name = item.get("name").and_then(Value::as_str).and_then(safe_name);
     let req = link
         .stream(reqwest::Method::POST, &format!("/api/mcp/{server}/fetch"))
-        .json(&json!({ "uri": uri, "max_bytes": LIMITS.file_bytes }));
+        .json(&json!({ "uri": uri, "max_bytes": settings.policy.file_bytes }));
     let resp = match req.send().await {
         Ok(r) => r,
         Err(_) => return refused("the node did not answer the file request"),
@@ -423,10 +559,10 @@ async fn store_one(link: &crate::node_link::NodeLink, user: Option<&str>, server
     }
     let declared = resp.content_length();
     let body = Box::pin(resp.bytes_stream().map(|r| r.map_err(|e| e.to_string())));
-    match ingest_stream(Path::new(DEFAULT_ROOT), owner, server, name.as_deref(), declared, body, now_unix(), LIMITS).await {
+    match ingest_stream(&settings.root, owner, server, name.as_deref(), declared, body, now_unix(), settings.policy).await {
         Ok(s) => {
             tracing::info!(server = %server, file = %s.id, bytes = s.size, "mcp_file_stored");
-            handle_text(&s)
+            handle_text(&s, &settings.policy)
         }
         Err(why) => {
             tracing::info!(server = %server, reason = %why, "mcp_file_refused");
@@ -483,6 +619,8 @@ async fn sweep_owner(dir: &Path, now: u64, out: &mut Swept) {
         } else if (name.ends_with(".part") || name.ends_with(".tmp")) && age_secs(&dir.join(name)).await > ORPHAN_AGE_SECS {
             remove_counted(&dir.join(name), out).await;
         }
+        // Anything else is not ours (a network filesystem's `.nfs*` leftover
+        // for a file still open elsewhere, say) and is left alone.
     }
 }
 
@@ -503,13 +641,36 @@ pub async fn sweep(root: &Path, now: u64) -> Swept {
     out
 }
 
+/// The start-up line: where files are kept, whether that directory takes a
+/// private file now, and the policy. At the level the answer deserves.
+pub async fn report_at_start(settings: &Settings) {
+    let p = &settings.policy;
+    match probe(&settings.root).await {
+        Ok(()) => tracing::info!(
+            dir = %settings.root.display(),
+            retention_hours = retain_hours(p),
+            max_file_mib = p.file_bytes >> 20,
+            max_account_mib = p.account_bytes >> 20,
+            "mcp_files_storage: files a bridged server returns are kept here and the directory is writable"
+        ),
+        Err(why) => tracing::warn!(
+            dir = %settings.root.display(),
+            reason = %why,
+            "mcp_files_storage: the directory for files a bridged server returns is NOT usable; such files are refused until it is"
+        ),
+    }
+}
+
 /// The janitor: expired files go on a timer, because expiry is the passing of
 /// time and nothing else announces it.
 pub fn spawn(state: Arc<crate::state::AppState>) {
+    let first = Settings::current(&state);
+    tokio::spawn(async move { report_at_start(&first).await });
     crate::managed_loop::ManagedLoop::new("mcp_files_janitor", JANITOR_INTERVAL_SECS)
         .immediate_first_tick()
-        .spawn(state, |_state| async move {
-            let s = sweep(Path::new(DEFAULT_ROOT), now_unix()).await;
+        .spawn(state, |state| async move {
+            let settings = Settings::current(&state);
+            let s = sweep(&settings.root, now_unix()).await;
             if s.files > 0 {
                 tracing::info!(files = s.files, bytes = s.bytes, "mcp_files_swept");
             }
@@ -522,8 +683,9 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
-    const SMALL: Limits = Limits { file_bytes: 10, account_bytes: 16, account_inflight: 2 };
-    const BIG: Limits = LIMITS;
+    const SMALL: Policy = Policy { file_bytes: 10, account_bytes: 16, account_inflight: 2, retain_secs: 3600 };
+    const BIG: Policy = Policy::DEFAULTS;
+    const RETAIN: u64 = Policy::DEFAULTS.retain_secs;
 
     fn scratch(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("noo-mcp-files-{tag}-{}", uuid::Uuid::new_v4().simple()));
@@ -593,7 +755,7 @@ mod tests {
     async fn unknown_expired_foreign_and_malformed_ids_are_one_refusal() {
         let root = scratch("refusal");
         let s = put(&root, "alice", None, b"x", 1000).await;
-        let expired_at = 1000 + RETAIN_SECS + 1;
+        let expired_at = 1000 + RETAIN + 1;
         let cases: Vec<(&str, String, u64)> = vec![
             ("alice", format!("mf_{}", "0".repeat(32)), 1001),
             ("alice", s.id.clone(), expired_at),
@@ -658,10 +820,10 @@ mod tests {
         let root = scratch("expiry");
         let s = put(&root, "alice", None, b"some bytes", 1000).await;
         assert_eq!(all_files(&root).len(), 2, "one .bin and one .meta");
-        let kept = sweep(&root, 1000 + RETAIN_SECS - 1).await;
+        let kept = sweep(&root, 1000 + RETAIN - 1).await;
         assert_eq!(kept, Swept::default());
         assert!(open_for(&root, "alice", &s.id, 1001).await.is_some());
-        let gone = sweep(&root, 1000 + RETAIN_SECS + 1).await;
+        let gone = sweep(&root, 1000 + RETAIN + 1).await;
         assert_eq!(gone.files, 2);
         assert!(gone.bytes >= 10, "the bytes of the file are counted");
         assert!(all_files(&root).is_empty(), "no file remains: {:?}", all_files(&root));
@@ -676,7 +838,7 @@ mod tests {
         let root = scratch("handle");
         let s = put(&root, "alice", Some("/var/lib/secret/report.bin"), b"abc", 1000).await;
         assert!(valid_id(&s.id), "{}", s.id);
-        let text = handle_text(&s);
+        let text = handle_text(&s, &BIG);
         let root_s = root.to_string_lossy().to_string();
         for bad in [root_s.as_str(), "/data", "/var/lib", "http://", "https://", "report", "100.", "o_"] {
             assert!(!text.contains(bad), "{bad} in {text}");
@@ -771,13 +933,217 @@ mod tests {
         let root = scratch("sweep");
         let s = put(&root, "alice", None, b"abc", 1000).await;
         let gone = put(&root, "bob", None, b"abc", 1000).await;
-        let swept = sweep(&root, 1000 + RETAIN_SECS - 1).await;
+        let swept = sweep(&root, 1000 + RETAIN - 1).await;
         assert_eq!(swept, Swept::default());
         let _ = gone;
-        let later = sweep(&root, 1000 + RETAIN_SECS + 1).await;
+        let later = sweep(&root, 1000 + RETAIN + 1).await;
         assert_eq!(later.files, 4);
         assert!(!owner_dir(&root, "bob").exists(), "an emptied account directory is removed");
         assert!(open_for(&root, "alice", &s.id, 1001).await.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ───────────────────────── settings and storage ─────────────────────────
+
+    /// Mutation: ignore the environment value, or read the wrong default.
+    #[test]
+    fn a_configured_root_is_used_and_empty_means_the_default() {
+        let cfg = crate::config::McpFilesConfig::default();
+        assert_eq!(Settings::new(&cfg, Some("/mnt/store/mcp-files")).root, PathBuf::from("/mnt/store/mcp-files"));
+        for none in [None, Some(""), Some("   ")] {
+            assert_eq!(Settings::new(&cfg, none).root, PathBuf::from(DEFAULT_ROOT));
+        }
+        assert_eq!(Settings::new(&cfg, None).policy, Policy::DEFAULTS);
+    }
+
+    /// Mutation: leave the policy at the constants and ignore the section.
+    #[test]
+    fn the_policy_follows_the_configured_section() {
+        let cfg: crate::config::McpFilesConfig =
+            serde_yaml::from_str("retention_hours: 2\nmax_file_mib: 4\nmax_account_gib: 3\nmax_transfers: 5").unwrap();
+        let p = Settings::new(&cfg, None).policy;
+        assert_eq!((p.retain_secs, p.file_bytes, p.account_bytes, p.account_inflight), (7200, 4 << 20, 3 << 30, 5));
+    }
+
+    /// Mutation: hard-code the hours in the caller's text.
+    #[test]
+    fn the_caller_text_states_the_configured_retention() {
+        let s = Stored { id: new_id(), size: 3, sha256: "ab".into() };
+        assert!(handle_text(&s, &Policy::DEFAULTS).contains("kept for 168 hours"), "{}", handle_text(&s, &Policy::DEFAULTS));
+        let two = Policy { retain_secs: 2 * 3600, ..Policy::DEFAULTS };
+        assert!(handle_text(&s, &two).contains("kept for 2 hours"));
+        let odd = Policy { retain_secs: 90 * 60, ..Policy::DEFAULTS };
+        assert!(handle_text(&s, &odd).contains("kept for 2 hours"), "a part hour rounds up");
+        assert!(over_quota(&two).contains("2 hours"));
+    }
+
+    /// Mutation: store a file's expiry from a constant instead of the policy.
+    #[tokio::test]
+    async fn a_file_expires_after_the_configured_retention() {
+        let root = scratch("retention");
+        let pol = Policy { retain_secs: 3600, ..BIG };
+        let s = ingest_stream(&root, "alice", "srv_a", None, Some(1), chunks(&[b"x"]), 1000, pol).await.unwrap();
+        assert!(open_for(&root, "alice", &s.id, 1000 + 3599).await.is_some());
+        assert!(open_for(&root, "alice", &s.id, 1000 + 3600).await.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Mutation: ignore a failure to make the directory and carry on.
+    #[tokio::test]
+    async fn a_root_that_is_not_a_directory_refuses_the_store_and_keeps_nothing() {
+        let base = scratch("unwritable");
+        let root = base.join("not-a-directory");
+        std::fs::write(&root, b"x").unwrap();
+        let e = ingest_stream(&root, "alice", "srv_a", None, Some(1), chunks(&[b"x"]), 1000, BIG).await.unwrap_err();
+        assert!(e.contains("not writable by the gateway"), "{e}");
+        assert!(probe(&root).await.is_err());
+        assert_eq!(all_files(&base), vec![root.clone()], "nothing was made beside it");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Mutation: skip the mode check on the account directory.
+    #[tokio::test]
+    async fn an_account_directory_that_is_not_private_refuses_the_store_and_keeps_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("notprivate");
+        let dir = owner_dir(&root, "alice");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = ingest_stream(&root, "alice", "srv_a", None, Some(1), chunks(&[b"x"]), 1000, BIG).await.unwrap_err();
+        assert!(e.contains("does not keep") && e.contains("private"), "{e}");
+        assert!(all_files(&root).is_empty(), "{:?}", all_files(&root));
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o755, "the directory is left exactly as it was");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_start_probe_passes_on_a_good_directory_and_leaves_nothing() {
+        let root = scratch("probe");
+        probe(&root).await.expect("a writable directory passes");
+        assert!(all_files(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Mutation: chmod, chown or set a mode on a directory that already
+    /// exists (above the store's own account directories).
+    #[test]
+    fn nothing_changes_the_owner_or_mode_of_an_existing_directory() {
+        let own = crate::test_src::own_code(include_str!("mcp_files.rs"));
+        for bad in ["set_permissions", "chown", "chmod", "set_mode", "lchown"] {
+            assert!(!own.contains(bad), "{bad} must not appear: the storage directory is not ours to change");
+        }
+    }
+
+    fn age(p: &Path, secs: u64) {
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs)).unwrap();
+    }
+
+    /// Mutation: drop the age test (remove fresh partial files too) or never
+    /// remove a stale one.
+    #[tokio::test]
+    async fn a_stale_partial_file_goes_and_a_fresh_one_stays() {
+        let root = scratch("stale");
+        let dir = owner_dir(&root, "alice");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_part = dir.join("mf_old.part");
+        let old_tmp = dir.join("mf_old.tmp");
+        let old_bin = dir.join("mf_orphan.bin");
+        let fresh_part = dir.join("mf_fresh.part");
+        let fresh_bin = dir.join("mf_freshorphan.bin");
+        for f in [&old_part, &old_tmp, &old_bin, &fresh_part, &fresh_bin] {
+            std::fs::write(f, b"bytes").unwrap();
+        }
+        for f in [&old_part, &old_tmp, &old_bin] {
+            age(f, ORPHAN_AGE_SECS + 600);
+        }
+        let swept = sweep(&root, 1000).await;
+        assert_eq!(swept.files, 3);
+        assert!(!old_part.exists() && !old_tmp.exists() && !old_bin.exists(), "stale files are removed");
+        assert!(fresh_part.exists() && fresh_bin.exists(), "a transfer that is still arriving is not touched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Mutation: delete names the store did not make.
+    #[tokio::test]
+    async fn a_network_filesystem_leftover_is_left_alone() {
+        let root = scratch("nfs");
+        let s = put(&root, "alice", None, b"abc", 1000).await;
+        let dir = owner_dir(&root, "alice");
+        let leftover = dir.join(".nfs0000000000000abc00000001");
+        std::fs::write(&leftover, b"held open elsewhere").unwrap();
+        age(&leftover, 10 * ORPHAN_AGE_SECS);
+        let swept = sweep(&root, 1000 + RETAIN + 1).await;
+        assert_eq!(swept.files, 2, "only the file and its record");
+        assert!(leftover.exists(), "a .nfs leftover is not ours to remove");
+        assert!(dir.exists(), "the account directory stays while something is in it");
+        assert!(open_for(&root, "alice", &s.id, 1001).await.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn wait_for_reservation(dir: &Path, want: bool) {
+        for _ in 0..300 {
+            let has = reservations().lock().unwrap().contains_key(dir);
+            if has == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("reservation for {dir:?} never became {want}");
+    }
+
+    /// Mutation: count only finished files (no reservation), or release the
+    /// reservation late.
+    #[tokio::test]
+    async fn two_transfers_cannot_together_exceed_the_account_total() {
+        let root = scratch("race");
+        let pol = Policy { file_bytes: 10, account_bytes: 12, account_inflight: 4, retain_secs: 3600 };
+        let dir = owner_dir(&root, "alice");
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, String>>(4);
+        let r2 = root.clone();
+        let first = tokio::spawn(async move {
+            ingest_stream(&r2, "alice", "srv_a", None, Some(8), tokio_stream::wrappers::ReceiverStream::new(rx), 1000, pol).await
+        });
+        wait_for_reservation(&dir, true).await;
+        let e = ingest_stream(&root, "alice", "srv_a", None, Some(8), chunks(&[b"12345678"]), 1000, pol).await.unwrap_err();
+        assert!(e.contains("already holds as many"), "{e}");
+        tx.send(Ok(Bytes::from_static(b"12345678"))).await.unwrap();
+        drop(tx);
+        first.await.unwrap().expect("the first transfer completes");
+        wait_for_reservation(&dir, false).await;
+        // 8 held: 4 more fits exactly, one byte over does not.
+        ingest_stream(&root, "alice", "srv_a", None, Some(4), chunks(&[b"1234"]), 1000, pol).await.expect("fits");
+        let e = ingest_stream(&root, "alice", "srv_a", None, Some(1), chunks(&[b"1"]), 1000, pol).await.unwrap_err();
+        assert!(e.contains("already holds as many"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Mutation: leave the reservation in the map when the request is
+    /// cancelled or fails.
+    #[tokio::test]
+    async fn a_reservation_is_given_back_on_every_exit_path() {
+        let root = scratch("release");
+        let dir = owner_dir(&root, "alice");
+        let pol = Policy { file_bytes: 10, account_bytes: 100, account_inflight: 1, retain_secs: 3600 };
+        // Failure: a broken stream.
+        let failing = futures::stream::iter(vec![Err::<Bytes, String>("reset".to_string())]);
+        assert!(ingest_stream(&root, "alice", "srv_a", None, None, failing, 1000, pol).await.is_err());
+        assert!(!reservations().lock().unwrap().contains_key(&dir), "released after a failure");
+        // Cancellation: the request is dropped mid-transfer.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, String>>(1);
+        let r2 = root.clone();
+        let h = tokio::spawn(async move {
+            ingest_stream(&r2, "alice", "srv_a", None, None, tokio_stream::wrappers::ReceiverStream::new(rx), 1000, pol).await
+        });
+        wait_for_reservation(&dir, true).await;
+        // While it holds the one slot, a second transfer is refused.
+        let e = ingest_stream(&root, "alice", "srv_a", None, None, chunks(&[b"x"]), 1000, pol).await.unwrap_err();
+        assert!(e.contains("already has files being received"), "{e}");
+        h.abort();
+        let _ = h.await;
+        drop(tx);
+        wait_for_reservation(&dir, false).await;
+        ingest_stream(&root, "alice", "srv_a", None, Some(1), chunks(&[b"x"]), 1000, pol).await.expect("the slot is free again");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -252,18 +252,32 @@ For search that reliably runs, pick another provider:
 | `timeout` | `NOO_MCP_TIMEOUT` | `120` | tool-call timeout (s) |
 | `tools_filter` | `NOO_MCP_TOOLS` | `all` | comma list of tool names, or `all` |
 
-Files a bridged server's tool returns are kept by the gateway under
-`/data/cache/mcp-files` (directories `0700`, files `0600`, one directory per
-account named by a hash of the account). These limits are fixed in this
-release, not settings:
+### `mcp_files` — files a bridged server's tool returns (gateway)
 
-| Limit | Value |
-|---|---|
-| one file | 1 GiB |
-| per account, held at once | 4 GiB |
-| per account, receiving at once | 2 files |
-| files in one tool result | 4 |
-| kept for | 6 hours, then deleted by a sweep every 5 minutes (the `mcp_files_janitor` loop) |
+A bridged server's tool can return a file (see
+[Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns)).
+The gateway keeps each one for the account whose call produced it. Retention and
+limits are settings; every default is what an install with no section gets.
+Change one with `noo config set mcp_files '{"retention_hours": 24}'` (a key you
+leave out keeps its default); a gateway restart applies it. A value outside its
+bounds is clamped where it is read, not refused.
+
+| Key | Default | Bounds | What it is |
+|---|---|---|---|
+| `retention_hours` | `168` (7 days) | 1 to 2160 (90 days) | how long a file is served and kept, counted from the call that made it. A file made before a change keeps the retention it was made with |
+| `max_file_mib` | `1024` (1 GiB) | 1 to 65536 (64 GiB) | the largest one file. A file over it is refused, before any byte is stored when its length is declared |
+| `max_account_gib` | `20` | 1 to 1024 (1 TiB), and never below one file | the most one account may hold at once, counting transfers still arriving |
+| `max_transfers` | `2` | 1 to 8 | files one account may have arriving at once |
+
+Four files at most come back from one tool result. Expired files are deleted by
+a sweep every five minutes (the `mcp_files_janitor` loop); that period is fixed.
+
+**Where the files are kept** is not in `noomesh.yaml`: it is the compose value
+`MCP_FILES_DIR`, a host directory, set in the `compose_env` section (below) like
+`MODELS_DIR`. Unset, the gateway keeps them under `/data/cache/mcp-files`, in its
+own `noo-data` state. Set, `noo stack start` mounts that directory into the
+gateway at `/mcp-files` and the gateway uses it; nothing else changes. See
+[putting bridged-server files on network storage](../operating/runbooks/bridged-server-files-on-network-storage.md).
 
 ### `cluster` — backends and placement (gateway + workers)
 

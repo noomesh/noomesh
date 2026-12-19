@@ -1192,9 +1192,22 @@ which hold its secrets. A redirect is not followed. The reply is always
 over `max_bytes` is refused by its declared length or cut off by aborting the
 reply so the reader sees a failed transfer, and error text never repeats the
 address, which can carry a token. A node-local (contained) server cannot serve
-files through this route and says so. The controller keeps what it receives
-for six hours, in a private directory only the gateway can read, and deletes it
-(see [Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns)).
+files through this route and says so. The controller keeps what it receives for the
+retention the operator set (7 days by default), in a private directory only the
+gateway can read (0700 per account, files 0600, each read back after it is made),
+and deletes it. The directory can be network storage the operator chooses
+([putting bridged-server files on network storage](../operating/runbooks/bridged-server-files-on-network-storage.md));
+the gateway never changes the owner or mode of that directory itself, only of
+the account directories and files it makes inside it. Only the owning account's
+key can download a file. See
+[Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns).
+
+**Bounds worth knowing.** A transfer reserves its declared length (the per-file
+limit when none was declared) in its account's budget before a file is made,
+and gives it back on every exit path, so concurrent transfers in one gateway
+process cannot together pass the account total. The count is per gateway
+process; one controller runs one. A request that is cancelled mid-transfer can
+leave a partial file, which the sweep removes after an hour.
 
 ## Model weights
 

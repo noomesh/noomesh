@@ -308,7 +308,7 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
                 // storage before the result is flattened to text.
                 let out = match parsed {
                     Ok(body) => {
-                        let body = crate::mcp_files::adopt_links(&link, user, server, body).await;
+                        let body = crate::mcp_files::adopt_links(&crate::mcp_files::Settings::current(state), &link, user, server, body).await;
                         flatten_result(&body)
                     }
                     Err(e) => Err(e),

@@ -239,7 +239,7 @@ link on (it is an address only the hosting node can reach). It takes the bytes
 through the mesh and gives you a handle in the result text:
 
 ```
-[file mf_0123456789abcdef0123456789abcdef: 5242880 bytes, sha256 <hex>. Download it with GET /mcp/user?file=mf_0123456789abcdef0123456789abcdef and the same key; it is kept for 6 hours]
+[file mf_0123456789abcdef0123456789abcdef: 5242880 bytes, sha256 <hex>. Download it with GET /mcp/user?file=mf_0123456789abcdef0123456789abcdef and the same key; it is kept for 168 hours]
 ```
 
 Download it with the key that made the call:
@@ -254,9 +254,9 @@ What to know:
 
 | | |
 |---|---|
-| Who can fetch | only the account the call ran for. Another account, an operator and a narrowed ("View as") session all get the same `404` as an id that never existed or has expired: the answer does not say which |
-| How long | 6 hours from the call, then the bytes are deleted |
-| Limits | 1 GiB a file, 4 GiB and two transfers at a time per account, four files per result. Over a limit the result text says `[file not stored: …]` with the reason and nothing is kept |
+| Who can fetch | only the account the call ran for, with that account's key; there is no link that works without a key. Another account, an operator and a narrowed ("View as") session all get the same `404` as an id that never existed or has expired: the answer does not say which |
+| How long | 7 days from the call by default (the result text states the real number of hours), then the bytes are deleted. The operator sets it: [`mcp_files`](../reference/config.md#mcp_files--files-a-bridged-servers-tool-returns-gateway) |
+| Limits | by default 1 GiB a file, 20 GiB and two transfers at a time per account, four files per result (the first three are operator settings). Over a limit the result text says `[file not stored: …]` with the reason and nothing is kept |
 | What you get | opaque bytes, always a download (`Content-Disposition: attachment`, `nosniff`), never rendered. The server's suggested file name is reduced to letters, digits, `.`, `_` and `-`; check the `sha256` yourself |
 | Not covered yet | `Range` and resume, a fetch from the operator door, and content embedded in the result (`image`, `audio`, embedded resources are still `[… content omitted]`) |
 

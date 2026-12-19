@@ -89,7 +89,16 @@ func (s *Server) handleMCPFetch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	if resp.ContentLength > req.MaxBytes {
+	streamFile(w, resp, req.MaxBytes)
+}
+
+// streamFile passes an opened file through to the controller. A file whose
+// declared length is over `maxBytes` is refused with 413 before a byte is
+// sent; one that turns out longer (or shorter than it declared) aborts the
+// reply, so the reader sees a failed transfer and never a short success. The
+// type is always opaque: the server's own is not forwarded.
+func streamFile(w http.ResponseWriter, resp *http.Response, maxBytes int64) {
+	if resp.ContentLength > maxBytes {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "the file is larger than the limit"})
 		return
 	}
@@ -98,8 +107,8 @@ func (s *Server) handleMCPFetch(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
 	}
 	w.WriteHeader(http.StatusOK)
-	n, err := io.Copy(w, io.LimitReader(resp.Body, req.MaxBytes+1))
-	if err != nil || n > req.MaxBytes || (resp.ContentLength >= 0 && n != resp.ContentLength) {
+	n, err := io.Copy(w, io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil || n > maxBytes || (resp.ContentLength >= 0 && n != resp.ContentLength) {
 		panic(http.ErrAbortHandler)
 	}
 }
