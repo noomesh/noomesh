@@ -140,6 +140,13 @@ fn audience_of(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The role a call acts with: the live role, lowered by an active
+/// perspective ("View as"), never raised. The audience rule and the caller
+/// assertion both read it here, so a narrowed view is narrowed in both.
+pub(crate) fn narrowed_role(live: Option<Role>) -> Option<Role> {
+    crate::perspective::clamp(live, crate::perspective::current().as_ref())
+}
+
 /// A person's role and knowledge-base roles, for the audience rule. An
 /// unreadable role or grant is an ERROR naming which (i460), never "no role"
 /// or "no audience": the caller withholds external tools AND says why.
@@ -153,7 +160,7 @@ pub(crate) async fn identity(db: &sqlx::PgPool, user: Option<&str>) -> Result<(O
         .await
         .map_err(|e| format!("cannot read {u}'s role for the MCP audience rule: {e}"))?;
     let role = role.and_then(|r| Role::from_str(&r).ok());
-    let role = crate::perspective::clamp(role, crate::perspective::current().as_ref());
+    let role = narrowed_role(role);
     let kb = crate::repo::kb_grants::get_roles(db, u)
         .await
         .map_err(|e| format!("cannot read {u}'s knowledge-base roles for the MCP audience rule: {e}"))?
@@ -248,23 +255,71 @@ pub fn flatten_result(v: &Value) -> Result<String, String> {
     Ok(text)
 }
 
+/// Where a call came from, as far as the call site knows. Nothing here is
+/// request input: the door is the call site's own, the consumer is the name
+/// of the key the door already authenticated.
+#[derive(Debug, Clone, Copy)]
+pub struct Origin<'a> {
+    pub door: crate::caller_assertion::Door,
+    /// The name of the key the call arrived with (the user door); `None`
+    /// where the call site does not hold one.
+    pub consumer: Option<&'a str>,
+}
+
+/// Whether a registration's `forward_identity` asks for a signed caller
+/// assertion. `none` forwards nothing; `signed` forwards one. Anything else,
+/// including the reserved `headers`, is refused rather than read as `none`.
+pub(crate) fn forwards_identity(mode: &str) -> Result<bool, String> {
+    match mode {
+        "none" => Ok(false),
+        "signed" => Ok(true),
+        other => Err(format!("forward_identity_not_built: this server's forward_identity is '{other}', which this gateway does not build; use none or signed")),
+    }
+}
+
+/// What the audit row and event say about one call. No token text.
+pub(crate) struct CallMeta {
+    pub(crate) request_id: String,
+    pub(crate) door: &'static str,
+    pub(crate) mode: &'static str,
+    pub(crate) forwarded_sub: Option<String>,
+    pub(crate) kid: Option<String>,
+}
+
+/// The request body for the hosting node. A `none` server gets exactly the
+/// body it always got; a `signed` one adds the mode and the token.
+pub(crate) fn node_body(tool: &str, args: &Value, signed: Option<&crate::caller_assertion::Signed>) -> Value {
+    match signed {
+        None => json!({ "tool": tool, "arguments": args }),
+        Some(t) => json!({ "tool": tool, "arguments": args, "forward_identity": "signed", "caller_assertion": t.expose() }),
+    }
+}
+
+/// The registry row `call` reads: audience, whether the tool was discovered,
+/// and the registration's identity mode. A constant so a database-backed test
+/// runs the very statement.
+pub(crate) const SERVER_ROW_SQL: &str = "SELECT s.audience, EXISTS(SELECT 1 FROM noo_mcp_server_tools t WHERE t.server_id = s.id AND t.name = $2), s.forward_identity \
+     FROM noo_mcp_servers s WHERE s.id = $1 AND s.enabled";
+
 /// Run one external tool for `user`: audience check, then the hosting node.
 /// Returns the flattened text, or the reason it did not run.
-pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str, args: &Value) -> Result<String, String> {
+///
+/// A server registered `forward_identity = signed` is called only with a
+/// caller assertion (`caller_assertion`) signed for it, and only on a node
+/// that says it forwards one; when either cannot be had the call is refused
+/// here, before anything is sent.
+pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str, args: &Value, origin: &Origin<'_>) -> Result<String, String> {
     let started = std::time::Instant::now();
     // The server must be enabled, the tool discovered, and the caller in
     // the audience — a model that guesses a name it was never shown gets
     // the same answer as one it was.
-    let row: Option<(Value, bool)> = sqlx::query_as(
-        "SELECT s.audience, EXISTS(SELECT 1 FROM noo_mcp_server_tools t WHERE t.server_id = s.id AND t.name = $2) \
-         FROM noo_mcp_servers s WHERE s.id = $1 AND s.enabled",
-    )
+    let row: Option<(Value, bool, String)> = sqlx::query_as(SERVER_ROW_SQL)
     .bind(server)
     .bind(tool)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| format!("registry: {e}"))?;
-    let Some((audience, has_tool)) = row else {
+    let Some((audience, has_tool, forward_mode)) = row else {
         return Err(format!("no enabled MCP server '{server}'"));
     };
     if !has_tool {
@@ -273,9 +328,40 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
     // An unreadable caller is the call's error, with its cause, never a
     // "not in your audience" verdict (i460).
     let (role, kb) = identity(&state.db, user).await?;
+    let mut meta = CallMeta {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        door: if user.is_some() { origin.door.as_str() } else { crate::caller_assertion::Door::Internal.as_str() },
+        mode: "none",
+        forwarded_sub: None,
+        kid: None,
+    };
     if !audience_permits(&audience_of(&audience), user, role, &kb) {
-        record(state, server, tool, user, false, started).await;
+        record(state, server, tool, user, false, started, &meta).await;
         return Err(format!("'{server}' is not in your audience"));
+    }
+    let signed = match forwards_identity(&forward_mode) {
+        Ok(s) => s,
+        Err(e) => {
+            record(state, server, tool, user, false, started, &meta).await;
+            return Err(e);
+        }
+    };
+    // The person the assertion names comes ONLY from the identity read above
+    // (the authenticated caller, the role after any narrowing, the
+    // knowledge-base roles): never from the arguments.
+    let subject = match (signed, user) {
+        (true, Some(u)) => match crate::caller_assertion::Subject::from_identity(u, role, &kb) {
+            Ok(s) => Some(s),
+            Err(r) => {
+                record(state, server, tool, user, false, started, &meta).await;
+                return Err(r.to_string());
+            }
+        },
+        _ => None,
+    };
+    if signed {
+        meta.mode = "signed";
+        meta.forwarded_sub = subject.as_ref().map(|s| s.account.clone());
     }
     let nodes: Vec<String> = sqlx::query_scalar(
         "SELECT node_id FROM noo_mcp_server_placements WHERE server_id = $1 AND desired_state = 'running' ORDER BY node_id",
@@ -288,6 +374,7 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
         return Err(format!("'{server}' is not placed on any node"));
     }
     let mut last_err = String::new();
+    let mut incapable: Vec<&str> = Vec::new();
     for node in &nodes {
         let link = match crate::node_link::NodeLink::for_node(state, node).await {
             Ok(l) => l,
@@ -296,9 +383,37 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
                 continue;
             }
         };
+        // An agent that does not say it forwards the assertion would drop
+        // it: skip it, never call it without one.
+        if signed && !link.forwards_signed_identity() {
+            incapable.push(node);
+            continue;
+        }
+        let assertion = if signed {
+            let for_call = crate::caller_assertion::Call {
+                server,
+                tool,
+                door: origin.door,
+                who: subject.as_ref(),
+                consumer: origin.consumer,
+                jti: &meta.request_id,
+            };
+            match crate::caller_assertion::mint(&for_call) {
+                Ok(t) => {
+                    meta.kid = Some(t.kid.clone());
+                    Some(t)
+                }
+                Err(r) => {
+                    record(state, server, tool, user, false, started, &meta).await;
+                    return Err(r.to_string());
+                }
+            }
+        } else {
+            None
+        };
         let req = link
             .request(reqwest::Method::POST, &format!("/api/mcp/{server}/call"))
-            .json(&json!({ "tool": tool, "arguments": args }))
+            .json(&node_body(tool, args, assertion.as_ref()))
             .timeout(std::time::Duration::from_secs(130));
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
@@ -306,7 +421,7 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
                 let out = crate::upstream_body::json_2xx(resp, &format!("'{server}' on {node}"))
                     .await
                     .and_then(|body| flatten_result(&body));
-                record(state, server, tool, user, out.is_ok(), started).await;
+                record(state, server, tool, user, out.is_ok(), started, &meta).await;
                 return out;
             }
             Ok(resp) => {
@@ -317,33 +432,56 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
             Err(e) => last_err = format!("{node}: {e}"),
         }
     }
-    record(state, server, tool, user, false, started).await;
+    record(state, server, tool, user, false, started, &meta).await;
+    if signed && incapable.len() == nodes.len() {
+        return Err(format!(
+            "node_cannot_forward_identity: '{server}' forwards the caller's identity, and {incapable:?} do not advertise that; update the node agent"
+        ));
+    }
     Err(format!("no node could run '{server}': {last_err}"))
 }
 
-/// One row per call (`noo_mcp_calls`, migration 066) plus an audit event,
-/// so "who used which external tool, and did it work" is answerable.
-async fn record(state: &AppState, server: &str, tool: &str, user: Option<&str>, ok: bool, started: std::time::Instant) {
-    let ms = started.elapsed().as_millis() as i32;
-    if let Err(e) = sqlx::query(
-        "INSERT INTO noo_mcp_calls (server_id, tool, user_uuid, ok, ms) \
-         VALUES ($1, $2, (SELECT user_uuid FROM noo_users WHERE username = $3), $4, $5)",
+/// The one INSERT of the call record. Its own function so a database-backed
+/// test runs the very statement `record` runs.
+pub(crate) async fn insert_call_row(db: &sqlx::PgPool, server: &str, tool: &str, user: Option<&str>, ok: bool, ms: i32, meta: &CallMeta) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO noo_mcp_calls (server_id, tool, user_uuid, ok, ms, request_id, door, forward_mode, forwarded_sub) \
+         VALUES ($1, $2, (SELECT user_uuid FROM noo_users WHERE username = $3), $4, $5, $6::text::uuid, $7, $8, $9)",
     )
     .bind(server)
     .bind(tool)
     .bind(user)
     .bind(ok)
     .bind(ms)
-    .execute(&state.db)
+    .bind(&meta.request_id)
+    .bind(meta.door)
+    .bind(meta.mode)
+    .bind(&meta.forwarded_sub)
+    .execute(db)
     .await
-    {
+    .map(|_| ())
+}
+
+/// One row per call (`noo_mcp_calls`, migration 066) plus an audit event,
+/// so "who used which external tool, and did it work" is answerable.
+async fn record(state: &AppState, server: &str, tool: &str, user: Option<&str>, ok: bool, started: std::time::Instant, meta: &CallMeta) {
+    let ms = started.elapsed().as_millis() as i32;
+    if let Err(e) = insert_call_row(&state.db, server, tool, user, ok, ms, meta).await {
         tracing::warn!(error = %e, "mcp_call_record_failed");
     }
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpExternalCall, user.unwrap_or("internal"), &full_name(server, tool))
             .outcome(if ok { crate::audit::Outcome::Ok } else { crate::audit::Outcome::Error })
-            .details(json!({ "server": server, "tool": tool, "ms": ms })),
+            .details(json!({
+                "server": server,
+                "tool": tool,
+                "ms": ms,
+                "request_id": meta.request_id,
+                "door": meta.door,
+                "forward_mode": meta.mode,
+                "kid": meta.kid,
+            })),
     )
     .await;
 }
@@ -420,6 +558,161 @@ mod tests {
         let e = flatten_result(&json!({"content": [{"type": "text", "text": "bad date"}], "isError": true})).unwrap_err();
         assert_eq!(e, "bad date");
         assert_eq!(flatten_result(&json!({"isError": true})).unwrap_err(), "tool reported an error");
+    }
+}
+
+/// The caller assertion at the bridge: which registrations get one, what the
+/// node is sent, the narrowed role, and what the call path may not do.
+#[cfg(test)]
+mod caller_assertion_tests {
+    use super::*;
+
+    fn own() -> String {
+        crate::test_src::own_code(include_str!("mcp_bridge.rs"))
+    }
+
+    /// `none` forwards nothing, `signed` forwards one, and everything else
+    /// (the reserved `headers`, an unknown value) is refused, never read as
+    /// `none`. Mutation: map `headers` or an unknown value to `Ok(false)`.
+    #[test]
+    fn only_none_and_signed_are_built() {
+        assert_eq!(forwards_identity("none"), Ok(false));
+        assert_eq!(forwards_identity("signed"), Ok(true));
+        for bad in ["headers", "", "SIGNED", "plain"] {
+            let e = forwards_identity(bad).unwrap_err();
+            assert!(e.starts_with("forward_identity_not_built"), "{bad}: {e}");
+        }
+    }
+
+    /// A server that did not opt in is sent exactly the body it always was:
+    /// no new field, no token. Mutation: add a field to the `none` body.
+    #[test]
+    fn a_none_server_gets_the_old_body_byte_for_byte() {
+        let args = json!({"a": 1});
+        let body = node_body("t", &args, None);
+        assert_eq!(serde_json::to_string(&body).unwrap(), r#"{"arguments":{"a":1},"tool":"t"}"#);
+        assert!(body.get("caller_assertion").is_none() && body.get("forward_identity").is_none());
+    }
+
+    /// A `signed` server is sent the mode and the token, and the arguments
+    /// are untouched. Mutation: leave the token out, or alter the arguments.
+    #[test]
+    fn a_signed_server_gets_the_mode_and_the_token() {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let key = crate::jwks::parse(&kp.serialize_pem()).unwrap();
+        let who = crate::caller_assertion::Subject::from_identity("alice", Some(Role::User), &[]).unwrap();
+        let call = crate::caller_assertion::Call {
+            server: "srv_a",
+            tool: "t",
+            door: crate::caller_assertion::Door::User,
+            who: Some(&who),
+            consumer: None,
+            jti: "11111111-2222-4333-8444-555555555555",
+        };
+        let t = crate::caller_assertion::mint_with(Some(&key), 1, &call).unwrap();
+        let args = json!({"account": "mallory"});
+        let body = node_body("t", &args, Some(&t));
+        assert_eq!(body["forward_identity"], "signed");
+        assert_eq!(body["caller_assertion"], t.expose());
+        assert_eq!(body["arguments"], args);
+    }
+
+    /// A view narrowed to `user` yields the narrowed role in the identity
+    /// the assertion is built from, never the wider live one. Mutation:
+    /// skip the clamp in `narrowed_role`.
+    #[tokio::test]
+    async fn a_narrowed_view_is_narrowed_in_the_assertion() {
+        use crate::perspective::{Perspective, RequesterPerspective};
+        let view = RequesterPerspective {
+            id: "view_a".into(),
+            dims: Perspective { role_cap: Some(Role::User), ..Default::default() },
+        };
+        let narrowed = crate::perspective::scope(Some(view), async { narrowed_role(Some(Role::Admin)) }).await;
+        assert_eq!(narrowed, Some(Role::User));
+        let who = crate::caller_assertion::Subject::from_identity("alice", narrowed, &[]).unwrap();
+        assert_eq!(who.role, Role::User);
+        // Outside a view the live role stands, and a view never raises it.
+        assert_eq!(narrowed_role(Some(Role::Admin)), Some(Role::Admin));
+        let wide = RequesterPerspective { id: "view_b".into(), dims: Perspective { role_cap: Some(Role::Admin), ..Default::default() } };
+        assert_eq!(crate::perspective::scope(Some(wide), async { narrowed_role(Some(Role::User)) }).await, Some(Role::User));
+    }
+
+    /// `identity()`, which feeds the assertion, reads the role through
+    /// `narrowed_role`. Mutation: read the live role directly.
+    #[test]
+    fn identity_reads_the_role_through_the_narrowing() {
+        let src = own();
+        let body = crate::test_src::fn_body(&src, "pub(crate) async fn identity(");
+        assert!(body.contains("narrowed_role(role)"));
+        assert!(!body.contains("perspective::clamp"));
+    }
+
+    /// The call path refuses before it sends: the capability check and the
+    /// mint both come before the request is built, a refusal returns, and
+    /// the `signed` body is the only one that carries a token. Mutation:
+    /// remove the capability check, or let a mint failure fall through.
+    #[test]
+    fn the_call_refuses_before_it_sends() {
+        let src = own();
+        let body = crate::test_src::fn_body(&src, "pub async fn call(");
+        let cap = body.find("link.forwards_signed_identity()").expect("capability check");
+        let mint = body.find("caller_assertion::mint(").expect("mint");
+        let send = body.find(".request(reqwest::Method::POST").expect("request");
+        assert!(cap < send && mint < send, "both checks precede the request");
+        assert!(body[cap..mint].contains("continue;"), "an incapable node is skipped, never called");
+        let fail = &body[mint..send];
+        assert!(fail.contains("Err(r) =>") && fail.contains("return Err(r.to_string());"), "a mint failure returns");
+        assert!(body.contains("if signed && !link.forwards_signed_identity() {"), "exactly the signed servers need a capable node");
+        assert!(body.contains("let assertion = if signed {"), "only a signed server is minted a token");
+        assert!(body.contains("node_cannot_forward_identity"));
+        assert!(body.contains("forwards_identity(&forward_mode)"), "the registration's mode decides");
+    }
+
+    /// The subject comes from the authenticated identity, not the arguments:
+    /// `args` is never an input to the subject or the mint. Mutation: build
+    /// the subject from the arguments.
+    #[test]
+    fn the_subject_never_reads_the_arguments() {
+        let src = own();
+        let body = crate::test_src::fn_body(&src, "pub async fn call(");
+        let from = body.find("Subject::from_identity(").expect("subject");
+        let line = &body[from..from + body[from..].find(')').unwrap()];
+        assert!(line.contains("(u, role, &kb"), "{line}");
+        let mint = body.find("let for_call").expect("call struct");
+        let block = &body[mint..mint + body[mint..].find("};").unwrap()];
+        assert!(!block.contains("args"), "{block}");
+    }
+
+    /// The token is never in a log line, an error or the record: in the
+    /// functions that handle it no `tracing::` line names it. Mutation:
+    /// log the token.
+    #[test]
+    fn no_log_line_names_the_token() {
+        let src = own();
+        for marker in ["pub async fn call(", "async fn record("] {
+            let body = crate::test_src::fn_body(&src, marker);
+            for line in body.lines().filter(|l| l.contains("tracing::")) {
+                for word in ["assertion", "token", "expose", "assert"] {
+                    assert!(!line.contains(word), "a log line in {marker} names the token: {line}");
+                }
+            }
+        }
+        let rec = crate::test_src::fn_body(&src, "async fn record(");
+        assert!(!rec.contains("expose") && !rec.contains("caller_assertion"), "the audit row and event carry no token");
+        assert!(rec.contains("meta.request_id") && rec.contains("meta.kid"));
+    }
+
+    /// The audit row's `request_id` is the token's `jti`: both come from the
+    /// one `meta.request_id`. Mutation: mint a second id for either.
+    #[test]
+    fn the_audit_request_id_is_the_tokens_jti() {
+        let src = own();
+        let body = crate::test_src::fn_body(&src, "pub async fn call(");
+        assert!(body.contains("jti: &meta.request_id"));
+        assert_eq!(body.matches("Uuid::new_v4()").count(), 1, "one id per call");
+        let rec = crate::test_src::fn_body(&src, "async fn record(");
+        let ins = crate::test_src::fn_body(&src, "async fn insert_call_row(");
+        assert!(ins.contains(".bind(&meta.request_id)") && rec.contains("insert_call_row("));
     }
 }
 

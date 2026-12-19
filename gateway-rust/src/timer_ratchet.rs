@@ -59,6 +59,7 @@ const NAMED: &[Named] = &[
     ("autonomy_evaluators.rs", "EDGE_OFFLINE_THRESHOLD_SECS", 300.0, "Protocol", "an edge node heartbeats less often than a worker, so it is called offline only after this long without one"),
     ("autonomy_evaluators.rs", "WORKER_OFFLINE_THRESHOLD_SECS", 120.0, "Protocol", "a worker node is called offline after this long without a heartbeat; the heartbeat period is the contract"),
     ("autonomy_loop.rs", "MASTER_TICK_SECS", 30.0, "Resync", "the autonomy loop looks for a due location this often; per-location intervals are minutes or hours"),
+    ("caller_assertion.rs", "TTL_SECS", 60.0, "Protocol", "how long a caller assertion sent to a bridged MCP server stays valid: the bound on a copied token, not a poll"),
     ("config.rs", "default_drives_poll_interval", 300.0, "ExternalPoll", "a drive does not tell us when a file changes, so it is listed on this period"),
     ("config.rs", "default_folders_poll_interval", 60.0, "ExternalPoll", "a watched folder does not tell us when a file changes, so it is listed on this period"),
     ("config.rs", "default_placement_stuck_interval_secs", 300.0, "Resync", "a placement its node reports not running is found on this period; the node going wrong is no event. An operator setting (alerts), default pinned here"),

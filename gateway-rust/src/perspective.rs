@@ -1226,9 +1226,11 @@ mod tests {
         let body = crate::test_src::fn_body(&own, "async fn identity(");
         let read = body.find("crate::repo::users::enabled_role(db, u)").expect("the live role");
         let clamped = body
-            .find("let role = crate::perspective::clamp(role, crate::perspective::current().as_ref());")
+            .find("let role = narrowed_role(role);")
             .expect("identity must clamp the live role with the turn's snapshot");
         assert!(read < clamped);
+        let clamp_fn = crate::test_src::fn_body(&own, "fn narrowed_role(");
+        assert!(clamp_fn.contains("crate::perspective::clamp(live, crate::perspective::current().as_ref())"), "the one clamp reads the turn's snapshot");
         let user = clamp(Some(Role::Operator), Some(&user_view()));
         assert!(!crate::mcp_bridge::audience_permits(&[], Some("olive"), user, &[]), "an operators-only server is hidden from a user view");
         assert!(crate::mcp_bridge::audience_permits(&[], Some("olive"), Some(Role::Operator), &[]));

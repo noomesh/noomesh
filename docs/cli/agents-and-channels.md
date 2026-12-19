@@ -297,7 +297,7 @@ or have the person log in and run `noo security service-key self`
 |---|---|---|
 | `noo mcp tools` | — | List the MCP hub's unified tool catalog via a streamable-http JSON-RPC exchange |
 | `noo mcp external-setup` | `[-G <gateway-url>] [--save]` | Hidden: retired recipe printer for the external MCP door; exits 2 |
-| `noo mcp server add` | `<id> --transport http --url <u> [--header K=$NAME]... [--kind tool\|device] [--audience a,b] [--note <t>] [--disabled]` | Register an http MCP server the node dials (record only; secrets as $NAME refs) |
+| `noo mcp server add` | `<id> --transport http --url <u> [--header K=$NAME]... [--kind tool\|device] [--audience a,b] [--note <t>] [--forward-identity none\|signed] [--disabled]` | Register an http MCP server the node dials; --forward-identity signed sends the caller |
 | `noo mcp server list` | — | List registered external MCP servers with placement and tool counts |
 | `noo mcp server show` | `<id>` | Show one external MCP server: spec, audience, placements, discovered tools |
 | `noo mcp server enable` | `<id>` | Enable a registered external MCP server |

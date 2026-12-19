@@ -7,8 +7,39 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
+
+	"github.com/noomesh/noomesh/node-agent-go/internal/mcpsrv"
 )
+
+// maxCallerAssertion bounds the forwarded token (the gateway refuses to
+// mint a larger one).
+const maxCallerAssertion = 4096
+
+// assertionShapeOK: three non-empty base64url segments, within the bound.
+// A shape check only; the agent never parses or verifies the token.
+func assertionShapeOK(a string) bool {
+	if a == "" || len(a) > maxCallerAssertion {
+		return false
+	}
+	parts := strings.Split(a, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for _, c := range p {
+			ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+			if !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // handleMCPCall — POST /api/mcp/{server}/call {"tool": "...", "arguments": {...}}
 //
@@ -27,9 +58,27 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 		Tool      string          `json:"tool"`
 		Arguments json.RawMessage `json:"arguments"`
 		TimeoutS  int             `json:"timeout_secs"`
+		// ForwardIdentity is the registration's mode at call time: "" or
+		// "none" sends no assertion; "signed" requires one; anything else
+		// is refused.
+		ForwardIdentity string `json:"forward_identity"`
+		CallerAssertion string `json:"caller_assertion"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil || req.Tool == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "body must be {\"tool\": name, \"arguments\": {...}}"})
+		return
+	}
+	switch req.ForwardIdentity {
+	case "", "none":
+		// No assertion is forwarded, whatever the body carries.
+		req.CallerAssertion = ""
+	case "signed":
+		if !assertionShapeOK(req.CallerAssertion) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "caller_assertion_missing"})
+			return
+		}
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "caller_assertion_missing"})
 		return
 	}
 	timeout := 120 * time.Second
@@ -38,6 +87,9 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
+	if req.CallerAssertion != "" {
+		ctx = mcpsrv.WithCallerAssertion(ctx, req.CallerAssertion)
+	}
 	res, err := s.mcp.Call(ctx, server, req.Tool, req.Arguments)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "server": server, "tool": req.Tool})
