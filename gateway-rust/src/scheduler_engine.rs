@@ -45,7 +45,11 @@
 //! on the next janitor pass.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use serde_json::{json, Value};
 
@@ -123,6 +127,52 @@ redis.call('EXPIRE', KEYS[1], tonumber(ARGV[8]))
 return 1
 "#;
 
+// ── Dispatch wake ──────────────────────────────────────────────
+
+/// Wakes the dispatch loop. `notify_one` keeps one permit when no pass is
+/// waiting, so a wake that lands during a pass is not lost, and any number of
+/// wakes before the next pass are one pass.
+static DISPATCH_WAKE: Notify = Notify::const_new();
+
+/// After a wake-driven pass, the loop rests this long before it looks at the
+/// wake again, so a burst of submits is a few passes, not one per submit.
+const WAKE_COALESCE: Duration = Duration::from_millis(100);
+
+/// Ask the dispatch loop to run a pass now rather than at its next tick:
+/// called after a job is queued, and when something frees a job to go (a job
+/// finishing, a resume, an undrain). In-process: the writers do not call it,
+/// they announce `Kind::Job` on the change feed, whose default listener is this
+/// function, run in the writer's process at once and in every other gateway
+/// process when the message arrives; with the bus down another process finds
+/// the queue entry on the tick. A wake with nothing dispatchable is one cheap
+/// pass, then the loop waits again.
+pub fn wake_dispatch() {
+    DISPATCH_WAKE.notify_one();
+}
+
+/// Run `pass` every `interval`, and at once when `wake` fires. The interval
+/// is the fallback: it is what dispatches when no wake arrives.
+async fn dispatch_loop<F, Fut>(wake: &Notify, interval: Duration, mut pass: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut tick = tokio::time::interval(interval);
+    // The interval's immediate first tick is discarded: the first tick-driven
+    // pass is one full interval after spawn, as for every managed loop.
+    tick.tick().await;
+    loop {
+        let woken = tokio::select! {
+            _ = tick.tick() => false,
+            _ = wake.notified() => true,
+        };
+        pass().await;
+        if woken {
+            tokio::time::sleep(WAKE_COALESCE).await;
+        }
+    }
+}
+
 // ── Spawn ──────────────────────────────────────────────────────
 
 pub fn spawn(state: Arc<AppState>) {
@@ -140,17 +190,23 @@ pub fn spawn(state: Arc<AppState>) {
         }
     });
 
-    crate::managed_loop::spawn_managed_loop(
-        "scheduler_dispatch",
-        DISPATCH_INTERVAL_SECS,
-        state.clone(),
-        move |state| async move {
-            if let Err(e) = dispatch_tick(&state).await {
-                tracing::warn!(error = %e, "scheduler_engine.dispatch_tick_failed");
+    // The dispatch loop is not a `managed_loop`: it also runs a pass when
+    // something wakes it (a submit, a slot freed), so a job does not wait for
+    // the tick. It still stamps `loop_health` on every pass.
+    tracing::info!(interval_secs = DISPATCH_INTERVAL_SECS, "scheduler_dispatch_spawned");
+    let dispatch_state = state.clone();
+    tokio::spawn(async move {
+        dispatch_loop(&DISPATCH_WAKE, Duration::from_secs(DISPATCH_INTERVAL_SECS), || {
+            let state = dispatch_state.clone();
+            async move {
+                crate::loop_health::record_tick("scheduler_dispatch", DISPATCH_INTERVAL_SECS);
+                if let Err(e) = dispatch_tick(&state).await {
+                    tracing::warn!(error = %e, "scheduler_engine.dispatch_tick_failed");
+                }
             }
-            Ok(())
-        },
-    );
+        })
+        .await;
+    });
     crate::managed_loop::spawn_managed_loop(
         "scheduler_reaper",
         REAP_INTERVAL_SECS,
@@ -701,6 +757,8 @@ pub async fn terminalize(state: &AppState, job_id: &str, status: &str, result: &
     }
     // Terminal in Redis: wake the waits on a job (they re-read the hash).
     crate::wait::job_finished().notify_waiters();
+    // A terminal job frees its slot: a queued job may now be dispatchable.
+    crate::feed::changed(crate::feed::Kind::Job, crate::feed::ANY);
 
     // Durable copy. Redis history is capped at 1000 entries and does not
     // survive a flush; this row is what makes "what ran, when, did it
@@ -1409,5 +1467,162 @@ mod job_plane_stream_tests {
         for other in [&cfgs[0], &cfgs[1]] {
             assert!(other.subjects.iter().all(|s| !s.starts_with("work.")));
         }
+    }
+}
+
+/// The dispatch wake: a submit runs a pass without the tick.
+#[cfg(test)]
+mod dispatch_wake_tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Run `dispatch_loop` with a pass that counts itself.
+    fn spawn_counting_loop(wake: &Arc<Notify>, interval: Duration) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let passes = Arc::new(AtomicUsize::new(0));
+        let (w, p) = (wake.clone(), passes.clone());
+        let handle = tokio::spawn(async move {
+            dispatch_loop(&w, interval, || {
+                let p = p.clone();
+                async move {
+                    p.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+        });
+        (passes, handle)
+    }
+
+    /// Let every ready task run; time does not move.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A submitted job is dispatched without the tick: the interval here is
+    /// an hour, so only the wake can run the pass.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_runs_a_pass_without_the_tick() {
+        let wake = Arc::new(Notify::new());
+        let (passes, handle) = spawn_counting_loop(&wake, Duration::from_secs(3600));
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 0, "nothing runs before the first tick or a wake");
+        let t0 = tokio::time::Instant::now();
+        wake.notify_one();
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1, "the wake ran a pass");
+        assert!(t0.elapsed() < Duration::from_secs(1), "without the clock moving: {:?}", t0.elapsed());
+        handle.abort();
+    }
+
+    /// With no wake the tick still dispatches, once per interval.
+    #[tokio::test(start_paused = true)]
+    async fn the_tick_still_runs_a_pass_when_no_wake_fires() {
+        let wake = Arc::new(Notify::new());
+        let (passes, handle) = spawn_counting_loop(&wake, Duration::from_secs(2));
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 0);
+        tokio::time::advance(Duration::from_millis(2100)).await;
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1, "first tick");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 2, "second tick");
+        handle.abort();
+    }
+
+    /// Many wakes are a bounded number of passes, and a wake with nothing to
+    /// dispatch goes back to waiting (no passes without a new wake or tick).
+    #[tokio::test(start_paused = true)]
+    async fn many_wakes_coalesce_and_the_loop_goes_back_to_waiting() {
+        let wake = Arc::new(Notify::new());
+        let (passes, handle) = spawn_counting_loop(&wake, Duration::from_secs(3600));
+        settle().await;
+        for _ in 0..500 {
+            wake.notify_one();
+        }
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1, "500 wakes before the pass are one pass");
+        // More wakes while the loop rests after that pass: one more pass.
+        for _ in 0..500 {
+            wake.notify_one();
+        }
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1, "the loop rests between wake-driven passes");
+        tokio::time::advance(WAKE_COALESCE + Duration::from_millis(10)).await;
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 2, "the burst during the rest is one pass");
+        // Nothing woke it since: no further pass, however long it waits.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 2, "no busy loop");
+        handle.abort();
+    }
+
+    /// Paused and drained are judged by the pass itself, which a wake and a
+    /// tick share: the pause check comes before any queue read, and the drain
+    /// check is in the placement attempt both reach.
+    #[test]
+    fn a_wake_runs_the_same_pass_so_pause_and_drain_still_hold() {
+        let own = crate::test_src::own_code(include_str!("scheduler_engine.rs"));
+        let tick = crate::test_src::fn_body(&own, "pub async fn dispatch_tick(");
+        let paused = tick.find("PAUSED_KEY").expect("the pause check");
+        assert!(paused < tick.find("load_nodes(").expect("nodes"), "paused returns before any work");
+        assert!(paused < tick.find("QUEUE_KEY").expect("the queue read"), "paused returns before the queue is read");
+        assert!(tick[paused..].contains("return Ok(())"), "paused is a clean return");
+        let spawn = crate::test_src::fn_body(&own, "pub fn spawn(");
+        assert!(spawn.contains("dispatch_loop(&DISPATCH_WAKE") && spawn.contains("dispatch_tick(&state)"), "the loop's pass is dispatch_tick");
+        assert!(own.contains("redis.sismember(DRAINED_KEY, &c.id)"), "a drained node is skipped when placing");
+    }
+
+    /// The announce sites: a queued job, a freed slot, a resume, an undrain
+    /// each announce `Kind::Job` on the feed, and none calls the wake itself.
+    #[test]
+    fn the_job_announcement_is_made_where_a_job_becomes_dispatchable() {
+        let own = crate::test_src::own_code(include_str!("scheduler_engine.rs"));
+        let admin = crate::test_src::own_code(include_str!("routes/admin.rs"));
+        let announce = "crate::feed::changed(crate::feed::Kind::Job, crate::feed::ANY)";
+        let submit = crate::test_src::fn_body(&admin, "pub(crate) async fn submit_job_to_redis(");
+        let queued = submit.find("redis.zadd(JOB_QUEUE_KEY").expect("the enqueue");
+        let woke = submit.find(announce).expect("submit announces the job");
+        assert!(queued < woke, "the announcement follows the enqueue");
+        assert!(woke < submit.find("Some(job_id)").expect("the return"));
+        for marker in ["async fn scheduler_resume(", "async fn scheduler_undrain(", "async fn cancel_job("] {
+            let body = crate::test_src::fn_body(&admin, marker);
+            assert!(body.contains(announce), "{marker} announces the job change");
+            assert!(!body.contains("wake_dispatch("), "{marker}: the wake is the feed listener's job");
+        }
+        let cancel = crate::test_src::fn_body(&admin, "async fn cancel_job(");
+        assert!(cancel.find("redis.zrem(JOB_QUEUE_KEY").expect("the dequeue") < cancel.find(announce).unwrap(), "cancel announces after it frees the slot");
+        let terminal = crate::test_src::fn_body(&own, "pub async fn terminalize(");
+        assert!(terminal.contains(announce), "a terminal job announces that a slot is free");
+        assert!(!submit.contains("wake_dispatch("));
+        assert!(!terminal.contains("wake_dispatch("));
+    }
+
+    /// A job message from another process wakes this process's dispatcher; one
+    /// test, because the wake is one process-wide permit.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_message_from_another_process_wakes_the_dispatcher() {
+        let ready = |d: Duration| async move { tokio::time::timeout(d, DISPATCH_WAKE.notified()).await.is_ok() };
+        // Drop any wake already stored, so only the message can make one.
+        let _ = ready(Duration::ZERO).await;
+        assert!(!ready(Duration::from_millis(10)).await, "nothing woke the dispatcher");
+        assert!(crate::feed::hear_from_another_process(crate::feed::Kind::Job, crate::feed::ANY));
+        assert!(ready(Duration::ZERO).await, "the job message woke the dispatcher");
+        // A placement message is not a job message.
+        let _ = ready(Duration::ZERO).await;
+        assert!(crate::feed::hear_from_another_process(crate::feed::Kind::Placement, crate::feed::ANY));
+        assert!(!ready(Duration::from_millis(10)).await, "a placement message does not wake the dispatcher");
+        // A job change on this process with the bus down (nothing drains the
+        // queue) still wakes the local dispatcher, also when its id cannot be
+        // published.
+        let _ = ready(Duration::ZERO).await;
+        assert_eq!(crate::feed::change_here_with_no_bus(crate::feed::Kind::Job, crate::feed::ANY), 0);
+        assert!(ready(Duration::ZERO).await, "the local wake ran with no bus");
+        let _ = ready(Duration::ZERO).await;
+        assert_eq!(crate::feed::change_here_with_no_bus(crate::feed::Kind::Job, "bad id/x"), 1);
+        assert!(ready(Duration::ZERO).await, "the local wake ran whatever the id");
     }
 }

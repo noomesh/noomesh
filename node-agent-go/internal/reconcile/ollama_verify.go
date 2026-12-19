@@ -8,13 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	dockerpkg "github.com/noomesh/noomesh/node-agent-go/internal/docker"
 	"github.com/noomesh/noomesh/node-agent-go/internal/modelpresence"
+	"github.com/noomesh/noomesh/node-agent-go/internal/nodelocal"
 	"github.com/noomesh/noomesh/node-agent-go/internal/refusals"
 )
 
@@ -27,7 +30,7 @@ import (
 // decides which models are due and reads the last results.
 //
 // Models are checked one at a time, in order, EXCEPT that a check which has
-// run longer than ollamaVerifySlowAfter gives up its place in line (it keeps
+// run longer than slowAfter gives up its place in line (it keeps
 // running): the next model starts beside it. So one slow or wedged model
 // never holds another's check (i1408); on a healthy node, where a check is a
 // stat, the checks are exactly as serial as before. A model is never checked
@@ -56,23 +59,57 @@ import (
 // per state change and kept across ticks; a tick that sees the container
 // converged does not clear it (clearBackendStart).
 
-// ollamaVerifyEvery is how often a placed model is re-checked. A check of
-// unchanged blobs is a stat plus one controller lookup; a mismatch is
-// repaired at most this often.
+// ollamaVerifyEvery is how often a placed model is re-checked unless the
+// node's NOO_OLLAMA_VERIFY_EVERY_S (the local declarations file) says
+// otherwise. A check of unchanged blobs is a stat plus one controller lookup;
+// a mismatch is repaired at most this often.
 const ollamaVerifyEvery = 10 * time.Minute
+
+// ollamaVerifyEveryFromEnv is the cadence the node asks for: the setting in
+// whole seconds when it lies within the limits (nodelocal.OllamaVerifyLowestSecs
+// to OllamaVerifyHighestSecs), otherwise ollamaVerifyEvery. A value that is
+// set and out of range or not a number is named in the log and the default
+// stands; it is never fatal. (nodelocal.Apply already refuses such a value
+// and names it in the node-local report; this also holds for a value that
+// reaches the process some other way.)
+func ollamaVerifyEveryFromEnv(getenv func(string) string) time.Duration {
+	raw := strings.TrimSpace(getenv(nodelocal.OllamaVerifyKey))
+	if raw == "" {
+		return ollamaVerifyEvery
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < nodelocal.OllamaVerifyLowestSecs || n > nodelocal.OllamaVerifyHighestSecs {
+		slog.Warn("reconcile.ollama_verify_setting_refused: the value is not a whole number of seconds within the limits; the default stands",
+			"key", nodelocal.OllamaVerifyKey, "value", raw,
+			"lowest", nodelocal.OllamaVerifyLowestSecs, "highest", nodelocal.OllamaVerifyHighestSecs,
+			"default_secs", int(ollamaVerifyEvery/time.Second))
+		return ollamaVerifyEvery
+	}
+	return time.Duration(n) * time.Second
+}
+
+// tickInterval is how often the reconcile pass runs: defaultInterval, or half
+// the verify cadence when that is shorter, so a model is checked within 1.5
+// times its cadence however the setting is set. At the default cadence this is
+// defaultInterval exactly. A nil loop gives defaultInterval.
+func (l *ollamaVerifyLoop) tickInterval() time.Duration {
+	if l == nil {
+		return defaultInterval
+	}
+	return min(defaultInterval, l.every/2)
+}
 
 // ollamaVerifyBudget is one model's whole check, hash and repair. A 40 GB
 // model hashed at 10 MB/s (a disk under full I/O pressure) takes about 70
 // minutes; a repair then pulls it again. The deadline only frees what a
-// wedged check holds: it does not gate other models (ollamaVerifySlowAfter).
+// wedged check holds: it does not gate other models (slowAfter).
 const ollamaVerifyBudget = 90 * time.Minute
 
-// ollamaVerifySlowAfter is how long a check may run before the next model's
-// check may start beside it: its own interval, past which it has missed its
-// cadence.
-const ollamaVerifySlowAfter = ollamaVerifyEvery
+// (The loop's slowAfter, how long a check may run before the next model's
+// check may start beside it, starts at the loop's every: past its own cadence
+// a check has missed it, so the threshold follows the setting.)
 
-// ollamaVerifyMaxSlow caps the checks running past ollamaVerifySlowAfter: a
+// ollamaVerifyMaxSlow caps the checks running past slowAfter: a
 // further slow check keeps the slot and tries again each slowAfter, handing
 // it on as soon as a seat frees, so the load stays bounded. A check that
 // ignores its context (a hung docker exec) holds its seat until it returns
@@ -94,8 +131,11 @@ type ollamaVerifyLoop struct {
 	// nudge asks reconcile for a pass now (Reconciler.Nudge); nil = none.
 	nudge func()
 
-	// budget is one model's check deadline, slowAfter when a running check
-	// lets the next model start (tests shrink both).
+	// every is how often a model is re-checked (the node's setting, or
+	// ollamaVerifyEvery). budget is one model's check deadline, slowAfter
+	// when a running check lets the next model start; slowAfter starts at
+	// every (tests shrink budget and slowAfter).
+	every     time.Duration
 	budget    time.Duration
 	slowAfter time.Duration
 	// slot is the one place in line: held by the model being checked,
@@ -150,12 +190,14 @@ type ollamaVerifyLoop struct {
 }
 
 func newOllamaVerifyLoop(verify func(context.Context, string, string) dockerpkg.OllamaVerifyResult, nudge func()) *ollamaVerifyLoop {
+	every := ollamaVerifyEveryFromEnv(os.Getenv)
 	return &ollamaVerifyLoop{
 		verify:    verify,
 		nudge:     nudge,
 		now:       time.Now,
+		every:     every,
 		budget:    ollamaVerifyBudget,
-		slowAfter: ollamaVerifySlowAfter,
+		slowAfter: every,
 		slot:      make(chan struct{}, 1),
 		maxSlow:   ollamaVerifyMaxSlow,
 		inflight:  map[string]time.Time{},
@@ -228,12 +270,12 @@ func (l *ollamaVerifyLoop) list(models []string, lane string) {
 	}
 }
 
-// due lists the models whose last check is older than ollamaVerifyEvery.
+// due lists the models whose last check is older than the loop's every.
 func (l *ollamaVerifyLoop) dueLocked(models []string) []string {
 	var out []string
 	now := l.now()
 	for _, m := range models {
-		if t, ok := l.lastRun[m]; !ok || now.Sub(t) >= ollamaVerifyEvery {
+		if t, ok := l.lastRun[m]; !ok || now.Sub(t) >= l.every {
 			out = append(out, m)
 		}
 	}
@@ -275,7 +317,7 @@ func (l *ollamaVerifyLoop) schedule(ctx context.Context, models []string, lane s
 				busyFor = d
 			}
 		}
-		if busyFor >= ollamaVerifyEvery && (l.lastBusyLog.IsZero() || now.Sub(l.lastBusyLog) >= ollamaVerifyEvery) {
+		if busyFor >= l.every && (l.lastBusyLog.IsZero() || now.Sub(l.lastBusyLog) >= l.every) {
 			l.lastBusyLog = now
 			logBusy = true
 		}

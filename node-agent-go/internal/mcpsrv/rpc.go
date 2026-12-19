@@ -276,6 +276,26 @@ func newHTTPClient(url string, headers map[string]string, hc *http.Client) *http
 	return c
 }
 
+// CallerAssertionHeader carries the gateway's signed statement of who is
+// calling, on the one `tools/call` POST it was minted for. The agent only
+// forwards the string it was handed: it holds no signing key and never
+// parses, edits or records the value.
+const CallerAssertionHeader = "X-Noo-Caller-Assertion"
+
+type callerAssertionKey struct{}
+
+// WithCallerAssertion returns a context that carries `token` to the
+// transport. It travels with the call, never in the client's shared header
+// map, because one client serves every caller.
+func WithCallerAssertion(ctx context.Context, token string) context.Context {
+	return context.WithValue(ctx, callerAssertionKey{}, token)
+}
+
+func callerAssertionFrom(ctx context.Context) string {
+	v, _ := ctx.Value(callerAssertionKey{}).(string)
+	return v
+}
+
 func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, error) {
 	b, err := json.Marshal(msg)
 	if err != nil {
@@ -289,6 +309,14 @@ func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, er
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
+	}
+	// A copy named in the registration is never sent. Only a `tools/call`
+	// carries an assertion, and only the one handed to this call.
+	req.Header.Del(CallerAssertionHeader)
+	if msg.Method == "tools/call" {
+		if a := callerAssertionFrom(ctx); a != "" {
+			req.Header.Set(CallerAssertionHeader, a)
+		}
 	}
 	if sid, _ := c.session.Load().(string); sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)

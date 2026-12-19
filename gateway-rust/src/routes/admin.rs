@@ -1298,6 +1298,8 @@ async fn cancel_job(
     redis.srem(JOB_ACTIVE_SET, &job_id).await;
     // The job is terminal now: wake the waits on it.
     crate::wait::job_finished().notify_waiters();
+    // A cancelled running job frees its slot.
+    crate::feed::changed(crate::feed::Kind::Job, crate::feed::ANY);
 
     // Remove from node's job set if dispatched
     let node_id = map.get("node_id").map(|s| s.as_str()).unwrap_or("");
@@ -1847,6 +1849,9 @@ pub(crate) async fn submit_job_to_redis(
     // Track in active set
     redis.sadd(JOB_ACTIVE_SET, &job_id).await;
 
+    // The job is queued: run a dispatch pass now rather than at the next tick.
+    crate::feed::changed(crate::feed::Kind::Job, crate::feed::ANY);
+
     tracing::info!(job_id = %job_id, job_type = %job_type, priority = priority, "job_submitted");
 
     Some(job_id)
@@ -1948,6 +1953,7 @@ async fn scheduler_resume(
 
     redis.del_key(SCHED_PAUSED_KEY).await;
     tracing::info!("scheduler_resumed");
+    crate::feed::changed(crate::feed::Kind::Job, crate::feed::ANY);
 
     Ok(Json(json!({"status": "resumed"})))
 }
@@ -1992,6 +1998,7 @@ async fn scheduler_undrain(
 
     redis.srem(SCHED_DRAINED_KEY, &node_id).await;
     tracing::info!(node_id = %node_id, "node_undrained");
+    crate::feed::changed(crate::feed::Kind::Job, crate::feed::ANY);
 
     Ok(Json(json!({"status": "undrained", "node_id": node_id})))
 }

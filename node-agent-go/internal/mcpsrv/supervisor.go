@@ -103,8 +103,10 @@ func ResolveRefs(m map[string]string, lookup func(string) (string, bool)) (map[s
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		return nil, fmt.Errorf(
-			"unresolved secret reference(s) %v — write them as KEY=VALUE in this node's MCP "+
-				"secrets file (%s by default, or %s) and restart the agent. They are "+
+			"unresolved secret reference(s) %v — set each on this node, as root, with "+
+				"`noo node mcp-secret set <NAME> --from-file <path>` (it writes this node's MCP "+
+				"secrets file, %s by default or %s); the agent reads the change on its next "+
+				"retry, with no restart. They are "+
 				"deliberately NOT read from the agent's own environment: that would let a "+
 				"placement name the fleet secret",
 			missing, mcpSecretsDefaultPath, SecretsFileEnv)

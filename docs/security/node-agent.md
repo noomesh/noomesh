@@ -227,6 +227,11 @@ and treats 45 s of silence as the node being gone. `start` already returns at
 once over HTTPS; over the bus its eventual outcome is also published on its
 event stream.
 
+The gateways' change feed (`feed.changed.*`) is not one of these ops and a
+node has no grant on it: it can neither publish nor subscribe, so a node
+cannot wake another gateway process or hear that one did. See
+[the change feed is the gateway's alone](networks-and-containers.md#the-change-feed-is-the-gateways-alone).
+
 ### Two gates, and why there are two
 
 1. **The bus.** nats-server permissions (`noo cluster nats-users render`): a
@@ -812,6 +817,16 @@ there).
 `provision` renders them empty; a `false`/`0`/`no`/`off` value **refuses
 the agent's start**, naming the line, like `NOO_MTLS_NODES`.
 
+**What the controller sees after a change.** A reconcile pass that started
+or stopped a backend, or recorded a new start refusal, asks the heartbeat for
+one beat at the end of the pass, so `running_backends` and the start refusals
+that `noo cluster status`, `noo cluster verify` and placement show follow in
+about a second instead of at the next interval beat. A start of Ollama waits
+for its door to answer first; no beat goes out before the engine does. The
+reporter keeps at least 2 s between a beat and the next one it is asked for,
+so a burst of changes is one extra beat. A pass that changed nothing sends
+none, and the interval beat (`HEARTBEAT_INTERVAL`, 30 s) is unchanged.
+
 ### Removing a backend after an unplace
 
 The agent removes a backend container only after an explicit unplace, never
@@ -1072,6 +1087,22 @@ everything it would have started. That one is not a typo.
 Changes take effect on the next agent restart:
 `sudo systemctl restart noo-node-agent`.
 
+### Who is calling
+
+A server registered with `--forward-identity signed` is sent, on each `tools/call`
+only, a token the gateway signed (ES256, 60 seconds) naming the caller's
+account, role and teams, in the `X-Noo-Caller-Assertion` header. The agent
+holds no signing key: it forwards the string it was given, never parses, edits
+or logs it, and sets it from the call's own context rather than from the shared
+per-server header map, so two concurrent callers never see each other's. It
+deletes any copy of that header a registration carried, and sends none on
+`initialize`, `notifications/*` or `tools/list`. A `signed` call whose token is
+missing or malformed is answered `400 caller_assertion_missing` and nothing is
+sent to the server. The agent advertises `mcp_forward_identity: ["signed"]` in
+its heartbeat; the controller sends a `signed` call only to a node that does.
+What the token carries and how a server checks it:
+[bridged-servers.md](../development/bridged-servers.md).
+
 ### Secrets
 
 Secret references (`$NAME`, in a stdio entry's `env` or an http placement's
@@ -1080,6 +1111,45 @@ the node's operator writes, overridable with `NOO_MCP_SECRETS_FILE`. They
 deliberately do **not** resolve against the agent's own environment: that
 would let a placement write `headers: {"X-Api-Key": "$NOO_CLUSTER_SECRET"}`
 and post the fleet secret to any URL it named.
+
+The controller never holds these values. The registry stores the reference
+(`$NAME`); the node stores the secret, so a controller compromise yields
+names, not credentials. That is also why the command that writes them runs on
+the node, as root, and nothing on the controller can call it.
+
+Set, list and remove them on the node that dials the server:
+
+```
+printf %s "$TOKEN" | sudo "$(command -v noo)" node mcp-secret set EXAMPLE_AUTH --stdin --prefix "Bearer "
+sudo "$(command -v noo)" node mcp-secret set EXAMPLE_KEY --from-file ./key.txt
+sudo "$(command -v noo)" node mcp-secret list
+sudo "$(command -v noo)" node mcp-secret unset EXAMPLE_AUTH
+```
+
+- The value comes from a file (`--from-file`) or standard input (`--stdin`),
+  never from an argument: there is no `--value` flag, so the secret is not in
+  the process list or the shell history. It is not printed, logged or put in
+  an error message, and `list` prints names only.
+- One trailing newline is dropped. An empty value, a value with a line break
+  or a NUL byte, and a value the agent's reader would alter (outer
+  whitespace, or one matching pair of quotes around it) are refused.
+- The registry requires a header's whole value to be one `$NAME` reference,
+  so a header secret is stored as its full header value: `--prefix "Bearer "`
+  puts `Bearer <value>` on the line.
+- `NAME` follows the registry's reference grammar:
+  `^[A-Za-z_][A-Za-z0-9_]*$`.
+- The file is replaced atomically (a temp file in the same directory, fsynced,
+  then renamed), owned by `root` with the node agent's group, mode `0640`.
+  Comments, blank lines and other names are kept as they were. A symlink at
+  the path is refused. `NOO_MCP_SECRETS_FILE` is honoured as the agent
+  honours it.
+
+**No restart.** The agent checks the file's inode, modification time and size
+at each lookup and re-reads it when they changed, so a value written here is
+used by the next placement start or retry. A placement that failed with
+`unresolved secret reference(s)` is retried on the agent's next reconcile
+tick, so it starts once the name exists. A missing file reads as no secrets;
+an unreadable one reads as no secrets until it is readable again.
 
 A server's environment is **built**, never inherited: `LANG`, `LC_ALL`, `TZ`
 plus its own resolved values (`PATH` and `HOME` come from the image). The
@@ -1126,6 +1196,35 @@ A node with no Docker runs no node-local MCP server at all, and says so by
 name on the refusals channel. Register it as `streamable_http` and give the
 node a URL to dial instead.
 
+### Files a server returns
+
+`POST /api/mcp/{server}/fetch` (controller only, like the call route) opens a
+file a server named in a result and streams it back. The body is
+`{"uri": ..., "max_bytes": ...}`. The address must have the scheme, host and
+port of the URL the server was registered with and no userinfo; it is checked
+before anything is sent, because the request carries the server's own headers,
+which hold its secrets. A redirect is not followed. The reply is always
+`application/octet-stream` (the server's own type is not forwarded), a file
+over `max_bytes` is refused by its declared length or cut off by aborting the
+reply so the reader sees a failed transfer, and error text never repeats the
+address, which can carry a token. A node-local (contained) server cannot serve
+files through this route and says so. The controller keeps what it receives for the
+retention the operator set (7 days by default), in a private directory only the
+gateway can read (0700 per account, files 0600, each read back after it is made),
+and deletes it. The directory can be network storage the operator chooses
+([putting bridged-server files on network storage](../operating/runbooks/bridged-server-files-on-network-storage.md));
+the gateway never changes the owner or mode of that directory itself, only of
+the account directories and files it makes inside it. Only the owning account's
+key can download a file. See
+[Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns).
+
+**Bounds worth knowing.** A transfer reserves its declared length (the per-file
+limit when none was declared) in its account's budget before a file is made,
+and gives it back on every exit path, so concurrent transfers in one gateway
+process cannot together pass the account total. The count is per gateway
+process; one controller runs one. A request that is cancelled mid-transfer can
+leave a partial file, which the sweep removes after an hour.
+
 ## Model weights
 
 A GGUF preseed from the controller's weight cache proceeds only when the
@@ -1162,9 +1261,29 @@ starts` row shows the refusal until the verified file is shipped (`noo
 cluster sync-model-files <node> -m <model>`); a container already running
 keeps running until its next start; with no manifest, or an unreachable
 controller and no proof of a mismatch, the agent logs a WARN and llama.cpp
-loads the local file; Ollama models are checked every 10 to 15 minutes (on the agent's 5-minute reconcile tick, once 10 minutes have passed since the model's last check) and at backend start,
+loads the local file; Ollama models are checked every 10 to 15 minutes (on the agent's 5-minute reconcile tick, once 10 minutes have passed since the model's last check; the interval is the node's `NOO_OLLAMA_VERIFY_EVERY_S`, below) and at backend start,
 repaired from the controller, and refused only when the repair fails (native
 Ollama on a Mac is report-only), a hand pull is not.
+
+**How often a model is re-verified** is a tuning setting on the node:
+`NOO_OLLAMA_VERIFY_EVERY_S`, in whole seconds, from `30` to `3600`; unset, it
+is `600` (10 minutes). Declare it in the node's local file,
+`/etc/noo-node-agent.local.env`, and restart the agent (the agent reads it
+once, at start). A model is due once that long has passed since its last
+check. The reconcile pass that runs the checks ticks every 5 minutes, or every
+half of this setting when that is shorter, so at the default the tick is still
+5 minutes and a model is checked within 1.5 times the setting. A check that has
+run longer than the setting lets the next model's check start beside it.
+
+The trade-off: a shorter value notices a damaged or replaced model file sooner,
+at the cost of more disk reads (a check of unchanged blobs is a stat and one
+controller lookup, but the first check after an upgrade, or of a changed file,
+hashes the whole model). The floor exists because hashing a large model every
+few seconds is heavy disk work; the ceiling because a damaged file would go
+unnoticed for too long. A value below `30`, above `3600`, or not a whole number
+is refused: the default stands, the agent starts, and the `node-local` row of
+`noo cluster verify` names the refusal. A previous release of the agent does
+not know the key: it ignores the line and names it, and keeps `600`.
 
 Put models on a node with `noo models pull` (or `noo cluster
 sync-model-files` for GGUF), or run a hand download as the store's owner.
@@ -2178,7 +2297,10 @@ and takes only these keys, by name:
   `NOO_IMAGE_REGISTRY_FALLBACK`;
 - **tuning:** `NOO_GPU_YIELD`, `NOO_GPU_YIELD_FOREIGN_MB`,
   `NOO_GPU_YIELD_AFTER_S`, `NOO_GPU_RESUME_AFTER_S`, `NOO_GPU_TIMEOUT_GRACE_S`,
-  `NOO_LOG_SHIP`, `NOO_LOG_SHIP_UNITS`, `NOO_AGENT_TUNNEL`.
+  `NOO_LOG_SHIP`, `NOO_LOG_SHIP_UNITS`, `NOO_AGENT_TUNNEL`,
+  `NOO_OLLAMA_VERIFY_EVERY_S` (how often a served Ollama model is re-verified,
+  in whole seconds from 30 to 3600; unset, 600; see
+  [Ollama models are verified against the controller](#ollama-models-are-verified-against-the-controller)).
 
 Any other name in the file is ignored and named: the file can never set a
 controller-owned value such as the cluster secret or the bind address.

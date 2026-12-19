@@ -232,6 +232,7 @@ pub(crate) async fn nats_event_logger(event: async_nats::Event) {
         async_nats::Event::Connected => {
             tracing::info!("nats.connected — gateway bus is live (subscriptions replayed)");
             BUS_UP.notify_one();
+            crate::feed::bus_connected_event();
         }
         async_nats::Event::Disconnected => {
             tracing::warn!(

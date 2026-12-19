@@ -189,7 +189,7 @@ logins are audited and lock the account after repeated failures.
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/identity/token` | RFC 8693 token exchange: a provisioning service key (the bearer, the *actor*) trades a `subject_token` naming a mesh account for a short-lived user JWT for that account, carrying an `act` claim that names the key. The result is an ordinary user token; it is refused `403` on anything an `act` credential may not do (for example starting `graph.entity_cleanup`). The minted tier is capped at operator, so a key bound to an admin account gets an operator token (and `scope` reports operator); admin actions need a person, see [who changes access](../security/who-changes-access.md) |
-| GET | `/.well-known/oauth-authorization-server`, `/.well-known/jwks.json` | exchange metadata and the signing keys (public) |
+| GET | `/.well-known/oauth-authorization-server`, `/.well-known/jwks.json` | exchange metadata (add-on on) and the public signing key set (always served, cacheable an hour): verifies exchanged agent tokens and bridged-server caller assertions |
 | POST | `/api/security/operator-certs/register`, `/revoke`; `/api/security/operator-token` | operator client certificates: register a leaf's thumbprint, revoke it, and mint an Admin token bound to a registered leaf (5 min). Posture writes need such a bound token |
 
 ## Health and metrics
@@ -1256,12 +1256,12 @@ on the gateway's own). Broadcast is refused; a thread needs a seat.
 | GET | `/api/usage/summary` | token usage by month / dimension — `group=node|model|backend|source|user|consumer|day` (`noo usage`). An operator report: Operator+ sees the install, a `user`-tier caller sees only its own consumption at every grain. The response echoes `scope` (null = the whole install) |
 | GET | `/api/usage/me` | one person's spend for the period (`period=day|week|month`, default the allowance's period, else `month`; Operator+ may name `user=`): `node`, `cloud` and `harness` (one entry per kind) as separate columns, each with `prompt_tokens`, `completion_tokens`, `total_tokens`, `requests`, `cost_usd`, `unpriced_tokens` and a breakdown (`by_node`, `by_provider`, `by_model`). A row is in exactly one column: backend `cloud-*` is cloud, a `harness_kind` (backend `harness:<kind>`) is that kind, anything else is node. `spent` is the one budget number across them; `allowance` is `{period, limit, spent, remaining}` or null (`noo usage me`). `cost_usd` prices tokens by the longest model-name prefix in the `NOO_MODEL_COST_USD_PER_MTOK` setting (a JSON object of prefix → USD per million tokens); reported, never enforced |
 | GET, PUT, DELETE | `/api/users/{username}/allowance` | a person's standing token allowance: `PUT {tokens, period?}` (`period` `day`, `week` or `month`, default `month`) sets it and `DELETE` removes it (Admin only, audited); `GET` returns `{user, allowance: {period, limit, spent, remaining} | null}` to an Admin or the person (`noo security user allowance`) |
-| GET / POST | `/api/mcp/servers` | the external MCP server registry (`noo mcp server list/add`); operator role |
-| GET / PUT / DELETE | `/api/mcp/servers/{id}` | one server: spec, audience, placements, discovered tools (`noo mcp server show/enable/disable/remove`) |
+| GET / POST | `/api/mcp/servers` | the external MCP server registry (`noo mcp server list/add`); operator role. `forward_identity` is `none` (default) or `signed`; `signed` is refused without an ES256 signing key, and `spec.headers` may not name `X-Noo-Caller-Assertion` |
+| GET / PUT / DELETE | `/api/mcp/servers/{id}` | one server: spec, audience, `forward_identity` (with `jwks_path` and the current `kid` on `GET`), placements, discovered tools (`noo mcp server show/enable/disable/remove`) |
 | PUT / DELETE | `/api/mcp/servers/{id}/placements/{node}` | which registered node hosts or dials it (`noo mcp place/unplace`) |
 | POST | `/api/cluster/nodes/{node}/mcp/{id}/tools` | node rail: the hosting node's discovery report (catalog replaced whole) |
 | GET | `/api/logs/status`, `/query`, `/containers`, `/docker-stats`, `/node/{node_id}/{container}`; POST `/api/logs/tail`, `/api/logs/errors`, `/api/logs/search` | logs: `search` is Loki-only (the gateway builds the LogQL); `tail`/`errors` are Loki-backed with a node-agent scan fallback and say `backend`; on a lean install with no Loki, `search` answers 200 `{"lines":[],"backend":"off","message":…}` and the scans say `loki_off: true`; every route Operator/Admin only |
-| GET | `/api/traces/status`, `/api/traces/requests`, `/api/traces/summary` | request traces (i359): Tempo's readiness to the gateway; recent requests from `noo_request_trace` (filters `hours` ≤ 720, `route`, `model`, `node`, `actor`, `min_status`, `min_ms`, `limit` ≤ 1000); the window grouped `by` route, model, node, backend or actor with p50/p95/max ms, errors and tokens. Metadata only. Every route Operator/Admin only (`TRACES_READ_PREFIX`); the MCP tools `noo_traces_requests` and `noo_traces_summary` are on the operator door only |
+| GET | `/api/traces/status`, `/api/traces/requests`, `/api/traces/summary` | request traces (i359): Tempo's readiness to the gateway; recent requests from `noo_request_trace` (filters `hours` ≤ 720, `route`, `model`, `node`, `actor`, `min_status`, `min_ms`, `limit` ≤ 1000); the window grouped `by` route, model, node, backend or actor with p50/p95/max ms, errors and tokens; each request and group also carries `cached_prompt_tokens` (the prompt tokens the engine served from its prefix cache; `null` when it did not say). Metadata only. Every route Operator/Admin only (`TRACES_READ_PREFIX`); the MCP tools `noo_traces_requests` and `noo_traces_summary` are on the operator door only |
 | GET | `/api/cache/stats` | Redis cache stats |
 | GET, POST | `/api/db/migrations`, `/api/db/migrations/apply` | the mesh migration runner (`noo db`) |
 | POST | `/api/cleanup/heartbeat-runs/restore` | undo one `heartbeat_retention` prune (the prune is that heartbeat task, run on demand via `/api/heartbeat/tasks/{task_id}/run`) |
@@ -1333,7 +1333,16 @@ A client with no loop of its own (a CLI harness, your own MCP client) reaches ta
 | `:8080` | `POST /mcp/user` | a key that names a user (`POST /api/security/service-keys/self` mints your own, optionally `{"name": "laptop"}` for one key per client, at most 20 active per account; `noo mcp external-setup` prints the recipe); the call runs under that user's own JWT | the external door, opened by `NOO_MCP_EXTERNAL_ENABLED` (off: `404`); serves the curated user manifest (`gateway-rust/mcp-tools.json`, 37 tools) plus the seven task tools (below). The key needs the `mcp` scope and must be bound to a user (`403` otherwise) |
 
 Both speak streamable-HTTP JSON-RPC (`POST` only: `GET` and `DELETE` are
-`405`; a request body over 256 KiB is refused). Identity is re-resolved from
+`405`, except `GET /mcp/user?file=<id>`, the download of a returned file below; a request body over 256 KiB is refused).
+
+**`GET /mcp/user?file=<id>`** downloads a file a bridged server's tool returned
+to the key's own account (see [Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns)).
+The same key as the calls, authenticated on every request. `200` streams the
+bytes as `application/octet-stream` with `Content-Disposition: attachment`,
+`X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store` and
+`X-Noo-File-Sha256`; every other outcome (an id that never existed, expired, or
+belongs to another account) is the same `404` with the same body. A GET with no
+`file` parameter is still `405`. Identity is re-resolved from
 the key on every call, so a revoked or narrowed key stops at once. They do
 **not** serve the same registry: the user door (`/mcp/user`) embeds
 `gateway-rust/mcp-tools.json` (37 tools), and the operator door

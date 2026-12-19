@@ -161,6 +161,11 @@ pub fn validate_spec(transport: &str, spec: &Value) -> Result<(), String> {
             }
             if let Some(h) = obj.get("headers") {
                 validate_kv_map(h, "headers")?;
+                // The caller assertion is set by the gateway per call; a
+                // registration may not name its header, in any mode.
+                if let Some(k) = h.as_object().and_then(|m| m.keys().find(|k| k.eq_ignore_ascii_case(crate::caller_assertion::HEADER))) {
+                    return Err(format!("reserved_header: spec.headers.{k} is the caller assertion header, which the gateway sets itself"));
+                }
             }
             for k in obj.keys() {
                 if !matches!(k.as_str(), "url" | "headers") {
@@ -171,6 +176,26 @@ pub fn validate_spec(transport: &str, spec: &Value) -> Result<(), String> {
         other => return Err(format!("transport '{other}' is not one of {TRANSPORTS:?}")),
     }
     Ok(())
+}
+
+/// The modes a registration's `forward_identity` may be set to. `headers` is
+/// reserved for a later change and refused here.
+pub const FORWARD_IDENTITY_MODES: &[&str] = &["none", "signed"];
+
+/// What the operator is told when a server is registered `signed`.
+pub const SIGNED_WARNING: &str = "This server will learn the account name, role and team names of every person who calls it. Turn this on only for a server you trust with that. It cannot tell the server anything the gateway did not sign, and the server must verify the token (see docs/development/bridged-servers.md).";
+
+/// `forward_identity` at the write boundary. Pure: `es256` is whether this
+/// gateway holds an ES256 signing key, so a `signed` registration is refused
+/// when the token could not be signed.
+pub fn check_forward_identity(mode: &str, es256: bool) -> Result<(), String> {
+    match mode {
+        "none" => Ok(()),
+        "signed" if es256 => Ok(()),
+        "signed" => Err("forward_identity_needs_es256: signed identity needs an ES256 signing key on this gateway (NOO_JWT_SIGNING_KEY); only a symmetric secret is set, and sharing it would let the server forge any account".into()),
+        "headers" => Err("forward_identity_not_built: plain-header identity is reserved and not built; use signed".into()),
+        other => Err(format!("forward_identity_invalid: '{other}' is not one of {FORWARD_IDENTITY_MODES:?}")),
+    }
 }
 
 /// Audience entries against the knowledge-base vocabulary. Team existence
@@ -220,7 +245,7 @@ async fn servers_list(
 ) -> AppResult {
     let rows = sqlx::query(
         "SELECT s.id, s.transport, s.kind, s.enabled, s.audience, s.note, s.created_at, s.updated_at, \
-                u.username AS owner, \
+                s.forward_identity, u.username AS owner, \
                 (SELECT COUNT(*) FROM noo_mcp_server_placements p WHERE p.server_id = s.id) AS placements, \
                 (SELECT COUNT(*) FROM noo_mcp_server_tools t WHERE t.server_id = s.id) AS tools \
          FROM noo_mcp_servers s LEFT JOIN noo_users u ON u.user_uuid = s.owner_uuid \
@@ -239,6 +264,7 @@ async fn servers_list(
                 "audience": r.get::<Value, _>("audience"),
                 "note": r.get::<Option<String>, _>("note"),
                 "owner": r.get::<Option<String>, _>("owner"),
+                "forward_identity": r.get::<String, _>("forward_identity"),
                 "placements": r.get::<i64, _>("placements"),
                 "tools": r.get::<i64, _>("tools"),
                 "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
@@ -263,6 +289,12 @@ struct CreateBody {
     note: Option<String>,
     #[serde(default = "default_true")]
     enabled: bool,
+    /// `none` (the default) or `signed`.
+    #[serde(default = "default_forward_identity")]
+    forward_identity: String,
+}
+fn default_forward_identity() -> String {
+    "none".into()
 }
 fn default_kind() -> String {
     "tool".into()
@@ -303,13 +335,14 @@ async fn server_create(
         return Err(AppError::BadRequest(format!("kind must be one of {KINDS:?}")));
     }
     validate_spec(&body.transport, &body.spec).map_err(AppError::BadRequest)?;
+    check_forward_identity(&body.forward_identity, crate::jwks::signing_key().is_some()).map_err(AppError::BadRequest)?;
     let teams = validate_audience_shape(&body.audience).map_err(AppError::BadRequest)?;
     check_teams(&state.db, &teams).await?;
 
     let owner = Some(op.sub().to_string());
     let res = sqlx::query(
-        "INSERT INTO noo_mcp_servers (id, transport, spec, kind, owner_uuid, audience, note, enabled) \
-         VALUES ($1, $2, $3, $4, (SELECT user_uuid FROM noo_users WHERE username = $5), $6, $7, $8) \
+        "INSERT INTO noo_mcp_servers (id, transport, spec, kind, owner_uuid, audience, note, enabled, forward_identity) \
+         VALUES ($1, $2, $3, $4, (SELECT user_uuid FROM noo_users WHERE username = $5), $6, $7, $8, $9) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(&body.id)
@@ -320,6 +353,7 @@ async fn server_create(
     .bind(Value::Array(body.audience.iter().map(|a| Value::String(a.clone())).collect()))
     .bind(&body.note)
     .bind(body.enabled)
+    .bind(&body.forward_identity)
     .execute(&state.db)
     .await?;
     if res.rows_affected() == 0 {
@@ -328,10 +362,14 @@ async fn server_create(
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerRegister, &actor_label(&actor), &body.id)
-            .details(json!({ "transport": body.transport, "kind": body.kind, "audience": body.audience })),
+            .details(json!({ "transport": body.transport, "kind": body.kind, "audience": body.audience, "forward_identity": body.forward_identity })),
     )
     .await;
-    Ok(Json(json!({ "status": "ok", "id": body.id, "note": "registered; place it on a node with `noo mcp place <id> <node>` — tools are discovered when phase B lands" })))
+    let mut reply = json!({ "status": "ok", "id": body.id, "forward_identity": body.forward_identity, "note": "registered; place it on a node with `noo mcp place <id> <node>` — tools are discovered when phase B lands" });
+    if body.forward_identity == "signed" {
+        reply["warning"] = json!(SIGNED_WARNING);
+    }
+    Ok(Json(reply))
 }
 
 async fn server_get(
@@ -340,7 +378,7 @@ async fn server_get(
     Path(id): Path<String>,
 ) -> AppResult {
     let Some(r) = sqlx::query(
-        "SELECT s.id, s.transport, s.spec, s.kind, s.enabled, s.audience, s.note, s.created_at, s.updated_at, u.username AS owner \
+        "SELECT s.id, s.transport, s.spec, s.kind, s.enabled, s.audience, s.note, s.created_at, s.updated_at, s.forward_identity, u.username AS owner \
          FROM noo_mcp_servers s LEFT JOIN noo_users u ON u.user_uuid = s.owner_uuid WHERE s.id = $1",
     )
     .bind(&id)
@@ -372,6 +410,9 @@ async fn server_get(
         "audience": r.get::<Value, _>("audience"),
         "note": r.get::<Option<String>, _>("note"),
         "owner": r.get::<Option<String>, _>("owner"),
+        "forward_identity": r.get::<String, _>("forward_identity"),
+        "jwks_path": crate::jwks::JWKS_PATH,
+        "kid": crate::jwks::signing_key().map(|k| k.kid.clone()),
         "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
         "updated_at": r.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"),
         "placements": placements,
@@ -391,6 +432,8 @@ struct UpdateBody {
     note: Option<String>,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    forward_identity: Option<String>,
 }
 
 async fn server_update(
@@ -400,13 +443,17 @@ async fn server_update(
     Path(id): Path<String>,
     Json(body): Json<UpdateBody>,
 ) -> AppResult {
-    let Some(transport): Option<String> = sqlx::query_scalar("SELECT transport FROM noo_mcp_servers WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await?
+    let Some((transport, old_forward)): Option<(String, String)> =
+        sqlx::query_as("SELECT transport, forward_identity FROM noo_mcp_servers WHERE id = $1")
+            .bind(&id)
+            .fetch_optional(&state.db)
+            .await?
     else {
         return Err(AppError::NotFound(format!("no MCP server '{id}'")));
     };
+    if let Some(mode) = &body.forward_identity {
+        check_forward_identity(mode, crate::jwks::signing_key().is_some()).map_err(AppError::BadRequest)?;
+    }
     if let Some(spec) = &body.spec {
         validate_spec(&transport, spec).map_err(AppError::BadRequest)?;
     }
@@ -423,7 +470,8 @@ async fn server_update(
     sqlx::query(
         "UPDATE noo_mcp_servers SET \
             spec = COALESCE($2, spec), kind = COALESCE($3, kind), audience = COALESCE($4, audience), \
-            note = COALESCE($5, note), enabled = COALESCE($6, enabled), updated_at = now() \
+            note = COALESCE($5, note), enabled = COALESCE($6, enabled), \
+            forward_identity = COALESCE($7, forward_identity), updated_at = now() \
          WHERE id = $1",
     )
     .bind(&id)
@@ -432,15 +480,26 @@ async fn server_update(
     .bind(&audience_json)
     .bind(&body.note)
     .bind(body.enabled)
+    .bind(&body.forward_identity)
     .execute(&state.db)
     .await?;
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerUpdate, &actor_label(&actor), &id)
-            .details(json!({ "spec": body.spec.is_some(), "kind": body.kind, "audience": body.audience, "enabled": body.enabled })),
+            .details(json!({
+                "spec": body.spec.is_some(),
+                "kind": body.kind,
+                "audience": body.audience,
+                "enabled": body.enabled,
+                "forward_identity": { "old": old_forward, "new": body.forward_identity },
+            })),
     )
     .await;
-    Ok(Json(json!({ "status": "ok", "id": id })))
+    let mut reply = json!({ "status": "ok", "id": id });
+    if body.forward_identity.as_deref() == Some("signed") {
+        reply["warning"] = json!(SIGNED_WARNING);
+    }
+    Ok(Json(reply))
 }
 
 async fn server_delete(
@@ -685,5 +744,49 @@ mod tests {
         assert!(validate_audience_shape(&["team:Bad Name".to_string()]).is_err());
         assert!(validate_audience_shape(&["user:".to_string()]).is_err());
         assert!(validate_audience_shape(&[]).unwrap().is_empty(), "empty = operators only, valid");
+    }
+
+    /// `signed` needs an ES256 key; `headers` is reserved; anything else is
+    /// invalid; `none` is always allowed. Mutations: accept `signed` with no
+    /// key; accept `headers`; accept an unknown value.
+    #[test]
+    fn forward_identity_is_none_or_signed_with_a_key() {
+        assert!(check_forward_identity("none", false).is_ok() && check_forward_identity("none", true).is_ok());
+        assert!(check_forward_identity("signed", true).is_ok());
+        assert!(check_forward_identity("signed", false).unwrap_err().starts_with("forward_identity_needs_es256"));
+        assert!(check_forward_identity("headers", true).unwrap_err().starts_with("forward_identity_not_built"));
+        assert!(check_forward_identity("headers", false).unwrap_err().starts_with("forward_identity_not_built"));
+        for bad in ["", "Signed", "plain"] {
+            assert!(check_forward_identity(bad, true).unwrap_err().starts_with("forward_identity_invalid"), "{bad}");
+        }
+    }
+
+    /// The assertion header may not be named in `spec.headers`, in any case.
+    /// Mutation: drop the reserved-name check, or compare case-sensitively.
+    #[test]
+    fn the_caller_assertion_header_is_reserved() {
+        for name in ["X-Noo-Caller-Assertion", "x-noo-caller-assertion", "X-NOO-CALLER-ASSERTION"] {
+            let spec = json!({"url": "https://srv.example/mcp", "headers": {name: "x"}});
+            let e = validate_spec("streamable_http", &spec).unwrap_err();
+            assert!(e.starts_with("reserved_header"), "{name}: {e}");
+        }
+        assert!(validate_spec("streamable_http", &json!({"url": "https://srv.example/mcp", "headers": {"X-Other": "x"}})).is_ok());
+    }
+
+    /// The registration carries the mode through create, update, list and
+    /// show, and the reply warns for `signed`. Mutation: leave the field out
+    /// of any of them.
+    #[test]
+    fn the_mode_is_stored_listed_shown_and_audited() {
+        let src = crate::test_src::own_code(include_str!("mcp_registry.rs"));
+        let create = crate::test_src::fn_body(&src, "async fn server_create(");
+        assert!(create.contains("check_forward_identity(") && create.contains("forward_identity)") && create.contains("SIGNED_WARNING"));
+        assert!(create.contains("\"forward_identity\": body.forward_identity"), "the audit event names the mode");
+        let update = crate::test_src::fn_body(&src, "async fn server_update(");
+        assert!(update.contains("check_forward_identity(") && update.contains("COALESCE($7, forward_identity)") && update.contains("\"old\": old_forward"));
+        assert!(crate::test_src::fn_body(&src, "async fn servers_list(").contains("\"forward_identity\""));
+        let show = crate::test_src::fn_body(&src, "async fn server_get(");
+        assert!(show.contains("\"forward_identity\"") && show.contains("jwks_path") && show.contains("\"kid\""));
+        assert!(SIGNED_WARNING.contains("account name, role and team names"));
     }
 }

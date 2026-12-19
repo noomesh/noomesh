@@ -211,6 +211,42 @@ writes the values that match the deployed profile.
 
 The retrieved-context block (knowledge base, memory, other channels, recall) is held to this budget as well: it takes what is left after the system prompt, the tool list, your question and recent history, and on a window with an input budget under 8,192 tokens at most 40% of it. A block that fits is sent unchanged. On a small window the lowest-priority material is left out first (video recall, other channels, companion devices, runtime skills, memory, cluster nodes, conversation recall, your facts, then the knowledge base), item by item from the end of each section; a cut knowledge-base section keeps only its first source, and only while its first passage is whole. When too little room remains the block is left out and the question is sent alone. The gateway log line `retrieved_data_budgeted` gives the token counts before and after.
 
+### `alerts` — how long two alerts wait (gateway)
+
+How long the seat-display alert and the stuck-placement alert wait before they
+speak. Every default is the timing the gateway had before these were settings,
+so an install with no `alerts` section behaves as it always did. A value is
+clamped where it is read: one below the lowest reads as the lowest, one above
+the highest as the highest, and a window is never shorter than the loop that
+judges it. All four are read once at start, so a change needs
+`noo stack restart gateway`. Writing the section needs only write scope: it
+tunes how soon an alert is sent, and it is not a security gate.
+
+```bash
+noo config set alerts '{"seat_display_debounce_secs": 120}'
+noo stack restart gateway
+```
+
+| Key | Default | Bounds | Purpose |
+|---|---|---|---|
+| `seat_watch_interval_secs` | `60` | 5 to 300 | how often every kiosk seat's last heartbeat is looked at; the loop's liveness check (`GET /api/agent/loops`) scales with it |
+| `seat_display_debounce_secs` | `300` | 15 to 1800, and never below `seat_watch_interval_secs` | how long a seat's display must stay not running before `seat_display_down` pages |
+| `placement_stuck_interval_secs` | `300` | 30 to 3600 | how often every placement meant to be running is compared with what its node reports |
+| `placement_stuck_after_secs` | `900` | 60 to 7200, and never below `placement_stuck_interval_secs` | how long a placement must stay not running before `placement.stuck` pages |
+
+The trade-off is the same for both windows. A short debounce pages for a
+display that is only restarting: a roll or a bundle apply on a seat passes
+through `activating` for seconds to minutes, so a debounce of 30 raises a
+"display down" alert during routine rolls. A very long one silently turns the
+alert off for that long; the ceilings keep it from being turned off in effect.
+A short stuck window pages for a placement that is only pulling a large image
+(the node agent reconciles every five minutes, so three missed rounds is the
+default). The rest of the seat alert's timing is not a setting: a heartbeat
+counts as fresh for 180 s, a seat counts as silent after 600 s, and the first
+look after a start waits 90 s. Those mirror what `noo cluster verify` and the
+seat's own 60-second heartbeat decide, so the alert and the verify row cannot
+disagree. See [Monitoring](../operating/monitoring.md#alert-rules).
+
 ### `heartbeat` — cron scheduler (gateway)
 
 | Key | Env | Default | Purpose |
@@ -251,6 +287,33 @@ For search that reliably runs, pick another provider:
 | `port` | `NOO_MCP_PORT` | — | **retired** (stack-v0.2.40): the separate listener it bound is gone; the key is tolerated and unread |
 | `timeout` | `NOO_MCP_TIMEOUT` | `120` | tool-call timeout (s) |
 | `tools_filter` | `NOO_MCP_TOOLS` | `all` | comma list of tool names, or `all` |
+
+### `mcp_files` — files a bridged server's tool returns (gateway)
+
+A bridged server's tool can return a file (see
+[Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns)).
+The gateway keeps each one for the account whose call produced it. Retention and
+limits are settings; every default is what an install with no section gets.
+Change one with `noo config set mcp_files '{"retention_hours": 24}'` (a key you
+leave out keeps its default); a gateway restart applies it. A value outside its
+bounds is clamped where it is read, not refused.
+
+| Key | Default | Bounds | What it is |
+|---|---|---|---|
+| `retention_hours` | `168` (7 days) | 1 to 2160 (90 days) | how long a file is served and kept, counted from the call that made it. A file made before a change keeps the retention it was made with |
+| `max_file_mib` | `1024` (1 GiB) | 1 to 65536 (64 GiB) | the largest one file. A file over it is refused, before any byte is stored when its length is declared |
+| `max_account_gib` | `20` | 1 to 1024 (1 TiB), and never below one file | the most one account may hold at once, counting transfers still arriving |
+| `max_transfers` | `2` | 1 to 8 | files one account may have arriving at once |
+
+Four files at most come back from one tool result. Expired files are deleted by
+a sweep every five minutes (the `mcp_files_janitor` loop); that period is fixed.
+
+**Where the files are kept** is not in `noomesh.yaml`: it is the compose value
+`MCP_FILES_DIR`, a host directory, set in the `compose_env` section (below) like
+`MODELS_DIR`. Unset, the gateway keeps them under `/data/cache/mcp-files`, in its
+own `noo-data` state. Set, `noo stack start` mounts that directory into the
+gateway at `/mcp-files` and the gateway uses it; nothing else changes. See
+[putting bridged-server files on network storage](../operating/runbooks/bridged-server-files-on-network-storage.md).
 
 ### `cluster` — backends and placement (gateway + workers)
 

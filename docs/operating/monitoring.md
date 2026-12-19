@@ -149,6 +149,8 @@ native agent, never compose.
 | `noo_gateway_up{engine="rust"}` | gauge | constant 1 | liveness (`GatewayDown` rule) |
 | `noo_gateway_start_time_seconds` | gauge | process start (unix seconds) | the window every in-memory `_total` counter was counted over; `time() - noo_gateway_start_time_seconds` is the uptime |
 | `noo_chat_affinity_total{result,key}` | counter | raw chat path, once per served request that carried a `user` or whose prompt was hashed (every request to a class with two or more candidates of its own tier, while `inference.affinity_ttl_secs` is not 0); `key` is `user`, `prefix` or `none` (which key found the engine) | what caller affinity did to the candidate order: `hit` (the remembered engine was already first), `moved`, `none` (nothing remembered), `skipped_standing` (the engine stands worse, is not of the class's own tier, or sits behind a declared order), `skipped_load` (more in flight than the first plus `inference.affinity_slack`) or `overridden` (the order led to the remembered engine but a failover, the expected-wait plan or the context filter chose another). See [Caller affinity](../operating/operator-manual.md#caller-affinity-keeps-a-caller-on-one-engine) |
+| `noo_chat_prompt_tokens_total{backend,node,result}` | counter | raw chat path, once per answer that carries a usage count (the non-streaming body, or the stream's final usage chunk); `backend` is the engine kind (`vllm`, `ollama`, …), `node` the node that answered, `result` what caller affinity did (the `noo_chat_affinity_total` values, `none` when no key was taken); never labelled by caller | prompt tokens served, to set against the cached share below |
+| `noo_chat_cached_prompt_tokens_total{backend,node,result}` | counter | same place and labels, counted only for an answer whose engine reported `usage.prompt_tokens_details.cached_tokens` (a vLLM engine started with `--enable-prompt-tokens-details`; the node agent passes it) | prompt tokens the engine served from its prefix cache. `cached / prompt` per `result` compares same-engine routing (`hit`, `moved`) with the rest. It is a share only for an engine that reports it on every answer: an engine that has not restarted yet adds to the prompt counter and not to this one |
 | `noo_legacy_lane_uses_total{lane,…}` | counter | auth middleware, on every ADMITTED request that used a legacy credential lane | retirement evidence for the shared-secret and token-only lanes — see [Legacy credential lanes](#legacy-credential-lanes) |
 | `pages_embedding_backlog` | gauge | DB query | pages awaiting embedding; sustained growth means the embedder is down or overloaded |
 | `temporal_edges_total` | gauge | DB | graph growth |
@@ -160,6 +162,9 @@ native agent, never compose.
 | `noo_embed_pull_jobs_total` (label `path`) | counter | gateway | embedding jobs by path: `pull` (a node claims it) or `push` (the gateway runs it, including a job flipped after a pull stalled) |
 | `noo_embed_pull_failures_total` (label `reason`) | counter | gateway | `flipped_to_push_run`: a pulled job stalled and the gateway took it over; `result_refused`: a node returned vectors for the wrong model, count or width, and the job was failed |
 | `noo_operator_alert_store_errors_total` (label `op`) | counter | gateway | Redis failed under the operator-alert path: `cooldown`, `load_state`, `save_state` or `drop_state`. While it climbs, alerts still go out, each gateway process applying its own cooldown and reminder schedule; this counter, not an operator alert, is how that outage shows |
+| `noo_feed_published_total{kind}`, `noo_feed_received_total{kind}` | counter | gateway change feed | messages this process put on the bus, and accepted from another process, by kind (`placement`, `class`, `node`, `job`). A placement, class, node or job change on one gateway process shows as `published` there and `received` on every other process; a process that never sees `received` while another publishes is not subscribed |
+| `noo_feed_dropped_total{reason}` | counter | gateway change feed | `queue_full`, `bad_id`, `bus_down` and `publish_failed` are messages this process did not send (the listeners still ran here, and the kept timers cover the other processes); `oversize`, `malformed`, `unknown_kind`, `bad_id` and `own_origin` are messages it received and refused. Nothing is retried: a feed message is a wake-up and the state is read again |
+| `noo_feed_resync_total` | counter | gateway change feed | bus reconnects after the first, each of which ran every feed listener once so a blip leaves no stale cache |
 | `noo_cluster_tier1_nodes`, `…_tier2_…`, `…_tier3_…` | gauge | cluster collector | worker-tier mix. Edge (4), companion (5) and monitor (6) nodes count in the total but have no series of their own |
 | `noo_cluster_vram_total_gb` | gauge | cluster collector | fleet VRAM |
 | `noo_node_load{node}`, `noo_node_tier{node}`, `noo_node_vram_gb{node}`, `noo_node_backends_running{node}` | gauge | cluster collector | per node. **A value that is not known is not emitted** — a node absent from gossip has an unknown load, and an absent series reads as "no data" where a `0` would read as "idle, send it work" |
@@ -358,10 +363,15 @@ cooldown dedup when one goes quiet) do not go through Alertmanager: the
 gateway's autonomy engine sends them to your chat channel directly. See
 `GET /api/agent/loops` for current loop liveness.
 
-Kiosk seats are watched the same way (`seat_watch`, every minute, from the
-heartbeat each seat already sends). `seat_display_down` fires when a seat's
-display has not been running for 5 minutes (a roll or bundle apply that
-restarts it sooner never pages). It names the repair (`kiosk seat-sync
+Kiosk seats are watched the same way (`seat_watch`, every minute by default,
+from the heartbeat each seat already sends). `seat_display_down` fires when a
+seat's display has not been running for 5 minutes by default (a roll or bundle
+apply that restarts it sooner never pages). The look interval and the 5 minutes
+are the `alerts.seat_watch_interval_secs` and `alerts.seat_display_debounce_secs`
+settings ([config reference](../reference/config.md#alerts--how-long-two-alerts-wait-gateway)):
+a shorter debounce raises a "display down" alert during every routine roll,
+and a very long one silently turns the alert off, so the gateway keeps it
+between 15 s and 30 min. It names the repair (`kiosk seat-sync
 --migrate`, as root on the seat), and its **Next** is `noo cluster verify
 <seat>`, which prints the exact command. `seat_silent` fires when a seat has
 not reported for 10 minutes; while it is
@@ -370,6 +380,15 @@ Both are persisting: one message at onset, reminders at 4, 12 and 24 hours
 and then daily, and one "running again" / "reporting again" line when the
 seat recovers. A gateway restart does not resend an onset that was already
 sent.
+
+A placement that is meant to be running and that its node reports not running
+raises one `placement.stuck` alert once it has been missing for 15 minutes by
+default; the loop that looks runs every 5 minutes by default. They are the
+`alerts.placement_stuck_after_secs` and `alerts.placement_stuck_interval_secs`
+settings (same reference section). A shorter window pages for a placement
+that is only pulling a large image; the gateway keeps it between 1 minute and
+2 hours and never shorter than the loop's own period. A restart of the gateway
+applies a change to any of the four.
 
 ### What a channel alert carries, and what stays in the logs
 
@@ -984,7 +1003,10 @@ and dropped spans are counted per node (`noo_traces_ingest_refused_total`,
 **Reading them.** `GET /api/traces/requests` lists recent requests (filter by
 route, model, node, actor, status, duration); `GET /api/traces/summary`
 groups the window by route, model, node, backend or actor with request and
-error counts, p50/p95/max duration and tokens. Both are Operator/Admin only,
+error counts, p50/p95/max duration and tokens. A request's row also carries
+`cached_prompt_tokens`, the prompt tokens the engine served from its prefix
+cache (summed in the summary), absent (`null`, never 0) when the engine did not
+say. Both are Operator/Admin only,
 and an agent on the operator MCP door reads them as `noo_traces_requests` and
 `noo_traces_summary` (never on `/mcp/user`: a trace names every account's
 requests). A trace id opens the whole trace in Grafana's Tempo data source.

@@ -808,6 +808,11 @@ services:
       - NOO_WORKER_GLOBAL_CONCURRENCY=${NOO_WORKER_GLOBAL_CONCURRENCY:-}
       - NOO_LOKI_URL=${NOO_LOKI_URL-https://loki:3100}   # workers/heartbeat.py security-audit task (same name as the gateway's)
       - NOO_ARTIFACT_DIR=${NOO_ARTIFACT_DIR:-}      # workers/heartbeat.py report artifacts
+      # Where files a bridged MCP server returns are kept (gateway-rust/src/
+      # mcp_files.rs): the in-container mount point below, but ONLY when the
+      # operator set MCP_FILES_DIR. Unset, this is empty and the gateway keeps
+      # them under /data/cache/mcp-files in noo-data, as it always did.
+      - NOO_MCP_FILES_DIR=${MCP_FILES_DIR:+/mcp-files}
     volumes:
       - ./noomesh.yaml:/app/noomesh.yaml
       - ./docker-compose.override.yml:/app/docker-compose.override.yml
@@ -816,6 +821,12 @@ services:
       # NOO_SKILLS_HOST_DIR above for host-path translation.
       - ./skills:/app/skills:ro
       - noo-data:/data
+      # Files a bridged MCP server returns, on storage the operator chooses:
+      # MCP_FILES_DIR (compose_env) is a host directory, typically a network
+      # share (docs/reference/config.md, "Files a bridged server returns").
+      # Unset, this is the empty named volume `mcp-files`, which the gateway
+      # does not use (NOO_MCP_FILES_DIR above is empty then).
+      - ${MCP_FILES_DIR:-mcp-files}:/mcp-files
       # Artifact control plane: the same GGUF store nginx
       # serves as /gguf/ (mTLS :8443), mounted read-only so the gateway's manifest
       # route (/api/artifacts/manifest/gguf/{name}) hashes exactly the bytes a
@@ -1423,7 +1434,7 @@ services:
         esac
 
         # Build base args
-        ARGS="--model $$VLLM_MODEL $$QUANT_ARG --gpu-memory-utilization $$GPU_MEMORY_UTILIZATION --max-model-len $$VLLM_MAX_MODEL_LEN --tensor-parallel-size $$TENSOR_PARALLEL_SIZE $$MAX_SEQS_ARG --enable-auto-tool-choice --tool-call-parser $$VLLM_TOOL_PARSER --host 127.0.0.1 --port 8000"
+        ARGS="--model $$VLLM_MODEL $$QUANT_ARG --gpu-memory-utilization $$GPU_MEMORY_UTILIZATION --max-model-len $$VLLM_MAX_MODEL_LEN --tensor-parallel-size $$TENSOR_PARALLEL_SIZE $$MAX_SEQS_ARG --enable-auto-tool-choice --tool-call-parser $$VLLM_TOOL_PARSER --host 127.0.0.1 --port 8000 --enable-prompt-tokens-details"
         if [ -n "$$VLLM_REASONING_PARSER" ]; then
           ARGS="$$ARGS --reasoning-parser $$VLLM_REASONING_PARSER"
         fi
@@ -1567,7 +1578,7 @@ services:
           *DeepSeek-R1*|*deepseek*) REASON_ARG="--reasoning-parser deepseek_r1" ;;
         esac
 
-        ARGS="--model $$VLLM_MODEL $$QUANT_ARG --gpu-memory-utilization $$GPU_MEMORY_UTILIZATION --max-model-len $$VLLM_MAX_MODEL_LEN --enable-auto-tool-choice --tool-call-parser $$VLLM_TOOL_PARSER $$REASON_ARG --host 127.0.0.1 --port 8000"
+        ARGS="--model $$VLLM_MODEL $$QUANT_ARG --gpu-memory-utilization $$GPU_MEMORY_UTILIZATION --max-model-len $$VLLM_MAX_MODEL_LEN --enable-auto-tool-choice --tool-call-parser $$VLLM_TOOL_PARSER $$REASON_ARG --host 127.0.0.1 --port 8000 --enable-prompt-tokens-details"
 
         # No TLS here: the engine listens on loopback in its door's namespace
         # and the door (stunnel, verify = 2, callers pinned by name) is the
@@ -3320,6 +3331,9 @@ volumes:
       o: bind
       device: ${NOO_PG_DATA:-${NOO_STATE_ROOT:-${NOO_DATA_ROOT:?NOO_DATA_ROOT is not set - run noo onboard --only storage or set it in .env}}/postgres}
   claude-config:
+  # The /mcp-files mount when MCP_FILES_DIR is unset; the gateway writes nothing
+  # to it then (see its volumes).
+  mcp-files:
   # i10a: claude-config and alertmanager-data are plain named volumes on /.
   # They stay exactly that for every install that never migrates: re-pointing
   # them would orphan existing data (a compose volume cannot switch type on

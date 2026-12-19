@@ -31,10 +31,10 @@ pub async fn insert(db: &sqlx::PgPool, row: &SummaryRow) -> Result<(), sqlx::Err
         "INSERT INTO noo_request_trace
              (trace_id, method, route, status, duration_ms, user_uuid, actor, actor_kind,
               model, backend, node_id, prompt_tokens, completion_tokens, span_count,
-              request_bytes, response_bytes, ttft_ms, queue_wait_ms)
+              request_bytes, response_bytes, ttft_ms, queue_wait_ms, cached_prompt_tokens)
          VALUES ($1, $2, $3, $4, $5,
                  (SELECT u.user_uuid FROM noo_users u WHERE u.username = $6),
-                 $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+                 $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
     )
     .bind(&row.trace_id)
     .bind(&row.method)
@@ -54,6 +54,7 @@ pub async fn insert(db: &sqlx::PgPool, row: &SummaryRow) -> Result<(), sqlx::Err
     .bind(row.response_bytes)
     .bind(s.ttft_ms)
     .bind(s.queue_wait_ms)
+    .bind(s.cached_prompt_tokens)
     .execute(db)
     .await
     .map(|_| ())
@@ -85,7 +86,7 @@ pub async fn recent(db: &sqlx::PgPool, f: &Filter<'_>) -> Result<Vec<sqlx::postg
     sqlx::query(
         "SELECT at, trace_id, method, route, status, duration_ms, actor, actor_kind, model, backend, node_id,
                 prompt_tokens, completion_tokens, span_count, request_bytes, response_bytes,
-                ttft_ms, queue_wait_ms
+                ttft_ms, queue_wait_ms, cached_prompt_tokens
            FROM noo_request_trace
           WHERE at > now() - ($1::bigint * interval '1 hour')
             AND ($2::text IS NULL OR route = $2)
@@ -195,7 +196,9 @@ pub async fn grouped(
                         count(queue_wait_ms)::bigint AS queued_count,
                         percentile_cont(0.5) WITHIN GROUP (ORDER BY queue_wait_ms)::float8 AS p50_queue_wait_ms,
                         COALESCE(sum(prompt_tokens), 0)::bigint AS prompt_tokens,
-                        COALESCE(sum(completion_tokens), 0)::bigint AS completion_tokens
+                        COALESCE(sum(completion_tokens), 0)::bigint AS completion_tokens,
+                        -- NULL when no request in the group reported it, never 0.
+                        sum(cached_prompt_tokens)::bigint AS cached_prompt_tokens
                    FROM noo_request_trace
                   WHERE at > now() - ($1::bigint * interval '1 hour')
                     AND ($2::text IS NULL OR route = $2)

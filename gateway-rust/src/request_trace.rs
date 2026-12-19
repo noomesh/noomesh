@@ -227,6 +227,11 @@ pub struct Summary {
     pub node: Option<String>,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+    /// Prompt tokens the engine served from its prefix cache, summed over the
+    /// request's completions that reported it ([`note_cached_prompt_tokens`]).
+    /// `None`: no answer said (an engine without prompt-token details, a
+    /// backend with no prefix cache): never 0.
+    pub cached_prompt_tokens: Option<i64>,
     /// Milliseconds from the request's start to the first upstream frame that
     /// carries content ([`note_first_token`]). `None`: none arrived.
     pub ttft_ms: Option<i64>,
@@ -353,6 +358,9 @@ impl Recorder {
             attrs.push(("noo.tokens.prompt", Attr::Int(s.prompt_tokens)));
             attrs.push(("noo.tokens.completion", Attr::Int(s.completion_tokens)));
         }
+        if let Some(n) = s.cached_prompt_tokens {
+            attrs.push(("noo.tokens.cached_prompt", Attr::Int(n)));
+        }
         if let Some(n) = self.request_bytes {
             attrs.push(("http.request.body.size", Attr::Int(n)));
         }
@@ -466,6 +474,17 @@ pub fn note_usage(node: Option<&str>, backend: &str, model: &str, prompt_tokens:
             }
             s.prompt_tokens += prompt_tokens as i64;
             s.completion_tokens += completion_tokens as i64;
+        });
+    }
+}
+
+/// Prompt tokens the engine served from its prefix cache for one completion
+/// of the request in scope. Adds up across completions (a tool loop); a
+/// request none of whose answers said stays `None`.
+pub fn note_cached_prompt_tokens(cached: u32) {
+    if let Some(r) = current() {
+        r.with_summary(|s| {
+            *s.cached_prompt_tokens.get_or_insert(0) += i64::from(cached);
         });
     }
 }
@@ -1096,6 +1115,41 @@ mod tests {
         assert_eq!(route_of(None), "<unmatched>");
     }
 
+    /// Cached prompt tokens add up across a request's completions; a request
+    /// none of whose answers said stays NULL, never 0.
+    #[tokio::test]
+    async fn cached_prompt_tokens_add_up_and_stay_absent_when_never_said() {
+        let said = Arc::new(Recorder::new(&Method::POST, "/v1/chat/completions".into(), None, None));
+        CURRENT
+            .scope(said.clone(), async {
+                note_usage(Some("node-a"), "vllm", "m", 100, 5);
+                note_cached_prompt_tokens(64);
+                note_usage(Some("node-a"), "vllm", "m", 120, 6);
+                note_cached_prompt_tokens(0);
+                note_cached_prompt_tokens(96);
+            })
+            .await;
+        assert_eq!(said.summary().cached_prompt_tokens, Some(160));
+        let silent = Arc::new(Recorder::new(&Method::POST, "/v1/chat/completions".into(), None, None));
+        CURRENT.scope(silent.clone(), async { note_usage(Some("node-a"), "vllm", "m", 100, 5) }).await;
+        assert_eq!(silent.summary().cached_prompt_tokens, None);
+        assert_eq!(Summary::default().cached_prompt_tokens, None);
+        note_cached_prompt_tokens(5); // no request in scope: nothing to note on
+    }
+
+    /// The trace writer and both readers name the column, and the migration
+    /// creates it.
+    #[test]
+    fn the_cached_prompt_tokens_column_is_written_read_and_created() {
+        let repo = include_str!("repo/request_trace.rs");
+        assert!(repo.contains("queue_wait_ms, cached_prompt_tokens)"), "the insert writes it");
+        assert!(repo.contains(".bind(s.cached_prompt_tokens)"));
+        assert!(repo.contains("queue_wait_ms, cached_prompt_tokens\n"), "the list reads it");
+        assert!(repo.contains("sum(cached_prompt_tokens)::bigint AS cached_prompt_tokens"), "the summary sums it, NULL when none");
+        assert!(!repo.contains("COALESCE(sum(cached_prompt_tokens)"), "no request said: NULL, not 0");
+        assert!(crate::mesh_migrate::request_trace_creates("cached_prompt_tokens"));
+    }
+
     /// A stream whose usage frame never arrives still names what served it;
     /// when usage does arrive, it adds the tokens to the same attribution.
     #[tokio::test]
@@ -1277,6 +1331,7 @@ mod tests {
                     source: "api",
                     actor: crate::usage::UsageActor::unknown(),
                     cut: None,
+                    chat_counters: None,
                 };
                 let tapped = crate::usage::tap_stream(futures::stream::iter(frames), ctx);
                 count_until_dropped(Body::from_stream(tapped), move |_| {

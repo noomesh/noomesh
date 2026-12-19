@@ -423,7 +423,7 @@ pub fn mcp_external_setup(g: &Globals, args: &[String]) -> Result<i32, Unhandled
 // ═══════════════════════════════════════════════════════════════════════
 
 const SERVER_ADD_USAGE: &str = "usage: noo mcp server add <id> --transport http \
-    --url <url> [--header K=$NAME]... [--kind tool|device] [--audience a,b] [--note <text>] [--disabled]\n\n\
+    --url <url> [--header K=$NAME]... [--kind tool|device] [--audience a,b] [--note <text>] [--forward-identity none|signed] [--disabled]\n\n\
 stdio servers are declared on the node that runs them, in /etc/noo/mcp-servers.json.";
 
 /// The words the gateway uses for the same refusal, so the CLI answers
@@ -452,6 +452,7 @@ pub fn mcp_server_add(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let mut audience: Vec<String> = Vec::new();
     let mut note: Option<String> = None;
     let mut enabled = true;
+    let mut forward_identity = "none".to_string();
     let mut command: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut url: Option<String> = None;
@@ -472,6 +473,7 @@ pub fn mcp_server_add(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             "--kind" => kind = next!(),
             "--audience" => audience = next!().split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect(),
             "--note" => note = Some(next!()),
+            "--forward-identity" => forward_identity = match next!().as_str() { "none" => "none".into(), "signed" => "signed".into(), _ => return Err(Unhandled) },
             "--disabled" => enabled = false,
             "-h" | "--help" => { println!("{SERVER_ADD_USAGE}"); return Ok(0); }
             t if t.starts_with('-') => return Err(Unhandled),
@@ -490,10 +492,11 @@ pub fn mcp_server_add(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let mut spec = serde_json::Map::new();
     if let Some(u) = url { spec.insert("url".into(), json!(u)); }
     if !headers.is_empty() { spec.insert("headers".into(), Value::Object(headers)); }
-    let body = json!({ "id": id, "transport": transport, "spec": spec, "kind": kind, "audience": audience, "note": note, "enabled": enabled });
+    let body = json!({ "id": id, "transport": transport, "spec": spec, "kind": kind, "audience": audience, "note": note, "enabled": enabled, "forward_identity": forward_identity });
     let resp = crate::http::post_json(g, "/api/mcp/servers", &body, true, 15);
     if g.json { println!("{resp}"); return Ok(0); }
     ui::done(&format!("registered '{id}' ({transport}, {kind}; audience {})", if audience.is_empty() { "operators only".to_string() } else { audience.join(",") }));
+    if let Some(w) = resp["warning"].as_str() { println!("{}", ui::note(w)); }
     if let Some(n) = resp["note"].as_str() { println!("{}", ui::note(n)); }
     ui::guide(&[
         (&format!("noo mcp place {id} <node>"), "declare which node dials it"),
@@ -557,9 +560,22 @@ pub fn mcp_server_list(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         s["placements"].as_i64().unwrap_or(0).to_string(),
         s["tools"].as_i64().unwrap_or(0).to_string(),
         s["audience"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",")).filter(|x| !x.is_empty()).unwrap_or_else(|| "operators".into()),
+        s["forward_identity"].as_str().unwrap_or("none").to_string(),
     ]).collect();
-    print!("{}", ui::table(&[Col::left("id"), Col::left("transport"), Col::left("kind"), Col::left("state"), Col::right("nodes"), Col::right("tools"), Col::left("audience")], &rows));
+    print!("{}", ui::table(&[Col::left("id"), Col::left("transport"), Col::left("kind"), Col::left("state"), Col::right("nodes"), Col::right("tools"), Col::left("audience"), Col::left("fwd")], &rows));
     Ok(0)
+}
+
+/// The `forward identity` line of `noo mcp server show`: what the server is
+/// told about its callers, and for `signed` where it fetches the key and which
+/// key signs now.
+fn forward_identity_line(s: &Value) -> String {
+    if s["forward_identity"].as_str() == Some("signed") {
+        let kid = s["kid"].as_str().unwrap_or("no signing key loaded");
+        format!("signed (key set at {}, current kid {kid})", s["jwks_path"].as_str().unwrap_or("/.well-known/jwks.json"))
+    } else {
+        "none (this server sees no caller)".to_string()
+    }
 }
 
 /// `noo mcp server show <id>` — GET /api/mcp/servers/{id}.
@@ -577,6 +593,7 @@ pub fn mcp_server_show(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         ("owner", s["owner"].as_str().unwrap_or(dash).to_string()),
         ("note", s["note"].as_str().unwrap_or(dash).to_string()),
         ("spec", serde_json::to_string(&s["spec"]).unwrap_or_default()),
+        ("forward identity", forward_identity_line(&s)),
     ];
     print!("{}", ui::kv(&rows));
     let empty = Vec::new();
@@ -827,6 +844,24 @@ mod tests {
         assert!(server_already_registered(&mine, "files"));
         assert!(server_already_registered(&TryFail::from_status(409, "{}"), "files"), "a 409 is a conflict");
         assert!(!server_already_registered(&TryFail::local("server 'files' already exists"), "files"), "no status, no update");
+    }
+
+    /// `show` says plainly what a server is told: nothing for `none`; for
+    /// `signed`, where the key set is and which key signs now. Mutation: print
+    /// `signed` for a `none` server, or drop the kid.
+    #[test]
+    fn show_says_what_the_server_is_told_about_callers() {
+        assert_eq!(forward_identity_line(&json!({"forward_identity": "none"})), "none (this server sees no caller)");
+        assert_eq!(forward_identity_line(&json!({})), "none (this server sees no caller)");
+        let signed = forward_identity_line(&json!({"forward_identity": "signed", "jwks_path": "/.well-known/jwks.json", "kid": "k1"}));
+        assert_eq!(signed, "signed (key set at /.well-known/jwks.json, current kid k1)");
+        assert!(forward_identity_line(&json!({"forward_identity": "signed"})).contains("no signing key loaded"));
+    }
+
+    /// The add usage names the flag and its two values. Mutation: drop it.
+    #[test]
+    fn add_usage_names_the_forward_identity_flag() {
+        assert!(SERVER_ADD_USAGE.contains("[--forward-identity none|signed]"));
     }
 
     #[test]

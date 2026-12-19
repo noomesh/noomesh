@@ -49,6 +49,10 @@ is not told: the list result says `ttlMs` (an hour), and reconnecting
 (`/mcp` in Claude Code, restart Codex) refreshes it now. `noo upgrade`
 says so when the catalogue moved. Tools from bridged MCP servers
 (`mcp_*`) change without a restart and are not covered.
+A bridged server registered `--forward-identity signed` is sent a signed,
+60-second statement of who is calling, with the door (`user` or `operator`)
+your client used; how a server checks it is in
+[bridged-servers.md](../development/bridged-servers.md).
 
 **Tool results.** A tool's JSON answer comes back as one compact line of
 text (same keys, same values, same order as before; only the whitespace is
@@ -230,6 +234,40 @@ Notes on the URL:
   controller's MagicDNS name is not listening, that step has not run on this
   install and only the direct `:8080` URL will work. Check with
   `sudo tailscale serve status` on the controller.
+
+## Files a bridged tool returns
+
+A tool on a bridged MCP server can hand back a file instead of text, by naming
+it in an MCP `resource_link` item of its result. The gateway does not pass the
+link on (it is an address only the hosting node can reach). It takes the bytes
+through the mesh and gives you a handle in the result text:
+
+```
+[file mf_0123456789abcdef0123456789abcdef: 5242880 bytes, sha256 <hex>. Download it with GET /mcp/user?file=mf_0123456789abcdef0123456789abcdef and the same key; it is kept for 168 hours]
+```
+
+Download it with the key that made the call:
+
+```bash
+curl -s --cacert "${NOO_PKI_DIR:-$HOME/.config/mesh/pki}/ca.crt" \
+  -H "Authorization: Bearer $NOO_MCP_KEY" -o out.bin \
+  "https://<controller>:8080/mcp/user?file=mf_0123456789abcdef0123456789abcdef"
+```
+
+What to know:
+
+| | |
+|---|---|
+| Who can fetch | only the account the call ran for, with that account's key; there is no link that works without a key. Another account, an operator and a narrowed ("View as") session all get the same `404` as an id that never existed or has expired: the answer does not say which |
+| How long | 7 days from the call by default (the result text states the real number of hours), then the bytes are deleted. The operator sets it: [`mcp_files`](../reference/config.md#mcp_files--files-a-bridged-servers-tool-returns-gateway) |
+| Limits | by default 1 GiB a file, 20 GiB and two transfers at a time per account, four files per result (the first three are operator settings). Over a limit the result text says `[file not stored: …]` with the reason and nothing is kept |
+| What you get | opaque bytes, always a download (`Content-Disposition: attachment`, `nosniff`), never rendered. The server's suggested file name is reduced to letters, digits, `.`, `_` and `-`; check the `sha256` yourself |
+| Not covered yet | `Range` and resume, a fetch from the operator door, and content embedded in the result (`image`, `audio`, embedded resources are still `[… content omitted]`) |
+
+A call made with no account behind it (a scheduled internal run) stores
+nothing and says so.
+
+**For a server author.** Return `{"type": "resource_link", "uri": "<https address on your own origin>", "name": "<suggested file name>"}`. The node fetches the address with your registered headers, so a download behind the same secret works. Only an address with your registered URL's scheme, host and port is fetched; a redirect is not followed and nothing is sent anywhere else. Send a `Content-Length` when you know it, so an over-limit file is refused before any byte moves.
 
 ## Do I have to do this every time?
 
