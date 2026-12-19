@@ -5,8 +5,7 @@
 //! GPU (noomesh-internal i344b, PR 2).
 //!
 //! The mode is never stored: it is read from the node's GPU lease (the
-//! agent's `gpu_contention`, on every heartbeat). No lease and vLLM serving
-//! is `mesh`; a hold whose `purpose` is `user` is `user` (the operator's own
+//! agent's `gpu_contention`, on every heartbeat). No lease is `mesh`; a hold whose `purpose` is `user` is `user` (the operator's own
 //! use of the GPU: VR, an experiment); a hold with a `workload` is a
 //! reservation; any other hold is `held (manual)`.
 //!
@@ -15,8 +14,11 @@
 //!   is a measurement and not the last probe.
 //! - `mesh` first checks the operator's own work has left the GPU (vLLM is
 //!   stopped, so `foreign_mb` and `free_mb` are clean readings), then
-//!   releases the lease with resume-now, then waits for proof that vLLM is
-//!   running, healthy and warm.
+//!   releases the lease with resume-now, then waits for proof that the
+//!   backends the hold paused (`gpu_contention.paused_backends`) are
+//!   running, healthy and warm. With no such list the node's vLLM record, if
+//!   it reports one, is waited for; a node with neither has nothing to wait
+//!   for, and the verb says so.
 //!
 //! Both are compositions of the existing hold and release calls: no new
 //! gateway route. Asking for the mode a node is already in changes nothing.
@@ -35,7 +37,7 @@ use crate::{Globals, Unhandled};
 const POLL_SECS: u64 = 10;
 /// How long `user` waits for noomesh's GPU memory to reach 0.
 const FREE_CONFIRM_SECS: u64 = 60;
-/// How long `mesh` waits for vLLM to be running, healthy and warm.
+/// How long `mesh` waits for the node's GPU engines to be running, healthy and warm.
 const PROOF_DEFAULT_SECS: u64 = 600;
 /// The agent's own first yield rule (`NOO_GPU_YIELD_FOREIGN_MB`): more
 /// foreign use than this pauses vLLM again after a minute.
@@ -219,7 +221,12 @@ pub(crate) struct Vllm {
 }
 
 pub(crate) fn vllm_of(n: &Value) -> Vllm {
-    let v = &n["backend_containers"]["vllm"];
+    engine_of(&n["backend_containers"]["vllm"])
+}
+
+/// One `backend_containers` entry as the state the verb reads. It carries
+/// the same keys for every engine; `warmup` is only sent for vLLM.
+fn engine_of(v: &Value) -> Vllm {
     let text = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     Vllm {
         reported: v.is_object(),
@@ -255,6 +262,66 @@ impl Vllm {
     }
 }
 
+/// The backend keys `mesh` waits for after a release: the ones the hold
+/// paused, as the node's agent reports them in `gpu_contention.paused_backends`
+/// (read from the record before the release; the agent clears the list when
+/// the hold ends). An agent that sends no list, or an empty one, falls back
+/// to the node's `vllm` record when it reports one; otherwise there is
+/// nothing to wait for.
+pub(crate) fn engine_keys(n: &Value) -> Vec<String> {
+    let paused: Vec<String> = n["gpu_contention"]["paused_backends"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|k| k.as_str().filter(|k| !k.is_empty()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    if !paused.is_empty() {
+        return paused;
+    }
+    if n["backend_containers"]["vllm"].is_object() {
+        return vec!["vllm".to_string()];
+    }
+    Vec::new()
+}
+
+/// What each of `keys` reads in the node's `backend_containers` now. A key
+/// the record does not list reads as not running, as an absent vllm always did.
+pub(crate) fn engines_of(n: &Value, keys: &[String]) -> Vec<(String, Vllm)> {
+    keys.iter().map(|k| (k.clone(), engine_of(&n["backend_containers"][k.as_str()]))).collect()
+}
+
+/// Every engine waited for is ready; an empty list is not a proof.
+fn engines_ready(engines: &[(String, Vllm)]) -> bool {
+    !engines.is_empty() && engines.iter().all(|(_, e)| e.ready())
+}
+
+/// `vllm`, `vllm and ollama`; `GPU engines` when there are none.
+fn engine_names(engines: &[(String, Vllm)]) -> String {
+    if engines.is_empty() {
+        return "GPU engines".to_string();
+    }
+    engines.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(" and ")
+}
+
+/// What each engine reads now: `vllm running true, health healthy, ...`.
+fn engines_report(engines: &[(String, Vllm)]) -> String {
+    if engines.is_empty() {
+        return "no engine reported".to_string();
+    }
+    engines.iter().map(|(k, e)| format!("{k} {}", e.describe())).collect::<Vec<_>>().join("; ")
+}
+
+/// The same without the leading name when there is one engine.
+fn engines_detail(engines: &[(String, Vllm)]) -> String {
+    match engines {
+        [(_, e)] => e.describe(),
+        _ => engines_report(engines),
+    }
+}
+
+/// The note for a release on a node that reports no GPU engine to wait for.
+fn no_engine_note(node: &str) -> String {
+    format!("{node}: mode mesh; the hold is released; it paused no GPU engine and the node reports no vllm, so nothing was waited for")
+}
+
 // ── the decision ─────────────────────────────────────────────────────────
 
 /// Why the verb stopped. `remote` picks the exit code: a gateway or node
@@ -287,8 +354,9 @@ enum Plan {
 /// The contention check for `mesh`: with vLLM stopped, `foreign_mb` and
 /// `free_mb` read what the operator's own work uses. Some text when the GPU
 /// is still in use, None when it is clear. Keys an older agent does not
-/// send are not judged.
-pub(crate) fn contention(gc: &Value) -> Option<String> {
+/// send are not judged. `engines` names what would start into the GPU
+/// (`engine_names`), for the free-memory line.
+pub(crate) fn contention(gc: &Value, engines: &str) -> Option<String> {
     let mb = |k: &str| gc[k].as_f64();
     let foreign = mb("foreign_mb").unwrap_or(0.0);
     let need = mb("need_mb").unwrap_or(0.0);
@@ -297,7 +365,7 @@ pub(crate) fn contention(gc: &Value) -> Option<String> {
         why.push(format!("foreign use {} is above the {} the node tolerates", gb(foreign), gb(FOREIGN_LIMIT_MB as f64)));
     }
     if let Some(free) = mb("free_mb").filter(|f| need > 0.0 && *f < need) {
-        why.push(format!("{} free of {}, vllm needs {}", gb(free), gb(mb("total_mb").unwrap_or(0.0)), gb(need)));
+        why.push(format!("{} free of {}, {engines} need{} {}", gb(free), gb(mb("total_mb").unwrap_or(0.0)), if engines.contains(' ') { "" } else { "s" }, gb(need)));
     }
     if why.is_empty() {
         return None;
@@ -404,10 +472,10 @@ fn decide(n: &Value, want: Want) -> Plan {
                     Some(format!("noo cluster gpu mode {id} mesh --wait 300   # retries until a measured reading passes the check")),
                 ));
             }
-            if let Some(why) = contention(gc) {
+            if let Some(why) = contention(gc, &engine_names(&engines_of(n, &engine_keys(n)))) {
                 return Plan::Refuse(refuse(
                     "gpu_busy_by_other_work",
-                    format!("{id}: the GPU is still in use by other work: {why}; vllm would start into it and be paused again after a minute"),
+                    format!("{id}: the GPU is still in use by other work: {why}; {} would start into it and be paused again after a minute", engine_names(&engines_of(n, &engine_keys(n)))),
                     Some(format!("noo cluster gpu mode {id} mesh --wait 300   # wait for it to leave, then switch")),
                 ));
             }
@@ -449,7 +517,9 @@ pub(crate) struct Outcome {
     pub elapsed_secs: i64,
     /// `user`: noomesh's GPU memory reached 0. None for other results.
     pub free_confirmed: Option<bool>,
-    /// `mesh`: vLLM was running, healthy and warm. None when not waited for.
+    /// `mesh`: the backend keys the release waited for (see `engine_keys`).
+    pub waited: Vec<String>,
+    /// `mesh`: those engines were running, healthy and warm. None when not waited for.
     pub warm: Option<bool>,
     /// Seconds from the write to the proof, when there was one.
     pub proof_secs: Option<u64>,
@@ -469,6 +539,7 @@ impl Outcome {
             steps: Vec::new(),
             elapsed_secs: 0,
             free_confirmed: None,
+            waited: Vec::new(),
             warm: None,
             proof_secs: None,
             note: None,
@@ -592,6 +663,7 @@ pub(crate) fn run(gw: &mut impl Gateway, a: &GpuModeArgs, want: Want) -> Result<
             return Ok(out);
         }
         Plan::WaitWarm => {
+            out.waited = engine_keys(&rec);
             steps.push("vllm is not warm yet; no write needed".to_string());
             if a.no_wait {
                 out.note = Some(format!("{node}: mode mesh; vllm is not warm yet and --no-wait was given ({})", vllm_of(&rec).describe()));
@@ -689,8 +761,12 @@ pub(crate) fn run(gw: &mut impl Gateway, a: &GpuModeArgs, want: Want) -> Result<
             out.mode = Mode::Mesh;
             out.changed = true;
             out.record = json!({"id": node, "gpu_contention": resp["gpu_contention"].clone(), "backend_containers": rec["backend_containers"].clone()});
-            if a.no_wait {
-                out.note = Some(format!("{node}: released; not waiting for vllm (--no-wait)"));
+            out.waited = engine_keys(&rec);
+            let engines = engines_of(&out.record, &out.waited);
+            if engines.is_empty() {
+                out.note = Some(no_engine_note(node));
+            } else if a.no_wait {
+                out.note = Some(format!("{node}: released; not waiting for {} (--no-wait)", engine_names(&engines)));
             } else {
                 wait_warm(gw, a, &mut out, &mut steps)?;
             }
@@ -701,7 +777,7 @@ pub(crate) fn run(gw: &mut impl Gateway, a: &GpuModeArgs, want: Want) -> Result<
     Ok(out)
 }
 
-/// Poll until vLLM is running, healthy and warm. Running out of time is
+/// Poll until the node's GPU engines are running, healthy and warm. Running out of time is
 /// `needs_attention`: the mode is mesh either way (the lease is gone) and
 /// nothing is rolled back.
 fn wait_warm(gw: &mut impl Gateway, a: &GpuModeArgs, out: &mut Outcome, steps: &mut Vec<String>) -> Result<(), Refusal> {
@@ -709,19 +785,19 @@ fn wait_warm(gw: &mut impl Gateway, a: &GpuModeArgs, out: &mut Outcome, steps: &
     let budget = a.wait.unwrap_or(PROOF_DEFAULT_SECS);
     let began = gw.now();
     let mut waited = 0u64;
-    let mut last = vllm_of(&out.record);
+    let mut last = engines_of(&out.record, &out.waited);
     loop {
         match gw.node(node) {
             Ok(rec) => {
-                last = vllm_of(&rec);
+                last = engines_of(&rec, &out.waited);
                 out.record = rec;
             }
             Err(e) => gw.say(&format!("{node}: could not read the node ({e}); trying again")),
         }
-        if last.ready() {
+        if engines_ready(&last) {
             out.warm = Some(true);
             out.proof_secs = Some((gw.now() - began).max(0) as u64);
-            steps.push(format!("vllm {}", last.describe()));
+            steps.push(engines_report(&last));
             return Ok(());
         }
         if waited >= budget {
@@ -729,13 +805,14 @@ fn wait_warm(gw: &mut impl Gateway, a: &GpuModeArgs, out: &mut Outcome, steps: &
             return Err(refuse(
                 "needs_attention",
                 format!(
-                    "{node}: the hold is released (mode mesh) but vllm is not running, healthy and warm after {budget} s: {}. Nothing was rolled back; a cold load can take longer",
-                    last.describe()
+                    "{node}: the hold is released (mode mesh) but {} not running, healthy and warm after {budget} s: {}. Nothing was rolled back; a cold load can take longer",
+                    if last.len() == 1 { format!("{} is", engine_names(&last)) } else { format!("{} are", engine_names(&last)) },
+                    engines_detail(&last)
                 ),
                 Some(format!("noo cluster verify {node}   # shows the container's health; run the mode verb again to keep waiting")),
             ));
         }
-        gw.say(&format!("{node}: waiting for vllm ({}) {waited} of {budget} s", last.describe()));
+        gw.say(&format!("{node}: waiting for {} ({}) {waited} of {budget} s", engine_names(&last), engines_detail(&last)));
         gw.sleep(POLL_SECS);
         waited += POLL_SECS;
     }
@@ -858,13 +935,14 @@ fn print_outcome(out: &Outcome, read_only: bool, now: i64) {
             ui::guide(&[(mesh.as_str(), "give the GPU back to vllm: checks it is free, releases, waits until vllm is warm")]);
         }
         Mode::Mesh if out.warm == Some(true) => {
-            let v = vllm_of(&out.record);
             ui::done(&format!(
-                "{node}: mode mesh; vllm {} {} s after the release; chat routes to {node} again",
-                v.describe(),
+                "{node}: mode mesh; {} {} s after the release; chat routes to {node} again",
+                engines_report(&engines_of(&out.record, &out.waited)),
                 out.proof_secs.unwrap_or(0)
             ));
         }
+        // A node with no GPU engine to wait for: the note above said it.
+        Mode::Mesh if out.warm.is_none() && out.waited.is_empty() => {}
         Mode::Mesh => {
             ui::done(&format!("{node}: mode mesh; the hold is released and vllm is starting"));
             let verify = format!("noo cluster verify {node}");
@@ -1024,15 +1102,15 @@ mod tests {
 
     #[test]
     fn contention_refuses_low_free_and_high_foreign() {
-        assert_eq!(contention(&user_gc(15000, 0)), None);
-        assert_eq!(contention(&user_gc(11500, 2048)), None, "exactly at both limits is clear");
-        let low = contention(&user_gc(4000, 1000)).unwrap();
+        assert_eq!(contention(&user_gc(15000, 0), "vllm"), None);
+        assert_eq!(contention(&user_gc(11500, 2048), "vllm"), None, "exactly at both limits is clear");
+        let low = contention(&user_gc(4000, 1000), "vllm").unwrap();
         assert!(low.contains("3.9 GB free of 16.0 GB, vllm needs 11.2 GB"), "{low}");
-        let high = contention(&user_gc(15000, 6000)).unwrap();
+        let high = contention(&user_gc(15000, 6000), "vllm").unwrap();
         assert!(high.contains("foreign use 5.9 GB is above the 2.0 GB"), "{high}");
         // An older agent without the keys is not judged.
-        assert_eq!(contention(&json!({"state": "held"})), None);
-        let unknown = contention(&json!({"free_mb": 100, "need_mb": 11500, "total_mb": 16384, "method": "nvidia-smi-unattributed", "unknown_mb": 2048})).unwrap();
+        assert_eq!(contention(&json!({"state": "held"}), "vllm"), None);
+        let unknown = contention(&json!({"free_mb": 100, "need_mb": 11500, "total_mb": 16384, "method": "nvidia-smi-unattributed", "unknown_mb": 2048}), "vllm").unwrap();
         assert!(unknown.contains("unattributed 2.0 GB") && unknown.contains("(nvidia-smi-unattributed)"), "{unknown}");
     }
 
@@ -1394,6 +1472,140 @@ mod tests {
         assert_eq!(until_text(&gc, now).as_deref(), Some("until 2026-11-03 17:40 UTC (in 2 d)"));
         gc["lease"]["expires_at"] = json!("2026-11-01T16:00:00Z");
         assert!(until_text(&gc, now).unwrap().starts_with("until now"));
+    }
+
+    /// A node record: `engines` is its whole `backend_containers`.
+    fn node_with(gc: Value, engines: Value) -> Value {
+        json!({"id": "node-a", "status": "online", "gpu_contention": gc, "backend_containers": engines})
+    }
+
+    /// A user hold whose agent paused exactly `paused`.
+    fn user_gc_paused(paused: &[&str]) -> Value {
+        let mut gc = user_gc(15000, 0);
+        gc["paused_backends"] = json!(paused);
+        gc
+    }
+
+    /// A user hold from an agent that sends no `paused_backends`.
+    fn user_gc_no_list() -> Value {
+        let mut gc = user_gc(15000, 0);
+        gc.as_object_mut().unwrap().remove("paused_backends");
+        gc
+    }
+
+    #[test]
+    fn engine_keys_are_the_paused_backends_with_a_vllm_fallback() {
+        let s = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert_eq!(engine_keys(&node_with(user_gc_paused(&["llamacpp", "vllm:b"]), json!({}))), s(&["llamacpp", "vllm:b"]));
+        // No list, or an empty one: the vllm record, when there is one.
+        assert_eq!(engine_keys(&node_with(user_gc_no_list(), json!({"vllm": stopped()}))), s(&["vllm"]));
+        assert_eq!(engine_keys(&node_with(user_gc_paused(&[]), json!({"vllm": stopped()}))), s(&["vllm"]));
+        // Neither: nothing to wait for.
+        assert!(engine_keys(&node_with(user_gc_paused(&[]), json!({"llamacpp": warm()}))).is_empty());
+        assert!(engine_keys(&json!({"id": "node-a"})).is_empty());
+        assert!(!engines_ready(&[]), "an empty list proves nothing");
+    }
+
+    /// A node that paused nothing and runs no vLLM: the release is done, with no wait.
+    #[test]
+    fn mesh_on_a_node_with_no_vllm_does_not_wait_for_it() {
+        let none = || node_with(user_gc_paused(&[]), json!({}));
+        let mut f = Fake { node: none(), on_release: node_with(free_gc(), json!({})), ..Default::default() };
+        let out = run(&mut f, &args("node-a", Want::Mesh), Want::Mesh).unwrap();
+        assert_eq!(f.calls, vec!["release".to_string()]);
+        assert!(out.changed);
+        assert_eq!(out.mode, Mode::Mesh);
+        assert_eq!(f.clock, 0, "no polling: the 600 s wait is gone");
+        assert_eq!(out.warm, None, "nothing was waited for, so nothing was proved");
+        assert!(out.waited.is_empty());
+        assert_eq!(out.to_json()["mode"], "mesh");
+        // The same with a node whose agent reports no backend_containers at all.
+        let bare = json!({"id": "node-a", "status": "online", "gpu_contention": user_gc_no_list()});
+        let mut f = Fake { node: bare, on_release: json!({"id": "node-a", "gpu_contention": free_gc()}), ..Default::default() };
+        let out = run(&mut f, &args("node-a", Want::Mesh), Want::Mesh).unwrap();
+        assert_eq!((f.clock, out.warm), (0, None));
+        // --no-wait on such a node names the same thing, not vllm.
+        let mut f = Fake { node: none(), on_release: node_with(free_gc(), json!({})), ..Default::default() };
+        let mut a = args("node-a", Want::Mesh);
+        a.no_wait = true;
+        assert!(!run(&mut f, &a, Want::Mesh).unwrap().note.unwrap().contains("--no-wait"));
+    }
+
+    #[test]
+    fn the_note_for_a_node_with_no_vllm_names_what_was_not_waited_for() {
+        let mut f = Fake { node: node_with(user_gc_paused(&[]), json!({})), on_release: node_with(free_gc(), json!({})), ..Default::default() };
+        let note = run(&mut f, &args("node-a", Want::Mesh), Want::Mesh).unwrap().note.unwrap();
+        assert_eq!(note, "node-a: mode mesh; the hold is released; it paused no GPU engine and the node reports no vllm, so nothing was waited for");
+        assert!(!note.ends_with('.'), "single lines carry no trailing period");
+        // The busy-GPU refusal names no engine the node does not have.
+        let mut busy_gc = user_gc(4000, 1000);
+        busy_gc["paused_backends"] = json!([]);
+        let mut f = Fake { node: node_with(busy_gc, json!({})), ..Default::default() };
+        let r = run(&mut f, &args("node-a", Want::Mesh), Want::Mesh).unwrap_err();
+        assert!(r.msg.contains("GPU engines need 11.2 GB") && r.msg.contains("GPU engines would start into it"), "{}", r.msg);
+        assert!(!r.msg.contains("vllm"), "{}", r.msg);
+    }
+
+    /// A node with vLLM waits exactly as before.
+    #[test]
+    fn mesh_on_a_node_with_vllm_still_waits() {
+        let mut f = Fake { node: node(user_gc(15000, 0), stopped()), on_release: node(free_gc(), starting()), ..Default::default() };
+        f.after = VecDeque::from([node(free_gc(), starting()), node(free_gc(), warm())]);
+        let out = run(&mut f, &args("node-a", Want::Mesh), Want::Mesh).unwrap();
+        assert_eq!((out.warm, out.proof_secs), (Some(true), Some(10)));
+        assert!(out.note.is_none());
+        assert_eq!(out.steps.last().unwrap(), "vllm running true, health healthy, warmup ok");
+        let mut f = Fake { node: node(user_gc(15000, 0), stopped()), on_release: node(free_gc(), starting()), ..Default::default() };
+        let mut a = args("node-a", Want::Mesh);
+        a.wait = Some(20);
+        let r = run(&mut f, &a, Want::Mesh).unwrap_err();
+        assert_eq!(r.kind, "needs_attention");
+        assert!(r.msg.starts_with("node-a: the hold is released (mode mesh) but vllm is not running, healthy and warm after 20 s: running true"), "{}", r.msg);
+        // An agent that sends no paused list still waits for its vllm record.
+        let mut f = Fake { node: node(user_gc_no_list(), stopped()), on_release: node(free_gc(), starting()), ..Default::default() };
+        f.after = VecDeque::from([node(free_gc(), warm())]);
+        assert_eq!(run(&mut f, &args("node-a", Want::Mesh), Want::Mesh).unwrap().warm, Some(true));
+    }
+
+    /// A node whose hold paused only llama.cpp waits for it, and finishes when it is up.
+    #[test]
+    fn mesh_waits_for_the_engines_the_hold_paused() {
+        let llama = |running: bool, health: &str| json!({"llamacpp": {"running": running, "health": health}});
+        let mut f = Fake {
+            node: node_with(user_gc_paused(&["llamacpp"]), llama(false, "unhealthy")),
+            on_release: node_with(free_gc(), llama(true, "starting")),
+            ..Default::default()
+        };
+        f.after = VecDeque::from([node_with(free_gc(), llama(true, "starting")), node_with(free_gc(), llama(true, "healthy"))]);
+        let out = run(&mut f, &args("node-a", Want::Mesh), Want::Mesh).unwrap();
+        assert_eq!((out.warm, out.proof_secs), (Some(true), Some(10)));
+        assert_eq!(out.waited, vec!["llamacpp".to_string()]);
+        assert_eq!(out.steps.last().unwrap(), "llamacpp running true, health healthy, warmup not reported");
+        // A paused engine that never comes up is needs_attention, named by key.
+        let mut f = Fake {
+            node: node_with(user_gc_paused(&["llamacpp"]), llama(false, "unhealthy")),
+            on_release: node_with(free_gc(), llama(false, "unhealthy")),
+            ..Default::default()
+        };
+        let mut a = args("node-a", Want::Mesh);
+        a.wait = Some(10);
+        let r = run(&mut f, &a, Want::Mesh).unwrap_err();
+        assert!(r.msg.contains("but llamacpp is not running, healthy and warm after 10 s"), "{}", r.msg);
+    }
+
+    /// A running engine the hold did not pause, even an unhealthy one, does not hold the wait.
+    #[test]
+    fn an_unpaused_unhealthy_backend_does_not_hold_the_wait() {
+        let before = |gc: Value| node_with(gc, json!({"vllm": stopped(), "llamacpp": {"running": true, "health": "unhealthy"}}));
+        let after = || node_with(free_gc(), json!({"vllm": warm(), "llamacpp": {"running": true, "health": "unhealthy"}}));
+        let mut f = Fake { node: before(user_gc_paused(&["vllm"])), on_release: after(), ..Default::default() };
+        let out = run(&mut f, &args("node-a", Want::Mesh), Want::Mesh).unwrap();
+        assert_eq!((out.warm, out.proof_secs, f.clock), (Some(true), Some(0), 0));
+        assert_eq!(out.waited, vec!["vllm".to_string()]);
+        // With no paused list only the vllm record is waited for.
+        let mut f = Fake { node: before(user_gc_no_list()), on_release: after(), ..Default::default() };
+        let out = run(&mut f, &args("node-a", Want::Mesh), Want::Mesh).unwrap();
+        assert_eq!((out.warm, out.waited), (Some(true), vec!["vllm".to_string()]));
     }
 
     #[test]
