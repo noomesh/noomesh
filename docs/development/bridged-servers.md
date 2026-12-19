@@ -1,0 +1,145 @@
+# Bridged MCP servers: knowing who is calling
+
+A bridged MCP server is an external server an operator registered
+(`noo mcp server add`) and placed on a node. Its tools reach people through the
+gateway's doors (`/mcp/user`, `/mcp/operator`) and through chat. By default the
+server sees no caller at all. This page is for the person who writes such a
+server and wants to know who is asking.
+
+## For people
+
+**What it is.** Register the server with `--forward-identity signed` and the
+gateway attaches, to every `tools/call` it forwards, a small signed token: a
+statement of who is calling. The node agent carries it unchanged in the
+`X-Noo-Caller-Assertion` request header. The server checks the signature against
+the gateway's public key, so it does not have to trust the node it runs on to
+say who the caller is.
+
+```bash
+noo mcp server add media --transport http --url https://127.0.0.1:9000/mcp \
+    --header Authorization=$MEDIA_KEY --audience company --forward-identity signed
+```
+
+The default is `none`: the server is sent exactly what it was sent before, with
+no token and no new field. Turning `signed` on tells the server the account
+name, role and team names of every person who calls it; turn it on only for a
+server you trust with that. `noo mcp server show <id>` prints the mode, where
+the key set is served and the current key id.
+
+**What the token says.** A signed JWS (ES256), valid for 60 seconds, with these
+claims and no others:
+
+| Claim | Meaning |
+|---|---|
+| `iss` | `noo-gateway` |
+| `aud` | `mcp:<server id>`: the id the operator registered the server under. A token for one server is useless at another |
+| `sub` | the caller's account name (a connection `alice/laptop` is the account `alice`). Absent when no person is behind the call |
+| `role` | `user`, `operator` or `admin`, as the gateway used it for the call. Under a "View as" view it is the narrowed role, never the wider one. Absent with `sub` |
+| `teams` | team names, without the `team:` prefix; always present, an empty list when the person is in none |
+| `door` | `user`, `operator`, `chat`, or `internal` when no person is behind the call |
+| `tool` | the tool name as the server knows it |
+| `jti` | a fresh UUID per call; the same value is the `request_id` of the gateway's call record |
+| `iat`, `exp` | seconds since the epoch; `exp` is `iat` + 60 |
+| `act` | optional, `{"sub": "key:<name>"}`: the name of the key the call arrived with, where the door knows it. Informational |
+
+The header is `alg: ES256`, `typ: noo-caller+jwt` and a `kid`.
+
+**What it does not prove.** It says who the gateway authenticated for this call
+and what role and teams that person had at that moment. It does not say the
+person meant these arguments: the arguments are not in the token and not
+signed. It does not carry the caller's credentials, their prompts or any
+gateway permission (no scopes). A copied token can be replayed for its 60
+seconds, against that one server and that one tool, with other arguments; a
+server that spends money or GPU time on a call should also remember each `jti`
+for a minute and refuse a repeat.
+
+**Where the key is.** `GET /.well-known/jwks.json` on the gateway. It is
+public, needs no credential, is served whether or not any add-on is on, and
+carries only public members. With no signing key configured it answers
+`{"keys": []}`. The gateway signs with the key it already holds for exchanged
+agent tokens (`NOO_JWT_SIGNING_KEY`); there is no separate key and no extra
+setting. `signed` is refused at registration when that key is not set, and a
+call is refused, not sent unsigned, when it cannot be signed.
+
+**When a call is refused.** Before anything reaches the server, with a tool
+error that begins with the code:
+
+| Code | When |
+|---|---|
+| `identity_mint_failed` | no ES256 key, or the caller's role could not be established |
+| `identity_too_large` | the token would be over 4096 bytes (very many or very long team names) |
+| `node_cannot_forward_identity` | no placed node advertises that its agent forwards the assertion (an older agent); update the node agent |
+| `forward_identity_not_built` | the registration holds a mode this gateway does not build |
+
+A node whose agent is older is skipped like an unreachable one; if every placed
+node is skipped for that reason the call is refused. A server registered `signed`
+is never called without identity.
+
+A registration may not set the header `X-Noo-Caller-Assertion` itself, in any
+mode, and the node agent removes any copy of it before it sets its own. The
+node-local secret headers (`--header K=$NAME`) keep working unchanged alongside.
+
+## For agents
+
+**Verify on every `tools/call`**, in this order. `initialize`,
+`notifications/*` and `tools/list` carry no assertion by design and must not
+require one.
+
+1. Exactly one `X-Noo-Caller-Assertion` header, at most 4096 bytes, three
+   dot-separated segments; else refuse (`identity_missing` / `identity_malformed`).
+2. Header `alg` is `ES256` (refuse `none` and every `HS*`), `typ` is
+   `noo-caller+jwt`, a `kid` is present.
+3. Find the key by `kid` in the cached key set. On an unknown `kid`, refetch once
+   (at most once a minute); still unknown: `identity_untrusted_key`. Cache the
+   set up to an hour. Never accept a token you could not verify; if the fetch
+   fails and the cache is older than an hour, refuse.
+4. Verify the signature.
+5. `iss` is `noo-gateway`.
+6. `aud` is `mcp:` plus your own registered id.
+7. Allow 30 seconds of leeway on `iat` and `exp`; refuse a token whose
+   `exp - iat` is over 120.
+8. `tool` equals the JSON-RPC `params.name`.
+9. Optional, recommended for costly tools: refuse a `jti` already seen in the
+   last `exp - now + 30` seconds.
+10. Only now read `sub`, `role`, `teams`, `door`.
+
+On any failure return a tool error (`isError: true`) naming only the reason
+class. Do not run the tool, do not echo the token or claims, do not fall back to
+running as nobody, and log the class and the `jti`, never the token.
+
+Using the identity: store `sub` as the owner of anything a call creates, and
+filter every list, status, cancel and download by it. An absent `sub`
+(`door: internal`) means the gateway itself, never "anyone". Never take an
+account from the tool arguments or a path: an argument is data, the token is the
+caller. Do not bind an identity to an `Mcp-Session-Id`; the assertion on each
+`tools/call` is the only source.
+
+An example only (Python, `pip install "pyjwt[crypto]"`); `deny` returns a tool
+error and stops:
+
+```python
+import jwt
+from jwt import PyJWKClient
+
+JWKS = "https://ctrl.example/.well-known/jwks.json"
+MY_ID = "mcp:srv_a"                       # "mcp:" + the id you were registered under
+keys = PyJWKClient(JWKS, cache_keys=True, lifespan=3600)
+
+def caller(headers, tool_name):
+    tok = headers.get("X-Noo-Caller-Assertion") or deny("identity_missing")
+    try:
+        if jwt.get_unverified_header(tok).get("typ") != "noo-caller+jwt":
+            deny("identity_malformed")
+        key = keys.get_signing_key_from_jwt(tok).key
+        c = jwt.decode(tok, key, algorithms=["ES256"], audience=MY_ID,
+                       issuer="noo-gateway", leeway=30,
+                       options={"require": ["exp", "iat", "iss", "aud", "jti", "tool"]})
+    except jwt.PyJWTError as e:
+        deny("identity_" + type(e).__name__)   # a reason class, never the token
+    if c["tool"] != tool_name or c["exp"] - c["iat"] > 120:
+        deny("identity_claims")
+    return c.get("sub"), c.get("role"), c.get("teams", []), c["jti"]
+```
+
+The gateway's own verifier refuses an assertion (its `aud` is not the
+gateway's), so a token a server receives cannot be used against the gateway.

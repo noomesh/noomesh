@@ -49,6 +49,10 @@ is not told: the list result says `ttlMs` (an hour), and reconnecting
 (`/mcp` in Claude Code, restart Codex) refreshes it now. `noo upgrade`
 says so when the catalogue moved. Tools from bridged MCP servers
 (`mcp_*`) change without a restart and are not covered.
+A bridged server registered `--forward-identity signed` is sent a signed,
+60-second statement of who is calling, with the door (`user` or `operator`)
+your client used; how a server checks it is in
+[bridged-servers.md](../development/bridged-servers.md).
 
 **Tool results.** A tool's JSON answer comes back as one compact line of
 text (same keys, same values, same order as before; only the whitespace is

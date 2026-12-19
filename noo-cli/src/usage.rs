@@ -395,7 +395,7 @@ pub const USAGE: &[(&[&str], &str, &str)] = &[
     (&["tools", "export"], "[-o <path>] [--check] [--force]", "Write the full tool registry to config/tools.json; --check diffs without writing"),
     (&["mcp", "tools"], "", "List the MCP hub's unified tool catalog via a streamable-http JSON-RPC exchange"),
     (&["mcp", "external-setup"], "[-G <gateway-url>] [--save]", "Hidden: retired recipe printer for the external MCP door; exits 2"),
-    (&["mcp", "server", "add"], "<id> --transport http --url <u> [--header K=$NAME]... [--kind tool|device] [--audience a,b] [--note <t>] [--disabled]", "Register an http MCP server the node dials (record only; secrets as $NAME refs)"),
+    (&["mcp", "server", "add"], "<id> --transport http --url <u> [--header K=$NAME]... [--kind tool|device] [--audience a,b] [--note <t>] [--forward-identity none|signed] [--disabled]", "Register an http MCP server the node dials; --forward-identity signed sends the caller"),
     (&["mcp", "server", "list"], "", "List registered external MCP servers with placement and tool counts"),
     (&["mcp", "server", "show"], "<id>", "Show one external MCP server: spec, audience, placements, discovered tools"),
     (&["mcp", "server", "enable"], "<id>", "Enable a registered external MCP server"),

@@ -8511,8 +8511,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * JSON Web Key Set for exchanged agent tokens
-         * @description Proposal 49 phase 3. The public half of the exchange's ES256 signing key, so a third party can verify an agent token without holding anything that could mint one. Public by definition. **404 when the `identity` add-on is off.** With the add-on on but no `NOO_JWT_SIGNING_KEY` configured, returns `{"keys": []}` — a valid JWKS meaning "this issuer publishes none", distinguishable from a misrouted request. Only EXCHANGED tokens are signed asymmetrically; dashboard and CLI logins stay HS256, so there is no dual-accept window on the login path. The gateway selects its verification key from the token's own `alg` and pins validation to that one algorithm, which closes algorithm confusion (an HS256 token signed with the published key as the HMAC secret does not verify).
+         * JSON Web Key Set for the gateway's signing key
+         * @description The public half of the gateway's ES256 signing key, so a third party can verify what it signs without holding anything that could mint one: exchanged agent tokens and the caller assertion a bridged MCP server receives. Public by definition, and served whether or not the `identity` add-on is on. Cacheable for an hour (`Cache-Control: public, max-age=3600`). With no `NOO_JWT_SIGNING_KEY` configured, returns `{"keys": []}` — a valid JWKS meaning "this issuer publishes none", distinguishable from a misrouted request. Only exchanged tokens and caller assertions are signed asymmetrically; dashboard and CLI logins stay HS256, so there is no dual-accept window on the login path. The gateway selects its verification key from the token's own `alg` and pins validation to that one algorithm, which closes algorithm confusion (an HS256 token signed with the published key as the HMAC secret does not verify).
          */
         get: operations["identity_jwks"];
         put?: never;
@@ -22068,13 +22068,6 @@ export interface operations {
                         }[];
                     };
                 };
-            };
-            /** @description The `identity` add-on has been switched off on this install. */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
             };
         };
     };

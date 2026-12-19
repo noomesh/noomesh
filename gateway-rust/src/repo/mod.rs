@@ -113,6 +113,8 @@ pub mod task_events;
 pub mod tasks;
 pub mod prompt_skill_proposals;
 pub mod users;
+#[cfg(test)]
+mod mcp_bridge_db_tests;
 
 /// Whether every named relation resolves on the connection's search_path,
 /// asked BEFORE a query that names them: a `to_regclass` guard in the WHERE

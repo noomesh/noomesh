@@ -147,6 +147,7 @@ mod addon_ui;
 mod addon_console;
 mod addon_ws;
 mod addon_delegation;
+mod caller_assertion;
 mod addon_registry;
 mod google_drive;
 mod agent_activities;

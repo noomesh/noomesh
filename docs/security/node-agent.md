@@ -1087,6 +1087,22 @@ everything it would have started. That one is not a typo.
 Changes take effect on the next agent restart:
 `sudo systemctl restart noo-node-agent`.
 
+### Who is calling
+
+A server registered with `--forward-identity signed` is sent, on each `tools/call`
+only, a token the gateway signed (ES256, 60 seconds) naming the caller's
+account, role and teams, in the `X-Noo-Caller-Assertion` header. The agent
+holds no signing key: it forwards the string it was given, never parses, edits
+or logs it, and sets it from the call's own context rather than from the shared
+per-server header map, so two concurrent callers never see each other's. It
+deletes any copy of that header a registration carried, and sends none on
+`initialize`, `notifications/*` or `tools/list`. A `signed` call whose token is
+missing or malformed is answered `400 caller_assertion_missing` and nothing is
+sent to the server. The agent advertises `mcp_forward_identity: ["signed"]` in
+its heartbeat; the controller sends a `signed` call only to a node that does.
+What the token carries and how a server checks it:
+[bridged-servers.md](../development/bridged-servers.md).
+
 ### Secrets
 
 Secret references (`$NAME`, in a stdio entry's `env` or an http placement's

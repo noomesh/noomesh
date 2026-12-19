@@ -1092,6 +1092,10 @@ async fn node_heartbeat(
     // tunnel). Written every beat; an agent that does not say is an older
     // one and reads as the HTTPS listener only.
     data[crate::node_link::TRANSPORTS_FIELD] = crate::node_link::reported_transports(&body);
+    // The identity modes the agent forwards to a bridged MCP server. Written
+    // every beat: a capability the gateway acts on, so a rolled-back agent
+    // loses it at once rather than inheriting the record's old value.
+    data[crate::node_link::MCP_FORWARD_IDENTITY_FIELD] = crate::node_link::reported_mcp_forward_identity(&body);
     // Whether the agent checks `X-Noo-Node` and whether it refuses a
     // header-less controller call now (i1174): desired-config turns the
     // second on per node once the first is reported; verify's `target-node
@@ -1730,6 +1734,10 @@ async fn node_register_body(
     // tunnel). Written every beat; an agent that does not say is an older
     // one and reads as the HTTPS listener only.
     data[crate::node_link::TRANSPORTS_FIELD] = crate::node_link::reported_transports(&body);
+    // The identity modes the agent forwards to a bridged MCP server. Written
+    // every beat: a capability the gateway acts on, so a rolled-back agent
+    // loses it at once rather than inheriting the record's old value.
+    data[crate::node_link::MCP_FORWARD_IDENTITY_FIELD] = crate::node_link::reported_mcp_forward_identity(&body);
     // The node's stored record: a refused address keeps its last accepted
     // one (below), and the write carries routing fields from it.
     let kv = state.js.get_key_value("mesh_nodes").await.ok();
