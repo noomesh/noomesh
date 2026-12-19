@@ -1087,12 +1087,17 @@ the GPU and the mesh's, without lease ids to copy:
 ```bash
 noo cluster gpu mode node-a              # the current mode, and how long a hold has lasted
 noo cluster gpu mode node-a user         # drain, hold with purpose "user", wait until the GPU is free
-noo cluster gpu mode node-a mesh         # check the GPU is free, release with resume-now, wait until vLLM is warm
+noo cluster gpu mode node-a mesh         # check the GPU is free, release with resume-now, wait until the engines it paused are back
 noo cluster gpu mode node-a user --for 2h  # the same, and the node hands the GPU back after 2 hours
 ```
 
-The mode is read from the node's GPU lease, never stored: no lease and vLLM
-serving is `mesh`; a hold whose `purpose` is `user` is `user`; a hold for an
+`mesh` waits for the engines the hold paused (the node's `paused_backends`),
+until each is running and healthy, and for vLLM to be warm. When the node sends
+no such list, it waits for its vLLM container if it reports one. A node that
+paused nothing and runs no vLLM is released, and the verb says it waited for
+nothing.
+
+The mode is read from the node's GPU lease, never stored: no lease is `mesh`; a hold whose `purpose` is `user` is `user`; a hold for an
 add-on workload is shown as `workload <addon>/<name>`; any other hold is
 `held (manual)`. `noo cluster status` and the `gpu` row of `noo cluster
 verify` name the mode, and for `user` the row adds how long the hold has
