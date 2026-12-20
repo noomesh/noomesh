@@ -1704,8 +1704,9 @@ async fn scheduler_submit_job(
 /// `model_download`/`model_file`/`fetch_bundle` (fleet mutation, disk, network),
 /// `background_*` (maintenance) and gateway-local `test_run` are operator work.
 pub(crate) const USER_JOB_TYPES: &[&str] = &["inference"];
-// Backends a User may prefer: `crate::engine::is_user_job_backend`, by exact
-// name. A `force_node` pin is not allowed at all.
+// Backends a User may prefer: `crate::engine::is_user_job_backend`, by kind
+// (an engine or a lane of one: `vllm`, `vllm:b`). A `force_node` pin is not
+// allowed at all.
 /// Serialized payload cap for a User submit.
 pub(crate) const USER_JOB_PAYLOAD_MAX_BYTES: usize = 64 * 1024;
 const USER_JOB_PRIORITY_MAX: i64 = 5;
@@ -1744,7 +1745,7 @@ pub(crate) fn user_submit_refusal(
     if let Some(b) = backend.filter(|b| !b.is_empty()) {
         if !crate::engine::is_user_job_backend(b) {
             return Err(AppError::BadRequest(format!(
-                "backend '{b}' is not allowed; use one of: {}",
+                "backend '{b}' is not allowed; use one of: {} (or a lane of one, <engine>:<lane>)",
                 crate::engine::user_job_backends().join(", ")
             )));
         }
