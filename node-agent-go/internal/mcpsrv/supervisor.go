@@ -40,6 +40,16 @@ type Placement struct {
 // see container.go and the block where startStdio used to be.
 const transportContainer = "container"
 
+// transportDialled is the one transport the controller may declare for a
+// server on this node: a URL the node dials out to. It is what the gateway's
+// registry accepts for a placement (`routes/mcp_registry.rs` TRANSPORTS,
+// with `stdio` refused there and here).
+const transportDialled = "streamable_http"
+
+// RefusalTransportNotDialled begins the refusal a controller placement with
+// any transport other than transportDialled is recorded under.
+const RefusalTransportNotDialled = "mcp_transport_not_dialled"
+
 type httpSpec struct {
 	URL     string            `json:"url"`
 	Headers map[string]string `json:"headers"`
@@ -343,6 +353,20 @@ func (s *Supervisor) resolveWanted(want []Placement) map[string]Placement {
 				LocalStdioPath()))
 			continue
 		}
+		if p.Transport != transportDialled {
+			// A controller-declared server is one this node DIALS: the
+			// registry declares `streamable_http` and nothing else for a
+			// node. Every node-local transport (`container`) comes from the
+			// node's own file in step 1, never from here, so any other value
+			// is refused by name and nothing is started.
+			slog.Error("mcpsrv.controller_transport_refused", "server", p.ID, "transport", p.Transport)
+			refusals.Record("mcp_server", p.ID, fmt.Sprintf(
+				"%s: a server the controller places on this node must use the %q transport (a URL "+
+					"this node dials); %q is not accepted from the controller. A server that runs on "+
+					"this node is declared in %s on the node itself",
+				RefusalTransportNotDialled, transportDialled, p.Transport, LocalStdioPath()))
+			continue
+		}
 		if declared[p.ID] {
 			// A controller row and a node-local server with the same id.
 			// The node's own file wins — it is the more trusted source —
@@ -381,7 +405,7 @@ func (s *Supervisor) start(ctx context.Context, srv *server) error {
 			"transport %q no longer runs a process on this node: a node-local MCP server "+
 				"runs in a container under the skills sandbox floor. Add an `image` to its "+
 				"entry in %s", srv.placement.Transport, LocalStdioPath())
-	case "streamable_http":
+	case transportDialled:
 		c, err := dialHTTP(srv.placement, s.lookup, s.http)
 		if err != nil {
 			return err
