@@ -64,13 +64,13 @@ RUN pip install --no-cache-dir --no-deps \
         numpy==2.5.4 \
         flatbuffers==25.12.19 \
         protobuf==7.36.2 \
-        filelock==4.2.6 \
+        filelock==4.5.1 \
         fsspec==2026.9.0 \
         packaging==26.3 \
         PyYAML==6.0.3 \
         tqdm==4.70.1 \
         requests==2.34.2 \
-        certifi==2026.10.23 \
+        certifi==2026.11.20 \
         charset-normalizer==3.5.2 \
         idna==3.20 \
         urllib3==2.8.0 \
