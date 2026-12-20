@@ -4957,10 +4957,35 @@ pub(crate) fn mcp_file_store_check(body: Option<&Value>) -> Check {
     if near {
         problems.push("an account is at 90% or more of its limit; new files for it are refused at the limit".to_string());
     }
+    let sizes = bridge_sizes_line(&body["bridge"]).map(|l| format!("; {l}")).unwrap_or_default();
     if problems.is_empty() {
-        return ok(NAME, format!("{dir} takes a private file; {usage}"));
+        return ok(NAME, format!("{dir} takes a private file; {usage}{sizes}"));
     }
-    warn(NAME, format!("{dir}: {usage}; {}", problems.join("; ")), see())
+    warn(NAME, format!("{dir}: {usage}; {}{sizes}", problems.join("; ")), see())
+}
+
+/// The sizes bridged calls run under, in one line: the request and reply
+/// limits, and what every other door request is held to. None when the
+/// gateway does not report them (an older gateway).
+fn bridge_sizes_line(bridge: &Value) -> Option<String> {
+    let (call, reply, door) = (bridge["max_call_bytes"].as_u64()?, bridge["max_reply_bytes"].as_u64()?, bridge["door_request_bytes"].as_u64()?);
+    Some(format!(
+        "bridged calls: request ≤ {}, reply ≤ {} (other door requests ≤ {})",
+        bridge_size(call),
+        bridge_size(reply),
+        bridge_size(door)
+    ))
+}
+
+/// Bytes as `N MiB`, `N KiB` or `N bytes`, whichever is exact.
+fn bridge_size(n: u64) -> String {
+    if n >= 1 << 20 && n.is_multiple_of(1 << 20) {
+        format!("{} MiB", n >> 20)
+    } else if n >= 1 << 10 && n.is_multiple_of(1 << 10) {
+        format!("{} KiB", n >> 10)
+    } else {
+        format!("{n} bytes")
+    }
 }
 
 /// Bytes as `N MiB` or `N.N GiB`, the units the file limits are set in.
@@ -18862,7 +18887,29 @@ mod mcp_file_store_tests {
             "held_bytes": held,
             "largest_account_bytes": largest,
             "limits": {"file_bytes": GIB, "account_bytes": account_limit, "retention_hours": 168},
+            "bridge": {"max_call_bytes": 16 << 20, "max_reply_bytes": 16 << 20, "door_request_bytes": 256 << 10},
         })
+    }
+
+    #[test]
+    fn the_row_states_the_bridged_call_sizes_in_one_line_and_still_reads_without_them() {
+        let c = mcp_file_store_check(Some(&body(true, json!(true), 0, 1 << 20)));
+        assert!(
+            c.detail.ends_with("; bridged calls: request ≤ 16 MiB, reply ≤ 16 MiB (other door requests ≤ 256 KiB)"),
+            "{}",
+            c.detail
+        );
+        let warned = mcp_file_store_check(Some(&body(true, json!(false), 0, 1 << 20)));
+        assert_eq!(warned.verdict, Verdict::Warn);
+        assert!(warned.detail.contains("bridged calls: request ≤ 16 MiB"), "{}", warned.detail);
+        let mut lowered = body(true, json!(true), 0, 1 << 20);
+        lowered["bridge"]["max_call_bytes"] = json!(4 << 20);
+        assert!(mcp_file_store_check(Some(&lowered)).detail.contains("request ≤ 4 MiB, reply ≤ 16 MiB"));
+        let mut older = body(true, json!(true), 0, 1 << 20);
+        older.as_object_mut().unwrap().remove("bridge");
+        let c = mcp_file_store_check(Some(&older));
+        assert_eq!(c.verdict, Verdict::Ok);
+        assert!(!c.detail.contains("bridged calls"), "{}", c.detail);
     }
 
     #[test]

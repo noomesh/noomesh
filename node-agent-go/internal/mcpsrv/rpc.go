@@ -276,6 +276,15 @@ func newHTTPClient(url string, headers map[string]string, hc *http.Client) *http
 	return c
 }
 
+// MaxReplyBytes is the largest reply this agent reads from a bridged server
+// (16 MiB). It is a constant in this release: the agent has no setting for it, so
+// the gateway's own read cap sits above it. A longer reply is refused with
+// ReplyTooLarge, never cut short.
+const MaxReplyBytes = 16 << 20
+
+// ReplyTooLarge names the refusal for a reply over MaxReplyBytes.
+const ReplyTooLarge = "reply_too_large"
+
 // CallerAssertionHeader carries the gateway's signed statement of who is
 // calling, on the one `tools/call` POST it was minted for. The agent only
 // forwards the string it was handed: it holds no signing key and never
@@ -332,9 +341,12 @@ func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, er
 	if resp.StatusCode == http.StatusAccepted {
 		return nil, nil // a notification
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxReplyBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(body) > MaxReplyBytes {
+		return nil, fmt.Errorf("%s: the bridged server's reply exceeds the %d MiB limit", ReplyTooLarge, MaxReplyBytes>>20)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))

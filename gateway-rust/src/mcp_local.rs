@@ -143,7 +143,6 @@ pub fn shared_router() -> Router<Arc<crate::state::AppState>> {
                 .get(mcp_protocol::method_not_allowed)
                 .delete(mcp_protocol::method_not_allowed),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(crate::mcp_external::MAX_RPC_BODY))
 }
 
 /// Every name under which the retired shared token could still reach
@@ -356,10 +355,16 @@ async fn authenticate_over_tls(
 async fn handle_over_tls(
     State(state): State<Arc<crate::state::AppState>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let caller = match authenticate_over_tls(&state.db, state.redis.as_ref(), &headers).await {
         Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    // Only a caller with a key has a body read for it, up to the size rule in
+    // `mcp_size`: 256 KiB, except a `tools/call` to a bridged server.
+    let body = match crate::mcp_size::read_body(&state, &headers, body).await {
+        Ok(b) => b,
         Err(resp) => return resp,
     };
     // A session opened under another tool catalogue is told to re-list

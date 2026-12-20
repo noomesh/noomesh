@@ -53,7 +53,8 @@ pub(crate) use crate::mcp_protocol::rpc_error;
 /// two is what made the Python door impossible to run without also creating
 /// an operator-tier credential.
 const ENABLED_ENV: &str = "NOO_MCP_EXTERNAL_ENABLED";
-/// Largest JSON-RPC request either door accepts (256 KiB).
+/// Largest JSON-RPC request either door accepts (256 KiB), except a
+/// `tools/call` to a bridged server (see `mcp_size`).
 pub(crate) const MAX_RPC_BODY: usize = 256 * 1024;
 
 /// Server name reported in `serverInfo`. Unchanged from the Python hub.
@@ -156,9 +157,6 @@ pub fn router() -> Router<Arc<AppState>> {
             "/mcp/user",
             post(handle).get(door_get).delete(mcp_protocol::method_not_allowed),
         )
-        // A JSON-RPC call is small. The default 2 MiB body is a free
-        // amplifier for an authenticated-but-hostile client.
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_RPC_BODY))
 }
 
 /// `GET /mcp/user?file=<id>`: the download of a file a bridged server's tool
@@ -903,25 +901,35 @@ pub(crate) struct RpcRequest {
 async fn handle(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
-    let resp = handle_rpc(&state, &headers, &body).await;
+    let resp = match admit_and_read(&state, &headers, body).await {
+        Ok((caller, bytes)) => handle_rpc(&state, &headers, caller, &bytes).await,
+        Err(refused) => refused,
+    };
     crate::mcp_session::with_list_changed(&headers, resp).await
 }
 
-async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> Response {
+/// The key is checked BEFORE the body is read: a caller without one has
+/// nothing buffered for it. The size rule is `mcp_size`'s: 256 KiB, except a
+/// `tools/call` to a bridged server, up to `mcp_bridge.max_call_mib`.
+async fn admit_and_read(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Result<(Caller, Vec<u8>), Response> {
     if !enabled() {
-        return rpc_http_error(
+        return Err(rpc_http_error(
             StatusCode::NOT_FOUND,
             "external MCP door is disabled (set NOO_MCP_EXTERNAL_ENABLED=1)",
-        );
+        ));
     }
+    let caller = authenticate(state, headers).await?;
+    let bytes = crate::mcp_size::read_body(state, headers, body).await?;
+    Ok((caller, bytes))
+}
 
-    let caller = match authenticate(state, headers).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-
+async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, caller: Caller, body: &[u8]) -> Response {
     let env: Envelope = match mcp_protocol::parse(mcp_protocol::Door::Tls, headers, body) {
         Ok(e) => e,
         Err(resp) => return resp,

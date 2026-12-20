@@ -1422,7 +1422,10 @@ async fn mcp_file_store_status(
     State(state): State<Arc<AppState>>,
     _op: OperatorOrInternal,
 ) -> AppResult {
-    Ok(Json(crate::mcp_files::store_report(&crate::mcp_files::Settings::current(&state)).await))
+    let mut report = crate::mcp_files::store_report(&crate::mcp_files::Settings::current(&state)).await;
+    // The sizes bridged calls and replies run under, for the same verify row.
+    report["bridge"] = crate::mcp_size::report(&state.config.mcp_bridge);
+    Ok(Json(report))
 }
 
 // ═══════════════════════════════════════════════════════════════
