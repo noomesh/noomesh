@@ -126,9 +126,6 @@ pub const PURPOSE_ALIASES: [&str; 2] = ["knowledge", "graph"];
 /// is not hearing from; its candidates sort after the ones it is.
 pub const HEARTBEAT_INTERVAL_SECS: f64 = 30.0;
 
-/// Backend types that can serve chat (the same set the legacy resolver scans).
-const INFERENCE_TYPES: [&str; 4] = ["vllm", "vllm-secondary", "ollama", "llamacpp"];
-
 /// How long a candidate that stalled (connected, then produced nothing in
 /// time) or timed out sorts after every candidate that did not. Five
 /// minutes: long enough that a wedged engine or a node busy with something
@@ -996,7 +993,7 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
     let mut served: Vec<Candidate> = Vec::new();
     for n in nodes {
         for (bt, m) in lanes_in_order(&n.running) {
-            if !INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt)) || m.is_empty() {
+            if !crate::engine::serves_chat(bt) || m.is_empty() {
                 continue;
             }
             if n.non_chat.iter().any(|b| b == bt) || n.model_missing.iter().any(|b| b == bt) {
@@ -1948,7 +1945,7 @@ fn unreported_backends(data: &Value, node_id: &str, non_chat: &[(String, String)
         .and_then(Value::as_object)
         .map(|o| {
             o.iter()
-                .filter(|(bt, m)| INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt)) && m.as_str().is_none_or(str::is_empty))
+                .filter(|(bt, m)| crate::engine::serves_chat(bt) && m.as_str().is_none_or(str::is_empty))
                 .filter(|(bt, _)| !non_chat.iter().any(|(n, b)| n == node_id && b == *bt))
                 .filter(|(bt, _)| !warming(bt.as_str()))
                 .map(|(bt, _)| bt.clone())
@@ -3933,7 +3930,7 @@ mod lane_tests {
 
     /// A running reranker whose placement (and, from an agent that copies
     /// it, lane) says role chat is never a chat-default candidate. Not a live
-    /// misroute: `build_table` admits only `INFERENCE_TYPES`, and this module's
+    /// misroute: `build_table` admits only the kinds `engine::serves_chat` names, and this module's
     /// chat path reads the role exactly as before; this guards that filter.
     #[test]
     fn a_running_reranker_stored_with_role_chat_is_not_in_chat_default() {
@@ -3954,7 +3951,7 @@ mod lane_tests {
         assert!(no_lanes.lanes.is_none() && no_lanes.running.iter().any(|(b, _)| b == "reranker"), "{:?}", no_lanes.running);
         assert_reranker_not_chat_default(&build_table(&[no_lanes], &placements, &Declarations::default()), RERANKER_GGUF, "no lanes");
         // Case 3: a cross-encoder file the name registry does not know, no
-        // lanes, no placement rows: only `INFERENCE_TYPES` keeps it out.
+        // lanes, no placement rows: only `engine::serves_chat` keeps it out.
         let mut unknown = rec("n1", "100.64.0.1", json!([]), json!({"running_backends": {"llamacpp": "chat.gguf", "reranker": "cross-encoder-q8.gguf"}}));
         unknown.as_object_mut().expect("a record").remove("lanes");
         let unknown = node_facts_from_kv("n1", &unknown, &[], 1001.0);
@@ -4768,8 +4765,8 @@ mod lane_routing_tests {
             }
         }
         assert!(fn_body(&code, "fn engine_rank(").contains("crate::backend_key::is_vllm(backend)"));
-        assert!(fn_body(&code, "pub fn build_table(").contains("INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt))"));
-        assert!(fn_body(&code, "fn unreported_backends(").contains("INFERENCE_TYPES.contains(&crate::backend_key::kind_of(bt))"));
+        assert!(fn_body(&code, "pub fn build_table(").contains("crate::engine::serves_chat(bt)"));
+        assert!(fn_body(&code, "fn unreported_backends(").contains("crate::engine::serves_chat(bt)"));
     }
 }
 

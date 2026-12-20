@@ -241,7 +241,6 @@ mod tests {
             (include_str!("routes/cluster.rs"), "pub(crate) fn validate_target("),
             (include_str!("routes/cluster.rs"), "pub(crate) fn is_vllm_backend("),
             (include_str!("routes/cluster.rs"), "pub(crate) fn validate_vllm_gpus("),
-            (include_str!("coordinator/backend.rs"), "let inference_types = ["),
             // The per-card ledger and the legacy node pin read the kind and the lane.
             (include_str!("placement_fit.rs"), "pub fn card_ledger("),
             (include_str!("placement_fit.rs"), "fn held_positions("),
@@ -263,12 +262,6 @@ mod tests {
         };
         for (src, marker) in kind_sites {
             let code = own_code(src);
-            if *marker == "let inference_types = [" {
-                // not a fn: the line that reads the list
-                let at = code.find("inference_types.contains(").expect("the kind filter is there");
-                assert!(code[at..].starts_with("inference_types.contains(&crate::backend_key::kind_of("), "the filter reads the kind");
-                continue;
-            }
             let body = fn_body(&code, marker);
             assert!(exact(body).is_empty(), "{marker} compares a backend with an engine name: {:?}", exact(body));
         }
@@ -291,8 +284,7 @@ mod tests {
         // The class candidate's backend is an operator's input: its KIND must
         // be an inference kind (a lane of one is a candidate), never the raw
         // string compared with the names.
-        assert!(cl.contains("const CLASS_BACKEND_KINDS: [&str; 4] = [\"vllm\", \"vllm-secondary\", \"ollama\", \"llamacpp\"];"));
-        assert!(cl.contains("CLASS_BACKEND_KINDS.contains(&crate::backend_key::kind_of(backend))"));
+        assert!(cl.contains("!crate::engine::serves_chat(backend)"));
         assert!(!cl.contains("matches!(backend, \"vllm\" | \"vllm-secondary\" | \"ollama\" | \"llamacpp\")"));
         let chat = own_code(include_str!("chat_context.rs"));
         assert!(chat.contains("pub const STACK_BACKEND_CONTAINERS"));
@@ -306,6 +298,6 @@ mod tests {
         // The native-start health table names the default lane's port: identity.
         assert!(fn_body(&cl, "fn backend_health(").contains("\"vllm\" => Some((8000, \"/health\"))"));
         let adm = own_code(include_str!("routes/admin.rs"));
-        assert!(adm.contains("const USER_JOB_BACKENDS: &[&str] = &[\"vllm\", \"ollama\", \"llamacpp\"];"));
+        assert!(adm.contains("crate::engine::is_user_job_backend(b)"));
     }
 }

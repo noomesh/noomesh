@@ -39,9 +39,6 @@ pub const MAX_BODY: usize = 2 << 20;
 /// Per target, after the allow-list (histogram buckets × models).
 pub const MAX_SAMPLES_PER_TARGET: usize = 4000;
 
-/// Placed backends whose `/metrics` is vLLM's exposition.
-pub const METRICS_BACKENDS: &[&str] = &["vllm", "vllm-secondary"];
-
 /// The metric families kept. Everything else the backend reports is dropped.
 pub const ALLOWED_FAMILIES: &[&str] = &[
     "vllm:prefix_cache_queries",
@@ -279,7 +276,7 @@ async fn fetch(state: &AppState, node: &str, backend: &str) -> anyhow::Result<St
 pub fn targets(placements: &[(String, String, Option<String>, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = placements
         .iter()
-        .filter(|(_, b, _, _)| METRICS_BACKENDS.contains(&crate::backend_key::kind_of(b)))
+        .filter(|(_, b, _, _)| crate::engine::exposes_vllm_metrics(b))
         .map(|(n, b, _, _)| (n.clone(), b.clone()))
         .collect();
     out.sort();

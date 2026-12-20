@@ -162,7 +162,7 @@ pub fn parse_args(args: &[String]) -> Result<ProbeArgs, String> {
             "--model" => a.model = Some(value("--model")?),
             "--backend" => {
                 let b = value("--backend")?;
-                if !["vllm", "llamacpp", "ollama", "openai"].contains(&b.as_str()) {
+                if !crate::engine::is_probe_backend(&b) {
                     return Err(format!("--backend must be vllm, llamacpp, ollama or openai, got {b:?}"));
                 }
                 a.backend = Some(b);

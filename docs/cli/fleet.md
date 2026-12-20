@@ -281,6 +281,11 @@ and `--force` does not pass any of them (it passes fit verdicts only):
 | `gpu_unpinned_multi` | a vLLM placement with no `--gpu` that uses more than one GPU, beside a placement bound to named cards (or the reverse): its cards are implicit and could overlap, so name them |
 | `backend_key_invalid` | a backend key that is not `<kind>` or `<kind>:<lane>` |
 
+A backend that is not an engine the gateway knows (`vllm`, `vllm-secondary`,
+`ollama`, `llamacpp`, `airllm`, `reranker` or `harness`) is refused too, with the
+code `engine_unknown` and a message that names those engines; a mistyped name is
+refused and never placed.
+
 A model larger than the cards you name (weights known, against
 `GPU_MEMORY_UTILIZATION` times those cards' memory) is a does-not-fit 409
 that `--force` passes, like any fit verdict. The fit also keeps a ledger per

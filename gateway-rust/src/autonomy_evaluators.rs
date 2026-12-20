@@ -2594,7 +2594,7 @@ pub async fn eval_node_dispatch_health(state: &AppState) -> Result<bool, String>
         // ── (b) advertised inference backends reachable? ────────────
         let Some(backends) = data.get("running_backends").and_then(|v| v.as_object()) else { continue };
         for (backend_type, _info) in backends {
-            if !matches!(backend_type.as_str(), "vllm" | "llamacpp" | "ollama") {
+            if !crate::engine::is_agent_probed(backend_type) {
                 continue; // embedding/reranker have their own mesh routing
             }
             match probe_backend_via_agent(state, &node_id, backend_type).await {
