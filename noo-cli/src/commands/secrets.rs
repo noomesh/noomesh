@@ -710,9 +710,11 @@ pub const CORE_REGISTRY: &[SecretSpec] = &[
         consequence: "re-signs every EXCHANGED agent token under the new key: tokens already \
                       issued (≤5 min, hard cap 1 h) fail verification the moment the gateway \
                       restarts, the published `kid` changes, and any third party verifying \
-                      against /.well-known/jwks.json must re-fetch. Login and CLI tokens are \
-                      untouched — they stay HS256 under NOO_JWT_SECRET. Optional: absent means \
-                      HS256 for exchanged tokens too and an empty JWKS",
+                      against /.well-known/jwks.json must re-fetch. A rolling rotation avoids \
+                      that: the value may also carry PUBLIC KEY blocks, published for \
+                      verification only (docs/security/secrets.md, Rotating the signing key). \
+                      Login and CLI tokens are untouched — they stay HS256 under NOO_JWT_SECRET. \
+                      Optional: absent means HS256 for exchanged tokens too and an empty JWKS",
         consumers: &["noo-gateway"],
         required_when: Requirement::Optional,
     },

@@ -4824,6 +4824,54 @@ pub(crate) fn agent_cert_check(id: &str, host: &str, covers: Option<bool>, other
 pub(crate) const AGENT_MAIL_ORPHANED_REMEDY: &str =
     "read it with the MCP tool noo_agent_inbox (orphaned=true) from an agent session of that account; no noo command shows it";
 
+/// The `signing keys` row: the ES256 key set the gateway publishes
+/// (`GET /api/security/signing-keys`). OK with one key, or none (exchanged
+/// tokens are then HS256 and the set is empty). WARN while more than one is
+/// published, naming each `kid`, so a rolling rotation is not left half done.
+/// FAIL when part of the configured value was refused, with its code. An
+/// answer that is not there is a WARN: the route is absent from an older
+/// gateway.
+pub(crate) fn signing_keys_check(body: Option<&Value>) -> Check {
+    const NAME: &str = "signing keys";
+    const DOC: &str = "docs/security/secrets.md, Rotating the signing key";
+    let Some(body) = body.filter(|b| b["published"].is_u64()) else {
+        return warn(
+            NAME,
+            "not read: no answer from /api/security/signing-keys (unreachable, or a gateway older than this CLI)",
+            Some("noo health".into()),
+        );
+    };
+    let current = body["current_kid"].as_str();
+    let others: Vec<&str> = body["verify_only_kids"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+    if let Some(why) = body["refused"].as_str() {
+        let kept = match current {
+            Some(kid) => format!("only the signing key {kid} is published"),
+            None => "no key signs and none is published".to_string(),
+        };
+        return fail(
+            NAME,
+            format!("NOO_JWT_SIGNING_KEY was partly refused ({why}); {kept}"),
+            format!("store a value with exactly one private key and P-256 public keys: `noo security secrets rotate NOO_JWT_SIGNING_KEY --set-from-stdin` (see {DOC})"),
+        );
+    }
+    match (current, others.is_empty()) {
+        (None, true) => ok(NAME, "no ES256 key: exchanged tokens are HS256 and the published key set is empty"),
+        (Some(kid), true) => ok(NAME, format!("one key published: {kid}")),
+        (_, false) => warn(
+            NAME,
+            format!(
+                "{} keys published: signing {}, verification only {}; a rolling rotation is not finished",
+                others.len() + usize::from(current.is_some()),
+                current.unwrap_or("none"),
+                others.join(", ")
+            ),
+            Some(format!(
+                "once every token the old key signed has expired (1 h after the switch), store the signing key alone: `noo security secrets rotate NOO_JWT_SIGNING_KEY --set-from-stdin` (see {DOC})"
+            )),
+        ),
+    }
+}
+
 pub(crate) fn agent_mail_check(body: Option<&Value>) -> Check {
     const NAME: &str = "agent mail";
     let Some(body) = body else {
@@ -10935,6 +10983,8 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         checks.push(agent_mail_check(get_json_opt(g, "/api/agents/directory?all=true", true, 15).as_ref()));
         // i1748a: where files a bridged MCP server returns are kept.
         checks.push(mcp_file_store_check(get_json_opt(g, "/api/security/mcp-file-store", true, 15).as_ref()));
+        // The ES256 key set, so a rolling rotation is not left half done.
+        checks.push(signing_keys_check(get_json_opt(g, "/api/security/signing-keys", true, 15).as_ref()));
         // i669: the node agents Prometheus scrapes, against the registry.
         let agents: Vec<(String, String)> = fleet
             .iter()
@@ -18877,6 +18927,55 @@ mod mcp_file_store_tests {
         let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
         let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
         assert!(run.contains(r#"checks.push(mcp_file_store_check(get_json_opt(g, "/api/security/mcp-file-store", true, 15).as_ref()));"#));
+    }
+}
+
+#[cfg(test)]
+mod signing_keys_tests {
+    use super::{signing_keys_check, Verdict};
+    use serde_json::json;
+
+    #[test]
+    fn one_key_or_none_is_ok() {
+        let one = signing_keys_check(Some(&json!({"published": 1, "current_kid": "kid-a", "verify_only_kids": [], "refused": null})));
+        assert_eq!(one.verdict, Verdict::Ok, "{}", one.detail);
+        assert!(one.detail.contains("kid-a"), "{}", one.detail);
+        let none = signing_keys_check(Some(&json!({"published": 0, "current_kid": null, "verify_only_kids": [], "refused": null})));
+        assert_eq!(none.verdict, Verdict::Ok, "{}", none.detail);
+    }
+
+    /// Mutation: treat a published verification-only key as a finished state.
+    #[test]
+    fn more_than_one_published_key_warns_naming_each_kid() {
+        let c = signing_keys_check(Some(&json!({"published": 2, "current_kid": "kid-new", "verify_only_kids": ["kid-old"], "refused": null})));
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.starts_with("2 keys published") && c.detail.contains("kid-new") && c.detail.contains("kid-old"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap_or("").contains("NOO_JWT_SIGNING_KEY"));
+    }
+
+    /// Mutation: ignore `refused` (the row would then read OK with only the
+    /// signing key published, mid-rotation).
+    #[test]
+    fn a_refused_value_fails_with_its_code() {
+        let c = signing_keys_check(Some(&json!({"published": 1, "current_kid": "kid-a", "verify_only_kids": [], "refused": "verify_key_not_p256: public key block 2 is not an uncompressed P-256 public key"})));
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("verify_key_not_p256") && c.detail.contains("kid-a"), "{}", c.detail);
+        let all = signing_keys_check(Some(&json!({"published": 0, "current_kid": null, "verify_only_kids": [], "refused": "signing_key_ambiguous: the value holds 2 private keys; it must hold exactly one, plus public keys"})));
+        assert_eq!(all.verdict, Verdict::Fail);
+        assert!(all.detail.contains("no key signs"), "{}", all.detail);
+    }
+
+    #[test]
+    fn an_older_gateway_or_no_answer_is_a_warning_not_a_pass() {
+        assert_eq!(signing_keys_check(None).verdict, Verdict::Warn);
+        assert_eq!(signing_keys_check(Some(&json!({"error": "not found"}))).verdict, Verdict::Warn);
+    }
+
+    #[test]
+    fn the_row_is_read_from_the_gateway_route_and_pushed_in_the_run() {
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
+        assert!(run.contains(r#"checks.push(signing_keys_check(get_json_opt(g, "/api/security/signing-keys", true, 15).as_ref()));"#));
     }
 }
 

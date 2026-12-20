@@ -23104,6 +23104,29 @@
           }
         }
       }
+    },
+    "/api/security/signing-keys": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get signing keys",
+        "description": "[native] GET /api/security/signing-keys \u2014 the ES256 key set this gateway publishes at /.well-known/jwks.json, by `kid` only: the key that signs, the verification-only keys a rolling rotation declared beside it, how many are published, and the code naming why part of the configured value was refused. No key material. Admin read.",
+        "operationId": "signing_keys_status",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

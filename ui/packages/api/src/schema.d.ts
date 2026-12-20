@@ -11683,6 +11683,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/security/signing-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get signing keys
+         * @description [native] GET /api/security/signing-keys — the ES256 key set this gateway publishes at /.well-known/jwks.json, by `kid` only: the key that signs, the verification-only keys a rolling rotation declared beside it, how many are published, and the code naming why part of the configured value was refused. No key material. Admin read.
+         */
+        get: operations["signing_keys_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -28217,6 +28237,28 @@ export interface operations {
         };
     };
     mcp_file_store_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    signing_keys_status: {
         parameters: {
             query?: never;
             header?: never;

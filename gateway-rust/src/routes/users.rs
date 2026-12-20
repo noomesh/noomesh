@@ -115,6 +115,10 @@ pub fn router() -> Router<Arc<AppState>> {
         // ── Security posture (noo_security_posture) — operator-only, restart-to-apply ──
         .route("/api/security/posture", get(posture_list).post(posture_set))
         .route("/api/security/posture/profile", post(posture_apply_profile))
+        // The ES256 key set by `kid`: the signing key, the verification-only
+        // keys of a rolling rotation, and why any were refused (`jwks.rs`).
+        // The controller verify row reads it.
+        .route("/api/security/signing-keys", get(signing_keys_status))
         // RTBF erasure: dry-run by default; archive-then-delete across all
         // user-scoped stores into noo_user_erasure_staging (migration 026).
         .route("/api/security/users/{username}/erase", post(user_erase))
@@ -1386,6 +1390,15 @@ pub(crate) async fn erase_account(
         "deleted": deleted,
         "kb": kb.summary(),
     }))
+}
+
+/// GET /api/security/signing-keys — the ES256 key set this gateway publishes
+/// at /.well-known/jwks.json, by `kid` only: the key that signs, the
+/// verification-only keys a rolling rotation declared beside it, how many are
+/// published, and the code naming why part of the configured value was
+/// refused. No key material. Admin read.
+async fn signing_keys_status(_op: OperatorOrInternal) -> AppResult {
+    Ok(Json(crate::jwks::status(crate::jwks::key_set())))
 }
 
 /// GET /api/security/erasure-archive — what the right-to-be-forgotten archive

@@ -1,5 +1,12 @@
 # Contract changes
 
+## 2026-12-20
+
+Added `GET /api/security/signing-keys` (operator only): the ES256 key set the
+gateway publishes at `/.well-known/jwks.json`, by `kid` only: the signing key,
+the verification-only keys of a rolling rotation, how many are published, and
+the code naming a refused value. No key material. Additive.
+
 ## 2026-12-19
 
 Added `GET /api/cluster/wait?node=&until=&backend=&wait=` (User tier and up,
