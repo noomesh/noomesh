@@ -50,9 +50,11 @@ pub(crate) const ERR_HEADER_MISMATCH: i32 = -32020;
 pub(crate) const ERR_UNSUPPORTED_VERSION: i32 = -32022;
 pub(crate) const ERR_METHOD_NOT_FOUND: i32 = -32601;
 
-/// Freshness hint on modern list results. The catalog is compiled in and
-/// changes only with a gateway deploy, so an hour is conservative.
-const LIST_TTL_MS: u64 = 3_600_000;
+/// Freshness hint on modern list results. The compiled-in catalogue changes
+/// only with a gateway deploy, but a bridged MCP server's tools change
+/// whenever its node re-lists them (every five minutes), and a modern client
+/// holds no session to be told on: five minutes, the node's own period.
+const LIST_TTL_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Era {
@@ -249,9 +251,10 @@ impl Envelope {
         match self.era {
             Era::Legacy => rpc_result(
                 self.req.id.clone(),
-                // `listChanged`: a session opened under another catalogue
-                // is sent `notifications/tools/list_changed` on its next
-                // answered request (`mcp_session::with_list_changed`).
+                // `listChanged`: a session whose list moved (another
+                // compiled-in catalogue, or bridged tools that changed for
+                // this caller) is sent `notifications/tools/list_changed` on
+                // its next answered request (`mcp_session::with_list_changed`).
                 // `instructions`: the same text `server/discover` carries,
                 // so a legacy client's model learns the mailbox protocol too.
                 json!({
@@ -743,6 +746,9 @@ mod tests {
         assert_eq!(v["result"]["supportedVersions"], json!(SUPPORTED_MODERN));
         assert_eq!(v["result"]["resultType"], "complete");
         assert_eq!(v["result"]["capabilities"]["tools"]["listChanged"], false);
+        // A modern client is not told of a bridged change; the hint is no
+        // longer than the node's five-minute re-list.
+        assert!(v["result"]["ttlMs"].as_u64().is_some_and(|ms| ms > 0 && ms <= 300_000), "{v}");
         assert_eq!(v["id"], "d");
     }
 

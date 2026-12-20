@@ -202,8 +202,19 @@ pub async fn catalog_for(state: &AppState, user: Option<&str>) -> Vec<ExternalTo
             return Vec::new();
         }
     };
+    visible(rows, user, role, &kb)
+}
+
+/// One catalogue row: server id, kind, audience, tool name, description,
+/// input schema.
+pub(crate) type CatalogRow = (String, String, Value, String, String, Value);
+
+/// The rows a caller may see, in row order. Pure, so what a caller is listed
+/// (and so what its session's list-changed notice compares) is testable
+/// without a database.
+pub(crate) fn visible(rows: Vec<CatalogRow>, user: Option<&str>, role: Option<Role>, kb: &[String]) -> Vec<ExternalTool> {
     rows.into_iter()
-        .filter(|(_, _, aud, _, _, _)| audience_permits(&audience_of(aud), user, role, &kb))
+        .filter(|(_, _, aud, _, _, _)| audience_permits(&audience_of(aud), user, role, kb))
         .map(|(server, kind, _, name, description, input_schema)| ExternalTool { server, kind, name, description, input_schema })
         .collect()
 }
@@ -227,32 +238,172 @@ async fn server_ids_in(db: &sqlx::PgPool) -> Result<Vec<String>, String> {
         .map_err(|e| format!("external MCP tools are unavailable: the server list could not be read: {e}"))
 }
 
-/// Flatten an MCP `tools/call` result to the text the model reads.
-/// `isError: true` is a tool execution error (the model may retry).
-pub fn flatten_result(v: &Value) -> Result<String, String> {
-    let texts: Vec<String> = v
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| match c.get("type").and_then(Value::as_str) {
-                    Some("text") => c.get("text").and_then(Value::as_str).map(str::to_string),
-                    Some(other) => Some(format!("[{other} content omitted]")),
-                    None => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut text = texts.join("\n");
-    if text.is_empty() {
-        if let Some(sc) = v.get("structuredContent") {
-            text = sc.to_string();
+/// The image types a bridged tool's reply may carry to the caller. Raster
+/// formats only: an SVG is a document that can hold script, so it is never
+/// passed through.
+pub const IMAGE_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// The most one image may weigh, decoded. 1 MiB is about fifteen times a
+/// typical 40-70 KB screenshot, and it keeps what a client model ingests
+/// from one block bounded.
+pub const MAX_IMAGE_BYTES: usize = 1 << 20;
+
+/// The most the images of one reply may weigh together, decoded. It bounds a
+/// door answer's memory and stays well under the node's 16 MiB reply limit
+/// (base64 adds a third on the wire: about 5.4 MiB).
+pub const MAX_IMAGES_BYTES: usize = 4 << 20;
+
+/// What a bridged tool's reply holds for the caller: MCP content blocks, in
+/// the server's order. A text block carries the texts around it joined by a
+/// newline; an image block carries the server's own base64 and mimeType.
+#[derive(Debug, Clone)]
+pub struct BridgedReply {
+    pub content: Vec<Value>,
+    images: usize,
+    image_bytes: usize,
+}
+
+impl BridgedReply {
+    /// The reply as text, for a caller that reads text only: an image reads
+    /// as `[image <type> <size>]`, never as its data.
+    pub fn text(&self) -> String {
+        let parts: Vec<String> = self
+            .content
+            .iter()
+            .map(|c| match c.get("type").and_then(Value::as_str) {
+                Some("image") => {
+                    let mime = c.get("mimeType").and_then(Value::as_str).unwrap_or_default();
+                    let size = c.get("data").and_then(Value::as_str).map_or(0, decoded_len);
+                    format!("[image {mime} {}]", human_size(size))
+                }
+                _ => c.get("text").and_then(Value::as_str).unwrap_or_default().to_string(),
+            })
+            .collect();
+        parts.join("\n")
+    }
+
+    /// How many content blocks the reply has.
+    pub fn blocks(&self) -> usize {
+        self.content.len()
+    }
+
+    /// How many images passed, and their decoded size together.
+    pub fn image_totals(&self) -> (usize, usize) {
+        (self.images, self.image_bytes)
+    }
+}
+
+/// What a door answers for a bridged tool that ran: the reply's blocks. Both
+/// doors call this one function so the shape cannot differ between them.
+pub fn door_result(reply: &BridgedReply) -> Value {
+    json!({ "content": reply.content, "isError": false })
+}
+
+/// The decoded size of a base64 string, read from its length alone.
+fn decoded_len(data: &str) -> usize {
+    let pad = data.bytes().rev().take(2).filter(|b| *b == b'=').count();
+    (data.len() / 4 * 3 + (data.len() % 4) * 3 / 4).saturating_sub(pad)
+}
+
+/// A size for a note: KiB under 1 MiB, else MiB with one decimal.
+fn human_size(bytes: usize) -> String {
+    if bytes >= 1 << 20 {
+        format!("{:.1} MiB", bytes as f64 / f64::from(1u32 << 20))
+    } else {
+        format!("{} KiB", (bytes + 512) >> 10)
+    }
+}
+
+fn text_block(text: String) -> Value {
+    json!({ "type": "text", "text": text })
+}
+
+/// Close the run of text pieces gathered so far into one text block.
+fn flush_text(content: &mut Vec<Value>, pending: &mut Vec<String>) {
+    if !pending.is_empty() {
+        content.push(text_block(pending.join("\n")));
+        pending.clear();
+    }
+}
+
+/// Decide one `image` block: the block to pass on, or the note that stands
+/// in for it. `total` is the decoded size of the images passed so far.
+fn pass_image(c: &Value, total: usize) -> Result<(Value, usize), String> {
+    let mime = c.get("mimeType").and_then(Value::as_str).ok_or("[image omitted: no mimeType]")?;
+    let kind = mime.trim().to_ascii_lowercase();
+    if !IMAGE_MIME_TYPES.contains(&kind.as_str()) {
+        let shown: String = kind.chars().take(64).collect();
+        return Err(format!("[image omitted: type {shown} is not passed through]"));
+    }
+    let data = c.get("data").and_then(Value::as_str).ok_or("[image omitted: data is not valid base64]")?;
+    // The size comes from the length, before anything is decoded.
+    let size = decoded_len(data);
+    if size > MAX_IMAGE_BYTES {
+        return Err(format!("[image omitted: {} exceeds the {} MiB limit]", human_size(size), MAX_IMAGE_BYTES >> 20));
+    }
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| "[image omitted: data is not valid base64]".to_string())?;
+    if total + decoded.len() > MAX_IMAGES_BYTES {
+        return Err(format!("[image omitted: the reply's images exceed the {} MiB total]", MAX_IMAGES_BYTES >> 20));
+    }
+    Ok((json!({ "type": "image", "data": data, "mimeType": mime }), decoded.len()))
+}
+
+/// Read an MCP `tools/call` result into what the caller gets. Text blocks
+/// stay text; an `image` block of an allowed type within the size limits is
+/// passed on as it came; every other block becomes a one-line note. With no
+/// image passed the content is one text block, the texts joined by a newline.
+/// `isError: true` is a tool execution error (the model may retry): the
+/// text rendering is the error.
+pub fn reply_content(v: &Value) -> Result<BridgedReply, String> {
+    let mut content: Vec<Value> = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    let (mut images, mut image_bytes) = (0usize, 0usize);
+    for c in v.get("content").and_then(Value::as_array).into_iter().flatten() {
+        match c.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(t) = c.get("text").and_then(Value::as_str) {
+                    pending.push(t.to_string());
+                }
+            }
+            Some("image") => match pass_image(c, image_bytes) {
+                Ok((block, n)) => {
+                    flush_text(&mut content, &mut pending);
+                    content.push(block);
+                    images += 1;
+                    image_bytes += n;
+                }
+                Err(note) => pending.push(note),
+            },
+            Some(other) => pending.push(format!("[{other} content omitted]")),
+            None => {}
         }
     }
+    if images == 0 {
+        let mut text = pending.join("\n");
+        if text.is_empty() {
+            if let Some(sc) = v.get("structuredContent") {
+                text = sc.to_string();
+            }
+        }
+        content.push(text_block(text));
+    } else {
+        flush_text(&mut content, &mut pending);
+    }
+    let reply = BridgedReply { content, images, image_bytes };
     if v.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+        let text = reply.text();
         return Err(if text.is_empty() { "tool reported an error".into() } else { text });
     }
-    Ok(text)
+    Ok(reply)
+}
+
+/// The text rendering of a result, as the model reads it.
+#[cfg(test)]
+pub fn flatten_result(v: &Value) -> Result<String, String> {
+    reply_content(v).map(|r| r.text())
 }
 
 /// Where a call came from, as far as the call site knows. Nothing here is
@@ -302,13 +453,14 @@ pub(crate) const SERVER_ROW_SQL: &str = "SELECT s.audience, EXISTS(SELECT 1 FROM
      FROM noo_mcp_servers s WHERE s.id = $1 AND s.enabled";
 
 /// Run one external tool for `user`: audience check, then the hosting node.
-/// Returns the flattened text, or the reason it did not run.
+/// Returns the reply's content blocks (`BridgedReply`; `.text()` for a text
+/// rendering), or the reason it did not run.
 ///
 /// A server registered `forward_identity = signed` is called only with a
 /// caller assertion (`caller_assertion`) signed for it, and only on a node
 /// that says it forwards one; when either cannot be had the call is refused
 /// here, before anything is sent.
-pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str, args: &Value, origin: &Origin<'_>) -> Result<String, String> {
+pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str, args: &Value, origin: &Origin<'_>) -> Result<BridgedReply, String> {
     let started = std::time::Instant::now();
     // The server must be enabled, the tool discovered, and the caller in
     // the audience — a model that guesses a name it was never shown gets
@@ -416,13 +568,18 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 // Not retried on the next node: the call may have run.
-                let parsed = crate::upstream_body::json_2xx(resp, &format!("'{server}' on {node}")).await;
+                let parsed = crate::upstream_body::json_2xx_capped(resp, &format!("'{server}' on {node}"), crate::mcp_size::REPLY_READ_CAP).await;
                 // A file the server named becomes a handle in the caller's
                 // storage before the result is flattened to text.
                 let out = match parsed {
                     Ok(body) => {
                         let body = crate::mcp_files::adopt_links(&crate::mcp_files::Settings::current(state), &link, user, server, body).await;
-                        flatten_result(&body)
+                        let reply = reply_content(&body);
+                        if let Ok(r) = &reply {
+                            let (images, image_bytes) = r.image_totals();
+                            tracing::debug!(blocks = r.blocks(), images, image_bytes, "mcp_bridge_reply");
+                        }
+                        reply
                     }
                     Err(e) => Err(e),
                 };
@@ -592,8 +749,8 @@ mod tests {
     #[test]
     fn results_flatten_to_text_and_errors_stay_errors() {
         assert_eq!(
-            flatten_result(&json!({"content": [{"type": "text", "text": "a"}, {"type": "image", "data": "…"}, {"type": "text", "text": "b"}], "isError": false})).unwrap(),
-            "a\n[image content omitted]\nb"
+            flatten_result(&json!({"content": [{"type": "text", "text": "a"}, {"type": "audio", "data": "…"}, {"type": "text", "text": "b"}], "isError": false})).unwrap(),
+            "a\n[audio content omitted]\nb"
         );
         assert_eq!(flatten_result(&json!({"content": [], "structuredContent": {"k": 1}})).unwrap(), r#"{"k":1}"#);
         let e = flatten_result(&json!({"content": [{"type": "text", "text": "bad date"}], "isError": true})).unwrap_err();
@@ -868,5 +1025,182 @@ mod db_read_error_tests {
             Err(m) => assert!(m.contains("server list could not be read"), "{m}"),
             Ok(ids) => panic!("an unreadable list must not answer servers, got {ids:?}"),
         }
+    }
+}
+
+/// Image content in a bridged tool's reply: what passes, what is replaced by
+/// a note, and what the text-only callers and the logs never see.
+#[cfg(test)]
+mod image_content_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn b64(n: usize) -> String {
+        base64::engine::general_purpose::STANDARD.encode(vec![7u8; n])
+    }
+
+    fn image(data: &str, mime: &str) -> Value {
+        json!({"type": "image", "data": data, "mimeType": mime})
+    }
+
+    fn reply(blocks: Vec<Value>) -> Result<BridgedReply, String> {
+        reply_content(&json!({"content": blocks, "isError": false}))
+    }
+
+    fn own() -> String {
+        crate::test_src::own_code(include_str!("mcp_bridge.rs"))
+    }
+
+    /// A passing image keeps its base64 and mimeType byte for byte and its
+    /// place between the texts. Mutation: re-encode, or move images last.
+    #[test]
+    fn an_image_within_limits_passes_in_place() {
+        let data = b64(48 * 1024);
+        let r = reply(vec![json!({"type": "text", "text": "a"}), image(&data, "image/png"), json!({"type": "text", "text": "b"})]).unwrap();
+        assert_eq!(r.content.len(), 3);
+        assert_eq!(r.content[0], json!({"type": "text", "text": "a"}));
+        assert_eq!(r.content[1], json!({"type": "image", "data": data, "mimeType": "image/png"}));
+        assert_eq!(r.content[2], json!({"type": "text", "text": "b"}));
+        assert_eq!(r.image_totals(), (1, 48 * 1024));
+    }
+
+    /// The type check trims and lowercases, and the original string is kept.
+    #[test]
+    fn the_mime_type_is_read_trimmed_and_lowercased_and_kept_as_sent() {
+        let data = b64(10);
+        let r = reply(vec![image(&data, " Image/PNG ")]).unwrap();
+        assert_eq!(r.content[0]["mimeType"], " Image/PNG ");
+    }
+
+    /// Without an image the content is the one text block it always was.
+    #[test]
+    fn a_text_only_reply_is_one_text_block() {
+        let r = reply(vec![json!({"type": "text", "text": "a"}), json!({"type": "audio"}), json!({"type": "text", "text": "b"}), json!({"text": "no type"})]).unwrap();
+        assert_eq!(r.content, vec![json!({"type": "text", "text": "a\n[audio content omitted]\nb"})]);
+        let empty = reply_content(&json!({"content": [], "structuredContent": {"k": 1}})).unwrap();
+        assert_eq!(empty.content, vec![json!({"type": "text", "text": r#"{"k":1}"#})]);
+        assert_eq!(reply_content(&json!({})).unwrap().content, vec![json!({"type": "text", "text": ""})]);
+    }
+
+    /// Notes sit with the texts around them. Mutation: drop a note.
+    #[test]
+    fn notes_join_the_text_pieces_between_images() {
+        let data = b64(10);
+        let r = reply(vec![json!({"type": "text", "text": "a"}), json!({"type": "audio"}), image(&data, "image/gif"), json!({"type": "resource"}), json!({"type": "text", "text": "z"})]).unwrap();
+        assert_eq!(r.content.len(), 3);
+        assert_eq!(r.content[0]["text"], "a\n[audio content omitted]");
+        assert_eq!(r.content[2]["text"], "[resource content omitted]\nz");
+    }
+
+    /// An image over the per-block cap becomes a note naming its size,
+    /// before it is decoded. Mutation: drop the per-block cap.
+    #[test]
+    fn an_oversize_image_is_a_note_with_its_size() {
+        let r = reply(vec![image(&b64(MAX_IMAGE_BYTES + 1), "image/png")]).unwrap();
+        assert_eq!(r.content, vec![json!({"type": "text", "text": "[image omitted: 1.0 MiB exceeds the 1 MiB limit]"})]);
+        let r = reply(vec![image(&b64(MAX_IMAGE_BYTES), "image/png")]).unwrap();
+        assert_eq!(r.content[0]["type"], "image");
+        let r = reply(vec![image(&b64(2_411_725), "image/png")]).unwrap();
+        assert_eq!(r.content[0]["text"], "[image omitted: 2.3 MiB exceeds the 1 MiB limit]");
+    }
+
+    /// Data that is not base64 is a note. Mutation: pass the string on
+    /// without decoding it.
+    #[test]
+    fn bad_base64_is_a_note() {
+        for bad in ["not base64 !!", "abc", "ab=c"] {
+            let r = reply(vec![image(bad, "image/png")]).unwrap();
+            assert_eq!(r.content, vec![json!({"type": "text", "text": "[image omitted: data is not valid base64]"})], "{bad}");
+        }
+        let r = reply(vec![json!({"type": "image", "mimeType": "image/png"})]).unwrap();
+        assert_eq!(r.content[0]["text"], "[image omitted: data is not valid base64]");
+    }
+
+    /// Only the raster allow-list passes; an SVG never does. Mutation: drop
+    /// the allow-list check.
+    #[test]
+    fn only_the_allow_listed_types_pass() {
+        let data = b64(10);
+        let r = reply(vec![image(&data, "image/svg+xml")]).unwrap();
+        assert_eq!(r.content, vec![json!({"type": "text", "text": "[image omitted: type image/svg+xml is not passed through]"})]);
+        let r = reply(vec![image(&data, "text/html")]).unwrap();
+        assert!(r.content[0]["text"].as_str().unwrap().contains("text/html is not passed through"));
+        let r = reply(vec![json!({"type": "image", "data": data})]).unwrap();
+        assert_eq!(r.content[0]["text"], "[image omitted: no mimeType]");
+        for ok in IMAGE_MIME_TYPES {
+            assert_eq!(reply(vec![image(&data, ok)]).unwrap().content[0]["type"], "image", "{ok}");
+        }
+    }
+
+    /// The images of one reply pass up to the total; the one past it is a
+    /// note. Mutation: drop the total cap.
+    #[test]
+    fn the_replys_images_are_capped_together() {
+        let data = b64(MAX_IMAGE_BYTES);
+        let r = reply((0..5).map(|_| image(&data, "image/jpeg")).collect()).unwrap();
+        assert_eq!(r.content.len(), 5);
+        assert!(r.content[..4].iter().all(|c| c["type"] == "image"));
+        assert_eq!(r.content[4], json!({"type": "text", "text": "[image omitted: the reply's images exceed the 4 MiB total]"}));
+        assert_eq!(r.image_totals(), (4, MAX_IMAGES_BYTES));
+    }
+
+    /// A text-only caller reads an image as its type and size, never its data.
+    #[test]
+    fn text_renders_an_image_as_type_and_size() {
+        let data = b64(48 * 1024);
+        let r = reply(vec![json!({"type": "text", "text": "a"}), image(&data, "image/png")]).unwrap();
+        assert_eq!(r.text(), "a\n[image image/png 48 KiB]");
+        assert!(!r.text().contains(&data));
+        let big = reply(vec![image(&b64(MAX_IMAGE_BYTES), "image/png")]).unwrap();
+        assert_eq!(big.text(), "[image image/png 1.0 MiB]");
+        assert_eq!(flatten_result(&json!({"content": [{"type": "text", "text": "x"}]})).unwrap(), "x");
+    }
+
+    /// An error stays an error, and its text carries no image data.
+    #[test]
+    fn an_error_result_stays_an_error() {
+        let data = b64(10);
+        let e = reply_content(&json!({"content": [{"type": "text", "text": "boom"}, image(&data, "image/png")], "isError": true})).unwrap_err();
+        assert_eq!(e, "boom\n[image image/png 0 KiB]");
+        assert_eq!(reply_content(&json!({"isError": true})).unwrap_err(), "tool reported an error");
+    }
+
+    /// Both doors answer through the one helper, and it is the reply's blocks.
+    #[test]
+    fn both_doors_answer_through_door_result() {
+        for (name, src) in [("mcp_external.rs", include_str!("mcp_external.rs")), ("mcp_local.rs", include_str!("mcp_local.rs"))] {
+            let at = src.find("mcp_bridge::call(").unwrap_or_else(|| panic!("{name} calls the bridge"));
+            let arm = src[at..].split("Err(e)").next().unwrap_or_default();
+            assert!(arm.contains("mcp_bridge::door_result(&reply)"), "{name} builds the bridged answer by hand");
+        }
+        let r = reply(vec![image(&b64(10), "image/png")]).unwrap();
+        assert_eq!(door_result(&r), json!({"content": r.content, "isError": false}));
+    }
+
+    /// The chat path stores the text rendering, not the blocks. Mutation:
+    /// store the blocks.
+    #[test]
+    fn the_chat_path_stores_the_text_rendering() {
+        let src = include_str!("tools.rs");
+        let at = src.find("mcp_bridge::call(").expect("tools.rs calls the bridge");
+        let arm = src[at..].split("Err(e)").next().unwrap_or_default();
+        assert!(arm.contains("output: reply.text()"), "{arm}");
+    }
+
+    /// No `tracing::` line in the reply path names the content. Mutation:
+    /// log the data.
+    #[test]
+    fn no_log_line_names_the_image_data() {
+        let src = own();
+        for marker in ["pub async fn call(", "async fn record(", "pub fn reply_content(", "fn pass_image("] {
+            let body = crate::test_src::fn_body(&src, marker);
+            for line in body.lines().filter(|l| l.contains("tracing::")) {
+                for word in ["data", "content", "text", "base64", "block\"", "decoded", "body"] {
+                    assert!(!line.contains(word), "a log line in {marker} names the content: {line}");
+                }
+            }
+        }
+        let body = crate::test_src::fn_body(&src, "pub async fn call(");
+        assert!(body.contains("blocks = r.blocks(), images, image_bytes"), "the one counting line");
     }
 }

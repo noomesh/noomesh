@@ -24,10 +24,33 @@ use serde_json::Value;
 pub async fn json_2xx(resp: reqwest::Response, upstream: &str) -> Result<Value, String> {
     let status = resp.status().as_u16();
     let bytes = resp.bytes().await.map_err(|e| unread(upstream, status, &e))?;
-    serde_json::from_slice(&bytes).map_err(|e| {
+    parse_json(&bytes, upstream, status)
+}
+
+/// [`json_2xx`] that reads at most `cap` bytes. A body over it is the named
+/// error `reply_too_large`, decided from the declared length when there is
+/// one and otherwise as soon as the bytes read pass `cap`.
+pub async fn json_2xx_capped(mut resp: reqwest::Response, upstream: &str, cap: usize) -> Result<Value, String> {
+    let status = resp.status().as_u16();
+    let too_large = || format!("reply_too_large: {upstream}'s reply is over the {cap}-byte limit the gateway reads");
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(too_large());
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| unread(upstream, status, &e))? {
+        if bytes.len().saturating_add(chunk.len()) > cap {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    parse_json(&bytes, upstream, status)
+}
+
+fn parse_json(bytes: &[u8], upstream: &str, status: u16) -> Result<Value, String> {
+    serde_json::from_slice(bytes).map_err(|e| {
         format!(
             "{upstream} answered HTTP {status} but its body is not JSON ({e}): {}",
-            snippet(&String::from_utf8_lossy(&bytes))
+            snippet(&String::from_utf8_lossy(bytes))
         )
     })
 }
@@ -124,6 +147,52 @@ mod tests {
         assert_eq!(json_2xx(get(&base).await, "the node").await.unwrap(), serde_json::json!({"ok": true}));
         let base = stub("200 OK", None, b"hello").await;
         assert_eq!(text_2xx(get(&base).await, "the node").await.unwrap(), "hello");
+    }
+
+    /// Mutation: compare with `>=`, or read without a cap.
+    #[tokio::test]
+    async fn a_capped_read_takes_a_body_at_the_cap_and_names_one_over_it() {
+        let body: &'static [u8] = b"{\"ok\":true}";
+        let base = stub("200 OK", None, body).await;
+        assert_eq!(json_2xx_capped(get(&base).await, "the node", body.len()).await.unwrap(), serde_json::json!({"ok": true}));
+        let base = stub("200 OK", None, body).await;
+        let e = json_2xx_capped(get(&base).await, "the node", body.len() - 1).await.unwrap_err();
+        assert!(e.starts_with("reply_too_large: the node's reply is over the 10-byte limit"), "{e}");
+    }
+
+    /// A 200 with no `content-length`: the body runs until the socket closes,
+    /// so only the count of bytes read can stop it.
+    async fn stub_without_length(body: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n").await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Without a declared length the cap is applied to the bytes as they are
+    /// read: a body of exactly the cap is read, one byte more is the named
+    /// error. Mutation: let the read run one byte past the cap.
+    #[tokio::test]
+    async fn a_capped_read_without_a_length_counts_the_bytes_it_reads() {
+        let body: &'static [u8] = b"{\"ok\":true}";
+        let base = stub_without_length(body).await;
+        let resp = get(&base).await;
+        assert_eq!(resp.content_length(), None, "the stub must not declare a length");
+        assert_eq!(json_2xx_capped(resp, "the node", body.len()).await.unwrap(), serde_json::json!({"ok": true}));
+        let base = stub_without_length(body).await;
+        let e = json_2xx_capped(get(&base).await, "the node", body.len() - 1).await.unwrap_err();
+        assert!(e.starts_with("reply_too_large: the node's reply is over the 10-byte limit"), "{e}");
     }
 
     #[tokio::test]
