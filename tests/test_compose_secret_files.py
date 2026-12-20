@@ -154,7 +154,8 @@ def top_level_secrets() -> dict[str, str]:
 
 
 def tier1_names() -> set[str]:
-    return set(rust_manifest()) | set(python_manifest()) | set(go_manifest()) | {"POSTGRES_PASSWORD"}
+    addon = set().union(*(names for _repo, _path, names in ADDON_MANIFESTS.values()))
+    return set(rust_manifest()) | set(python_manifest()) | set(go_manifest()) | addon | {"POSTGRES_PASSWORD"}
 
 
 def secret_sources() -> set[str]:
