@@ -501,8 +501,19 @@ pub async fn live_all(db: &sqlx::PgPool) -> Result<Vec<serde_json::Value>, sqlx:
 // before this carries no catalogue and counts as stale. Told once per id
 // per process, so a restart may tell a session again: one extra list.
 //
-// The bridged external MCP servers (`mcp_bridge`) are not in the digest:
-// they change without a restart, and a session is not told.
+// The bridged MCP servers (`mcp_bridge`) change without a restart, so they
+// are not in the id. Each session instead keeps, in this process, a digest
+// of the bridged tools ITS caller was listed (`bridged_listed`, at
+// `tools/list`). A later request looks again (`note_bridged`) when the
+// registry moved in this process (`bridged_catalogue_moved`, called by every
+// registry write and by a node's tools report) or when the last look is
+// older than `BRIDGED_RESYNC` (a role or team change, or a write another
+// gateway process took); between those, a request costs a map lookup and no
+// query. The look is the caller's own catalogue (`mcp_bridge::catalog_for`
+// for that caller), so a change to a server outside the caller's audience
+// leaves the digest as it was and the session is not told. A session this
+// process holds nothing for (a restart, or the bounded map cleared) counts
+// as changed once: one extra list.
 
 /// The method a client re-lists on.
 pub const LIST_CHANGED: &str = "notifications/tools/list_changed";
@@ -519,8 +530,12 @@ fn told() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     TOLD.get_or_init(Default::default)
 }
 
-/// Does the session `id` still hold a tool list from another catalogue?
+/// Does the session `id` still hold a tool list other than the one it would
+/// be listed now: another compiled-in catalogue, or other bridged tools?
 pub fn owes_list_changed(id: &str) -> bool {
+    if owes_bridged(id) {
+        return true;
+    }
     if catalogue_of(id) == Some(crate::mcp_external::catalogue_digest()) {
         return false;
     }
@@ -534,10 +549,115 @@ fn mark_told(id: &str) {
         }
         s.insert(id.to_string());
     }
+    if let Ok(mut m) = bridged().lock() {
+        if let Some(b) = m.get_mut(id) {
+            b.owed = false;
+        }
+    }
+}
+
+/// How long one look at a session's bridged tools is trusted when the
+/// registry has not moved in this process: the fallback for what no write
+/// here announces (a role or team change, another gateway's write). The
+/// node re-lists a bridged server on the same period.
+const BRIDGED_RESYNC: Duration = Duration::from_secs(300);
+
+/// What one session was last listed, or last seen to be offered, of the
+/// bridged tools.
+struct Bridged {
+    /// [`bridged_digest`] of that list.
+    digest: String,
+    /// [`GENERATION`] when it was taken.
+    generation: u64,
+    checked: Instant,
+    /// The list moved since the session was listed and it has not been told.
+    owed: bool,
+}
+
+/// Bumped by every write that can change a bridged catalogue in this
+/// process ([`bridged_catalogue_moved`]).
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static BRIDGED: OnceLock<std::sync::Mutex<HashMap<String, Bridged>>> = OnceLock::new();
+
+fn bridged() -> &'static std::sync::Mutex<HashMap<String, Bridged>> {
+    BRIDGED.get_or_init(Default::default)
+}
+
+/// A registry write or a node's tools report may have changed what some
+/// caller is offered: every session looks again on its next request.
+pub fn bridged_catalogue_moved() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A digest of the bridged tools one caller is listed: the `tools/list`
+/// entries themselves (name, description, input schema), in list order.
+pub fn bridged_digest(tools: &[serde_json::Value]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for t in tools {
+        h.update(t.to_string().as_bytes());
+        h.update([0u8]);
+    }
+    hex::encode(h.finalize())[..16].to_string()
+}
+
+fn owes_bridged(id: &str) -> bool {
+    bridged().lock().map(|m| m.get(id).is_some_and(|b| b.owed)).unwrap_or(false)
+}
+
+/// Is a fresh look at this session's bridged tools due: none held, the
+/// registry moved since the last, or the last is older than
+/// [`BRIDGED_RESYNC`]?
+fn bridged_check_due(id: &str) -> bool {
+    let generation = GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+    bridged()
+        .lock()
+        .map(|m| m.get(id).is_none_or(|b| b.generation != generation || b.checked.elapsed() >= BRIDGED_RESYNC))
+        .unwrap_or(false)
+}
+
+/// Record what the session `id` is offered now. `listed`: this is the list
+/// the session was just answered with, so it owes nothing. Otherwise it owes
+/// the notice when the digest differs from the one held, or when none is
+/// held (this process does not know what the client holds).
+fn record_bridged(id: &str, tools: &[serde_json::Value], listed: bool) {
+    let digest = bridged_digest(tools);
+    let generation = GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+    let Ok(mut m) = bridged().lock() else { return };
+    let owed = !listed && m.get(id).is_none_or(|b| b.owed || b.digest != digest);
+    if !m.contains_key(id) && m.len() >= MAX_SESSIONS {
+        m.clear(); // bounded; the cost of forgetting is one more list
+    }
+    m.insert(id.to_string(), Bridged { digest, generation, checked: Instant::now(), owed });
+}
+
+/// The bridged tools a `tools/list` answer carries, for the session the
+/// request presents (none: nothing to keep).
+pub fn bridged_listed(headers: &axum::http::HeaderMap, tools: &[serde_json::Value]) {
+    if let Some(id) = presented(headers) {
+        record_bridged(id, tools, true);
+    }
+}
+
+/// Before any other answered method: when a look is due, list the bridged
+/// tools this caller would be offered now (`user`: the user door's account;
+/// `None`: the operator door, which lists every server) and compare. One
+/// catalogue query per session per registry move or [`BRIDGED_RESYNC`];
+/// none otherwise.
+pub async fn note_bridged(state: &crate::state::AppState, headers: &axum::http::HeaderMap, user: Option<&str>) {
+    let Some(id) = presented(headers) else { return };
+    if !bridged_check_due(id) {
+        return;
+    }
+    let tools: Vec<serde_json::Value> =
+        crate::mcp_bridge::catalog_for(state, user).await.iter().map(crate::mcp_bridge::ExternalTool::mcp_tool).collect();
+    record_bridged(id, &tools, false);
 }
 
 /// Both doors pass every answer through here. An answered (200, JSON)
-/// request of a session that owes the notice goes back as SSE: the
+/// request of a session that owes the notice (another compiled-in
+/// catalogue, or bridged tools that moved, [`note_bridged`]) goes back as SSE: the
 /// `list_changed` notification, then the answer. Anything else is returned
 /// unchanged.
 pub async fn with_list_changed(headers: &axum::http::HeaderMap, resp: axum::response::Response) -> axum::response::Response {
@@ -573,9 +693,10 @@ pub async fn with_list_changed(headers: &axum::http::HeaderMap, resp: axum::resp
     parts.headers.insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/event-stream"));
     parts.headers.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
     parts.headers.remove(header::CONTENT_LENGTH);
+    let bridged_moved = owes_bridged(id);
     mark_told(id);
-    tracing::info!(opened_under = catalogue_of(id).unwrap_or("none"), now = crate::mcp_external::catalogue_digest(),
-        "mcp tool catalogue changed since this session opened; sent tools/list_changed");
+    tracing::info!(opened_under = catalogue_of(id).unwrap_or("none"), now = crate::mcp_external::catalogue_digest(), bridged_moved,
+        "mcp tool list changed since this session was listed; sent tools/list_changed");
     axum::response::Response::from_parts(parts, axum::body::Body::from(stream))
 }
 
@@ -683,6 +804,138 @@ mod tests {
         assert!(owes_list_changed(old), "nothing was sent, so the notice is still owed");
         let (ct, _) = text(with_list_changed(&axum::http::HeaderMap::new(), answered()).await).await;
         assert!(ct.starts_with("application/json"), "no session, nothing to tell: {ct}");
+    }
+
+    fn tool(name: &str, schema: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"name": name, "description": "[rhsrv] d", "inputSchema": schema})
+    }
+
+    fn told_now(resp: (String, String)) -> bool {
+        resp.0 == "text/event-stream" && resp.1.contains(LIST_CHANGED)
+    }
+
+    /// A bridged server's tools change under a listed session: its next
+    /// answered request leads with list_changed, once; the one after is plain.
+    /// A changed input schema alone counts. Mutation: drop `owes_bridged` from
+    /// `owes_list_changed`, or compare names only.
+    #[tokio::test]
+    async fn a_session_is_told_once_when_its_bridged_tools_change() {
+        let (id, _) = open_local("brone", "self:brone", None).unwrap();
+        let before = [tool("mcp_rhsrv_a", serde_json::json!({"type": "object"}))];
+        bridged_listed(&presenting(&id, BOTH), &before);
+        record_bridged(&id, &before, false);
+        assert!(!owes_list_changed(&id), "the same list: nothing to tell");
+        let after = [tool("mcp_rhsrv_a", serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}}))];
+        record_bridged(&id, &after, false);
+        assert!(owes_list_changed(&id));
+        assert!(told_now(text(with_list_changed(&presenting(&id, BOTH), answered()).await).await));
+        assert!(!owes_list_changed(&id));
+        let (ct, _) = text(with_list_changed(&presenting(&id, BOTH), answered()).await).await;
+        assert!(ct.starts_with("application/json"), "told once: {ct}");
+        // The client does not re-list; the next look sees the same list: not told again.
+        record_bridged(&id, &after, false);
+        assert!(!owes_list_changed(&id), "one change, one notice");
+    }
+
+    /// Re-listing after the notice records the new list: a later look at the
+    /// same list owes nothing. Mutation: `listed` owing like a look.
+    #[tokio::test]
+    async fn a_session_that_re_lists_is_not_told_again() {
+        let (id, _) = open_local("brtwo", "self:brtwo", None).unwrap();
+        let one = [tool("mcp_rhsrv_a", serde_json::json!({}))];
+        let two = [tool("mcp_rhsrv_a", serde_json::json!({})), tool("mcp_rhsrv_b", serde_json::json!({}))];
+        bridged_listed(&presenting(&id, BOTH), &one);
+        record_bridged(&id, &two, false);
+        assert!(owes_list_changed(&id));
+        bridged_listed(&presenting(&id, BOTH), &two);
+        assert!(!owes_list_changed(&id), "the list it was just answered with is the one it holds");
+        record_bridged(&id, &two, false);
+        assert!(!owes_list_changed(&id));
+        let (ct, _) = text(with_list_changed(&presenting(&id, BOTH), answered()).await).await;
+        assert!(ct.starts_with("application/json"), "{ct}");
+    }
+
+    /// The comparison is over what THIS caller is listed: a server outside
+    /// its audience gains a tool, the caller's list (`mcp_bridge::visible`)
+    /// is unchanged, and the session owes nothing. A server inside it gains
+    /// one, and it does. Mutation: digest the whole registry, or skip the
+    /// audience filter in `visible`.
+    #[tokio::test]
+    async fn a_change_outside_the_audience_is_not_told() {
+        use crate::mcp_bridge::{visible, CatalogRow, ExternalTool};
+        let row = |server: &str, aud: &str, name: &str| -> CatalogRow {
+            (server.into(), "tool".into(), serde_json::json!([aud]), name.into(), "d".into(), serde_json::json!({"type": "object"}))
+        };
+        let listed = |rows: Vec<CatalogRow>| -> Vec<serde_json::Value> {
+            visible(rows, Some("alice"), Some(crate::auth::Role::User), &[]).iter().map(ExternalTool::mcp_tool).collect()
+        };
+        let (id, _) = open_local("brthree", "self:brthree", None).unwrap();
+        let base = vec![row("rhsrv", "company", "a"), row("rhother", "team:ops", "x")];
+        let first = listed(base.clone());
+        assert_eq!(first.len(), 1, "alice sees only the company server");
+        bridged_listed(&presenting(&id, BOTH), &first);
+        let mut outside = base.clone();
+        outside.push(row("rhother", "team:ops", "y"));
+        record_bridged(&id, &listed(outside), false);
+        assert!(!owes_list_changed(&id), "a server outside the audience changed: nothing to tell, nothing revealed");
+        let (ct, _) = text(with_list_changed(&presenting(&id, BOTH), answered()).await).await;
+        assert!(ct.starts_with("application/json"), "{ct}");
+        let mut inside = base;
+        inside.push(row("rhsrv", "company", "b"));
+        record_bridged(&id, &listed(inside), false);
+        assert!(owes_list_changed(&id), "a server in the audience changed");
+    }
+
+    /// A session this process holds no bridged list for (a restart, an id
+    /// minted before this, the bounded map cleared) counts as changed once,
+    /// and the one notice also covers an id from another catalogue. A client
+    /// that does not take SSE is told on a later request that does.
+    #[tokio::test]
+    async fn a_forgotten_or_old_format_session_is_told_once() {
+        let (fresh, _) = open_local("brfive", "self:brfive", None).unwrap();
+        assert!(!owes_list_changed(&fresh));
+        record_bridged(&fresh, &[], false);
+        assert!(owes_list_changed(&fresh), "no list held for it in this process: told once");
+        let old = "b2xkLWJyaWRnZWQtbm8tZG90";
+        assert_eq!(catalogue_of(old), None);
+        record_bridged(old, &[], false);
+        assert!(owes_list_changed(old));
+        let (ct, _) = text(with_list_changed(&presenting(old, "application/json"), answered()).await).await;
+        assert!(ct.starts_with("application/json"), "plain JSON client: not told yet: {ct}");
+        assert!(owes_list_changed(old), "still owed");
+        assert!(told_now(text(with_list_changed(&presenting(old, BOTH), answered()).await).await));
+        assert!(!owes_list_changed(old), "one notice covers both reasons");
+        record_bridged(old, &[], false);
+        assert!(!owes_list_changed(old));
+    }
+
+    /// A look is due when none is held or the registry moved; a session just
+    /// listed in an unmoved registry costs no query. Mutation: always due
+    /// (a query per request) or never due after the first.
+    #[test]
+    fn a_look_is_due_only_when_the_registry_moved_or_none_is_held() {
+        let (id, _) = open_local("brfour", "self:brfour", None).unwrap();
+        assert!(bridged_check_due(&id), "nothing held yet");
+        bridged_listed(&presenting(&id, BOTH), &[]);
+        assert!(!bridged_check_due(&id), "just listed, nothing moved");
+        bridged_catalogue_moved();
+        assert!(bridged_check_due(&id), "a registry write wakes the look");
+        record_bridged(&id, &[], false);
+        assert!(!bridged_check_due(&id));
+        assert!(!owes_list_changed(&id), "moved, but this caller's list is the same");
+    }
+
+    /// The digest covers each listed entry whole and its order.
+    #[test]
+    fn the_bridged_digest_is_over_the_listed_entries() {
+        let a = tool("mcp_rhsrv_a", serde_json::json!({}));
+        let b = tool("mcp_rhsrv_b", serde_json::json!({}));
+        assert_eq!(bridged_digest(&[a.clone(), b.clone()]), bridged_digest(&[a.clone(), b.clone()]));
+        assert_ne!(bridged_digest(&[a.clone(), b]), bridged_digest(std::slice::from_ref(&a)));
+        let mut a2 = a.clone();
+        a2["description"] = serde_json::json!("[rhsrv] other");
+        assert_ne!(bridged_digest(&[a]), bridged_digest(&[a2]));
+        assert_eq!(bridged_digest(&[]).len(), 16);
     }
 
     #[test]

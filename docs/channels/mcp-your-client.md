@@ -43,12 +43,17 @@ catalogue it was opened under. The first answered call of a session whose
 catalogue is not the gateway's current one comes back as a short event
 stream: `notifications/tools/list_changed`, then the answer itself. A
 client that honours the notice (legacy `initialize` advertises
-`listChanged: true`) fetches the list again, once per session. A client
-without a session (the 2026-07-28 protocol, or one that ignores the header)
-is not told: the list result says `ttlMs` (an hour), and reconnecting
-(`/mcp` in Claude Code, restart Codex) refreshes it now. `noo upgrade`
-says so when the catalogue moved. Tools from bridged MCP servers
-(`mcp_*`) change without a restart and are not covered.
+`listChanged: true`) fetches the list again, once per session. Tools
+from bridged MCP servers (`mcp_*`) change without a restart, whenever the
+hosting node re-lists them (every five minutes): a session is told the same
+way when the bridged tools it would be listed now differ from the ones it
+was listed (a name, description or input schema), once per change. Only
+the tools the session's own account may see count: a change to a server
+outside its audience tells it nothing. A client without a session (the
+2026-07-28 protocol, or one that ignores the header) is not told: the list
+result says `ttlMs` (five minutes), and reconnecting (`/mcp` in Claude
+Code, restart Codex) refreshes it now. `noo upgrade` says so when the
+catalogue moved.
 A bridged server registered `--forward-identity signed` is sent a signed,
 60-second statement of who is calling, with the door (`user` or `operator`)
 your client used; how a server checks it is in

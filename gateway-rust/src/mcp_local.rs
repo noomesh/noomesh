@@ -196,11 +196,20 @@ pub const MINT_HINT: &str =
 /// `tools/list` and `noo_tool_search`, so the search covers exactly what
 /// the door serves.
 async fn operator_catalog(state: &crate::state::AppState) -> Value {
+    operator_catalog_with(operator_bridged(state).await)
+}
+
+/// The bridged half of [`operator_catalog`]: every enabled, placed server's
+/// tools (the operator door is in every audience).
+async fn operator_bridged(state: &crate::state::AppState) -> Vec<Value> {
+    crate::mcp_bridge::catalog_for(state, None).await.iter().map(crate::mcp_bridge::ExternalTool::mcp_tool).collect()
+}
+
+/// The manifest, then `bridged`.
+fn operator_catalog_with(bridged: Vec<Value>) -> Value {
     let mut tools = tools_list();
     if let Some(arr) = tools.as_array_mut() {
-        for t in crate::mcp_bridge::catalog_for(state, None).await {
-            arr.push(t.mcp_tool());
-        }
+        arr.extend(bridged);
     }
     tools
 }
@@ -401,6 +410,11 @@ async fn dispatch(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    // As on the user door: a session whose bridged tools moved is told on
+    // this answer; `tools/list` records what it lists.
+    if req.method != "tools/list" {
+        crate::mcp_session::note_bridged(state, headers, None).await;
+    }
 
     match req.method.as_str() {
         "initialize" => {
@@ -417,7 +431,11 @@ async fn dispatch(
 
         "server/discover" => env.discover(SERVER_NAME, &instructions()),
 
-        "tools/list" => env.tools_list(operator_catalog(state).await, SERVER_NAME),
+        "tools/list" => {
+            let bridged = operator_bridged(state).await;
+            crate::mcp_session::bridged_listed(headers, &bridged);
+            env.tools_list(operator_catalog_with(bridged), SERVER_NAME)
+        }
 
         "tools/call" => {
             let started = std::time::Instant::now();
@@ -573,7 +591,8 @@ mod tests {
         let src = include_str!("mcp_local.rs");
         let answer = crate::test_src::fn_body(src, "async fn native_answer(");
         assert!(answer.contains("operator_catalog(state)"), "the search must cover what tools/list lists");
-        assert!(crate::test_src::fn_body(src, "async fn dispatch(").contains("env.tools_list(operator_catalog(state).await"));
+        assert!(crate::test_src::fn_body(src, "async fn operator_catalog(").contains("operator_catalog_with(operator_bridged(state).await)"));
+        assert!(crate::test_src::fn_body(src, "async fn dispatch(").contains("env.tools_list(operator_catalog_with(bridged)"));
     }
 
     #[test]

@@ -202,8 +202,19 @@ pub async fn catalog_for(state: &AppState, user: Option<&str>) -> Vec<ExternalTo
             return Vec::new();
         }
     };
+    visible(rows, user, role, &kb)
+}
+
+/// One catalogue row: server id, kind, audience, tool name, description,
+/// input schema.
+pub(crate) type CatalogRow = (String, String, Value, String, String, Value);
+
+/// The rows a caller may see, in row order. Pure, so what a caller is listed
+/// (and so what its session's list-changed notice compares) is testable
+/// without a database.
+pub(crate) fn visible(rows: Vec<CatalogRow>, user: Option<&str>, role: Option<Role>, kb: &[String]) -> Vec<ExternalTool> {
     rows.into_iter()
-        .filter(|(_, _, aud, _, _, _)| audience_permits(&audience_of(aud), user, role, &kb))
+        .filter(|(_, _, aud, _, _, _)| audience_permits(&audience_of(aud), user, role, kb))
         .map(|(server, kind, _, name, description, input_schema)| ExternalTool { server, kind, name, description, input_schema })
         .collect()
 }
