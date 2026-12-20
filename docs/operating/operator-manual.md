@@ -203,7 +203,10 @@ does not within 10 min to apply plus 15 min to serve, the phase stops rather
 than leave a class with nothing serving, names the node, and
 `noo upgrade --nodes` resumes; `--allow-unserved` rolls on without waiting
 ([details](../cli/setup-and-host.md)). A node that is the only server of a class
-rolls after every other node, and the roll says how long that class had no candidate.
+or embedding space refuses the roll before anything is staged (exit 6, naming
+the node and its groups); place the model on a second node, or pass
+`--allow-sole-server` to roll it last and have the roll say how long that class
+had no candidate. A scripted `noo upgrade --all` needs the same decision.
 
 Once the nodes have reported their applies, each is checked against its
 invariants from the moment its own apply was reported: a heartbeat (or

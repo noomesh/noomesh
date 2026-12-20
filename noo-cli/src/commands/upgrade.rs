@@ -62,7 +62,7 @@ const TAG_PREFIX: &str = "noo-cli-v";
 /// The release installer, served by the controller mirror as `install.sh`.
 const INSTALLER: &str = include_str!("../../install.sh");
 const UPGRADE_USAGE: &str =
-    "usage: noo upgrade [--check] [--version X.Y.Z] [--stack] [--nodes] [--seats|--no-seats] [--all] [--tag vX.Y.Z] [--controller] [--allow-unsigned] [--skip-gateway-key-check] [--allow-downgrade] [--recreate] [--allow-unserved] [--channel public|rollback|custom [--release-repo <owner/repo> --image-prefix <registry/path> [--base-registry <registry/path>]]] [--yes]";
+    "usage: noo upgrade [--check] [--version X.Y.Z] [--stack] [--nodes] [--seats|--no-seats] [--all] [--tag vX.Y.Z] [--controller] [--allow-unsigned] [--skip-gateway-key-check] [--allow-downgrade] [--recreate] [--allow-unserved] [--allow-sole-server] [--channel public|rollback|custom [--release-repo <owner/repo> --image-prefix <registry/path> [--base-registry <registry/path>]]] [--yes]";
 
 /// THE release repo, for every caller. `NOO_CLI_REPO` overrides the default.
 ///
@@ -141,6 +141,11 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // is staged anyway after the stagger's bound, instead of stopping the
     // phase (roll_stagger::Release).
     let mut allow_unserved = false;
+    // The node phase: a node that is the only server of a model class or
+    // embedding space is rolled (last, its gap reported) instead of the roll
+    // being refused before anything is staged. Narrower than
+    // --allow-unserved, which accepts this gap too.
+    let mut allow_sole_server = false;
     // `--stack` only: the explicit escape. Every container is recreated, as
     // every roll did before 0.6.30; without it the roll recreates only what
     // is out of line (compose's config hash plus the `noo.inputs` label).
@@ -164,6 +169,7 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             "--skip-gateway-key-check" => skip_gw_key_check = true,
             "--allow-downgrade" => allow_downgrade = true,
             "--allow-unserved" => allow_unserved = true,
+            "--allow-sole-server" => allow_sole_server = true,
             "--recreate" => recreate = true,
             "--yes" | "-y" => yes = true,
             "--channel" | "--release-repo" | "--image-prefix" | "--base-registry" => match it.next() {
@@ -237,7 +243,7 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // The fresh binary corrects what an older one could not know about
         // (the parent of a self-update is the previous release).
         super::channel::migrate_legacy_base_registry(g, false);
-        return run_fleet_stages(g, stack, nodes, seats, tag_override.as_deref(), force, skip_gw_key_check, allow_downgrade, allow_unserved, recreate);
+        return run_fleet_stages(g, stack, nodes, seats, tag_override.as_deref(), force, skip_gw_key_check, allow_downgrade, allow_unserved, allow_sole_server, recreate);
     }
 
     let current = env!("CARGO_PKG_VERSION").to_string();
@@ -431,7 +437,7 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         if stack || nodes || seats {
             // No swap happened — this process IS the current build, so its
             // paired tag and assets are already the right ones.
-            return run_fleet_stages(g, stack, nodes, seats, tag_override.as_deref(), force, skip_gw_key_check, allow_downgrade, allow_unserved, recreate);
+            return run_fleet_stages(g, stack, nodes, seats, tag_override.as_deref(), force, skip_gw_key_check, allow_downgrade, allow_unserved, allow_sole_server, recreate);
         }
         return Ok(0);
     }
@@ -597,7 +603,7 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             if let Some(t) = &g.token { cmd.env("NOO_TOKEN", t); }
             cmd.args(stage2_args(g, &Stage2 {
                 stack, nodes, seats_only, no_seats, tag: tag_override.as_deref(),
-                force, skip_gw_key_check, allow_downgrade, allow_unserved, recreate,
+                force, skip_gw_key_check, allow_downgrade, allow_unserved, allow_sole_server, recreate,
             }));
             let err = cmd.exec(); // only returns on failure
             fail(g.json, ExitCode::Generic, "reexec_failed",
@@ -932,9 +938,21 @@ fn warm_release_digests(g: &Globals) {
 
 /// Run the requested fleet stages from a binary whose paired tag/assets are
 /// current (either freshly re-exec'd, or already-current with no swap).
-fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_override: Option<&str>, force: bool, skip_gw_key_check: bool, allow_downgrade: bool, allow_unserved: bool, recreate: bool)
+fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_override: Option<&str>, force: bool, skip_gw_key_check: bool, allow_downgrade: bool, allow_unserved: bool, allow_sole_server: bool, recreate: bool)
     -> Result<i32, Unhandled>
 {
+    // i1521a: before anything is staged (the stack too), a node to be rolled
+    // that is the only server of a model class or embedding space refuses the
+    // roll, unless the operator accepts the gap. A gateway that does not
+    // answer names no one here; the Gateway phase below reports it.
+    if nodes && !(allow_sole_server || allow_unserved) {
+        if let Some(rail) = crate::http::get_json_opt(g, "/api/security/bootstrap-tokens", true, 15)
+            .and_then(|doc| doc.get("tokens").and_then(|t| t.as_array()).map(|toks| rail_names_of(toks)))
+        {
+            let again = if stack { "noo upgrade --all" } else { "noo upgrade --nodes" };
+            super::roll_stagger::refuse_sole_servers(g, &rail, local_agent_node(&rail).as_deref(), again);
+        }
+    }
     let mut rc = 0;
     let mut failed_stage = "";
     let mut roll_started: Option<i64> = None;
@@ -3200,6 +3218,22 @@ fn sso_pub_blocker(path: &std::path::Path) -> Option<String> {
 /// controller (it is restaged by name at the end of the phase, from this
 /// machine's own facts — i11a, i67), with any self node that remains last
 /// so its restage lands after every remote one.
+/// The rail a node phase rolls, from the gateway's enrollment records: the
+/// live enrollments' node names, sorted, each once. i11a: on a controller,
+/// its own node is never restaged from an enrollment record: one under its
+/// name may be another machine that announced the same name. It is restaged
+/// at the end of the phase by name, and `cluster provision` builds it from
+/// this machine's facts. The pre-roll check reads the same rail.
+fn rail_names_of(toks: &[serde_json::Value]) -> Vec<String> {
+    let mut names: Vec<String> = toks.iter()
+        .filter(|t| super::provision::is_live_enrollment(t))
+        .filter_map(|t| t.get("node_name").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    names.sort();
+    names.dedup();
+    rail_names(names, crate::role::is_self_node, crate::role::detect().controller.is_some())
+}
+
 fn rail_names(mut names: Vec<String>, is_self: impl Fn(&str) -> bool, on_controller: bool) -> Vec<String> {
     if on_controller {
         names.retain(|n| !is_self(n));
@@ -3223,17 +3257,7 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
             "could not list enrollments from the gateway",
             Some("is the controller stack running? (noo stack status)"));
     };
-    let mut names: Vec<String> = toks.iter()
-        .filter(|t| super::provision::is_live_enrollment(t))
-        .filter_map(|t| t.get("node_name").and_then(|v| v.as_str()).map(str::to_string))
-        .collect();
-    names.sort();
-    names.dedup();
-    // i11a: on a controller, its own node is never restaged from an
-    // enrollment record: one under its name may be another machine that
-    // announced the same name. It is restaged at the end of this phase by
-    // name, and `cluster provision` builds it from this machine's facts.
-    let names = rail_names(names, crate::role::is_self_node, crate::role::detect().controller.is_some());
+    let names = rail_names_of(toks);
     // Put this controller's CLI release assets where the fleet can reach
     // them: the cache (bundles carry them) and the gateway (/bootstrap/cli
     // serves them to a node-side `noo upgrade`). This always covers this
@@ -6166,6 +6190,7 @@ struct Stage2<'a> {
     skip_gw_key_check: bool,
     allow_downgrade: bool,
     allow_unserved: bool,
+    allow_sole_server: bool,
     recreate: bool,
 }
 
@@ -6184,7 +6209,8 @@ fn stage2_args(g: &Globals, s: &Stage2) -> Vec<String> {
     for (on, flag) in [
         (s.stack, "--stack"), (s.nodes, "--nodes"), (s.seats_only, "--seats"), (s.no_seats, "--no-seats"),
         (s.force, "--force"), (s.skip_gw_key_check, "--skip-gateway-key-check"),
-        (s.allow_downgrade, "--allow-downgrade"), (s.allow_unserved, "--allow-unserved"), (s.recreate, "--recreate"),
+        (s.allow_downgrade, "--allow-downgrade"), (s.allow_unserved, "--allow-unserved"),
+        (s.allow_sole_server, "--allow-sole-server"), (s.recreate, "--recreate"),
     ] {
         if on { a.push(flag.into()); }
     }
@@ -6205,6 +6231,7 @@ mod reexec_tests {
         ("--tag", "tag_override"), ("--force", "force"),
         ("--skip-gateway-key-check", "skip_gw_key_check"), ("--allow-downgrade", "allow_downgrade"),
         ("--allow-unserved", "allow_unserved"),
+        ("--allow-sole-server", "allow_sole_server"),
         ("--recreate", "recreate"),
     ];
 
@@ -6215,7 +6242,7 @@ mod reexec_tests {
         };
         stage2_args(&g, &Stage2 {
             stack: true, nodes: true, seats_only: true, no_seats: true, tag: Some("v0.6.16"),
-            force: true, skip_gw_key_check: true, allow_downgrade: true, allow_unserved: true, recreate: true,
+            force: true, skip_gw_key_check: true, allow_downgrade: true, allow_unserved: true, allow_sole_server: true, recreate: true,
         })
     }
 
