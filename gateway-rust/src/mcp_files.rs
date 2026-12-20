@@ -302,13 +302,19 @@ fn owned_by(meta: Option<&std::fs::Metadata>, euid: u32) -> Option<bool> {
 /// the uid this gateway runs as (null when it cannot be read); an account
 /// directory that is not 0700 is only counted.
 pub async fn store_report(settings: &Settings) -> Value {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    store_report_as(settings, euid).await
+}
+
+/// [`store_report`] with `owned` judged against `euid`, the uid the
+/// directory is expected to belong to.
+async fn store_report_as(settings: &Settings, euid: u32) -> Value {
     let root = settings.root.as_path();
     let p = &settings.policy;
     let probed = probe(root).await;
     let usable = probed.is_ok();
     let reason = probed.err();
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
     let owned = owned_by(tokio::fs::metadata(root).await.ok().as_ref(), euid);
     let (mut accounts, mut open_accounts, mut held, mut largest) = (0u64, 0u64, 0u64, 0u64);
     if let Ok(mut rd) = tokio::fs::read_dir(root).await {
@@ -1175,6 +1181,28 @@ mod tests {
         let r = store_report(&settings).await;
         assert_eq!(r["accounts_not_private"], 1, "{r}");
         assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o755, "the directory is left as it was");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The report's `owned` is the directory's owner compared with the uid
+    /// it is given: the directory's own uid reads `true`, that uid plus one
+    /// `false`, and nothing else in the report changes. Mutation: report
+    /// `owned` without comparing the directory's owner with that uid.
+    #[tokio::test]
+    async fn the_store_report_compares_the_directory_owner_with_the_uid_it_is_given() {
+        let root = scratch("reportowner");
+        let settings = Settings { root: root.clone(), policy: BIG };
+        put(&root, "owner_a", None, b"hello", 1000).await;
+        let own = std::fs::metadata(&root).unwrap().uid();
+
+        let mut as_owner = store_report_as(&settings, own).await;
+        let mut as_other = store_report_as(&settings, own.wrapping_add(1)).await;
+        assert_eq!(as_owner["owned"], true, "{as_owner}");
+        assert_eq!(as_other["owned"], false, "{as_other}");
+        as_owner.as_object_mut().unwrap().remove("owned");
+        as_other.as_object_mut().unwrap().remove("owned");
+        assert_eq!(as_owner, as_other, "only `owned` depends on the uid");
+        assert_eq!(as_owner["accounts"], 1, "{as_owner}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
