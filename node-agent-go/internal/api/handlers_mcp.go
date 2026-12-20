@@ -6,6 +6,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -18,6 +19,16 @@ import (
 // maxCallerAssertion bounds the forwarded token (the gateway refuses to
 // mint a larger one).
 const maxCallerAssertion = 4096
+
+// maxCallBytes bounds one bridged tool-call request: arguments up to the
+// gateway's 16 MiB maximum for a call (`mcp_bridge.max_call_mib`) plus 1 MiB
+// of headroom for the tool name, the timeout and the caller assertion. It is
+// a constant in this release: the agent receives no gateway setting for it, so the
+// gateway is where an operator lowers the limit.
+const maxCallBytes = 17 << 20
+
+// requestTooLarge names the refusal for a call request over maxCallBytes.
+const requestTooLarge = "request_too_large"
 
 // assertionShapeOK: three non-empty base64url segments, within the bound.
 // A shape check only; the agent never parses or verifies the token.
@@ -66,7 +77,14 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 		ForwardIdentity string `json:"forward_identity"`
 		CallerAssertion string `json:"caller_assertion"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil || req.Tool == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCallBytes)).Decode(&req); err != nil || req.Tool == "" {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error": requestTooLarge + ": the call request exceeds the " + strconv.Itoa(maxCallBytes) + "-byte limit",
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "body must be {\"tool\": name, \"arguments\": {...}}"})
 		return
 	}

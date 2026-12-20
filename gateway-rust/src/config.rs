@@ -94,6 +94,10 @@ pub struct AppConfig {
     /// mcp_files '{...}'`; a gateway restart applies it).
     #[serde(default)]
     pub mcp_files: McpFilesConfig,
+    /// The largest tool call the MCP doors accept for a bridged server (`noo
+    /// config set mcp_bridge '{...}'`; a gateway restart applies it).
+    #[serde(default)]
+    pub mcp_bridge: McpBridgeConfig,
 }
 
 /// `addon_delegation.<name>` in noomesh.yaml. The manifest declares
@@ -435,6 +439,130 @@ mod mcp_files_config_tests {
     fn an_account_total_is_never_below_one_file() {
         let c = files(serde_json::json!({"max_file_mib": 8192, "max_account_gib": 1}));
         assert_eq!(c.max_account_bytes(), 8192u64 << 20);
+    }
+}
+
+/// Limits on the `mcp_bridge` settings. The highest is the node agent's own
+/// request limit for a bridged call (16 MiB of arguments, a constant in this
+/// release), so the gateway is where an operator lowers it.
+pub const BRIDGE_CALL_LOWEST_MIB: u64 = 1;
+pub const BRIDGE_CALL_HIGHEST_MIB: u64 = 16;
+
+/// `mcp_bridge` in noomesh.yaml: how large a tool call to a bridged server
+/// may be at the MCP doors. Every other door request stays at 256 KiB. The
+/// accessor clamps; the field keeps what was written, and a write through
+/// `PUT /api/config/mcp_bridge` outside the range is refused by name
+/// ([`mcp_bridge_write_refused`]).
+#[derive(Debug, Deserialize, Clone)]
+pub struct McpBridgeConfig {
+    /// The largest bridged tool-call request, in MiB.
+    #[serde(default = "default_mcp_bridge_max_call_mib")]
+    pub max_call_mib: u64,
+}
+
+impl Default for McpBridgeConfig {
+    fn default() -> Self {
+        Self { max_call_mib: default_mcp_bridge_max_call_mib() }
+    }
+}
+
+impl McpBridgeConfig {
+    /// One bridged tool-call request, in bytes: 1 MiB to 16 MiB.
+    pub fn max_call_bytes(&self) -> usize {
+        (self.max_call_mib.clamp(BRIDGE_CALL_LOWEST_MIB, BRIDGE_CALL_HIGHEST_MIB) as usize) << 20
+    }
+}
+
+fn default_mcp_bridge_max_call_mib() -> u64 { 16 }
+
+/// The refusal, if a write to `section` sets `max_call_mib` outside its range
+/// (or to something that is not a whole number). Pure; the config route calls
+/// it before anything is written.
+pub fn mcp_bridge_write_refused(section: &str, body: &serde_json::Value) -> Option<String> {
+    if section != "mcp_bridge" {
+        return None;
+    }
+    let v = body.get("max_call_mib")?;
+    match v.as_u64() {
+        Some(n) if (BRIDGE_CALL_LOWEST_MIB..=BRIDGE_CALL_HIGHEST_MIB).contains(&n) => None,
+        _ => Some(format!(
+            "mcp_bridge.max_call_mib out of range: {v} (allowed {BRIDGE_CALL_LOWEST_MIB} to {BRIDGE_CALL_HIGHEST_MIB})"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod mcp_bridge_config_tests {
+    use super::*;
+
+    fn bridge(json: serde_json::Value) -> McpBridgeConfig {
+        // The path `noo config set mcp_bridge '<json>'` takes: merged into the
+        // document, written as YAML, read back as the config.
+        let doc = serde_json::json!({ "mcp_bridge": json });
+        let y: serde_yaml::Value = serde_json::from_value(doc).expect("json to yaml value");
+        let text = serde_yaml::to_string(&y).expect("yaml text");
+        serde_yaml::from_str::<AppConfig>(&text).expect("parses").mcp_bridge
+    }
+
+    /// Mutation: change the default.
+    #[test]
+    fn no_section_is_sixteen_mib() {
+        for c in [AppConfig::default().mcp_bridge, serde_yaml::from_str::<AppConfig>("{}").unwrap().mcp_bridge, bridge(serde_json::json!({}))] {
+            assert_eq!(c.max_call_bytes(), 16 << 20);
+        }
+    }
+
+    #[test]
+    fn a_section_round_trips() {
+        assert_eq!(bridge(serde_json::json!({"max_call_mib": 4})).max_call_bytes(), 4 << 20);
+        assert_eq!(bridge(serde_json::json!({"max_call_mib": 1})).max_call_bytes(), 1 << 20);
+    }
+
+    /// Mutation: drop a clamp or move a bound.
+    #[test]
+    fn a_value_already_in_the_file_is_clamped_where_it_is_read() {
+        assert_eq!(bridge(serde_json::json!({"max_call_mib": 0})).max_call_bytes(), 1 << 20);
+        assert_eq!(bridge(serde_json::json!({"max_call_mib": 17})).max_call_bytes(), 16 << 20);
+        assert_eq!(bridge(serde_json::json!({"max_call_mib": 100000})).max_call_bytes(), 16 << 20);
+    }
+
+    /// Mutation: let a write outside 1 to 16 through, or name the wrong key.
+    #[test]
+    fn a_write_outside_the_range_is_refused_by_name() {
+        let refused = |v: serde_json::Value| mcp_bridge_write_refused("mcp_bridge", &serde_json::json!({"max_call_mib": v}));
+        assert_eq!(
+            refused(serde_json::json!(0)).as_deref(),
+            Some("mcp_bridge.max_call_mib out of range: 0 (allowed 1 to 16)")
+        );
+        assert_eq!(
+            refused(serde_json::json!(17)).as_deref(),
+            Some("mcp_bridge.max_call_mib out of range: 17 (allowed 1 to 16)")
+        );
+        assert!(refused(serde_json::json!(-1)).is_some());
+        assert!(refused(serde_json::json!("8")).is_some());
+        assert!(refused(serde_json::json!(2.5)).is_some());
+        assert!(refused(serde_json::json!(1)).is_none());
+        assert!(refused(serde_json::json!(16)).is_none());
+        assert!(mcp_bridge_write_refused("mcp_bridge", &serde_json::json!({})).is_none(), "a write of other keys is not this check's business");
+        assert!(mcp_bridge_write_refused("mcp_files", &serde_json::json!({"max_call_mib": 0})).is_none(), "scoped to its section");
+    }
+
+    /// Mutation: drop the check from either route that writes the config.
+    #[test]
+    fn both_config_write_routes_refuse_before_they_write() {
+        let src = crate::test_src::own_code(include_str!("routes/settings.rs"));
+        let section = crate::test_src::fn_body(&src, "async fn config_update_section(");
+        let (check, write) = (
+            section.find("mcp_bridge_write_refused(&section, &body)").expect("the section route checks"),
+            section.find("mutate_config(").expect("the section route writes"),
+        );
+        assert!(check < write, "the section route refuses before it writes");
+        let whole = crate::test_src::fn_body(&src, "async fn settings_update(");
+        let (check, write) = (
+            whole.find("mcp_bridge_write_refused(\"mcp_bridge\", sec)").expect("the whole-config route checks"),
+            whole.find("mutate_config(").expect("the whole-config route writes"),
+        );
+        assert!(check < write, "the whole-config route refuses before it writes");
     }
 }
 

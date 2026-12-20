@@ -557,7 +557,7 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 // Not retried on the next node: the call may have run.
-                let parsed = crate::upstream_body::json_2xx(resp, &format!("'{server}' on {node}")).await;
+                let parsed = crate::upstream_body::json_2xx_capped(resp, &format!("'{server}' on {node}"), crate::mcp_size::REPLY_READ_CAP).await;
                 // A file the server named becomes a handle in the caller's
                 // storage before the result is flattened to text.
                 let out = match parsed {
