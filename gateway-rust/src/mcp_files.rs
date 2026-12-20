@@ -289,13 +289,19 @@ pub async fn probe(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the storage directory belongs to `euid` (the uid this gateway runs
+/// as): `None` when its metadata could not be read.
+fn owned_by(meta: Option<&std::fs::Metadata>, euid: u32) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    meta.map(|m| m.uid() == euid)
+}
+
 /// What `noo cluster verify` reads about the file store: counts and sizes
 /// only, never an account or a file name. Read-only apart from [`probe`]'s own
 /// file, which it removes. `owned` is whether the storage directory belongs to
 /// the uid this gateway runs as (null when it cannot be read); an account
 /// directory that is not 0700 is only counted.
 pub async fn store_report(settings: &Settings) -> Value {
-    use std::os::unix::fs::MetadataExt;
     let root = settings.root.as_path();
     let p = &settings.policy;
     let probed = probe(root).await;
@@ -303,7 +309,7 @@ pub async fn store_report(settings: &Settings) -> Value {
     let reason = probed.err();
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
-    let owned = tokio::fs::metadata(root).await.ok().map(|m| m.uid() == euid);
+    let owned = owned_by(tokio::fs::metadata(root).await.ok().as_ref(), euid);
     let (mut accounts, mut open_accounts, mut held, mut largest) = (0u64, 0u64, 0u64, 0u64);
     if let Ok(mut rd) = tokio::fs::read_dir(root).await {
         while let Ok(Some(e)) = rd.next_entry().await {
@@ -1113,6 +1119,22 @@ mod tests {
         let f = tokio::fs::OpenOptions::new().write(true).open(&private).await.unwrap();
         keep_only_if_private(f, &private).await.expect("a private file is kept");
         assert!(private.exists(), "a private file stays");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The storage directory is owned only by the uid it belongs to: the
+    /// directory's own uid reads `true`, any other uid `false`, and metadata
+    /// that could not be read `None`. Mutation: compare anything but the
+    /// directory's uid with the gateway's (every directory then reads owned).
+    #[test]
+    fn the_directory_is_owned_only_by_its_own_uid() {
+        let root = scratch("owner");
+        let meta = std::fs::metadata(&root).unwrap();
+        let mine = meta.uid();
+        assert_eq!(owned_by(Some(&meta), mine), Some(true), "the uid that made it owns it");
+        assert_eq!(owned_by(Some(&meta), mine.wrapping_add(1)), Some(false), "another uid does not");
+        assert_eq!(owned_by(Some(&meta), mine ^ 0x8000_0000), Some(false), "nor one far from it");
+        assert_eq!(owned_by(None, mine), None, "unreadable metadata names no owner");
         let _ = std::fs::remove_dir_all(&root);
     }
 

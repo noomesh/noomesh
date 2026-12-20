@@ -6334,3 +6334,68 @@ mod key_cache_invalidation_tests {
         // database, and a query here would raise this file's repo ratchet.
     }
 }
+
+#[cfg(test)]
+mod operator_status_route_tests {
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::middleware::Next;
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+
+    /// Stand-in for the auth layer, as in `authz::tests`:
+    /// `x-test-role: none|user|operator`.
+    async fn as_role(mut req: Request, next: Next) -> Response {
+        let role = match req.headers().get("x-test-role").and_then(|v| v.to_str().ok()) {
+            Some("user") => Some(crate::auth::Role::User),
+            Some("operator") => Some(crate::auth::Role::Operator),
+            _ => None,
+        };
+        if let Some(role) = role {
+            req.extensions_mut().insert(crate::auth::RequesterCtx {
+                sub: "acct_a".into(),
+                scopes: vec!["read".into()],
+                role,
+                harness: None,
+                act: None,
+            });
+        }
+        next.run(req).await
+    }
+
+    /// The signing-key status handler itself, mounted in a router behind a
+    /// stand-in auth layer and called over a socket: a User account gets 403;
+    /// an operator and an internal (no-user) call get the report. Mutation:
+    /// drop `OperatorOrInternal` from `signing_keys_status`.
+    #[tokio::test]
+    async fn the_signing_key_status_answers_403_to_a_user() {
+        // A test-only mount; the OpenAPI drift scan reads literal `.route("...")`.
+        const PATH: &str = "/signing-keys";
+        let app = Router::new().route(PATH, get(super::signing_keys_status)).layer(axum::middleware::from_fn(as_role));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (role, want) in [("user", StatusCode::FORBIDDEN), ("operator", StatusCode::OK), ("none", StatusCode::OK)] {
+            let got = client.get(format!("http://{addr}{PATH}")).header("x-test-role", role).send().await.unwrap().status();
+            assert_eq!(got, want, "GET {PATH} as {role}");
+        }
+    }
+
+    /// Both operator status handlers take `OperatorOrInternal` in their
+    /// signature. A source check: `mcp_file_store_status` also takes the
+    /// gateway state, which this file's tests have no database to build.
+    /// Mutation: drop the extractor from either handler.
+    #[test]
+    fn the_operator_status_handlers_take_the_operator_extractor() {
+        let own = crate::test_src::own_code(include_str!("users.rs"));
+        for marker in ["async fn signing_keys_status(", "async fn mcp_file_store_status("] {
+            let f = crate::test_src::fn_body(&own, marker);
+            let sig = &f[..f.find('{').expect("a body")];
+            assert!(sig.contains("_op: OperatorOrInternal"), "{marker} takes the operator extractor: {sig}");
+        }
+    }
+}

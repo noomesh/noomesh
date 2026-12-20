@@ -811,6 +811,38 @@ mod tests {
         assert_eq!(kids(&document(&own)).len(), 1);
     }
 
+    /// With several verification-only keys, the token's `kid` picks the one
+    /// key that verifies it: C's token naming C verifies, the same signature
+    /// under B's `kid` is checked against B and refused, and a `kid` that is
+    /// in no key of the set is refused by name. Mutation: let `decoding_for`
+    /// take a verification-only key whose `kid` is not the token's.
+    #[test]
+    fn the_token_kid_picks_the_one_verification_only_key_it_names() {
+        use crate::auth::verify_token_with_keys;
+        let secret = "the-gateways-hmac-secret-not-a-real-key";
+        let (a, b, c) = (keypair(), keypair(), keypair());
+        let set = load(&format!("{}\n{}\n{}", a.serialize_pem(), public_pem(&b), public_pem(&c)));
+        assert!(set.refused.is_none(), "{:?}", set.refused);
+        let c_key = parse(&c.serialize_pem()).unwrap();
+        let b_kid = parse(&b.serialize_pem()).unwrap().kid;
+        assert_eq!(set.verify_only.iter().map(|k| k.kid.clone()).collect::<Vec<_>>(), vec![b_kid.clone(), c_key.kid.clone()]);
+        // C's signature, under whatever `kid` the header names.
+        let signed_by_c_as = |kid: &str| {
+            let mut header = jsonwebtoken::Header::new(ALG);
+            header.kid = Some(kid.to_string());
+            jsonwebtoken::encode(&header, &claims(), &c_key.encoding).unwrap()
+        };
+        let verify = |token: &str| verify_token_with_keys(token, secret, set.signing.as_ref(), &set.verify_only);
+
+        assert!(verify(&sign_as(&c_key)).is_ok(), "C's token naming C verifies");
+        assert!(verify(&signed_by_c_as(&b_kid)).is_err(), "C's signature under B's kid is refused");
+        let unknown = "a-kid-no-key-in-the-set-has";
+        match verify(&signed_by_c_as(unknown)) {
+            Err(e) => assert!(e.contains(unknown) && e.contains("is not a key this gateway signs with or publishes"), "{e}"),
+            Ok(_) => panic!("a kid in no key of the set must be refused"),
+        }
+    }
+
     #[test]
     fn no_key_configured_publishes_an_empty_set_not_an_error() {
         // Shape, not state: `jwks_document` must always be a valid JWKS.
