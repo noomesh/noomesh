@@ -34,7 +34,7 @@ an allow-list.
 | Set placement `env` | Only keys on the [tuning allow-list](#placement-env-allow-list) |
 | Run a skill in the skills sandbox (`POST /api/skills/run`) | Non-root, `CapDrop ALL`, `no-new-privileges`, pid cap, no host network, bind sources under the declared skill roots (or inline `files`) |
 | Start a managed container (`POST /api/containers/start`) | The same floor as a skill, plus an image allow-list |
-| Place an external MCP server | `streamable_http` only — a URL the node dials out to. **A stdio server cannot be placed at all**; those are declared on the node |
+| Place an external MCP server | `streamable_http` only — a URL the node dials out to. Any other transport from the controller is refused as `mcp_transport_not_dialled`; servers that run on the node are declared on the node |
 | Call a tool on a placed MCP server, read logs, read metrics, run inference, clean disk, restart the agent | Controller identity required — see [Who is the controller](#who-is-the-controller) |
 | Preseed a model weight from the controller's store | Only against a **digest the controller states in its artifact manifest** |
 | Benchmark the running chat model (`POST /bench`) | Controller identity required, one bench at a time, 600 s in all — see [Harness profile](#harness-profile) |
@@ -1025,6 +1025,14 @@ so the controller may place them freely. That is the transport to reach for.
 `stdio` servers are a different thing wearing the same word: a command, its
 arguments, its working directory and its environment, which the node
 **executes**. The controller may not supply one, in any shape.
+
+The rule the agent applies to every controller placement is the positive one:
+its transport is exactly `streamable_http`. `stdio` is refused with its own
+message. Any other value, including `container` (the transport of a server
+the node declares in its own file, below) and an unknown or differently
+spelled one, is refused on the refusals channel with a reason that begins
+`mcp_transport_not_dialled:`, and nothing starts. The node's own entries are
+not controller placements, and keep the `container` transport.
 
 An earlier pass bounded this with an agent-side command allow-list and kept
 the placement. That is not enough, and the reason is worth stating because
