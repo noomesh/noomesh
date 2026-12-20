@@ -4855,6 +4855,76 @@ pub(crate) fn agent_mail_check(body: Option<&Value>) -> Check {
     )
 }
 
+/// The `MCP file store` row: the directory that keeps files a bridged MCP
+/// server returns (the gateway's `GET /api/security/mcp-file-store`). OK when
+/// it takes a private file, the gateway's uid owns it, its account
+/// directories are private, and the fullest account is under 90% of the
+/// per-account limit. WARN when an account nears the limit, an account
+/// directory is not private, or the directory is not the gateway's own. FAIL
+/// when it takes no private file now (files a server returns are refused
+/// until it does). An answer that is not there is a WARN, as for every row
+/// read from the gateway: the route is absent from an older gateway.
+pub(crate) fn mcp_file_store_check(body: Option<&Value>) -> Check {
+    const NAME: &str = "MCP file store";
+    const RUNBOOK: &str = "docs/operating/runbooks/bridged-server-files-on-network-storage.md";
+    let see = || Some(format!("see {RUNBOOK}"));
+    let Some(body) = body.filter(|b| b["usable"].is_boolean()) else {
+        return warn(
+            NAME,
+            "not read: no answer from /api/security/mcp-file-store (unreachable, or a gateway older than this CLI)",
+            Some("noo health".into()),
+        );
+    };
+    let dir = body["dir"].as_str().unwrap_or("the storage directory");
+    if body["usable"].as_bool() != Some(true) {
+        let why = body["reason"].as_str().unwrap_or("no reason given");
+        return fail(
+            NAME,
+            format!("{dir} takes no private file, so files a bridged server returns are refused: {why}"),
+            format!("see {RUNBOOK}"),
+        );
+    }
+    let account_limit = body["limits"]["account_bytes"].as_u64().unwrap_or(0);
+    let largest = body["largest_account_bytes"].as_u64().unwrap_or(0);
+    let accounts = body["accounts"].as_u64().unwrap_or(0);
+    let open = body["accounts_not_private"].as_u64().unwrap_or(0);
+    let near = account_limit > 0 && largest.saturating_mul(10) >= account_limit.saturating_mul(9);
+    let usage = if account_limit > 0 {
+        format!(
+            "{accounts} account(s) hold {}; the fullest has {} of its {} limit",
+            file_store_size(body["held_bytes"].as_u64().unwrap_or(0)),
+            file_store_size(largest),
+            file_store_size(account_limit),
+        )
+    } else {
+        format!("{accounts} account(s) hold {}", file_store_size(body["held_bytes"].as_u64().unwrap_or(0)))
+    };
+    let mut problems = Vec::new();
+    if body["owned"].as_bool() == Some(false) {
+        problems.push("the directory is not owned by the uid the gateway runs as".to_string());
+    }
+    if open > 0 {
+        problems.push(format!("{open} account directory(ies) are not private (0700)"));
+    }
+    if near {
+        problems.push("an account is at 90% or more of its limit; new files for it are refused at the limit".to_string());
+    }
+    if problems.is_empty() {
+        return ok(NAME, format!("{dir} takes a private file; {usage}"));
+    }
+    warn(NAME, format!("{dir}: {usage}; {}", problems.join("; ")), see())
+}
+
+/// Bytes as `N MiB` or `N.N GiB`, the units the file limits are set in.
+fn file_store_size(n: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    if n >= 1 << 30 {
+        format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MiB", n / MIB)
+    }
+}
+
 pub(crate) fn embedding_spaces_check(body: Option<&Value>) -> Check {
     const NAME: &str = "embedding spaces";
     let Some(body) = body else {
@@ -10863,6 +10933,8 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         checks.push(model_memory_check(&fits));
         // 0.6.24: mail left unread when a conversation's mailbox retired.
         checks.push(agent_mail_check(get_json_opt(g, "/api/agents/directory?all=true", true, 15).as_ref()));
+        // i1748a: where files a bridged MCP server returns are kept.
+        checks.push(mcp_file_store_check(get_json_opt(g, "/api/security/mcp-file-store", true, 15).as_ref()));
         // i669: the node agents Prometheus scrapes, against the registry.
         let agents: Vec<(String, String)> = fleet
             .iter()
@@ -18716,6 +18788,95 @@ mod digest_tests {
         // fix-modes tightens a key with no reader row to 0600 (i277a).
         assert_eq!(r, "noo security pki fix-modes", "{r}");
         assert!(!r.contains("noo-cli/src") && !r.contains("edit "), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod mcp_file_store_tests {
+    use super::{mcp_file_store_check, Verdict};
+    use serde_json::{json, Value};
+
+    const GIB: u64 = 1 << 30;
+
+    fn body(usable: bool, owned: Value, open: u64, largest: u64) -> Value {
+        let reason = if usable { Value::Null } else { json!("the storage directory is not writable by the gateway: denied") };
+        let held = largest + (1 << 20);
+        let account_limit = 20 * GIB;
+        json!({
+            "dir": "/data/cache/mcp-files",
+            "usable": usable,
+            "reason": reason,
+            "owned": owned,
+            "accounts": 2,
+            "accounts_not_private": open,
+            "held_bytes": held,
+            "largest_account_bytes": largest,
+            "limits": {"file_bytes": GIB, "account_bytes": account_limit, "retention_hours": 168},
+        })
+    }
+
+    #[test]
+    fn a_usable_owned_private_store_with_room_is_ok_and_says_where_and_how_full() {
+        let c = mcp_file_store_check(Some(&body(true, json!(true), 0, 2 * GIB)));
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        assert!(c.detail.contains("/data/cache/mcp-files"), "{}", c.detail);
+        assert!(c.detail.contains("2.0 GiB") && c.detail.contains("20.0 GiB"), "{}", c.detail);
+        assert!(c.remedy.is_none());
+    }
+
+    #[test]
+    fn a_directory_that_takes_no_private_file_fails_with_the_reason_and_the_runbook() {
+        let c = mcp_file_store_check(Some(&body(false, json!(true), 0, 0)));
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("denied") && c.detail.contains("/data/cache/mcp-files"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap_or("").contains("bridged-server-files-on-network-storage.md"));
+    }
+
+    #[test]
+    fn a_directory_the_gateway_does_not_own_warns() {
+        let c = mcp_file_store_check(Some(&body(true, json!(false), 0, 1 << 20)));
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.contains("not owned by the uid the gateway runs as"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap_or("").contains("bridged-server-files-on-network-storage.md"));
+    }
+
+    #[test]
+    fn an_account_near_its_limit_warns_and_one_just_under_the_line_does_not() {
+        let at = |bytes: u64| mcp_file_store_check(Some(&body(true, json!(true), 0, bytes)));
+        assert_eq!(at(18 * GIB).verdict, Verdict::Warn);
+        assert!(at(18 * GIB).detail.contains("90% or more"), "{}", at(18 * GIB).detail);
+        assert_eq!(at(19 * GIB).verdict, Verdict::Warn);
+        assert_eq!(at(18 * GIB - 1).verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn an_account_directory_that_is_not_private_warns() {
+        let c = mcp_file_store_check(Some(&body(true, json!(true), 1, 1 << 20)));
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.contains("1 account directory(ies) are not private"), "{}", c.detail);
+    }
+
+    #[test]
+    fn an_unreadable_owner_is_not_a_finding() {
+        let c = mcp_file_store_check(Some(&body(true, Value::Null, 0, 1 << 20)));
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+    }
+
+    #[test]
+    fn an_older_gateway_or_no_answer_is_a_warning_not_a_pass() {
+        // `get_json_opt` returns None for a 404 and for no answer alike.
+        let c = mcp_file_store_check(None);
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.starts_with("not read"), "{}", c.detail);
+        let c = mcp_file_store_check(Some(&json!({"error": "not found"})));
+        assert_eq!(c.verdict, Verdict::Warn, "an answer without `usable` is not a pass");
+    }
+
+    #[test]
+    fn the_row_is_read_from_the_gateway_route_and_pushed_in_the_run() {
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
+        assert!(run.contains(r#"checks.push(mcp_file_store_check(get_json_opt(g, "/api/security/mcp-file-store", true, 15).as_ref()));"#));
     }
 }
 
