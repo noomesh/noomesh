@@ -96,7 +96,9 @@ ADDON_MANIFESTS: dict[str, tuple[str, str, frozenset[str]]] = {
     "trellion": (
         "trellion",
         "src/trellion/live/secret_env.py",
-        frozenset({"NOO_GATEWAY_KEY"}),
+        # TRELLION_DECISION_API_KEY: the decision endpoint's key, read by the
+        # knowledge-disposition client through the same helper.
+        frozenset({"NOO_GATEWAY_KEY", "TRELLION_DECISION_API_KEY"}),
     ),
     # noo-evolve: moved with the overlay to the add-on repo (N6).
 }

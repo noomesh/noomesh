@@ -398,7 +398,13 @@ Variables the stack sets for them:
   `NOO_PROACTIVE_ENABLED`, `CLOUD_DEFAULT_PROVIDER`, `OPENAI_BASE_URL`,
   `TRELLION_EMBED_MAX_INFLIGHT` (requests in flight per
   process, default 1) and `TRELLION_EMBED_BATCH_MAX` (largest batch, default
-  32), the last two set in `noomesh.yaml` `compose_env`. Other `TRELLION_*`
+  32), the last two set in `noomesh.yaml` `compose_env`. The
+  knowledge-disposition pass (shadow mode, below) takes
+  `TRELLION_DECISION_URL`, `TRELLION_DECISION_MODEL`,
+  `TRELLION_DECISION_ENDPOINT_LOCAL`, `TRELLION_DECISION_MAX_PAGES_PER_HOUR`
+  and `TRELLION_DECISION_INTERVAL_S` from `compose_env`, and
+  `TRELLION_DECISION_API_KEY` from the secret store, delivered as the file
+  `TRELLION_DECISION_API_KEY_FILE` points at. Other `TRELLION_*`
   variables (`TRELLION_ENTITY_QUALITY`, `TRELLION_ENTITY_QUALITY_CONFIG`,
   `NOO_TRELLION_SCHEMA`, the rest of `TRELLION_EMBED_*`) are not passed
   through by compose; setting one means adding it to the service's
@@ -406,6 +412,24 @@ Variables the stack sets for them:
   (default `/data/video_memory`; the directory keeps its historical name), and
   the deprecated `NOO_VIDEO_MEMORY_PATH` is still honoured with a warning
   (the new name wins when both differ).
+- **Knowledge disposition, shadow mode** (the `trellion` service only). The
+  pass asks a decision endpoint what it would do
+  with each knowledge page: embed it, graph it, or hold it out. It records
+  the answer beside what the page actually gets and changes nothing about
+  indexing; page text is sent to the endpoint and is not stored by the pass.
+  **Off unless `TRELLION_DECISION_URL` is set.** Run the endpoint on your own
+  machines, reachable only inside the mesh: page titles, headers and text are
+  sent to it. Each empty value keeps trellion's own default; their meanings
+  and bounds are in trellion's `docs/configuration.md`.
+
+  | Variable | Where | Effect |
+  |---|---|---|
+  | `TRELLION_DECISION_URL` | `compose_env` | the endpoint; unset, the pass does not run |
+  | `TRELLION_DECISION_MODEL` | `compose_env` | the model name sent with each request |
+  | `TRELLION_DECISION_ENDPOINT_LOCAL` | `compose_env` | `true` is your statement that the endpoint runs on your own hardware and makes no outside calls; only then are documents of restricted audiences (personal, team) asked too |
+  | `TRELLION_DECISION_MAX_PAGES_PER_HOUR` | `compose_env` | the most pages asked per hour |
+  | `TRELLION_DECISION_INTERVAL_S` | `compose_env` | the pause between passes when there is nothing to ask |
+  | `TRELLION_DECISION_API_KEY` | secret store | the endpoint's bearer key: `noo security secrets rotate TRELLION_DECISION_API_KEY --set-from-stdin`, then recreate `noo-trellion` |
 - **Intelligent tier** (its bundled overlay, `addons/trellion_intel/docker-compose.yml`): reads
   `RETRIEVAL_TRACKER_PATH` / `RETRIEVAL_BANDIT_PATH` plus the trellion
   variables above.

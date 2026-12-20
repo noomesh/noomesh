@@ -379,6 +379,10 @@ secrets:
   pgpass_trellion:
     file: ${NOO_SECRET_RUNDIR:-/nonexistent/noo-secret-rundir-unset}/pgpass_trellion
     x-noo-source: NOO_PGPASS_TRELLION
+  # The decision endpoint's bearer key, for the knowledge-disposition pass.
+  trellion_decision_api_key:
+    file: ${NOO_SECRET_RUNDIR:-/nonexistent/noo-secret-rundir-unset}/trellion_decision_api_key
+    x-noo-source: TRELLION_DECISION_API_KEY
 
 services:
   trellion:
@@ -436,6 +440,19 @@ services:
       # (cluster/messaging.py) — it falls back to the worker pair instead.
       NATS_ADDON_USER: trellion
       NATS_ADDON_PASSWORD_FILE: '${NATS_TRELLION_PASSWORD:+/run/secrets/nats_addon_password}'
+      # The knowledge-disposition pass (shadow mode: it records what a
+      # decision endpoint would do with each page and changes nothing about
+      # indexing; no page text is stored). Off unless TRELLION_DECISION_URL is
+      # set; empty values keep trellion's own defaults. Set them in
+      # noomesh.yaml `compose_env`, the key in the secret store. Here and not
+      # in the shared anchor: one process runs the pass (the container that
+      # extends this service turns its background loops off).
+      TRELLION_DECISION_URL: '${TRELLION_DECISION_URL:-}'
+      TRELLION_DECISION_MODEL: '${TRELLION_DECISION_MODEL:-}'
+      TRELLION_DECISION_ENDPOINT_LOCAL: '${TRELLION_DECISION_ENDPOINT_LOCAL:-}'
+      TRELLION_DECISION_MAX_PAGES_PER_HOUR: '${TRELLION_DECISION_MAX_PAGES_PER_HOUR:-}'
+      TRELLION_DECISION_INTERVAL_S: '${TRELLION_DECISION_INTERVAL_S:-}'
+      TRELLION_DECISION_API_KEY_FILE: '${TRELLION_DECISION_API_KEY:+/run/secrets/trellion_decision_api_key}'
     # Every secret the anchor points at, as a FILE owned by the image's user
     # (DHI `nonroot`, 65532 — measured on the stack-v0.2.80 image) and 0400:
     # libpq refuses a pgpass with group/other bits. trellion-intel `extends`
@@ -462,6 +479,8 @@ services:
       - { source: anthropic_api_key, target: anthropic_api_key, x-noo-uid: "65532" }
       - { source: openai_api_key, target: openai_api_key, x-noo-uid: "65532" }
       - { source: google_api_key, target: google_api_key, x-noo-uid: "65532" }
+      # The decision endpoint's bearer key (TRELLION_DECISION_API_KEY_FILE above).
+      - { source: trellion_decision_api_key, target: trellion_decision_api_key, x-noo-uid: "65532" }
     volumes:
       - ./noomesh.yaml:/app/noomesh.yaml
       - ./docker-compose.override.yml:/app/docker-compose.override.yml

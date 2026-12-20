@@ -1219,6 +1219,23 @@ pub const CORE_REGISTRY: &[SecretSpec] = &[
         consumers: &["noo-gateway"],
         required_when: Requirement::Optional,
     },
+    // The decision endpoint's key: issued by the service the operator runs
+    // for the knowledge-disposition pass (TRELLION_DECISION_URL), delivered
+    // as a file by docker-compose.trellion.yml.
+    SecretSpec {
+        key: "TRELLION_DECISION_API_KEY",
+        class: Class::ProviderIssued,
+        gen_bytes: 0,
+        consequence: "the bearer key of the decision endpoint that the knowledge-disposition \
+                      pass asks (TRELLION_DECISION_URL). Issued by that service: install the \
+                      new key on the endpoint and here together. Until both match, the pass \
+                      gets no answers and backs off; it changes nothing about indexing, so \
+                      nothing else is affected",
+        // noo-trellion runs the pass; noo-trellion-intel extends that service
+        // and holds the same file, with its background loops off.
+        consumers: &["noo-trellion", "noo-trellion-intel"],
+        required_when: Requirement::Optional,
+    },
     SecretSpec {
         key: "GRAFANA_PASSWORD",
         class: Class::ProviderIssued,
@@ -7125,6 +7142,9 @@ mod tests {
                 "NOO_FILECRED_GOOGLE_CHAT_B64",
                 "NOO_TAILSCALE_API_KEY",
                 "NOO_TAILSCALE_OAUTH_CLIENT_SECRET",
+                // The decision endpoint's key, only for an install that
+                // sets TRELLION_DECISION_URL.
+                "TRELLION_DECISION_API_KEY",
                 // The two backup passphrases left this list on 2026-09-11
                 // Backup-controller.sh refuses to run
                 // without them, so "absent" is no longer a box that simply
@@ -7462,6 +7482,7 @@ mod tests {
             ("NOO_FILECRED_GOOGLE_CHAT_B64", "provider-issued", "manual"),
             ("NOO_TAILSCALE_API_KEY", "provider-issued", "manual"),
             ("NOO_TAILSCALE_OAUTH_CLIENT_SECRET", "provider-issued", "manual"),
+            ("TRELLION_DECISION_API_KEY", "provider-issued", "manual"),
             ("GRAFANA_PASSWORD", "provider-issued", "manual"),
             ("NOO_ADMIN_PASSWORD", "provider-issued", "manual"),
             // Were external-tool/refused until 2026-09-12, pointing at
