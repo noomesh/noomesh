@@ -3415,6 +3415,8 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
         }
     }
     let waited = if pending.is_empty() { Vec::new() } else { wait_and_settle_nodes(g, &pending, me.as_deref(), &mut failed) };
+    // A group's only server staged last: say how long the group had none.
+    stagger.finish(g);
     // One line per node, whatever the others did (0.6.21: "stopped at the
     // nodes stage" hid that ctrl upgraded fine beside a failed node).
     let order: Vec<String> = rail_order.iter().cloned().chain(me.clone()).collect();
