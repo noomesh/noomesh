@@ -84,6 +84,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/cluster/nodes/{id}/forget", delete(node_forget))
         .route("/api/cluster/backends", get(cluster_backends))
         .route("/api/cluster/gpu-metrics", get(cluster_gpu_metrics))
+        .route("/api/cluster/engines", get(super::engines::engines_get))
 
         // ── Native Rust (node-agent HTTP proxies) ──
         // ── Desired-state config (DESIRED_STATE_CONFIG.md) ──
