@@ -1808,6 +1808,17 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "signing_keys",
+        name: "signing keys",
+        scope: Scope::Controller,
+        verdicts: &[Verdict::Warn, Verdict::Fail],
+        meaning: "How many ES256 keys the gateway publishes at /.well-known/jwks.json, by kid: more than one means a rolling rotation of NOO_JWT_SIGNING_KEY is under way and not finished; a refused value is named by its code.",
+        clears: "Finish the rotation: once every token the old key signed has expired (1 h after the switch), store the signing key alone with `noo security secrets rotate NOO_JWT_SIGNING_KEY --set-from-stdin` (docs/security/secrets.md, Rotating the signing key).",
+        findings: &[],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "stack_images",
         name: "stack images",
         scope: Scope::Controller,

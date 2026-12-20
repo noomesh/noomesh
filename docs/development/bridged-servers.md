@@ -58,7 +58,9 @@ public, needs no credential, is served whether or not any add-on is on, and
 carries only public members. With no signing key configured it answers
 `{"keys": []}`. The gateway signs with the key it already holds for exchanged
 agent tokens (`NOO_JWT_SIGNING_KEY`); there is no separate key and no extra
-setting. `signed` is refused at registration when that key is not set, and a
+setting. During a rolling rotation the set holds more than one key; pick the
+key by the token's `kid`, and re-fetch the set when a `kid` is not in your
+cached copy ([Rotating the signing key](../security/secrets.md#rotating-the-signing-key)). `signed` is refused at registration when that key is not set, and a
 call is refused, not sent unsigned, when it cannot be signed.
 
 **When a call is refused.** Before anything reaches the server, with a tool
