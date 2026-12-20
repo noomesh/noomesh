@@ -11643,6 +11643,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/cluster/wait": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get wait
+         * @description [native] GET /api/cluster/wait — wait until one node is ready, serves a backend, or is down.
+         */
+        get: operations["cluster_wait"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -28133,6 +28153,28 @@ export interface operations {
         };
     };
     engines_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    cluster_wait: {
         parameters: {
             query?: never;
             header?: never;

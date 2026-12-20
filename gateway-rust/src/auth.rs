@@ -2984,6 +2984,8 @@ pub const USER_READ_PATHS: &[&str] = &[
     // `model-classes`, `provision-bundle`, `proposals` are NOT here.
     "/api/cluster/status",
     "/api/cluster/nodes",
+    // A wait on one node of that list: the same audience (cluster_wait.rs).
+    "/api/cluster/wait",
     "/api/cluster/backends",
     "/api/cluster/gpu-metrics",
     "/api/cluster/replication-status",

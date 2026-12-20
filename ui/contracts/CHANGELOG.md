@@ -2,6 +2,13 @@
 
 ## 2026-12-19
 
+Added `GET /api/cluster/wait?node=&until=&backend=&wait=` (User tier and up,
+the same readers as `/api/cluster/nodes`): hold one call until a node is
+`ready`, `serving` a backend, or `down`, for at most 25 s. Answers `met`,
+`waited_s`, `status` (`absent` when the node is not listed), `status_reason`
+and `running`. `400` for a missing node or a condition that does not fit,
+`429` when the account holds 8 open waits. Additive.
+
 Added `GET /api/cluster/engines` (operator tier): the engines the gateway
 knows, read-only. Answers `{schema: 1, engines: [{name, placeable, removed,
 serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics,

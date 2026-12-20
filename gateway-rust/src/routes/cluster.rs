@@ -1287,6 +1287,7 @@ async fn node_heartbeat(
         if let Err(e) = kv.put(&node_id, payload.into()).await {
             tracing::debug!(error = %e, "NATS KV heartbeat write failed");
         }
+        crate::wait::node_changed().notify_waiters();
     }
 
     // Mirror to noo_cluster_nodes Postgres (audit/analytics).
@@ -1781,6 +1782,7 @@ async fn node_register_body(
             // than leaving "reachable again" to the next sweep. Authenticated
             // above as this node (or the stack); one node cannot name another.
             crate::node_reachability::probe_on_registration(&state, node_id);
+            crate::wait::node_changed().notify_waiters();
         }
     }
 

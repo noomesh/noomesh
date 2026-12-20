@@ -63,6 +63,7 @@ pub mod peers;
 // when the add-on is disabled or down (addons.rs contract).
 pub(crate) mod settings;
 mod mcp_registry;
+mod cluster_wait;
 mod snapshots;
 mod connections;
 mod temporal;
@@ -434,6 +435,7 @@ pub(crate) fn core_router() -> Router<Arc<AppState>> {
         .merge(harness::router())
         .merge(tasks::router())
         .merge(mcp_registry::router())
+        .merge(cluster_wait::router())
         .merge(console_piece::router())
         .merge(cli_piece::router())
         // An add-on's own web UI (`/addons/<addon>/ui/…`, its session
