@@ -137,6 +137,10 @@ type server struct {
 	tools     []Tool
 	lastErr   string
 	startedAt time.Time
+	// secretsFP is the digest of what the server's `$NAME` references
+	// resolved to when it was last started (see secretsFingerprint). Only
+	// the digest is kept, never a value.
+	secretsFP string
 }
 
 // bufio_tail keeps the last few KB of stderr for the log line that says
@@ -189,6 +193,64 @@ func dialHTTP(p Placement, lookup func(string) (string, bool), hc *http.Client) 
 	return newHTTPClient(spec.URL, headers, hc), nil
 }
 
+// secretRefNames are the `$NAME` references a placement resolves when it
+// starts: a streamable_http server's header values, a container's env
+// values. The same rule as ResolveRefs, sorted and without repeats.
+func secretRefNames(p Placement) []string {
+	var vals map[string]string
+	switch p.Transport {
+	case "streamable_http":
+		var spec httpSpec
+		if json.Unmarshal(p.Spec, &spec) == nil {
+			vals = spec.Headers
+		}
+	case transportContainer:
+		var spec containerSpec
+		if json.Unmarshal(p.Spec, &spec) == nil {
+			vals = spec.Env
+		}
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, v := range vals {
+		if name, ok := strings.CutPrefix(v, "$"); ok && isIdent(name) && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// secretsFingerprint digests what a placement's `$NAME` references resolve
+// to on this node right now. Each value enters as its own sha256, so the
+// digest holds no value. A name that does not resolve enters as a marker no
+// value produces, so set, unset and set again are three different
+// fingerprints. A placement with no references has the empty fingerprint
+// and is never restarted for a secrets change.
+//
+// SecretLookup stats the secrets file on every lookup and re-reads it only
+// when it changed, so this is cheap enough to run before every call.
+func secretsFingerprint(p Placement, lookup func(string) (string, bool)) string {
+	names := secretRefNames(p)
+	if len(names) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, n := range names {
+		h.Write([]byte(n))
+		h.Write([]byte{0})
+		if v, ok := lookup(n); ok && v != "" {
+			sum := sha256.Sum256([]byte(v))
+			h.Write([]byte{1})
+			h.Write(sum[:])
+		} else {
+			h.Write([]byte{2})
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // ───────────────────────── supervisor ─────────────────────────
 
 // Supervisor owns the live servers on this node and reports their
@@ -207,6 +269,11 @@ type Supervisor struct {
 	lookup  func(string) (string, bool)
 	mu      sync.Mutex
 	live    map[string]*server
+	// runCtx is the context Apply last ran under: the agent's own, for as
+	// long as the agent runs. A server Call restarts is started under it,
+	// never under the one request's context, so it outlives that request
+	// exactly as a server Apply started does.
+	runCtx context.Context
 }
 
 func New(cfg *config.Config, hc *http.Client, rt ContainerRuntime) *Supervisor {
@@ -252,6 +319,7 @@ func (s *Supervisor) Statuses() []Status {
 func (s *Supervisor) Apply(ctx context.Context, want []Placement) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.runCtx = ctx
 	wanted := s.resolveWanted(want)
 	// Stop what is no longer wanted, or whose spec changed.
 	for id, srv := range s.live {
@@ -277,6 +345,8 @@ func (s *Supervisor) Apply(ctx context.Context, want []Placement) {
 			}
 			srv.startedAt = time.Now()
 			slog.Info("mcpsrv.started", "server", id, "transport", p.Transport)
+		} else if s.secretsChanged(srv) {
+			s.stopForSecrets(srv)
 		}
 		if srv.client == nil {
 			// A previous start failed; try again this tick.
@@ -363,6 +433,7 @@ func (s *Supervisor) resolveWanted(want []Placement) map[string]Placement {
 }
 
 func (s *Supervisor) start(ctx context.Context, srv *server) error {
+	srv.secretsFP = secretsFingerprint(srv.placement, s.lookup)
 	switch srv.placement.Transport {
 	case transportContainer:
 		c, err := startContainer(ctx, s.runtime, srv.placement, s.lookup)
@@ -480,21 +551,72 @@ func (s *Supervisor) report(ctx context.Context, id string, tools []Tool) error 
 	return nil
 }
 
+// secretsChanged reports whether the server's `$NAME` references resolve
+// to something other than what its last start resolved. Called with s.mu
+// held.
+func (s *Supervisor) secretsChanged(srv *server) bool {
+	return secretsFingerprint(srv.placement, s.lookup) != srv.secretsFP
+}
+
+// stopForSecrets stops a server whose secrets changed, so the next start
+// resolves them again: with the new value after `noo node mcp-secret set`,
+// and refusing with ResolveRefs's "unresolved secret reference(s)" after
+// `unset`. Called with s.mu held. The log names the server, never a value.
+func (s *Supervisor) stopForSecrets(srv *server) {
+	slog.Info("mcpsrv.stopping", "server", srv.placement.ID, "reason", "its secrets changed")
+	if srv.client != nil {
+		_ = srv.client.Close()
+	}
+	srv.client = nil
+}
+
+// restartForSecrets stops and starts a server whose secrets changed, under
+// the agent's own context (runCtx). Called with s.mu held.
+func (s *Supervisor) restartForSecrets(srv *server) {
+	s.stopForSecrets(srv)
+	ctx := s.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.start(ctx, srv); err != nil {
+		srv.lastErr = err.Error()
+		slog.Warn("mcpsrv.start_failed", "server", srv.placement.ID, "transport", srv.placement.Transport, "error", err)
+		return
+	}
+	srv.lastErr = ""
+	srv.startedAt = time.Now()
+	slog.Info("mcpsrv.started", "server", srv.placement.ID, "transport", srv.placement.Transport, "reason", "its secrets changed")
+}
+
 // Call runs one tool on a live server — the node-side half of the bridge
 // (phase C calls this through POST /api/mcp/{server}/call).
+//
+// Before the call, the server's `$NAME` references are resolved again
+// against the node's secrets file. When what they resolve to changed since
+// the server last started, that one server is restarted first, so the call
+// goes out with the value the file holds now: a replaced secret is used
+// from the next call on, and a removed one makes the call refuse, naming
+// the missing reference. A server whose start failed is started again here
+// only when its secrets changed since that attempt; every other retry stays
+// with Apply.
 func (s *Supervisor) Call(ctx context.Context, id, tool string, args json.RawMessage) (json.RawMessage, error) {
 	s.mu.Lock()
 	srv, ok := s.live[id]
 	var client Client
+	var lastErr string
 	if ok {
+		if s.secretsChanged(srv) {
+			s.restartForSecrets(srv)
+		}
 		client = srv.client
+		lastErr = srv.lastErr
 	}
 	s.mu.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("no MCP server %q is placed on this node", id)
 	}
 	if client == nil {
-		return nil, fmt.Errorf("MCP server %q is not running: %s", id, srv.lastErr)
+		return nil, fmt.Errorf("MCP server %q is not running: %s", id, lastErr)
 	}
 	return client.CallTool(ctx, tool, args)
 }

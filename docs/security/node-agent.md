@@ -1145,11 +1145,17 @@ sudo "$(command -v noo)" node mcp-secret unset EXAMPLE_AUTH
   honours it.
 
 **No restart.** The agent checks the file's inode, modification time and size
-at each lookup and re-reads it when they changed, so a value written here is
-used by the next placement start or retry. A placement that failed with
-`unresolved secret reference(s)` is retried on the agent's next reconcile
-tick, so it starts once the name exists. A missing file reads as no secrets;
-an unreadable one reads as no secrets until it is readable again.
+at each lookup and re-reads it when they changed. Before every call to a
+bridged server it resolves that server's `$NAME` references again; when what
+they resolve to changed since the server started, that one server is
+restarted first. So after `set` the next call carries the new value, and
+after `unset` the next call is refused with `unresolved secret reference(s)
+[NAME]` and nothing is sent. The agent's reconcile tick does the same for a
+server nobody is calling. A server that uses no `$NAME`, or whose names did
+not change, is not restarted. A placement that failed with `unresolved secret
+reference(s)` starts on its next call or tick once the name exists. A missing
+file reads as no secrets; an unreadable one reads as no secrets until it is
+readable again.
 
 A server's environment is **built**, never inherited: `LANG`, `LC_ALL`, `TZ`
 plus its own resolved values (`PATH` and `HOME` come from the image). The
