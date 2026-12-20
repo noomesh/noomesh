@@ -14,17 +14,18 @@
 //! descriptor is gateway-only data that later slices grow (a GPU hold, card
 //! pinning, a VRAM estimate).
 //!
-//! Two kinds of question, kept apart because the sites that ask them differ:
-//! - by KEY (`serves_chat`, `exposes_vllm_metrics`, [`Engine::from_key`]): a
-//!   lane of a kind is that kind (`vllm:b` serves chat as `vllm` does), and a
-//!   malformed key is no engine;
-//! - by NAME (`is_user_job_backend`, `is_agent_probed`, `is_probe_backend`):
-//!   the sites take an operator's or a user's word for an engine and have
-//!   always matched it exactly, so `vllm:b` is not `vllm` there.
+//! A capability belongs to the engine KIND. An instance of an engine (a
+//! backend key, `<engine>` or `<engine>:<lane>`, on some node) differs from
+//! another only in where it is and what it holds, so every question about a
+//! key is answered by its kind: `vllm:b` serves chat, is a job backend a user
+//! may prefer and is health-probed as `vllm` is, and a malformed key is no
+//! engine ([`Engine::from_key`]).
 //!
-//! Where two sites' sets differ today the difference is a capability of its
-//! own, named for what the site decides, and the test module pins every old
-//! literal beside its derived list.
+//! The one question asked of a bare NAME is `is_probe_backend`: it validates a
+//! `harness probe --backend` value, a wire word of that command and not a key.
+//!
+//! Where an engine's descriptor says no to one capability its siblings say yes
+//! to, the line in the table carries the reason.
 
 use crate::backend_key;
 
@@ -65,10 +66,11 @@ pub struct Descriptor {
     /// May serve chat: a class candidate may name it, and the chat resolver
     /// and the class table scan its lanes.
     pub serves_chat: bool,
-    /// A user account may name it as a job's preferred backend (exact name).
+    /// A user account may name it, or a lane of it, as a job's preferred
+    /// backend.
     pub user_job_backend: bool,
-    /// The node-dispatch health check probes it through the node agent
-    /// (exact name).
+    /// The node-dispatch health check probes it, or a lane of it, through the
+    /// node agent.
     pub agent_probed: bool,
     /// Its `/metrics` page is vLLM's exposition, so the gateway scrapes it.
     pub exposes_vllm_metrics: bool,
@@ -95,7 +97,11 @@ const fn d(
 const TABLE: [Descriptor; 9] = [
     //                                    placeable removed chat   job    probed metrics wire
     d(Engine::Vllm, "vllm", true, false, true, true, true, true, true),
-    d(Engine::VllmSecondary, "vllm-secondary", true, false, true, false, false, true, false),
+    // Not probed: the probe names the backend in `X-Noo-Backend`, and the node
+    // agent's inference proxy honours that hint only for a kind it has a port
+    // for (`BackendPorts` has no `vllm-secondary`), so the probe would reach
+    // some other backend and report this one reachable.
+    d(Engine::VllmSecondary, "vllm-secondary", true, false, true, true, false, true, false),
     d(Engine::Ollama, "ollama", true, false, true, true, true, false, true),
     d(Engine::Llamacpp, "llamacpp", true, false, true, true, true, false, true),
     d(Engine::Airllm, "airllm", true, false, false, false, false, false, false),
@@ -169,14 +175,16 @@ pub fn user_job_backends() -> Vec<&'static str> {
     names_where(|d| d.user_job_backend)
 }
 
-/// Whether `name` is exactly a backend a user account may prefer.
-pub fn is_user_job_backend(name: &str) -> bool {
-    Engine::from_name(name).is_some_and(|e| e.descriptor().user_job_backend)
+/// Whether the key's kind is a backend a user account may prefer for a job
+/// (any lane; a malformed key: no).
+pub fn is_user_job_backend(key: &str) -> bool {
+    Engine::from_key(key).is_some_and(|e| e.descriptor().user_job_backend)
 }
 
-/// Whether `name` is exactly a backend the node-dispatch health check probes.
-pub fn is_agent_probed(name: &str) -> bool {
-    Engine::from_name(name).is_some_and(|e| e.descriptor().agent_probed)
+/// Whether the key's kind is probed by the node-dispatch health check (any
+/// lane; a malformed key: no).
+pub fn is_agent_probed(key: &str) -> bool {
+    Engine::from_key(key).is_some_and(|e| e.descriptor().agent_probed)
 }
 
 /// The values `harness probe --backend` accepts.
@@ -228,6 +236,8 @@ mod tests {
     const OLD_INFERENCE_TYPES: [&str; 4] = ["vllm", "vllm-secondary", "ollama", "llamacpp"];
     const OLD_CLASS_BACKEND_KINDS: [&str; 4] = ["vllm", "vllm-secondary", "ollama", "llamacpp"];
     const OLD_USER_JOB_BACKENDS: &[&str] = &["vllm", "ollama", "llamacpp"];
+    /// The kinds a user may prefer now: the old three plus `vllm-secondary`.
+    const USER_JOB_KINDS: [&str; 4] = ["vllm", "vllm-secondary", "ollama", "llamacpp"];
     const OLD_METRICS_BACKENDS: &[&str] = &["vllm", "vllm-secondary"];
     const OLD_PROBE_BACKENDS: [&str; 4] = ["vllm", "llamacpp", "ollama", "openai"];
     const OLD_AGENT_PROBED: [&str; 3] = ["vllm", "llamacpp", "ollama"];
@@ -272,7 +282,12 @@ mod tests {
         assert_eq!(chat_kinds(), OLD_INFERENCE_TYPES, "coordinator::classes INFERENCE_TYPES");
         assert_eq!(chat_kinds(), OLD_CLASS_BACKEND_KINDS, "routes::cluster CLASS_BACKEND_KINDS");
         assert_eq!(chat_kinds(), ["vllm", "vllm-secondary", "ollama", "llamacpp"], "coordinator::backend inference_types");
-        assert_eq!(user_job_backends(), OLD_USER_JOB_BACKENDS, "routes::admin USER_JOB_BACKENDS");
+        // Same members as the old literal, plus vllm-secondary (a kind of one
+        // capability set with vllm for the job it can take).
+        let mut kinds = user_job_backends();
+        kinds.retain(|k| *k != "vllm-secondary");
+        assert_eq!(kinds, OLD_USER_JOB_BACKENDS, "routes::admin USER_JOB_BACKENDS");
+        assert_eq!(user_job_backends(), USER_JOB_KINDS);
         assert_eq!(metrics_kinds(), OLD_METRICS_BACKENDS, "backend_metrics METRICS_BACKENDS");
         let mut probe = probe_backends();
         probe.sort_unstable();
@@ -293,28 +308,61 @@ mod tests {
             assert_eq!(serves_chat(&key), OLD_INFERENCE_TYPES.contains(&kind), "serves_chat({key:?})");
             assert_eq!(serves_chat(&key), OLD_CLASS_BACKEND_KINDS.contains(&kind), "class kind {key:?}");
             assert_eq!(exposes_vllm_metrics(&key), OLD_METRICS_BACKENDS.contains(&kind), "metrics {key:?}");
-            // The exact-name sites never read a lane: `vllm:b` is not `vllm`.
-            assert_eq!(is_user_job_backend(&key), OLD_USER_JOB_BACKENDS.contains(&key.as_str()), "user job {key:?}");
+            // By kind, any lane: `vllm:b` is `vllm`; a malformed key is no kind.
+            let well_formed = backend_key::parse(&key).is_ok();
+            assert_eq!(is_user_job_backend(&key), well_formed && USER_JOB_KINDS.contains(&kind), "user job {key:?}");
+            assert_eq!(is_agent_probed(&key), well_formed && OLD_AGENT_PROBED.contains(&kind), "agent probe {key:?}");
+            // The one name check left: a `harness probe --backend` wire word.
             assert_eq!(is_probe_backend(&key), OLD_PROBE_BACKENDS.contains(&key.as_str()), "probe {key:?}");
-            assert_eq!(is_agent_probed(&key), matches!(key.as_str(), "vllm" | "llamacpp" | "ollama"), "agent probe {key:?}");
         }
     }
 
-    /// Where two sites' sets differ today. Each is a question for review, not
-    /// a decision made here.
+    /// The rule: a capability belongs to the engine kind, so every instance of
+    /// a kind (bare or on any lane, on any node) has the same capabilities.
+    /// This replaces the pin of the old exact-name differences. What still
+    /// differs between KINDS is deliberate and named here.
     #[test]
-    fn the_known_disagreements_are_pinned_as_they_are() {
-        // Chat sites accept vllm-secondary; the user-job and node-dispatch
-        // probe sites do not.
-        assert!(serves_chat("vllm-secondary") && !is_user_job_backend("vllm-secondary") && !is_agent_probed("vllm-secondary"));
-        // Lanes: kind sites take `vllm:b`, exact-name sites refuse it.
-        assert!(serves_chat("vllm:b") && !is_user_job_backend("vllm:b") && !is_agent_probed("vllm:b"));
-        // Metrics: only the vLLM kinds, though llama.cpp and Ollama serve chat.
+    fn every_instance_of_a_kind_has_the_capabilities_of_its_kind() {
+        for e in Engine::ALL {
+            for lane in ["b", "gpu1", "0"] {
+                let key = format!("{}:{lane}", e.name());
+                let d = e.descriptor();
+                assert_eq!(serves_chat(&key), d.serves_chat, "{key} chat");
+                assert_eq!(is_user_job_backend(&key), d.user_job_backend, "{key} user job");
+                assert_eq!(is_agent_probed(&key), d.agent_probed, "{key} probed");
+                assert_eq!(exposes_vllm_metrics(&key), d.exposes_vllm_metrics, "{key} metrics");
+                assert_eq!(serves_chat(e.name()), serves_chat(&key), "{key}");
+                assert_eq!(is_user_job_backend(e.name()), is_user_job_backend(&key), "{key}");
+                assert_eq!(is_agent_probed(e.name()), is_agent_probed(&key), "{key}");
+                assert_eq!(exposes_vllm_metrics(e.name()), exposes_vllm_metrics(&key), "{key}");
+            }
+        }
+        // vllm-secondary takes a user's job exactly as vllm does.
+        assert!(is_user_job_backend("vllm") && is_user_job_backend("vllm:b") && is_user_job_backend("vllm-secondary") && is_user_job_backend("vllm-secondary:b"));
+        // The one capability it does not share: the health probe cannot yet
+        // reach it (see the table).
+        assert!(is_agent_probed("vllm") && is_agent_probed("vllm:b") && !is_agent_probed("vllm-secondary"));
+        // Differences between kinds that remain on purpose:
+        // metrics: only the vLLM kinds, though llama.cpp and Ollama serve chat.
         assert!(exposes_vllm_metrics("vllm") && exposes_vllm_metrics("vllm-secondary") && !exposes_vllm_metrics("llamacpp"));
         // The harness probe takes `openai`, which no placement site knows.
         assert!(is_probe_backend("openai") && !serves_chat("openai") && Engine::from_name("openai").is_some_and(|e| !e.descriptor().placeable));
         // airllm is placeable and in no chat list.
         assert!(Engine::Airllm.descriptor().placeable && !serves_chat("airllm"));
+    }
+
+    #[test]
+    fn a_lane_or_secondary_is_a_job_backend_and_a_lane_is_probed_but_other_kinds_are_neither() {
+        for k in ["vllm", "vllm:b", "vllm:gpu1", "vllm-secondary", "vllm-secondary:b", "ollama", "llamacpp"] {
+            assert!(is_user_job_backend(k), "{k}");
+        }
+        for k in ["vllm", "vllm:b", "vllm:gpu1", "ollama", "llamacpp"] {
+            assert!(is_agent_probed(k), "{k}");
+        }
+        for k in ["airllm", "airllm:b", "reranker", "reranker:b", "harness", "embedding", "openai", "tei", "", "vllm:", ":b", "vllm:b:c", "vllm:B", "Vllm"] {
+            assert!(!is_user_job_backend(k), "{k:?} job");
+            assert!(!is_agent_probed(k), "{k:?} probe");
+        }
     }
 
     #[test]
@@ -380,14 +428,14 @@ mod tests {
     }
 
     #[test]
-    fn a_user_job_names_only_the_exact_user_backends() {
+    fn a_user_job_names_an_inference_kind_or_a_lane_of_one() {
         let p = serde_json::json!({});
-        for b in OLD_USER_JOB_BACKENDS.iter().copied() {
+        for b in ["vllm", "ollama", "llamacpp", "vllm-secondary", "vllm:b", "vllm:gpu1", "vllm-secondary:b"] {
             assert!(crate::routes::admin::user_submit_refusal("inference", &p, Some(b), None, None, false).is_ok(), "{b}");
         }
-        for b in ["vllm-secondary", "vllm:b", "airllm", "tensorrt"] {
+        for b in ["airllm", "tensorrt", "reranker", "harness", "embedding", "openai", "vllm:", "vllm:b:c", "Vllm"] {
             match crate::routes::admin::user_submit_refusal("inference", &p, Some(b), None, None, false) {
-                Err(crate::routes::AppError::BadRequest(m)) => assert!(m.contains("one of: vllm, ollama, llamacpp"), "{b}: {m}"),
+                Err(crate::routes::AppError::BadRequest(m)) => assert!(m.contains("one of: vllm, vllm-secondary, ollama, llamacpp"), "{b}: {m}"),
                 other => panic!("{b}: {other:?}"),
             }
         }
