@@ -417,6 +417,10 @@ fn register_into(l: &Listeners) {
         l.add(kind, |_| crate::coordinator::classes::invalidate_placement_caches());
     }
     l.add(Kind::Job, |_| crate::scheduler_engine::wake_dispatch());
+    // A node or placement change wakes the node waits, which re-read the list.
+    for kind in [Kind::Placement, Kind::Node] {
+        l.add(kind, |_| crate::wait::node_changed().notify_waiters());
+    }
 }
 
 /// Register the listeners every process has. Called once at startup.

@@ -23058,6 +23058,29 @@
           }
         }
       }
+    },
+    "/api/cluster/wait": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get wait",
+        "description": "[native] GET /api/cluster/wait \u2014 wait until one node is ready, serves a backend, or is down.",
+        "operationId": "cluster_wait",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

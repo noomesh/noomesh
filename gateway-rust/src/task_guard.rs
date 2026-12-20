@@ -807,7 +807,7 @@ pub async fn apply_approved(
 /// party in its query, and a tool added later must be listed here before it is available. A test
 /// pins that each is still LOW risk.
 pub const CEILING_ALLOWED: &[&str] = &[
-    "noo_tool_search", "noo_rag_query", "noo_rag_status", "noo_cluster_status", "noo_memory_search",
+    "noo_tool_search", "noo_rag_query", "noo_rag_status", "noo_cluster_status", "noo_cluster_wait", "noo_memory_search",
     "noo_conversation_context", "noo_graph_search_entities", "noo_graph_entity_detail", "noo_graph_neighbors",
     "noo_graph_stats", "noo_graph_explain_path", "noo_graph_semantic_search", "noo_graph_classify_intent",
     "noo_graph_search_clusters", "noo_recall_search", "noo_recall_traversals", "noo_recall_status",

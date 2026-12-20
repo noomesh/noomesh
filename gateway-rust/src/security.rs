@@ -114,7 +114,7 @@ pub fn classify_tool_risk(tool_name: &str, args: &Value) -> RiskLevel {
     let base = match tool_name {
         // Low: read-only queries, search, status checks
         "noo_tool_search" | "noo_rag_query" | "noo_rag_status"
-        | "noo_cluster_status" | "noo_memory_search" | "noo_web_search"
+        | "noo_cluster_status" | "noo_cluster_wait" | "noo_memory_search" | "noo_web_search"
         | "noo_conversation_context" | "noo_graph_search_entities"
         | "noo_graph_entity_detail" | "noo_graph_neighbors" | "noo_graph_stats"
         | "noo_graph_navigate" | "noo_graph_traverse_with_intent"
@@ -750,6 +750,7 @@ mod tests {
         let args = json!({});
         assert_eq!(classify_tool_risk("noo_rag_query", &args), RiskLevel::Low);
         assert_eq!(classify_tool_risk("noo_cluster_status", &args), RiskLevel::Low);
+        assert_eq!(classify_tool_risk("noo_cluster_wait", &args), RiskLevel::Low);
         assert_eq!(classify_tool_risk("noo_memory_search", &args), RiskLevel::Low);
     }
 
