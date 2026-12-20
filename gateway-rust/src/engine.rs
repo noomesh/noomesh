@@ -227,6 +227,30 @@ pub fn check_placeable(key: &str) -> Result<Engine, String> {
     }
 }
 
+/// The registry as the read-only engines route serves it: `schema` says which
+/// shape this is (it grows by adding fields, never by changing one), and each
+/// engine carries its name and every capability of its [`Descriptor`] under
+/// the field names of the struct. A client derives "may be placed" as
+/// `placeable && !removed`, the rule of [`known_engines`].
+pub fn registry_json() -> serde_json::Value {
+    let engines: Vec<serde_json::Value> = TABLE
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "name": d.name,
+                "placeable": d.placeable,
+                "removed": d.removed,
+                "serves_chat": d.serves_chat,
+                "user_job_backend": d.user_job_backend,
+                "agent_probed": d.agent_probed,
+                "exposes_vllm_metrics": d.exposes_vllm_metrics,
+                "harness_probe_wire": d.harness_probe_wire,
+            })
+        })
+        .collect();
+    serde_json::json!({ "schema": 1, "engines": engines })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

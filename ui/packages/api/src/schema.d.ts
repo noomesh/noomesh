@@ -11623,6 +11623,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/cluster/engines": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get engines
+         * @description [native] GET /api/cluster/engines: the engines this gateway knows, each with its name and capabilities, under a `schema` number. A user-tier account does not reach it (a GET under `/api/cluster` outside the user read list is the operator tier's), the same gate as `/api/cluster/model-classes`.
+         */
+        get: operations["engines_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -28098,6 +28118,28 @@ export interface operations {
                 };
             };
         };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    engines_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description OK */
             200: {

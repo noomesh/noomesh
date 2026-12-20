@@ -21,6 +21,7 @@ mod cli_piece;
 mod console_piece;
 pub(crate) mod artifacts;
 mod model_set_retry;
+mod engines;
 mod node_workload_placements;
 mod bootstrap;
 pub(crate) use bootstrap::self_agent_base;

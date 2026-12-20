@@ -1,5 +1,13 @@
 # Contract changes
 
+## 2026-12-19
+
+Added `GET /api/cluster/engines` (operator tier): the engines the gateway
+knows, read-only. Answers `{schema: 1, engines: [{name, placeable, removed,
+serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics,
+harness_probe_wire}]}`. A field may be added without a new `schema`; it
+changes only if a field's meaning does. Additive.
+
 ## 2026-12-15
 
 Added `POST /api/cluster/nodes/{node_id}/gpu/cards/hold` and

@@ -23035,6 +23035,29 @@
           }
         }
       }
+    },
+    "/api/cluster/engines": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get engines",
+        "description": "[native] GET /api/cluster/engines: the engines this gateway knows, each with its name and capabilities, under a `schema` number. A user-tier account does not reach it (a GET under `/api/cluster` outside the user read list is the operator tier's), the same gate as `/api/cluster/model-classes`.",
+        "operationId": "engines_get",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

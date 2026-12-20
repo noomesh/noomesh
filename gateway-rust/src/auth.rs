@@ -6754,6 +6754,7 @@ mod user_read_allowlist_tests {
         "/api/cluster/nodes/host3/desired-config",
         "/api/cluster/maintenance",
         "/api/cluster/model-classes",
+        "/api/cluster/engines",
         "/api/cluster/self-node",
         "/api/cluster/proposals/p1",
         "/api/cluster/provision-bundle/host3/status",
