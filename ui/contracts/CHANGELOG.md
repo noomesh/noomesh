@@ -1,5 +1,33 @@
 # Contract changes
 
+## 2026-12-20
+
+Added `GET /api/security/signing-keys` (operator only): the ES256 key set the
+gateway publishes at `/.well-known/jwks.json`, by `kid` only: the signing key,
+the verification-only keys of a rolling rotation, how many are published, and
+the code naming a refused value. No key material. Additive.
+
+## 2026-12-19
+
+Added `GET /api/cluster/wait?node=&until=&backend=&wait=` (User tier and up,
+the same readers as `/api/cluster/nodes`): hold one call until a node is
+`ready`, `serving` a backend, or `down`, for at most 25 s. Answers `met`,
+`waited_s`, `status` (`absent` when the node is not listed), `status_reason`
+and `running`. `400` for a missing node or a condition that does not fit,
+`429` when the account holds 8 open waits. Additive.
+
+Added `GET /api/cluster/engines` (operator tier): the engines the gateway
+knows, read-only. Answers `{schema: 1, engines: [{name, placeable, removed,
+serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics,
+harness_probe_wire}]}`. A field may be added without a new `schema`; it
+changes only if a field's meaning does. Additive.
+
+Added `GET /api/security/mcp-file-store` (operator only): whether the
+directory that keeps files a bridged MCP server returns takes a private file,
+whether the gateway's uid owns it, the account-directory count and how many
+are not private, the bytes held and the largest account's, and the size,
+account and retention limits. Counts and sizes only. Additive.
+
 ## 2026-12-15
 
 Added `POST /api/cluster/nodes/{node_id}/gpu/cards/hold` and

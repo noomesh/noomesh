@@ -119,6 +119,7 @@ static JOB_FINISHED: Notify = Notify::const_new();
 static OP_FINISHED: Notify = Notify::const_new();
 static TASK_CHANGED: Notify = Notify::const_new();
 static BATCH_CHANGED: Notify = Notify::const_new();
+static NODE_CHANGED: Notify = Notify::const_new();
 
 /// Woken when a job reaches a terminal state on this instance.
 pub fn job_finished() -> &'static Notify {
@@ -139,6 +140,13 @@ pub fn task_changed() -> &'static Notify {
 /// cancelled or is failed by the sweep on this instance.
 pub fn batch_changed() -> &'static Notify {
     &BATCH_CHANGED
+}
+
+/// Woken when a node record or a placement may have changed: a heartbeat or
+/// a registration written on this instance, and the change feed's `node`
+/// and `placement` kinds from any instance (`routes/cluster_wait.rs`).
+pub fn node_changed() -> &'static Notify {
+    &NODE_CHANGED
 }
 
 #[cfg(test)]
@@ -300,13 +308,13 @@ mod tests {
         assert!(slots.acquire("alice", "x").is_ok());
     }
 
-    /// The job, op and batch status tools declare `wait` with the gateway's bound
+    /// The job, op, batch status and node wait tools declare `wait` with the gateway's bound
     /// and a door timeout that outlasts it.
     #[test]
     fn the_status_tools_declare_wait_with_its_bounds() {
         for raw in [include_str!("../mcp-tools.json"), include_str!("../mcp-tools-local.json")] {
             let manifest: serde_json::Value = serde_json::from_str(raw).expect("manifest parses");
-            for name in ["noo_job_status", "noo_op_status", "noo_inference_batch_status"] {
+            for name in ["noo_job_status", "noo_op_status", "noo_inference_batch_status", "noo_cluster_wait"] {
                 let tool = manifest["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} is declared"));
                 let wait = &tool["input_schema"]["properties"]["wait"];
                 let int = wait["anyOf"].as_array().expect("wait is optional").iter().find(|v| v["type"] == "integer").expect("an integer");

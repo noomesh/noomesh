@@ -297,8 +297,28 @@ pub fn mcp_tools(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let tools = result["tools"].as_array().unwrap_or(&empty);
     if tools.is_empty() {
         println!("{}", ui::muted("no MCP tools discovered"));
-        return Ok(0);
+    } else {
+        print_tools_table(&base, tools);
     }
+    // A registered server whose tools the door did not list: say why, rather
+    // than leave the operator to compare `server list` with this table.
+    match crate::http::get_json_try(g, "/api/mcp/servers", true, 15) {
+        Ok(servers) => {
+            let listed: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+            let missing = unlisted_servers(&servers, &listed);
+            if !missing.is_empty() {
+                println!("{}", ui::section("not listed"));
+                for (id, n, why) in &missing {
+                    println!("  {id}: {n} tool(s) not listed: {why}");
+                }
+            }
+        }
+        Err(e) => println!("{}", ui::warn(&format!("could not read the server registry to explain unlisted tools: {e}"))),
+    }
+    Ok(0)
+}
+
+fn print_tools_table(base: &str, tools: &[Value]) {
     println!("{}", ui::header("mcp tools", Some(&format!("hub {base} · {} tools", tools.len()))));
     println!();
     let rows: Vec<Vec<String>> = tools
@@ -313,7 +333,44 @@ pub fn mcp_tools(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         })
         .collect();
     print!("{}", ui::table(&[Col::left("name"), Col::left("source"), Col::left("description")], &rows));
-    Ok(0)
+}
+
+/// Registered servers that have discovered tools yet appear nowhere in the
+/// door's `tools/list`, as (id, tool count, reason). A listed name
+/// `mcp_<id>_<tool>` belongs to the LONGEST registered id that prefixes it,
+/// the gateway's own rule, so `git_ro_log` credits `git_ro`, not `git`.
+fn unlisted_servers(servers: &Value, listed: &[&str]) -> Vec<(String, i64, String)> {
+    let empty = Vec::new();
+    let rows = servers["servers"].as_array().unwrap_or(&empty);
+    let ids: Vec<&str> = rows.iter().filter_map(|s| s["id"].as_str()).collect();
+    let seen: std::collections::HashSet<&str> = listed
+        .iter()
+        .filter_map(|name| {
+            let rest = name.strip_prefix("mcp_")?;
+            ids.iter()
+                .copied()
+                .filter(|id| rest.strip_prefix(*id).and_then(|r| r.strip_prefix('_')).is_some_and(|t| !t.is_empty()))
+                .max_by_key(|id| id.len())
+        })
+        .collect();
+    let mut out = Vec::new();
+    for s in rows {
+        let (Some(id), n) = (s["id"].as_str(), s["tools"].as_i64().unwrap_or(0)) else { continue };
+        if n == 0 || seen.contains(id) {
+            continue;
+        }
+        let why = if s["enabled"].as_bool() == Some(false) {
+            format!("disabled (`noo mcp server enable {id}`)")
+        } else {
+            match s["running_placements"].as_i64() {
+                Some(0) => format!("no running placement (`noo mcp server show {id}`)"),
+                None => format!("not listed by the door; `noo mcp server show {id}` shows its placements"),
+                Some(_) => "enabled, with a running placement and discovered tools, yet the door listed none of them; a gateway log line mcp_bridge_catalog_query_failed means its catalog read failed".to_string(),
+            }
+        };
+        out.push((id.to_string(), n, why));
+    }
+    out
 }
 
 /// The hub's catalog tags each tool `source: noo|external`, but the MCP
@@ -417,9 +474,9 @@ pub fn mcp_external_setup(g: &Globals, args: &[String]) -> Result<i32, Unhandled
 // vocabulary, node must be registered) is enforced by the gateway, so this
 // side only shapes the request and prints the answer.
 //
-// Phase A is the RECORD. Nothing here starts a server or reaches its
-// tools — the node-side supervisor (phase B) and the bridge (phase C) do
-// that — and the gateway's replies say so.
+// This side is the RECORD. Nothing here starts a server or calls its tools:
+// a node starts what is placed on it when it next reconciles and reports the
+// tools it found, and the gateway's bridge serves them.
 // ═══════════════════════════════════════════════════════════════════════
 
 const SERVER_ADD_USAGE: &str = "usage: noo mcp server add <id> --transport http \
@@ -605,11 +662,24 @@ pub fn mcp_server_show(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     }
     println!("{}", ui::section("tools"));
     let tools = s["tools"].as_array().unwrap_or(&empty);
-    if tools.is_empty() { println!("{}", ui::muted("none discovered yet (node-side discovery arrives with phase B)")); }
+    if tools.is_empty() { println!("{}", ui::muted(&no_tools_reason(id, pl))); }
     for t in tools {
         println!("  {}  {}", t["name"].as_str().unwrap_or("?"), ui::muted(&truncate(t["description"].as_str().unwrap_or(""), 70)));
     }
     Ok(0)
+}
+
+/// Why `noo mcp server show` has no tools to list, from the placements it
+/// printed just above: not placed, placed but none running, or running and
+/// simply not reported yet (or reported empty).
+fn no_tools_reason(id: &str, placements: &[Value]) -> String {
+    if placements.is_empty() {
+        format!("none: not placed (`noo mcp place {id} <node>`)")
+    } else if !placements.iter().any(|p| p["desired_state"].as_str() == Some("running")) {
+        "none: no placement is running".to_string()
+    } else {
+        "none discovered yet: the node has not started it yet, or it answered no tools".to_string()
+    }
 }
 
 fn mcp_server_set_enabled(g: &Globals, args: &[String], enabled: bool) -> Result<i32, Unhandled> {
@@ -933,5 +1003,66 @@ mod tests {
         let (base, url) = door_url(&g);
         assert_eq!(base, "https://gw.example:8080");
         assert_eq!(url, "https://gw.example:8080/mcp/operator");
+    }
+
+    fn registry(rows: Value) -> Value { json!({ "servers": rows }) }
+
+    /// Every reason a server's tools can be missing from the door is named,
+    /// and a server whose tools are listed, or that has none, is not.
+    /// Mutation: drop a branch, or report a listed or empty server.
+    #[test]
+    fn an_unlisted_server_is_given_its_reason() {
+        let reg = registry(json!([
+            { "id": "off", "enabled": false, "running_placements": 1, "tools": 3 },
+            { "id": "idle", "enabled": true, "running_placements": 0, "tools": 2 },
+            { "id": "old", "enabled": true, "tools": 4 },
+            { "id": "odd", "enabled": true, "running_placements": 1, "tools": 5 },
+            { "id": "fine", "enabled": true, "running_placements": 1, "tools": 1 },
+            { "id": "empty", "enabled": true, "running_placements": 1, "tools": 0 },
+        ]));
+        let got = unlisted_servers(&reg, &["mcp_fine_read"]);
+        let by = |id: &str| got.iter().find(|(i, ..)| i == id).map(|(_, n, w)| (*n, w.clone()));
+        assert_eq!(by("off").unwrap(), (3, "disabled (`noo mcp server enable off`)".to_string()));
+        assert_eq!(by("idle").unwrap(), (2, "no running placement (`noo mcp server show idle`)".to_string()));
+        assert!(by("old").unwrap().1.starts_with("not listed by the door; `noo mcp server show old`"));
+        assert!(by("odd").unwrap().1.contains("mcp_bridge_catalog_query_failed"));
+        assert!(by("fine").is_none(), "a server whose tools are listed is not reported");
+        assert!(by("empty").is_none(), "a server with no tools is not reported");
+        assert_eq!(got.len(), 4);
+    }
+
+    /// A listed `mcp_git_ro_log` belongs to `git_ro`, the longest matching
+    /// id, so `git` is still reported as unlisted. Mutation: credit the
+    /// first or shortest matching id.
+    #[test]
+    fn a_listed_tool_belongs_to_the_longest_matching_id() {
+        let reg = registry(json!([
+            { "id": "git", "enabled": true, "running_placements": 1, "tools": 2 },
+            { "id": "git_ro", "enabled": true, "running_placements": 1, "tools": 2 },
+        ]));
+        let got = unlisted_servers(&reg, &["mcp_git_ro_log"]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "git");
+        assert!(unlisted_servers(&reg, &["mcp_git_ro_log", "mcp_git_status"]).is_empty());
+    }
+
+    /// `server show` names why there are no tools from the placements it
+    /// printed. Mutation: collapse the branches.
+    #[test]
+    fn show_says_why_no_tools_are_listed() {
+        assert!(no_tools_reason("rhaddon", &[]).contains("not placed") && no_tools_reason("rhaddon", &[]).contains("noo mcp place rhaddon <node>"));
+        let stopped = [json!({ "node_id": "node_a", "desired_state": "stopped" })];
+        assert_eq!(no_tools_reason("rhaddon", &stopped), "none: no placement is running");
+        let running = [json!({ "node_id": "node_a", "desired_state": "running" })];
+        assert!(no_tools_reason("rhaddon", &running).contains("has not started it yet"));
+    }
+
+    /// Text an operator reads names no phase that has landed. Mutation: put
+    /// "phase B" back in a string.
+    #[test]
+    fn user_facing_text_names_no_phase() {
+        let src = crate::test_src::own_code(include_str!("mcp.rs"));
+        assert!(!src.contains("phase B"));
+        assert!(crate::test_src::fn_body(&src, "fn no_tools_reason(").contains("noo mcp place"));
     }
 }

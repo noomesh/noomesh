@@ -1500,6 +1500,10 @@ pub fn cluster_place(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let PlaceArgs { node, backend, model, port, tls, image, stopped, force, mut role, kind, mut env_changes, on, keep_warm, retune, gpu } =
         parse_place_with(&mut Args::new(args))?;
     let (node, backend, model) = (&node, &backend, &model);
+    // The gateway names the engines once per run; its refusal stays the last word.
+    if let Err(why) = crate::engines::check(&crate::engines::fetch(g), backend) {
+        crate::output::fail(g.json, crate::output::ExitCode::Usage, "engine_unknown", &why, None);
+    }
     if let Some(why) = auto_model_refusal(backend, model) {
         crate::output::fail(g.json, crate::output::ExitCode::Usage, "bad_model", why, Some("noo models recommended"));
     }

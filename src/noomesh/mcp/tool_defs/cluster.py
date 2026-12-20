@@ -52,6 +52,35 @@ class PaiClusterStatus(ToolDef):
 
 
 @register
+class PaiClusterWait(ToolDef):
+    """Wait until one node is up, serves a backend, or is down, in one call instead of polling.
+
+    `until` is `ready` (the node's status is online or busy), `serving` (ready and `backend`
+    is among its running backends) or `down` (any other status, or the node is not listed).
+    A node that is not listed yet is waited for. `wait` (seconds, 0-25, default 0 = answer at
+    once) holds the call until the condition holds or the time is up: call again with `wait`
+    while `met` is false. The answer gives the node's status and running backends."""
+
+    name: ClassVar[str] = "noo_cluster_wait"
+    description: ClassVar[str] = __doc__
+    method: ClassVar[HttpMethod] = HttpMethod.GET
+    path: ClassVar[str] = "/api/cluster/wait"
+    # The route holds the request up to `wait` (<= 25s); outlast it.
+    timeout_secs: ClassVar[int] = 40
+    tags: ClassVar[List[str]] = ["cluster", "status", "external"]
+
+    node: str = Field(description="The node id to wait on")
+    until: str = Field(default="ready", description="ready, serving or down (default ready)")
+    backend: Optional[str] = Field(
+        default=None, description="With until=serving: the backend that must be running (e.g. ollama)",
+    )
+    wait: Optional[int] = Field(
+        default=None, ge=0, le=25,
+        description="Seconds to wait for the condition before answering (0-25, default 0)",
+    )
+
+
+@register
 class PaiModelsCached(ToolDef):
     """List models currently cached on cluster nodes (downloaded and ready to load)."""
 

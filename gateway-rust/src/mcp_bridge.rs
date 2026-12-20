@@ -384,36 +384,34 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
             }
         };
         // An agent that does not say it forwards the assertion would drop
-        // it: skip it, never call it without one.
-        if signed && !link.forwards_signed_identity() {
-            incapable.push(node);
-            continue;
-        }
-        let assertion = if signed {
-            let for_call = crate::caller_assertion::Call {
-                server,
-                tool,
-                door: origin.door,
-                who: subject.as_ref(),
-                consumer: origin.consumer,
-                jti: &meta.request_id,
-            };
-            match crate::caller_assertion::mint(&for_call) {
-                Ok(t) => {
-                    meta.kid = Some(t.kid.clone());
-                    Some(t)
-                }
-                Err(r) => {
-                    record(state, server, tool, user, false, started, &meta).await;
-                    return Err(r.to_string());
-                }
+        // it: skip it, never call it without one. `node_step` decides.
+        let for_call = crate::caller_assertion::Call {
+            server,
+            tool,
+            door: origin.door,
+            who: subject.as_ref(),
+            consumer: origin.consumer,
+            jti: &meta.request_id,
+        };
+        let body = match node_step(signed, link.forwards_signed_identity(), tool, args, || crate::caller_assertion::mint(&for_call)) {
+            NodeStep::Skip => {
+                incapable.push(node);
+                continue;
             }
-        } else {
-            None
+            NodeStep::Refuse(e) => {
+                record(state, server, tool, user, false, started, &meta).await;
+                return Err(e);
+            }
+            NodeStep::Send { body, kid } => {
+                if kid.is_some() {
+                    meta.kid = kid;
+                }
+                body
+            }
         };
         let req = link
             .request(reqwest::Method::POST, &format!("/api/mcp/{server}/call"))
-            .json(&node_body(tool, args, assertion.as_ref()))
+            .json(&body)
             .timeout(std::time::Duration::from_secs(130));
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
@@ -440,12 +438,48 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
         }
     }
     record(state, server, tool, user, false, started, &meta).await;
-    if signed && incapable.len() == nodes.len() {
-        return Err(format!(
-            "node_cannot_forward_identity: '{server}' forwards the caller's identity, and {incapable:?} do not advertise that; update the node agent"
-        ));
+    Err(no_node_error(server, signed, &incapable, nodes.len(), &last_err))
+}
+
+/// What `call` does with one hosting node, decided before anything is sent.
+pub(crate) enum NodeStep {
+    /// The server forwards the caller's identity and this node does not say it
+    /// can: try the next node, never call this one.
+    Skip,
+    /// No token could be had: the call ends with this text, nothing is sent.
+    Refuse(String),
+    /// Send `body`; `kid` is the key a token in it was signed under.
+    Send { body: Value, kid: Option<String> },
+}
+
+/// The one decision for a node. `mint` runs only for a server that forwards
+/// the caller's identity, and only on a node that says it can carry the token.
+pub(crate) fn node_step(
+    signed: bool,
+    node_forwards: bool,
+    tool: &str,
+    args: &Value,
+    mint: impl FnOnce() -> Result<crate::caller_assertion::Signed, crate::caller_assertion::Refusal>,
+) -> NodeStep {
+    if !signed {
+        return NodeStep::Send { body: node_body(tool, args, None), kid: None };
     }
-    Err(format!("no node could run '{server}': {last_err}"))
+    if !node_forwards {
+        return NodeStep::Skip;
+    }
+    match mint() {
+        Ok(t) => NodeStep::Send { body: node_body(tool, args, Some(&t)), kid: Some(t.kid.clone()) },
+        Err(r) => NodeStep::Refuse(r.to_string()),
+    }
+}
+
+/// The error when no node ran the call: every node unable to forward the
+/// identity of a `signed` server, or the last node's failure.
+pub(crate) fn no_node_error(server: &str, signed: bool, incapable: &[&str], nodes: usize, last_err: &str) -> String {
+    if signed && incapable.len() == nodes {
+        return format!("node_cannot_forward_identity: '{server}' forwards the caller's identity, and {incapable:?} do not advertise that; update the node agent");
+    }
+    format!("no node could run '{server}': {last_err}")
 }
 
 /// The one INSERT of the call record. Its own function so a database-backed
@@ -654,25 +688,109 @@ mod caller_assertion_tests {
         assert!(!body.contains("perspective::clamp"));
     }
 
-    /// The call path refuses before it sends: the capability check and the
-    /// mint both come before the request is built, a refusal returns, and
-    /// the `signed` body is the only one that carries a token. Mutation:
-    /// remove the capability check, or let a mint failure fall through.
+    fn test_call<'a>(who: Option<&'a crate::caller_assertion::Subject>) -> crate::caller_assertion::Call<'a> {
+        crate::caller_assertion::Call {
+            server: "srv_a",
+            tool: "t",
+            door: crate::caller_assertion::Door::User,
+            who,
+            consumer: None,
+            jti: "11111111-2222-4333-8444-555555555555",
+        }
+    }
+
+    /// The call path runs the decision and the final error through the two
+    /// functions the tests below drive. Mutation: inline either again.
     #[test]
-    fn the_call_refuses_before_it_sends() {
+    fn the_call_routes_through_the_decision() {
         let src = own();
         let body = crate::test_src::fn_body(&src, "pub async fn call(");
-        let cap = body.find("link.forwards_signed_identity()").expect("capability check");
-        let mint = body.find("caller_assertion::mint(").expect("mint");
-        let send = body.find(".request(reqwest::Method::POST").expect("request");
-        assert!(cap < send && mint < send, "both checks precede the request");
-        assert!(body[cap..mint].contains("continue;"), "an incapable node is skipped, never called");
-        let fail = &body[mint..send];
-        assert!(fail.contains("Err(r) =>") && fail.contains("return Err(r.to_string());"), "a mint failure returns");
-        assert!(body.contains("if signed && !link.forwards_signed_identity() {"), "exactly the signed servers need a capable node");
-        assert!(body.contains("let assertion = if signed {"), "only a signed server is minted a token");
-        assert!(body.contains("node_cannot_forward_identity"));
+        assert!(body.contains("node_step(signed, link.forwards_signed_identity(),"));
+        assert!(body.contains("no_node_error(server, signed, &incapable, nodes.len(), &last_err)"));
         assert!(body.contains("forwards_identity(&forward_mode)"), "the registration's mode decides");
+    }
+
+    /// When signing fails nothing is sent: no key and an oversized identity
+    /// are each a refusal carrying their code. Mutation: let a mint failure
+    /// become a send, or change the refusal text.
+    #[test]
+    fn a_failed_signing_sends_nothing() {
+        let who = crate::caller_assertion::Subject::from_identity("user_a", Some(Role::User), &[]).unwrap();
+        let call = test_call(Some(&who));
+        match node_step(true, true, "t", &json!({}), || crate::caller_assertion::mint_with(None, 1, &call)) {
+            NodeStep::Refuse(e) => assert!(e.starts_with("identity_mint_failed"), "{e}"),
+            _ => panic!("a failed signing must refuse"),
+        }
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let key = crate::jwks::parse(&kp.serialize_pem()).unwrap();
+        let teams: Vec<String> = (0..400).map(|i| format!("team-number-{i:04}-with-a-long-name")).collect();
+        let big = crate::caller_assertion::Subject { account: "user_a".into(), role: Role::User, teams };
+        let big_call = test_call(Some(&big));
+        match node_step(true, true, "t", &json!({}), || crate::caller_assertion::mint_with(Some(&key), 1, &big_call)) {
+            NodeStep::Refuse(e) => assert!(e.starts_with("identity_too_large"), "{e}"),
+            _ => panic!("an oversized identity must refuse"),
+        }
+    }
+
+    /// A node that does not advertise the capability is skipped and no token
+    /// is minted for it; when every node is skipped the call says so, and when
+    /// a capable node failed it says that instead. Mutation: drop the
+    /// capability check, or compare the counts the wrong way.
+    #[test]
+    fn a_node_that_cannot_forward_is_skipped() {
+        assert!(matches!(
+            node_step(true, false, "t", &json!({}), || panic!("minted for a node that cannot forward")),
+            NodeStep::Skip
+        ));
+        let all = no_node_error("srv_a", true, &["n1", "n2"], 2, "n1: down");
+        assert!(all.starts_with("node_cannot_forward_identity"), "{all}");
+        let some = no_node_error("srv_a", true, &["n1"], 2, "n2: HTTP 500");
+        assert!(some.starts_with("no node could run 'srv_a'") && some.contains("n2: HTTP 500"), "{some}");
+        let unsigned = no_node_error("srv_a", false, &[], 2, "n2: down");
+        assert!(unsigned.starts_with("no node could run"), "{unsigned}");
+    }
+
+    /// A server that did not opt in gets no token even on a node that can
+    /// forward one, and nothing is minted. Mutation: mint for every server.
+    #[test]
+    fn a_server_that_did_not_opt_in_gets_no_token() {
+        let args = json!({"a": 1});
+        match node_step(false, true, "t", &args, || panic!("minted for a server that did not opt in")) {
+            NodeStep::Send { body, kid } => {
+                assert!(body.get("caller_assertion").is_none() && body.get("forward_identity").is_none());
+                assert_eq!(body["arguments"], args);
+                assert!(kid.is_none());
+            }
+            _ => panic!("an unsigned server is sent its call"),
+        }
+    }
+
+    /// A signed server on a capable node with a working key is sent the mode
+    /// and the token, and the key id is reported for the audit row. Mutation:
+    /// send without the token, or drop the key id.
+    #[test]
+    fn a_signed_server_on_a_capable_node_is_sent_the_token() {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let key = crate::jwks::parse(&kp.serialize_pem()).unwrap();
+        let who = crate::caller_assertion::Subject::from_identity("user_a", Some(Role::User), &[]).unwrap();
+        let call = test_call(Some(&who));
+        // Signatures are not repeatable, so the token the decision minted is
+        // the one kept for the comparison.
+        let minted = std::cell::RefCell::new(String::new());
+        let step = node_step(true, true, "t", &json!({}), || {
+            let t = crate::caller_assertion::mint_with(Some(&key), 1, &call)?;
+            *minted.borrow_mut() = t.expose().to_string();
+            Ok(t)
+        });
+        match step {
+            NodeStep::Send { body, kid } => {
+                assert!(!minted.borrow().is_empty());
+                assert_eq!(body["forward_identity"], "signed");
+                assert_eq!(body["caller_assertion"], minted.borrow().as_str());
+                assert_eq!(kid, Some(key.kid.clone()));
+            }
+            _ => panic!("a signed server on a capable node is sent its call"),
+        }
     }
 
     /// The subject comes from the authenticated identity, not the arguments:

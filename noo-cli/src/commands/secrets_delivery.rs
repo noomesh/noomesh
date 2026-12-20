@@ -36,7 +36,9 @@ use std::path::Path;
 use std::process::Command;
 
 /// Every file-backed name: the union of the two readers' `FILE_BACKED_SECRETS`
-/// (gateway-rust/src/secret_env.rs, src/noomesh/secret_env.py) plus the
+/// (gateway-rust/src/secret_env.rs, src/noomesh/secret_env.py), the names the
+/// trellion container's own reader adds (pinned in
+/// tests/test_file_reader_parity.py `ADDON_MANIFESTS`), plus the
 /// superuser password postgres reads natively — the tier-1 secrets the stack
 /// mints AND, since an earlier release, the tier-2 provider and channel
 /// credentials. None of these may be a plain, non-empty environment variable
@@ -92,6 +94,9 @@ pub(crate) const TIER1: &[&str] = &[
     "WHATSAPP_TOKEN",
     "GOOGLE_CHAT_BEARER_TOKEN",
     "GOOGLE_CHAT_CREDENTIALS_JSON",
+    // Read by the trellion container only (its own reader): the
+    // knowledge-disposition decision endpoint's key.
+    "TRELLION_DECISION_API_KEY",
 ];
 
 /// Credential-SHAPED names that are allowed as plain environment, each with

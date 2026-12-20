@@ -358,20 +358,44 @@ pub(crate) fn judge_node_doors(check: Check, warm: &[String], n: &Value, now_uni
     Check { detail: format!("{} — {}", check.detail, why.join("; ")), ..check }
 }
 
+/// The lane state an agent reports while a lane's engine is starting or
+/// warming, or reconciling to a new placement (the gateway's
+/// `LaneState::Loading`). The one lane state that passes by waiting: every
+/// other one is judged at once (`down`, `missing`: a cause to act on;
+/// `unknown`, `unplaced`: routed last, never waited on).
+pub(crate) const LANE_LOADING: &str = "loading";
+
+/// A node record's lanes the agent reports [`LANE_LOADING`], as
+/// `backend=model`, in report order. Only the state word is read, whatever
+/// the engine.
+pub(crate) fn loading_lanes(n: &Value) -> Vec<String> {
+    n["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["state"].as_str() == Some(LANE_LOADING))
+        .map(|l| format!("{}={}", l["backend"].as_str().unwrap_or("?"), l["model"].as_str().unwrap_or("?")))
+        .collect()
+}
+
 /// What `--wait` waits on for one node record: a backend door still warming
 /// up, or (i677 #17) a gateway that just started and has not heard this
 /// node's gossip yet, or a `harness egress` stale verdict that only reflects
 /// a check made while the controller was down (needs the record's
-/// `gateway_uptime_secs`, which the poller below adds).
+/// `gateway_uptime_secs`, which the poller below adds), or a model lane
+/// still loading (i1085a: right after a roll, the chat lanes load while the
+/// `default chat` row would already judge them).
 pub(crate) fn node_still_starting(n: &serde_json::Value, now: i64) -> bool {
     super::backend_doors_row(n, now).verdict == Verdict::Starting
         || n["status_reason"].as_str() == Some("gateway_settling")
         || super::harness_egress_check(n["id"].as_str().unwrap_or("?"), n).is_some_and(|c| c.verdict == Verdict::Starting)
+        || !loading_lanes(n).is_empty()
 }
 
 /// `cluster verify <node>... --wait`: poll the node records until no
-/// selected node's `backend doors` row is starting, or the cap. Prints one
-/// line when the cap is hit (never in `--json`).
+/// selected node is still starting ([`node_still_starting`]: a backend door
+/// or a model lane among them), or the cap. Prints one line when the cap is
+/// hit (never in `--json`).
 pub(crate) fn wait_for_node_warmup(g: &Globals, ids: &[String]) {
     let mut starting = || {
         let Some(body) = crate::http::get_json_opt(g, "/api/cluster/nodes", true, 10) else {
@@ -389,10 +413,10 @@ pub(crate) fn wait_for_node_warmup(g: &Globals, ids: &[String]) {
                 node_still_starting(&n, now)
             }))
     };
-    let settled = settle_with_live_line("waiting for node backends to finish starting", &mut starting);
+    let settled = settle_with_live_line("waiting for node backends and model lanes to finish starting", &mut starting);
     if !g.json && !settled {
         println!("{}", crate::ui::status_line(crate::ui::Glyph::Warn, &format!(
-            "a node backend is still starting after {WAIT_CAP_SECS}s — judging now; a door stuck past its warm-up fails and names its backend")));
+            "a node backend or model lane is still starting after {WAIT_CAP_SECS}s — judging now; a door stuck past its warm-up fails and names its backend, a lane still loading is named in the `lanes` row")));
     }
 }
 

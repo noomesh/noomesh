@@ -240,7 +240,7 @@ stops instead of staging the last serving candidate of a class: the node and eve
 node after it are not staged (the nodes already staged are still waited for),
 and the roll names who is not serving what. Once it serves again,
 `noo upgrade --nodes` resumes. `noo upgrade --nodes --allow-unserved` (or
-`--all --allow-unserved`) stages the rest after the bound anyway, saying so. Before it changes anything, `--stack`/`--nodes`/`--all` stat every network mount
+`--all --allow-unserved`) stages the rest after the bound anyway, saying so. A node that is the only server of a class or embedding space cannot be covered while it restarts, so `--nodes` and `--all` refuse the roll before anything is staged (the stack included): exit 6, naming each such node and its groups, with `noo cluster class list` to find the model to place on a second node. `--json` prints one error object on stderr with `code: "sole_server"`, `sole_servers` (`node`, `groups`) and `next`. `--allow-sole-server` accepts the gap (`--allow-unserved`, which is wider, accepts it too): such a node is staged after every other node (the controller's own node last of all), the roll names it and its groups before the node phase, and at the end says how many seconds those groups had no candidate (from its staging until it was seen serving again), or that it does not serve them yet. A roll run by automation refuses the same way until a second server is placed or the flag is passed. `--seats` alone rolls no node and is not checked. Before it changes anything, `--stack`/`--nodes`/`--all` stat every network mount
 (NFS, SMB, sshfs) under `NOO_DATA_ROOT`, `MODELS_DIR` and `HF_CACHE_DIR`, and ask
 docker about the gateway, each with a deadline (5 s, 30 s); a hung mount stops the
 upgrade with one line naming it (the `network mount` row of `noo cluster verify`
@@ -396,7 +396,7 @@ the other nodes first: [Start over](../getting-started/start-over.md).
 ### `noo upgrade` — Self-update the CLI; --stack/--nodes/--controller roll the rest
 | Command | Arguments | What it does |
 |---|---|---|
-| `noo upgrade` | `[--check] [--version <X.Y.Z>] [--stack] [--nodes] [--seats\|--no-seats] [--all] [--tag <vX.Y.Z>] [--controller] [--allow-unsigned] [--force] [--skip-gateway-key-check] [--allow-downgrade] [--recreate] [--allow-unserved] [--stage2] [--channel <public\|rollback\|custom>] [--release-repo <owner/repo>] [--image-prefix <registry/path>] [--base-registry <registry/path>] [--yes]` | Self-update noo, optionally stack, nodes and kiosk seats; --channel moves release channel |
+| `noo upgrade` | `[--check] [--version <X.Y.Z>] [--stack] [--nodes] [--seats\|--no-seats] [--all] [--tag <vX.Y.Z>] [--controller] [--allow-unsigned] [--force] [--skip-gateway-key-check] [--allow-downgrade] [--recreate] [--allow-unserved] [--allow-sole-server] [--stage2] [--channel <public\|rollback\|custom>] [--release-repo <owner/repo>] [--image-prefix <registry/path>] [--base-registry <registry/path>] [--yes]` | Self-update noo, optionally stack, nodes and kiosk seats; --channel moves release channel |
 
 ### `noo doctor` — Host-plane health checks with guided recovery
 | Command | Arguments | What it does |
@@ -492,7 +492,7 @@ the other nodes first: [Start over](../getting-started/start-over.md).
 | `noo node workloads controller allow` | — | On this node, as root: take add-on workload approvals the controller signs (opt in) |
 | `noo node workloads controller deny` | — | On this node, as root: stop taking the controller's approvals; local ones still count |
 | `noo node workloads controller status` | — | On this node: opted in or not, the policy, and the controller set the agent holds |
-| `noo node mcp-secret set` | `<NAME> (--from-file <path> \| --stdin) [--prefix <text>]` | On this node, as root: store an MCP server secret; the agent needs no restart |
+| `noo node mcp-secret set` | `<NAME> (--from-file <path> \| --stdin) [--prefix <text>]` | On this node, as root: store an MCP secret; running servers use it from their next call |
 | `noo node mcp-secret list` | — | On this node, as root: list the MCP secret names stored here (never the values) |
-| `noo node mcp-secret unset` | `<NAME>` | On this node, as root: remove one MCP server secret |
+| `noo node mcp-secret unset` | `<NAME>` | On this node, as root: remove an MCP secret; servers using it refuse their next call |
 <!-- END GENERATED -->

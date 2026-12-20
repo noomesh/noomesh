@@ -23035,6 +23035,98 @@
           }
         }
       }
+    },
+    "/api/cluster/engines": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get engines",
+        "description": "[native] GET /api/cluster/engines: the engines this gateway knows, each with its name and capabilities, under a `schema` number. A user-tier account does not reach it (a GET under `/api/cluster` outside the user read list is the operator tier's), the same gate as `/api/cluster/model-classes`.",
+        "operationId": "engines_get",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/cluster/wait": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get wait",
+        "description": "[native] GET /api/cluster/wait \u2014 wait until one node is ready, serves a backend, or is down.",
+        "operationId": "cluster_wait",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/security/mcp-file-store": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get mcp file store",
+        "description": "[native] GET /api/security/mcp-file-store \u2014 the directory that keeps files a bridged MCP server returns: whether it takes a private file now, whether the gateway's uid owns it, how many account directories it holds and how many of those are not private, the bytes held and the largest account's, and the size, account and retention limits. Counts and sizes only; no account or file name. Admin read.",
+        "operationId": "mcp_file_store_status",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/security/signing-keys": {
+      "get": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Get signing keys",
+        "description": "[native] GET /api/security/signing-keys \u2014 the ES256 key set this gateway publishes at /.well-known/jwks.json, by `kid` only: the key that signs, the verification-only keys a rolling rotation declared beside it, how many are published, and the code naming why part of the configured value was refused. No key material. Admin read.",
+        "operationId": "signing_keys_status",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

@@ -706,7 +706,7 @@ recreate delivers it.
 | Keys | Disposition |
 |---|---|
 | `POSTGRES_PASSWORD`, `NOO_APP_DB_PASSWORD`, `NOO_TRELLION_DB_PASSWORD`, `NOO_TRELLION_DDL_PASSWORD`, `NOO_EVOLVE_DB_PASSWORD`, `NOO_EVOLVE_DDL_PASSWORD`, `REDIS_PASSWORD`, `NOO_JWT_SECRET`, `NOO_INTEGRATIONS_KEY`, `NOO_AGENT_REVIEW_KEY`, `NOO_CONTROLLER_SECRET`, `NOO_BUS_KEY_WORKER`, `NOO_BUS_KEY_TRELLION`, `NOO_BUS_KEY_TRELLION_INTEL`, `NOO_BROWSER_KEY` | generated — `--all-generated` covers exactly these fifteen |
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `NOO_GOOGLE_DESKTOP_CLIENT_SECRET`, `NOO_GOOGLE_OAUTH_CLIENT_SECRET`, `TAVILY_API_KEY`, `BRAVE_SEARCH_API_KEY`, `HF_TOKEN`, `TELEGRAM_BOT_TOKEN`, `WHATSAPP_TOKEN`, `GOOGLE_CHAT_BEARER_TOKEN`, `NOO_FILECRED_GOOGLE_CHAT_B64`, `NOO_TAILSCALE_API_KEY`, `NOO_TAILSCALE_OAUTH_CLIENT_SECRET`, `GRAFANA_PASSWORD`, `NOO_ADMIN_PASSWORD` | provider-issued — supply the new value with `--set-from-stdin` (one key at a time; refuses a TTY) |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `NOO_GOOGLE_DESKTOP_CLIENT_SECRET`, `NOO_GOOGLE_OAUTH_CLIENT_SECRET`, `TAVILY_API_KEY`, `BRAVE_SEARCH_API_KEY`, `HF_TOKEN`, `TELEGRAM_BOT_TOKEN`, `WHATSAPP_TOKEN`, `GOOGLE_CHAT_BEARER_TOKEN`, `NOO_FILECRED_GOOGLE_CHAT_B64`, `NOO_TAILSCALE_API_KEY`, `NOO_TAILSCALE_OAUTH_CLIENT_SECRET`, `TRELLION_DECISION_API_KEY`, `GRAFANA_PASSWORD`, `NOO_ADMIN_PASSWORD` | provider-issued — supply the new value with `--set-from-stdin` (one key at a time; refuses a TTY) |
 | `NATS_GATEWAY_PASSWORD`, `NATS_WORKER_PASSWORD`, `NATS_TRELLION_PASSWORD`, `NATS_TRELLION_INTEL_PASSWORD`, `NATS_NODE_PASSWORD` | **refused** — the server verifies a bcrypt digest; `noo cluster nats-creds rotate <gateway\|worker\|trellion\|trellion_intel\|node>` mints, re-renders `users.conf`, HUPs the server and delivers |
 | `NOO_SVC_KEY_WORKER`, `NOO_SVC_KEY_TRELLION`, `NOO_SVC_KEY_TRELLION_INTEL`, `NOO_SVC_KEY_EVOLVE` | issued by this install's own gateway — `noo security service-key provision <consumer>` shows the grant, asks, then mints, stores, recreates and proves each one. The worker's row is written in the CLI; every add-on's row is **derived** from its overlay's `x-noo-addon` block (below) |
 | `NOO_CLUSTER_SECRET`, `NOO_NODE_AGENT_TOKEN` | **refused** — fleet-wide; every node holds a copy. The refusal prints the manual sequence, which includes `noo cluster push-secrets` |
@@ -719,6 +719,82 @@ before the audit-key checkpoint unverifiable (they were signed with a key
 derived from it); `NOO_AGENT_REVIEW_KEY` makes every
 previously sealed agent message unreadable; `REDIS_PASSWORD` needs server
 and clients recreated together.
+
+### Rotating the signing key
+
+`NOO_JWT_SIGNING_KEY` signs exchanged agent tokens, add-on and worker
+delegation tokens, and the caller assertion a bridged MCP server receives.
+Anyone verifying those, including this gateway, picks the key by the
+token's `kid` from the set published at `/.well-known/jwks.json`.
+
+Besides its one private key, the value may hold `PUBLIC KEY` blocks. These
+are the public halves of other P-256 keys, published and accepted for
+verification only. Nothing ever signs with them. The set lists the signing
+key first and these after it.
+
+A rolling rotation uses that, in three steps. Each step is one
+`noo security secrets rotate NOO_JWT_SIGNING_KEY --set-from-stdin`, which
+also recreates the gateway, the only reader. Nothing takes a step for you,
+and nothing generates or drops a key on its own.
+
+1. **Publish the new key.** Store the OLD private key plus the NEW public
+   half. The old key keeps signing. The new key is published before
+   anything is signed with it, so a verifier that caches the set learns it
+   ahead of time. This step is what makes the rotation seamless.
+2. **Switch signing**, at least **1 hour** after step 1. Store the NEW
+   private key plus the OLD public half. Every token the old key signed
+   still verifies.
+3. **Remove the old key**, at least **1 hour** after step 2. Store the NEW
+   private key alone. `noo cluster verify` warns on the `signing keys` row
+   until you do.
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out new.pem
+openssl pkey -in new.pem -pubout -out new.pub.pem
+# step 1: old private key + new public half
+cat old.pem new.pub.pem | base64 -w0 | noo security secrets rotate NOO_JWT_SIGNING_KEY --set-from-stdin
+# step 2, an hour later: new private key + old public half
+openssl pkey -in old.pem -pubout -out old.pub.pem
+cat new.pem old.pub.pem | base64 -w0 | noo security secrets rotate NOO_JWT_SIGNING_KEY --set-from-stdin
+# step 3, an hour after that: new private key alone
+base64 -w0 new.pem | noo security secrets rotate NOO_JWT_SIGNING_KEY --set-from-stdin
+```
+
+Where the waits come from:
+
+- **Step 1 to 2: the verifier cache time.** The key set is served with
+  `Cache-Control: public, max-age=3600`. This assumes a verifier keeps it
+  no longer than that. One that caches longer needs step 1 to be live for
+  its own cache time.
+- **Step 2 to 3: the longest lifetime of a token the old key signed.**
+  - exchanged agent tokens: at most 1 h;
+  - add-on tokens: 10 min;
+  - worker delegation tokens: 5 min;
+  - caller assertions: 60 s.
+
+  Removing the old key can only reject a token that has already expired.
+  A verifier still holding a cached set with the old key in it accepts
+  nothing extra.
+
+If the old private key may be in other hands, do not wait. Go straight to
+step 3: removing a key stops it verifying at the next gateway start.
+
+What a value is refused for, by code. `noo cluster verify` names the code,
+and the gateway log names it at error:
+
+| Code | What is refused | When |
+|---|---|---|
+| `signing_key_ambiguous` | the whole value: no key signs, nothing is published | more than one private key |
+| `verify_key_not_p256` | the verification-only keys (the signing key alone is published) | a `PUBLIC KEY` block that is not an uncompressed P-256 public key (another curve, or private-key bytes under that label) |
+| `verify_key_malformed` | the verification-only keys | a block that is not valid PEM or base64 |
+| `verify_key_unexpected_block` | the verification-only keys | a block other than the private key, `EC PARAMETERS` or `PUBLIC KEY` |
+| `verify_key_duplicate` | the verification-only keys | the same key listed twice, or the signing key's own public half listed beside it |
+
+To read the set:
+
+- `curl -s https://<controller>/.well-known/jwks.json` (public);
+- `noo --json cluster verify` and its `signing keys` row (by `kid`);
+- `GET /api/security/signing-keys` (operator).
 
 **Retired credentials.** `NOO_MCP_TOKEN` and `NOO_MCP_TOKEN_PREVIOUS` (the
 operator MCP door's shared bearer, retired 2026-09-30 — the door takes only

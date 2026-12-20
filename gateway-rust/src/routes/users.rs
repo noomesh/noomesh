@@ -115,12 +115,20 @@ pub fn router() -> Router<Arc<AppState>> {
         // ── Security posture (noo_security_posture) — operator-only, restart-to-apply ──
         .route("/api/security/posture", get(posture_list).post(posture_set))
         .route("/api/security/posture/profile", post(posture_apply_profile))
+        // The ES256 key set by `kid`: the signing key, the verification-only
+        // keys of a rolling rotation, and why any were refused (`jwks.rs`).
+        // The controller verify row reads it.
+        .route("/api/security/signing-keys", get(signing_keys_status))
         // RTBF erasure: dry-run by default; archive-then-delete across all
         // user-scoped stores into noo_user_erasure_staging (migration 026).
         .route("/api/security/users/{username}/erase", post(user_erase))
         // What the erase archive holds and how old its oldest copy is
         // (`erasure_archive.rs`): the controller verify row reads it.
         .route("/api/security/erasure-archive", get(erasure_archive_status))
+        // The directory for files a bridged MCP server returns: whether it
+        // takes a private file, who owns it, and how full the accounts are
+        // (`mcp_files.rs`): the controller verify row reads it.
+        .route("/api/security/mcp-file-store", get(mcp_file_store_status))
         // ── Orgs (noo_orgs) — the top tenant boundary (PR5) ──
         .route("/api/security/orgs", get(orgs_list).post(org_create))
         .route("/api/security/users/{username}/org", post(user_set_org))
@@ -1384,6 +1392,15 @@ pub(crate) async fn erase_account(
     }))
 }
 
+/// GET /api/security/signing-keys — the ES256 key set this gateway publishes
+/// at /.well-known/jwks.json, by `kid` only: the key that signs, the
+/// verification-only keys a rolling rotation declared beside it, how many are
+/// published, and the code naming why part of the configured value was
+/// refused. No key material. Admin read.
+async fn signing_keys_status(_op: OperatorOrInternal) -> AppResult {
+    Ok(Json(crate::jwks::status(crate::jwks::key_set())))
+}
+
 /// GET /api/security/erasure-archive — what the right-to-be-forgotten archive
 /// holds: row and run counts, the age of the oldest copy, the 30-day retention
 /// window, and whether the daily purge loop is ticking. Counts and ages only;
@@ -1393,6 +1410,19 @@ async fn erasure_archive_status(
     _op: OperatorOrInternal,
 ) -> AppResult {
     Ok(Json(crate::erasure_archive::status(&state.db).await?))
+}
+
+/// GET /api/security/mcp-file-store — the directory that keeps files a bridged
+/// MCP server returns: whether it takes a private file now, whether the
+/// gateway's uid owns it, how many account directories it holds and how many
+/// of those are not private, the bytes held and the largest account's, and the
+/// size, account and retention limits. Counts and sizes only; no account or
+/// file name. Admin read.
+async fn mcp_file_store_status(
+    State(state): State<Arc<AppState>>,
+    _op: OperatorOrInternal,
+) -> AppResult {
+    Ok(Json(crate::mcp_files::store_report(&crate::mcp_files::Settings::current(&state)).await))
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -6302,5 +6332,70 @@ mod key_cache_invalidation_tests {
         assert!(got.is_some_and(|c| c.name == consumer), "a just-issued key is unknown until the snapshot expires");
         // No cleanup statement: the consumer is unique per run in a scratch
         // database, and a query here would raise this file's repo ratchet.
+    }
+}
+
+#[cfg(test)]
+mod operator_status_route_tests {
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use axum::middleware::Next;
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+
+    /// Stand-in for the auth layer, as in `authz::tests`:
+    /// `x-test-role: none|user|operator`.
+    async fn as_role(mut req: Request, next: Next) -> Response {
+        let role = match req.headers().get("x-test-role").and_then(|v| v.to_str().ok()) {
+            Some("user") => Some(crate::auth::Role::User),
+            Some("operator") => Some(crate::auth::Role::Operator),
+            _ => None,
+        };
+        if let Some(role) = role {
+            req.extensions_mut().insert(crate::auth::RequesterCtx {
+                sub: "acct_a".into(),
+                scopes: vec!["read".into()],
+                role,
+                harness: None,
+                act: None,
+            });
+        }
+        next.run(req).await
+    }
+
+    /// The signing-key status handler itself, mounted in a router behind a
+    /// stand-in auth layer and called over a socket: a User account gets 403;
+    /// an operator and an internal (no-user) call get the report. Mutation:
+    /// drop `OperatorOrInternal` from `signing_keys_status`.
+    #[tokio::test]
+    async fn the_signing_key_status_answers_403_to_a_user() {
+        // A test-only mount; the OpenAPI drift scan reads literal `.route("...")`.
+        const PATH: &str = "/signing-keys";
+        let app = Router::new().route(PATH, get(super::signing_keys_status)).layer(axum::middleware::from_fn(as_role));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (role, want) in [("user", StatusCode::FORBIDDEN), ("operator", StatusCode::OK), ("none", StatusCode::OK)] {
+            let got = client.get(format!("http://{addr}{PATH}")).header("x-test-role", role).send().await.unwrap().status();
+            assert_eq!(got, want, "GET {PATH} as {role}");
+        }
+    }
+
+    /// Both operator status handlers take `OperatorOrInternal` in their
+    /// signature. A source check: `mcp_file_store_status` also takes the
+    /// gateway state, which this file's tests have no database to build.
+    /// Mutation: drop the extractor from either handler.
+    #[test]
+    fn the_operator_status_handlers_take_the_operator_extractor() {
+        let own = crate::test_src::own_code(include_str!("users.rs"));
+        for marker in ["async fn signing_keys_status(", "async fn mcp_file_store_status("] {
+            let f = crate::test_src::fn_body(&own, marker);
+            let sig = &f[..f.find('{').expect("a body")];
+            assert!(sig.contains("_op: OperatorOrInternal"), "{marker} takes the operator extractor: {sig}");
+        }
     }
 }

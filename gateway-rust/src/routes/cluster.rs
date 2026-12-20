@@ -84,6 +84,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/cluster/nodes/{id}/forget", delete(node_forget))
         .route("/api/cluster/backends", get(cluster_backends))
         .route("/api/cluster/gpu-metrics", get(cluster_gpu_metrics))
+        .route("/api/cluster/engines", get(super::engines::engines_get))
 
         // ── Native Rust (node-agent HTTP proxies) ──
         // ── Desired-state config (DESIRED_STATE_CONFIG.md) ──
@@ -1286,6 +1287,7 @@ async fn node_heartbeat(
         if let Err(e) = kv.put(&node_id, payload.into()).await {
             tracing::debug!(error = %e, "NATS KV heartbeat write failed");
         }
+        crate::wait::node_changed().notify_waiters();
     }
 
     // Mirror to noo_cluster_nodes Postgres (audit/analytics).
@@ -1780,6 +1782,7 @@ async fn node_register_body(
             // than leaving "reachable again" to the next sweep. Authenticated
             // above as this node (or the stack); one node cannot name another.
             crate::node_reachability::probe_on_registration(&state, node_id);
+            crate::wait::node_changed().notify_waiters();
         }
     }
 
@@ -2081,6 +2084,14 @@ pub(crate) async fn collect_cluster_nodes(state: &Arc<AppState>) -> (Vec<Value>,
                             }
                             }
                         }
+
+                        // A node whose tunnel closed and whose agent answered
+                        // no dial reads unknown / disconnected until a beat
+                        // after the mark or a new tunnel (node_presence).
+                        // After gossip, which still lists a node that died
+                        // until its peer entry expires.
+                        let link = crate::node_presence::read_mark(state, &key).await;
+                        crate::node_presence::apply_mark(&mut data, link.as_deref(), unix_now_f64());
 
                         // Surface the node-reported bus state on every node,
                         // gossiping or not, with an explicit detail string.
@@ -6550,6 +6561,9 @@ async fn placement_put(
     // whole ask (lane, cards, card in use) is judged below by
     // `lane_devices::plan`; a malformed key is refused before anything is read.
     crate::lane_devices::check_key(&backend).map_err(lane_refusal)?;
+    // The engine must be one the gateway knows: an unknown one is refused
+    // with the known ones named, never sized as if it were another engine.
+    crate::engine::check_placeable(&backend).map_err(|msg| AppError::BadRequestCode { code: crate::engine::ENGINE_UNKNOWN, msg })?;
     let desired = body.desired_state.clone().unwrap_or_else(|| "running".into());
     if !matches!(desired.as_str(), "running" | "stopped") {
         return Err(AppError::BadRequest(
@@ -7150,9 +7164,6 @@ pub(crate) struct ModelClassBody {
 /// malformed (it leads the 400's message).
 pub(crate) const CLASS_BACKEND_KEY_INVALID: &str = "class_backend_key_invalid";
 
-/// The engine kinds a class candidate may name, with or without a lane.
-const CLASS_BACKEND_KINDS: [&str; 4] = ["vllm", "vllm-secondary", "ollama", "llamacpp"];
-
 /// A validation message as its 400: a message that leads with
 /// [`CLASS_BACKEND_KEY_INVALID`] carries that code.
 fn class_refusal(msg: String) -> AppError {
@@ -7217,8 +7228,9 @@ pub(crate) fn validate_model_class(
                 "{CLASS_BACKEND_KEY_INVALID}: candidate {i}: backend '{backend}' is not <kind> or <kind>:<lane> ({e:?}); a lane name is 1-12 lowercase letters or digits and not 'secondary'"
             ));
         }
-        if !CLASS_BACKEND_KINDS.contains(&crate::backend_key::kind_of(backend)) {
-            return Err(format!("candidate {i}: backend must be vllm, vllm-secondary, ollama or llamacpp, optionally with a :<lane> (got '{backend}')"));
+        // The engine kinds a class candidate may name, with or without a lane.
+        if !crate::engine::serves_chat(backend) {
+            return Err(format!("candidate {i}: backend must be {}, optionally with a :<lane> (got '{backend}')", crate::engine::or_list(&crate::engine::chat_kinds())));
         }
         if !seen.insert((node.to_string(), backend.to_string())) {
             return Err(format!("candidate {i}: {node}/{backend} is listed twice"));
@@ -10496,7 +10508,7 @@ mod model_class_tests {
         let e = validate_model_class("default", &ok(vec![cand("a", "vllm", None, false)], vec![]), &[], &[], NONE).unwrap_err();
         assert!(e.contains("built-in alias"), "{e}");
         let e = validate_model_class("c", &ok(vec![cand("a", "harness", None, false)], vec![]), &[], &[], NONE).unwrap_err();
-        assert!(e.contains("backend must be"), "{e}");
+        assert!(e.contains("backend must be vllm, vllm-secondary, ollama or llamacpp, optionally with a :<lane>"), "{e}");
         let e = validate_model_class("c", &ok(vec![cand("a", "ollama", None, true)], vec![]), &[], &[], NONE).unwrap_err();
         assert!(e.contains("first candidate cannot be degraded"), "{e}");
         let e = validate_model_class("c", &ok(vec![cand("a", "ollama", None, false), cand("a", "ollama", Some("x"), false)], vec![]), &[], &[], NONE).unwrap_err();
@@ -10746,6 +10758,23 @@ mod placement_role_tests {
         // The write, found by its statement name (no `sqlx` + `::query` text here: the
         // repo-layer ratchet counts that text, and a test line must not raise the count).
         assert!(at < put.find("(PLACEMENT_UPSERT)").unwrap(), "before the write");
+    }
+
+    /// An engine the gateway does not know is refused, with the known ones
+    /// named, before the handler reads or writes anything; the code is the
+    /// registry's. (The refusal's text and the engines it accepts are tested
+    /// on the registry itself, in `engine.rs`.)
+    #[test]
+    fn placement_put_refuses_an_unknown_engine_before_any_read_or_write() {
+        let own = crate::test_src::own_code(include_str!("cluster.rs"));
+        let put = crate::test_src::fn_body(&own, "async fn placement_put(");
+        let key = put.find("crate::lane_devices::check_key(&backend)").expect("the key check");
+        let at = put.find("crate::engine::check_placeable(&backend)").expect("the engine check");
+        assert!(put[at..at + 250].contains("code: crate::engine::ENGINE_UNKNOWN"), "the refusal carries the registry's code");
+        assert!(key < at, "a malformed key keeps its own refusal");
+        assert!(at < put.find("stored_placements(").unwrap(), "before the first read");
+        assert!(at < put.find("(PLACEMENT_UPSERT)").unwrap(), "before the write");
+        assert!(!put[..at].contains("desired == \"running\""), "a stop of an unknown engine is refused too (placement_delete winds a stored one down)");
     }
 
     #[test]

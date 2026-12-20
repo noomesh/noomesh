@@ -1725,6 +1725,73 @@
       "timeout_secs": 30
     },
     {
+      "aliases": {},
+      "auth": "cluster",
+      "body_field": "",
+      "description": "Wait until one node is up, serves a backend, or is down, in one call instead of polling.\n\n`until` is `ready` (the node's status is online or busy), `serving` (ready and `backend`\nis among its running backends) or `down` (any other status, or the node is not listed).\nA node that is not listed yet is waited for. `wait` (seconds, 0-25, default 0 = answer at\nonce) holds the call until the condition holds or the time is up: call again with `wait`\nwhile `met` is false. The answer gives the node's status and running backends.",
+      "had_custom_format": false,
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Wait until one node is up, serves a backend, or is down, in one call instead of polling.\n\n`until` is `ready` (the node's status is online or busy), `serving` (ready and `backend`\nis among its running backends) or `down` (any other status, or the node is not listed).\nA node that is not listed yet is waited for. `wait` (seconds, 0-25, default 0 = answer at\nonce) holds the call until the condition holds or the time is up: call again with `wait`\nwhile `met` is false. The answer gives the node's status and running backends.",
+        "properties": {
+          "backend": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "With until=serving: the backend that must be running (e.g. ollama)",
+            "title": "Backend"
+          },
+          "node": {
+            "description": "The node id to wait on",
+            "title": "Node",
+            "type": "string"
+          },
+          "until": {
+            "default": "ready",
+            "description": "ready, serving or down (default ready)",
+            "title": "Until",
+            "type": "string"
+          },
+          "wait": {
+            "anyOf": [
+              {
+                "maximum": 25,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Seconds to wait for the condition before answering (0-25, default 0)",
+            "title": "Wait"
+          }
+        },
+        "required": [
+          "node"
+        ],
+        "title": "PaiClusterWait",
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "noo_cluster_wait",
+      "path": "/api/cluster/wait",
+      "risk_level": "low",
+      "tags": [
+        "cluster",
+        "status",
+        "external"
+      ],
+      "timeout_secs": 40
+    },
+    {
       "aliases": {
         "task_description": "description"
       },

@@ -1797,7 +1797,8 @@ fn warn_insecure_jwt_once() {
 
 /// Extract and verify JWT from Authorization header or query param.
 pub fn verify_token(token: &str, secret: &str) -> Result<Claims, String> {
-    verify_token_with(token, secret, crate::jwks::signing_key())
+    let set = crate::jwks::key_set();
+    verify_token_with_keys(token, secret, set.signing.as_ref(), &set.verify_only)
 }
 
 /// [`verify_token`] with the signing key passed in rather than read from
@@ -1813,6 +1814,18 @@ pub fn verify_token_with(
     secret: &str,
     signing: Option<&crate::jwks::SigningKey>,
 ) -> Result<Claims, String> {
+    verify_token_with_keys(token, secret, signing, &[])
+}
+
+/// [`verify_token_with`] with the verification-only keys of a rolling
+/// rotation (`jwks::KeySet::verify_only`): an ES256 token verifies against
+/// the key its `kid` names, the signing key or one of those, and no other.
+pub fn verify_token_with_keys(
+    token: &str,
+    secret: &str,
+    signing: Option<&crate::jwks::SigningKey>,
+    verify_only: &[crate::jwks::VerifyKey],
+) -> Result<Claims, String> {
     // Pick the key from the token's OWN algorithm, and restrict the
     // validation to that one algorithm. This is what closes alg
     // confusion: with a public key published at the JWKS, a verifier that
@@ -1824,30 +1837,28 @@ pub fn verify_token_with(
     // than falling back to the secret.
     let header = jsonwebtoken::decode_header(token).map_err(|e| format!("Invalid token: {e}"))?;
     let (key, alg) = match header.alg {
-        Algorithm::ES256 => match signing {
-            // `kid` is REQUIRED to match, not merely informational.
-            //
-            // With one key it changes nothing — a wrong `kid` would fail
-            // on the signature anyway. It exists for the rotation this
-            // JWKS is published to make possible: with two keys live, a
-            // verifier that ignores `kid` either holds one key or tries
-            // them all, and trying them all is how a key you revoked
-            // keeps working. Enforcing it while there is one key means
-            // whoever adds the second has to extend the lookup here on
-            // purpose — the compiler and this check both point at the
-            // place — rather than discovering at 3am that retirement did
-            // nothing.
-            Some(k) => match header.kid.as_deref() {
-                Some(kid) if kid == k.kid => (k.decoding.clone(), Algorithm::ES256),
-                Some(kid) => {
-                    return Err(format!(
-                        "Invalid token: kid '{kid}' is not a key this gateway signs with"
-                    ))
-                }
+        // `kid` is REQUIRED to match, not merely informational: during a
+        // rolling rotation two keys are live, and a verifier that ignored
+        // `kid` would either hold one key or try them all, and trying them
+        // all is how a key you removed keeps working. The lookup is the
+        // published set exactly (`jwks::decoding_for`): the signing key and
+        // the verification-only keys the operator declared, nothing else.
+        Algorithm::ES256 => {
+            if signing.is_none() && verify_only.is_empty() {
+                return Err("Invalid token: ES256 presented but no signing key is configured".into());
+            }
+            match header.kid.as_deref() {
+                Some(kid) => match crate::jwks::decoding_for(signing, verify_only, kid) {
+                    Some(k) => (k.clone(), Algorithm::ES256),
+                    None => {
+                        return Err(format!(
+                            "Invalid token: kid '{kid}' is not a key this gateway signs with or publishes"
+                        ))
+                    }
+                },
                 None => return Err("Invalid token: ES256 without a kid".into()),
-            },
-            None => return Err("Invalid token: ES256 presented but no signing key is configured".into()),
-        },
+            }
+        }
         Algorithm::HS256 => (DecodingKey::from_secret(secret.as_bytes()), Algorithm::HS256),
         other => return Err(format!("Invalid token: unsupported algorithm {other:?}")),
     };
@@ -2984,6 +2995,8 @@ pub const USER_READ_PATHS: &[&str] = &[
     // `model-classes`, `provision-bundle`, `proposals` are NOT here.
     "/api/cluster/status",
     "/api/cluster/nodes",
+    // A wait on one node of that list: the same audience (cluster_wait.rs).
+    "/api/cluster/wait",
     "/api/cluster/backends",
     "/api/cluster/gpu-metrics",
     "/api/cluster/replication-status",
@@ -6742,6 +6755,10 @@ mod user_read_allowlist_tests {
         "/api/security/posture",
         "/api/security/users",
         "/api/security/service-keys",
+        // The ES256 key set and the MCP file store status (routes/users.rs).
+        // Mutation: list either in USER_READ_PATHS.
+        "/api/security/signing-keys",
+        "/api/security/mcp-file-store",
         "/api/config",
         "/api/config/search",
         "/api/settings",
@@ -6754,6 +6771,7 @@ mod user_read_allowlist_tests {
         "/api/cluster/nodes/host3/desired-config",
         "/api/cluster/maintenance",
         "/api/cluster/model-classes",
+        "/api/cluster/engines",
         "/api/cluster/self-node",
         "/api/cluster/proposals/p1",
         "/api/cluster/provision-bundle/host3/status",

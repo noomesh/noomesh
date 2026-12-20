@@ -4430,6 +4430,39 @@ pub(crate) fn fleet_node_count(fleet: &[Value]) -> Option<usize> {
     (!fleet.is_empty()).then_some(fleet.len())
 }
 
+/// The `default chat` FAIL, with the chat lanes the fleet reports still
+/// loading (i1085a): a lane that is loading is not a candidate yet, so right
+/// after a roll the row fails while those lanes come up. The row names them
+/// and the remedy is `--wait`, which waits for them (bounded). Any other
+/// verdict, or a fleet with no chat lane loading, is returned as it is.
+pub(crate) fn with_loading_chat_lanes(check: Check, fleet: &[Value]) -> Check {
+    if check.verdict != Verdict::Fail {
+        return check;
+    }
+    let loading: Vec<String> = fleet
+        .iter()
+        .flat_map(|n| {
+            let id = n["id"].as_str().unwrap_or("?");
+            n["lanes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|l| matches!(l["role"].as_str(), None | Some("") | Some("chat")))
+                .filter(|l| l["state"].as_str() == Some(warmup::LANE_LOADING))
+                .map(move |l| format!("{id}/{}={}", l["backend"].as_str().unwrap_or("?"), l["model"].as_str().unwrap_or("?")))
+        })
+        .collect();
+    if loading.is_empty() {
+        return check;
+    }
+    Check {
+        detail: format!("{}; still loading: {}", check.detail, loading.join(", ")),
+        remedy: Some("noo cluster verify --wait".into()),
+        ..check
+    }
+    .checked()
+}
+
 /// The `default chat` row: where an unpinned request (`default`, `auto`, no
 /// model) goes right now — chat-default's live candidates in routing order
 /// (the gateway's `routing_order`), and who is left out. `x` when none; `!`
@@ -4791,6 +4824,54 @@ pub(crate) fn agent_cert_check(id: &str, host: &str, covers: Option<bool>, other
 pub(crate) const AGENT_MAIL_ORPHANED_REMEDY: &str =
     "read it with the MCP tool noo_agent_inbox (orphaned=true) from an agent session of that account; no noo command shows it";
 
+/// The `signing keys` row: the ES256 key set the gateway publishes
+/// (`GET /api/security/signing-keys`). OK with one key, or none (exchanged
+/// tokens are then HS256 and the set is empty). WARN while more than one is
+/// published, naming each `kid`, so a rolling rotation is not left half done.
+/// FAIL when part of the configured value was refused, with its code. An
+/// answer that is not there is a WARN: the route is absent from an older
+/// gateway.
+pub(crate) fn signing_keys_check(body: Option<&Value>) -> Check {
+    const NAME: &str = "signing keys";
+    const DOC: &str = "docs/security/secrets.md, Rotating the signing key";
+    let Some(body) = body.filter(|b| b["published"].is_u64()) else {
+        return warn(
+            NAME,
+            "not read: no answer from /api/security/signing-keys (unreachable, or a gateway older than this CLI)",
+            Some("noo health".into()),
+        );
+    };
+    let current = body["current_kid"].as_str();
+    let others: Vec<&str> = body["verify_only_kids"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+    if let Some(why) = body["refused"].as_str() {
+        let kept = match current {
+            Some(kid) => format!("only the signing key {kid} is published"),
+            None => "no key signs and none is published".to_string(),
+        };
+        return fail(
+            NAME,
+            format!("NOO_JWT_SIGNING_KEY was partly refused ({why}); {kept}"),
+            format!("store a value with exactly one private key and P-256 public keys: `noo security secrets rotate NOO_JWT_SIGNING_KEY --set-from-stdin` (see {DOC})"),
+        );
+    }
+    match (current, others.is_empty()) {
+        (None, true) => ok(NAME, "no ES256 key: exchanged tokens are HS256 and the published key set is empty"),
+        (Some(kid), true) => ok(NAME, format!("one key published: {kid}")),
+        (_, false) => warn(
+            NAME,
+            format!(
+                "{} keys published: signing {}, verification only {}; a rolling rotation is not finished",
+                others.len() + usize::from(current.is_some()),
+                current.unwrap_or("none"),
+                others.join(", ")
+            ),
+            Some(format!(
+                "once every token the old key signed has expired (1 h after the switch), store the signing key alone: `noo security secrets rotate NOO_JWT_SIGNING_KEY --set-from-stdin` (see {DOC})"
+            )),
+        ),
+    }
+}
+
 pub(crate) fn agent_mail_check(body: Option<&Value>) -> Check {
     const NAME: &str = "agent mail";
     let Some(body) = body else {
@@ -4820,6 +4901,76 @@ pub(crate) fn agent_mail_check(body: Option<&Value>) -> Check {
         format!("{total} unread message(s) orphaned by retired mailboxes: {}", parts.join("; ")),
         Some(AGENT_MAIL_ORPHANED_REMEDY.into()),
     )
+}
+
+/// The `MCP file store` row: the directory that keeps files a bridged MCP
+/// server returns (the gateway's `GET /api/security/mcp-file-store`). OK when
+/// it takes a private file, the gateway's uid owns it, its account
+/// directories are private, and the fullest account is under 90% of the
+/// per-account limit. WARN when an account nears the limit, an account
+/// directory is not private, or the directory is not the gateway's own. FAIL
+/// when it takes no private file now (files a server returns are refused
+/// until it does). An answer that is not there is a WARN, as for every row
+/// read from the gateway: the route is absent from an older gateway.
+pub(crate) fn mcp_file_store_check(body: Option<&Value>) -> Check {
+    const NAME: &str = "MCP file store";
+    const RUNBOOK: &str = "docs/operating/runbooks/bridged-server-files-on-network-storage.md";
+    let see = || Some(format!("see {RUNBOOK}"));
+    let Some(body) = body.filter(|b| b["usable"].is_boolean()) else {
+        return warn(
+            NAME,
+            "not read: no answer from /api/security/mcp-file-store (unreachable, or a gateway older than this CLI)",
+            Some("noo health".into()),
+        );
+    };
+    let dir = body["dir"].as_str().unwrap_or("the storage directory");
+    if body["usable"].as_bool() != Some(true) {
+        let why = body["reason"].as_str().unwrap_or("no reason given");
+        return fail(
+            NAME,
+            format!("{dir} takes no private file, so files a bridged server returns are refused: {why}"),
+            format!("see {RUNBOOK}"),
+        );
+    }
+    let account_limit = body["limits"]["account_bytes"].as_u64().unwrap_or(0);
+    let largest = body["largest_account_bytes"].as_u64().unwrap_or(0);
+    let accounts = body["accounts"].as_u64().unwrap_or(0);
+    let open = body["accounts_not_private"].as_u64().unwrap_or(0);
+    let near = account_limit > 0 && largest.saturating_mul(10) >= account_limit.saturating_mul(9);
+    let usage = if account_limit > 0 {
+        format!(
+            "{accounts} account(s) hold {}; the fullest has {} of its {} limit",
+            file_store_size(body["held_bytes"].as_u64().unwrap_or(0)),
+            file_store_size(largest),
+            file_store_size(account_limit),
+        )
+    } else {
+        format!("{accounts} account(s) hold {}", file_store_size(body["held_bytes"].as_u64().unwrap_or(0)))
+    };
+    let mut problems = Vec::new();
+    if body["owned"].as_bool() == Some(false) {
+        problems.push("the directory is not owned by the uid the gateway runs as".to_string());
+    }
+    if open > 0 {
+        problems.push(format!("{open} account directory(ies) are not private (0700)"));
+    }
+    if near {
+        problems.push("an account is at 90% or more of its limit; new files for it are refused at the limit".to_string());
+    }
+    if problems.is_empty() {
+        return ok(NAME, format!("{dir} takes a private file; {usage}"));
+    }
+    warn(NAME, format!("{dir}: {usage}; {}", problems.join("; ")), see())
+}
+
+/// Bytes as `N MiB` or `N.N GiB`, the units the file limits are set in.
+fn file_store_size(n: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    if n >= 1 << 30 {
+        format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MiB", n / MIB)
+    }
 }
 
 pub(crate) fn embedding_spaces_check(body: Option<&Value>) -> Check {
@@ -10812,7 +10963,10 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         let model_classes = get_json_opt(g, "/api/cluster/model-classes", true, 15);
         checks.push(model_classes_check(model_classes.as_ref()));
         // Where an unpinned chat goes: chat-default's live candidates.
-        checks.push(default_chat_check(model_classes.as_ref(), fleet_has_gpu(&fleet), fleet_node_count(&fleet)));
+        checks.push(with_loading_chat_lanes(
+            default_chat_check(model_classes.as_ref(), fleet_has_gpu(&fleet), fleet_node_count(&fleet)),
+            &fleet,
+        ));
         let spaces = get_json_opt(g, "/api/cluster/embedding-spaces", true, 15);
         checks.push(embedding_spaces_check(spaces.as_ref()));
         // i1182a: with no reranker placed, rerank is the chat model's.
@@ -10827,6 +10981,10 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         checks.push(model_memory_check(&fits));
         // 0.6.24: mail left unread when a conversation's mailbox retired.
         checks.push(agent_mail_check(get_json_opt(g, "/api/agents/directory?all=true", true, 15).as_ref()));
+        // i1748a: where files a bridged MCP server returns are kept.
+        checks.push(mcp_file_store_check(get_json_opt(g, "/api/security/mcp-file-store", true, 15).as_ref()));
+        // The ES256 key set, so a rolling rotation is not left half done.
+        checks.push(signing_keys_check(get_json_opt(g, "/api/security/signing-keys", true, 15).as_ref()));
         // i669: the node agents Prometheus scrapes, against the registry.
         let agents: Vec<(String, String)> = fleet
             .iter()
@@ -13120,6 +13278,61 @@ mod tests {
         assert!(warmup::node_still_starting(&n, now));
         n["status_reason"] = serde_json::Value::Null;
         assert!(!warmup::node_still_starting(&n, now), "unknown without the reason is judged, not waited on");
+    }
+
+    /// i1085a: a lane still loading is waited on; a lane down, missing or
+    /// unknown is judged at once, so `--wait` never holds a cause to act on.
+    #[test]
+    fn wait_polls_a_loading_lane_and_judges_every_other_lane_state() {
+        let now = 1_800_000_000;
+        let mut n = healthy(now);
+        assert!(!warmup::node_still_starting(&n, now), "a serving lane is not waited on");
+        n["lanes"][0]["state"] = serde_json::json!("loading");
+        n["lanes"][0]["reason"] = serde_json::json!("starting");
+        assert!(warmup::node_still_starting(&n, now), "a loading lane is starting");
+        assert_eq!(warmup::loading_lanes(&n), vec!["ollama=gemma4:12b".to_string()]);
+        for st in ["down", "missing", "unknown", "unplaced", "on_demand", "serving"] {
+            n["lanes"][0]["state"] = serde_json::json!(st);
+            assert!(!warmup::node_still_starting(&n, now), "{st} is judged, not waited on");
+            assert!(warmup::loading_lanes(&n).is_empty(), "{st}");
+        }
+    }
+
+    /// i1085a: the `default chat` FAIL names the chat lanes still loading
+    /// and points at `--wait`; an embed lane loading, or a row that holds,
+    /// is left as it is.
+    #[test]
+    fn default_chat_fail_names_the_chat_lanes_still_loading() {
+        let none = serde_json::json!({"classes": [{"name": "chat-default", "dynamic": true, "routing_order": []}]});
+        let fail = default_chat_check(Some(&none), None, None);
+        assert_eq!(fail.verdict, Verdict::Fail);
+        let fleet = vec![
+            serde_json::json!({"id": "node_a", "lanes": [
+                {"backend": "vllm:a", "model": "org/chat-a", "role": "chat", "state": "loading", "reason": "starting"},
+                {"backend": "ollama", "model": "harrier", "role": "embed", "state": "loading", "reason": "starting"}]}),
+            serde_json::json!({"id": "node_b", "lanes": [
+                {"backend": "llamacpp", "model": "m.gguf", "role": "chat", "state": "down", "reason": "not running"}]}),
+        ];
+        let c = with_loading_chat_lanes(fail.clone(), &fleet);
+        assert_eq!(c.verdict, Verdict::Fail, "loading is named, not passed");
+        assert!(c.detail.ends_with("; still loading: node_a/vllm:a=org/chat-a"), "{}", c.detail);
+        assert_eq!(c.remedy.as_deref(), Some("noo cluster verify --wait"));
+        let quiet = vec![fleet[1].clone()];
+        assert_eq!(with_loading_chat_lanes(fail.clone(), &quiet), fail, "no chat lane loading: the row as it was");
+        let ok = serde_json::json!({"classes": [{"name": "chat-default", "dynamic": true, "routing_order": [
+            {"node_id": "node_b", "backend": "vllm", "model": "HF", "gpu": true},
+            {"node_id": "node_c", "backend": "vllm", "model": "HF", "gpu": true}]}]});
+        let held = default_chat_check(Some(&ok), Some(true), Some(3));
+        assert_eq!(with_loading_chat_lanes(held.clone(), &fleet), held, "a row that holds is not touched");
+    }
+
+    /// The controller half judges the `default chat` row through the
+    /// loading-lanes note.
+    #[test]
+    fn the_default_chat_row_carries_the_loading_lanes() {
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let call = own.find("checks.push(with_loading_chat_lanes(").expect("the row must pass through with_loading_chat_lanes");
+        assert!(own[call..].trim_start_matches("checks.push(with_loading_chat_lanes(").trim_start().starts_with("default_chat_check("), "it wraps the default chat row");
     }
 
     /// The `--wait` loop asks the one predicate the tests above pin.
@@ -18625,6 +18838,144 @@ mod digest_tests {
         // fix-modes tightens a key with no reader row to 0600 (i277a).
         assert_eq!(r, "noo security pki fix-modes", "{r}");
         assert!(!r.contains("noo-cli/src") && !r.contains("edit "), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod mcp_file_store_tests {
+    use super::{mcp_file_store_check, Verdict};
+    use serde_json::{json, Value};
+
+    const GIB: u64 = 1 << 30;
+
+    fn body(usable: bool, owned: Value, open: u64, largest: u64) -> Value {
+        let reason = if usable { Value::Null } else { json!("the storage directory is not writable by the gateway: denied") };
+        let held = largest + (1 << 20);
+        let account_limit = 20 * GIB;
+        json!({
+            "dir": "/data/cache/mcp-files",
+            "usable": usable,
+            "reason": reason,
+            "owned": owned,
+            "accounts": 2,
+            "accounts_not_private": open,
+            "held_bytes": held,
+            "largest_account_bytes": largest,
+            "limits": {"file_bytes": GIB, "account_bytes": account_limit, "retention_hours": 168},
+        })
+    }
+
+    #[test]
+    fn a_usable_owned_private_store_with_room_is_ok_and_says_where_and_how_full() {
+        let c = mcp_file_store_check(Some(&body(true, json!(true), 0, 2 * GIB)));
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+        assert!(c.detail.contains("/data/cache/mcp-files"), "{}", c.detail);
+        assert!(c.detail.contains("2.0 GiB") && c.detail.contains("20.0 GiB"), "{}", c.detail);
+        assert!(c.remedy.is_none());
+    }
+
+    #[test]
+    fn a_directory_that_takes_no_private_file_fails_with_the_reason_and_the_runbook() {
+        let c = mcp_file_store_check(Some(&body(false, json!(true), 0, 0)));
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("denied") && c.detail.contains("/data/cache/mcp-files"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap_or("").contains("bridged-server-files-on-network-storage.md"));
+    }
+
+    #[test]
+    fn a_directory_the_gateway_does_not_own_warns() {
+        let c = mcp_file_store_check(Some(&body(true, json!(false), 0, 1 << 20)));
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.contains("not owned by the uid the gateway runs as"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap_or("").contains("bridged-server-files-on-network-storage.md"));
+    }
+
+    #[test]
+    fn an_account_near_its_limit_warns_and_one_just_under_the_line_does_not() {
+        let at = |bytes: u64| mcp_file_store_check(Some(&body(true, json!(true), 0, bytes)));
+        assert_eq!(at(18 * GIB).verdict, Verdict::Warn);
+        assert!(at(18 * GIB).detail.contains("90% or more"), "{}", at(18 * GIB).detail);
+        assert_eq!(at(19 * GIB).verdict, Verdict::Warn);
+        assert_eq!(at(18 * GIB - 1).verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn an_account_directory_that_is_not_private_warns() {
+        let c = mcp_file_store_check(Some(&body(true, json!(true), 1, 1 << 20)));
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.contains("1 account directory(ies) are not private"), "{}", c.detail);
+    }
+
+    #[test]
+    fn an_unreadable_owner_is_not_a_finding() {
+        let c = mcp_file_store_check(Some(&body(true, Value::Null, 0, 1 << 20)));
+        assert_eq!(c.verdict, Verdict::Ok, "{}", c.detail);
+    }
+
+    #[test]
+    fn an_older_gateway_or_no_answer_is_a_warning_not_a_pass() {
+        // `get_json_opt` returns None for a 404 and for no answer alike.
+        let c = mcp_file_store_check(None);
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.starts_with("not read"), "{}", c.detail);
+        let c = mcp_file_store_check(Some(&json!({"error": "not found"})));
+        assert_eq!(c.verdict, Verdict::Warn, "an answer without `usable` is not a pass");
+    }
+
+    #[test]
+    fn the_row_is_read_from_the_gateway_route_and_pushed_in_the_run() {
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
+        assert!(run.contains(r#"checks.push(mcp_file_store_check(get_json_opt(g, "/api/security/mcp-file-store", true, 15).as_ref()));"#));
+    }
+}
+
+#[cfg(test)]
+mod signing_keys_tests {
+    use super::{signing_keys_check, Verdict};
+    use serde_json::json;
+
+    #[test]
+    fn one_key_or_none_is_ok() {
+        let one = signing_keys_check(Some(&json!({"published": 1, "current_kid": "kid-a", "verify_only_kids": [], "refused": null})));
+        assert_eq!(one.verdict, Verdict::Ok, "{}", one.detail);
+        assert!(one.detail.contains("kid-a"), "{}", one.detail);
+        let none = signing_keys_check(Some(&json!({"published": 0, "current_kid": null, "verify_only_kids": [], "refused": null})));
+        assert_eq!(none.verdict, Verdict::Ok, "{}", none.detail);
+    }
+
+    /// Mutation: treat a published verification-only key as a finished state.
+    #[test]
+    fn more_than_one_published_key_warns_naming_each_kid() {
+        let c = signing_keys_check(Some(&json!({"published": 2, "current_kid": "kid-new", "verify_only_kids": ["kid-old"], "refused": null})));
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.starts_with("2 keys published") && c.detail.contains("kid-new") && c.detail.contains("kid-old"), "{}", c.detail);
+        assert!(c.remedy.as_deref().unwrap_or("").contains("NOO_JWT_SIGNING_KEY"));
+    }
+
+    /// Mutation: ignore `refused` (the row would then read OK with only the
+    /// signing key published, mid-rotation).
+    #[test]
+    fn a_refused_value_fails_with_its_code() {
+        let c = signing_keys_check(Some(&json!({"published": 1, "current_kid": "kid-a", "verify_only_kids": [], "refused": "verify_key_not_p256: public key block 2 is not an uncompressed P-256 public key"})));
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(c.detail.contains("verify_key_not_p256") && c.detail.contains("kid-a"), "{}", c.detail);
+        let all = signing_keys_check(Some(&json!({"published": 0, "current_kid": null, "verify_only_kids": [], "refused": "signing_key_ambiguous: the value holds 2 private keys; it must hold exactly one, plus public keys"})));
+        assert_eq!(all.verdict, Verdict::Fail);
+        assert!(all.detail.contains("no key signs"), "{}", all.detail);
+    }
+
+    #[test]
+    fn an_older_gateway_or_no_answer_is_a_warning_not_a_pass() {
+        assert_eq!(signing_keys_check(None).verdict, Verdict::Warn);
+        assert_eq!(signing_keys_check(Some(&json!({"error": "not found"}))).verdict, Verdict::Warn);
+    }
+
+    #[test]
+    fn the_row_is_read_from_the_gateway_route_and_pushed_in_the_run() {
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let run = crate::test_src::fn_body(&own, "pub fn cluster_verify(");
+        assert!(run.contains(r#"checks.push(signing_keys_check(get_json_opt(g, "/api/security/signing-keys", true, 15).as_ref()));"#));
     }
 }
 
