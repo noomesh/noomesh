@@ -354,8 +354,9 @@ pub(crate) async fn read_inbound(state: &AppState, node_id: &str) -> Option<Stri
 
 /// Record the result so every reader — the node list, the dashboard,
 /// `noo cluster nodes` — sees the same thing. Without Redis nothing is
-/// recorded and readers see "not yet checked".
-async fn record(state: &AppState, node_id: &str, reach: &Reach) {
+/// recorded and readers see "not yet checked". Also written by
+/// [`crate::node_presence`] when a node's tunnel closes or comes back.
+pub(crate) async fn record(state: &AppState, node_id: &str, reach: &Reach) {
     let Some(redis) = state.redis.as_ref() else { return };
     let (key, body) = inbound_write(node_id, reach, chrono::Utc::now());
     if redis.set_string(&key, &body).await {

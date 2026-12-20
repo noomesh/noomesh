@@ -103,6 +103,17 @@ noo cluster status
 Columns are `node | status | bus | load | running | can-run` (`running` =
 backends live now, `can-run` = backends the node is able to host); a node
 off the NATS bus gets a warning line. `--watch 5` redraws on a TTY.
+
+A node whose tunnel to the controller closes, and whose agent then answers
+neither an immediate dial nor a second one 5 s later, reads `unknown` with
+the reason `disconnected` and leaves routing within a few seconds. That
+says the controller has no path to the agent, not that the host is down (an
+agent restart shows it briefly). A heartbeat or a new tunnel clears it. A
+host that vanishes without closing its connection (power lost, cable
+pulled) is noticed by the tunnel's keepalive first, about 45 s; a node that
+holds no tunnel reads `offline` once its heartbeat is 120 s old, as before.
+Alerts keep their own timings.
+
 The tailnet-native
 alternative is `noo cluster invite`, which prints
 `noo enroll --via-tailnet https://<controller> --ts-authkey <key>` (needs

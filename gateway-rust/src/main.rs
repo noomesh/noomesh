@@ -100,6 +100,7 @@ mod tunnel;
 mod tunnel_door;
 mod maintenance;
 mod node_reachability;
+mod node_presence;
 mod seat_watch;
 mod model_presence;
 mod placement_fit;

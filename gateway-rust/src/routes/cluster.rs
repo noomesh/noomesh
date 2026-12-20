@@ -2085,6 +2085,14 @@ pub(crate) async fn collect_cluster_nodes(state: &Arc<AppState>) -> (Vec<Value>,
                             }
                         }
 
+                        // A node whose tunnel closed and whose agent answered
+                        // no dial reads unknown / disconnected until a beat
+                        // after the mark or a new tunnel (node_presence).
+                        // After gossip, which still lists a node that died
+                        // until its peer entry expires.
+                        let link = crate::node_presence::read_mark(state, &key).await;
+                        crate::node_presence::apply_mark(&mut data, link.as_deref(), unix_now_f64());
+
                         // Surface the node-reported bus state on every node,
                         // gossiping or not, with an explicit detail string.
                         // Derived HERE only — one authoritative source per
