@@ -221,7 +221,18 @@ fn declared_length(headers: &HeaderMap) -> Option<usize> {
 /// is authenticated. Over-size is a named JSON-RPC refusal; a body that cannot
 /// be read is a parse error.
 pub(crate) async fn read_body(state: &AppState, headers: &HeaderMap, body: Body) -> Result<Vec<u8>, Response> {
-    let limits = Limits::new(&state.config.mcp_bridge);
+    read_body_under(&state.config.mcp_bridge, headers, body, || crate::mcp_bridge::server_ids(state)).await
+}
+
+/// [`read_body`] with the registered server list passed in, so the rule runs
+/// in a test without a database. `server_ids` is called only for a body over
+/// the door limit whose method and tool name may make it a bridged call.
+async fn read_body_under<F, Fut>(cfg: &McpBridgeConfig, headers: &HeaderMap, body: Body, server_ids: F) -> Result<Vec<u8>, Response>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>, String>>,
+{
+    let limits = Limits::new(cfg);
     let outer = limits.outer();
     let beyond = |received: usize, exact: bool| Refusal { limit: limits.bridged_call, received, exact, bridged: true }.response(Value::Null);
     if let Some(n) = declared_length(headers).filter(|n| *n > outer) {
@@ -239,7 +250,7 @@ pub(crate) async fn read_body(state: &AppState, headers: &HeaderMap, body: Body)
     let id = peeked.as_ref().map(Peek::echo_id).unwrap_or_default();
     let bridged = match &peeked {
         Some(p) if p.may_be_bridged() => {
-            let ids = crate::mcp_bridge::server_ids(state)
+            let ids = server_ids()
                 .await
                 .map_err(|e| crate::mcp_protocol::rpc_error(id.clone(), -32603, &e))?;
             names_bridged_tool(&p.method, p.name(), &ids)
@@ -415,7 +426,12 @@ mod tests {
         assert!(read < handle.find("dispatch(").expect("dispatch"), "the body is read before dispatch");
 
         let me = crate::test_src::own_code(include_str!("mcp_size.rs"));
-        let rb = crate::test_src::fn_body(&me, "pub(crate) async fn read_body(");
+        let entry = crate::test_src::fn_body(&me, "pub(crate) async fn read_body(");
+        assert!(
+            entry.contains("read_body_under(&state.config.mcp_bridge, headers, body, || crate::mcp_bridge::server_ids(state))"),
+            "read_body applies the rule under the configured limits and the registered servers"
+        );
+        let rb = crate::test_src::fn_body(&me, "async fn read_body_under<");
         assert!(rb.contains("decide("), "read_body uses the one decision");
         assert!(rb.contains("collect(body.into_data_stream(), outer)"), "the read is capped");
         assert_eq!(me.matches("fn decide(").count(), 1, "one decision");
@@ -423,5 +439,148 @@ mod tests {
             assert!(!src.contains("DefaultBodyLimit"), "{name}: the layer would buffer and limit before the door decides");
             assert!(!src.contains("body: axum::body::Bytes"), "{name}: a Bytes extractor buffers before authentication");
         }
+    }
+
+    /// The gateway reads a node's answer to a bridged call through the
+    /// capped reader, at `REPLY_READ_CAP`. `call` needs the database, so this
+    /// reads its source. Mutation: read the answer with no cap.
+    #[test]
+    fn a_nodes_answer_to_a_bridged_call_is_read_under_the_reply_cap() {
+        let bridge = crate::test_src::own_code(include_str!("mcp_bridge.rs"));
+        let call = crate::test_src::fn_body(&bridge, "pub async fn call(");
+        assert!(
+            call.contains("crate::upstream_body::json_2xx_capped(resp, &format!(\"'{server}' on {node}\"), crate::mcp_size::REPLY_READ_CAP).await"),
+            "the answer is read with the capped reader at REPLY_READ_CAP"
+        );
+        assert!(!call.contains("upstream_body::json_2xx("), "no uncapped read of the answer");
+    }
+
+    type Ids = std::future::Ready<Result<Vec<String>, String>>;
+
+    /// The registered servers, for a body that asks for them.
+    fn servers(list: &[&str]) -> impl FnOnce() -> Ids {
+        let v: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        move || std::future::ready(Ok(v))
+    }
+
+    /// For a body that must not need the server list.
+    fn no_lookup() -> impl FnOnce() -> Ids {
+        || -> Ids { panic!("the server list was read for a body that does not need it") }
+    }
+
+    /// A `tools/call` naming `name` whose arguments hold `args` bytes.
+    fn call_body(name: &str, args: usize) -> Vec<u8> {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{name}","arguments":{{"a":"{}"}}}}}}"#,
+            "x".repeat(args)
+        )
+        .into_bytes()
+    }
+
+    async fn answer(resp: Response) -> Value {
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// A body within the door limit is read as it came, without the server
+    /// list.
+    #[tokio::test]
+    async fn a_body_within_the_door_limit_is_read_without_the_server_list() {
+        let body = call_body("mcp_rhsrv_t", 100);
+        let read = read_body_under(&McpBridgeConfig::default(), &HeaderMap::new(), Body::from(body.clone()), no_lookup()).await;
+        assert_eq!(read.ok(), Some(body));
+        let at = vec![b' '; DOOR];
+        let read = read_body_under(&McpBridgeConfig::default(), &HeaderMap::new(), Body::from(at), no_lookup()).await;
+        assert_eq!(read.ok().map(|b| b.len()), Some(DOOR));
+    }
+
+    /// A declared length over the most any request may be is refused before
+    /// a byte is read: the body here fails if it is read at all. Mutation:
+    /// skip the declared-length check, or lift the outer limit.
+    #[tokio::test]
+    async fn a_declared_length_over_the_outer_limit_is_refused_before_reading() {
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_LENGTH, (MAX + 1).to_string().parse().unwrap());
+        let unreadable = Body::from_stream(futures::stream::iter(vec![Err::<Bytes, std::io::Error>(std::io::Error::other("read"))]));
+        let refused = read_body_under(&McpBridgeConfig::default(), &h, unreadable, no_lookup()).await.expect_err("over the outer limit");
+        let v = answer(refused).await;
+        assert_eq!(v["error"]["code"], json!(ERR_REQUEST_TOO_LARGE));
+        assert_eq!(v["error"]["data"], json!({"name": "request_too_large", "limit_bytes": MAX, "received_bytes": MAX + 1}));
+    }
+
+    /// A body without a declared length is read only until it passes the
+    /// outer limit: 16 chunks of 1 MiB, then the one that passes it, and no
+    /// more. Mutation: lift the cap on the read.
+    #[tokio::test]
+    async fn a_body_without_a_length_stops_being_read_past_the_outer_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pulled = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = pulled.clone();
+        let mib = Bytes::from(vec![b'x'; 1 << 20]);
+        let stream = futures::stream::iter(0..40).map(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok::<Bytes, std::io::Error>(mib.clone())
+        });
+        let refused = read_body_under(&McpBridgeConfig::default(), &HeaderMap::new(), Body::from_stream(stream), no_lookup())
+            .await
+            .expect_err("over the outer limit");
+        assert_eq!(pulled.load(Ordering::SeqCst), 17, "16 MiB, then the chunk that passes it");
+        let v = answer(refused).await;
+        assert_eq!(v["error"]["data"]["limit_bytes"], json!(MAX));
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("more than 16777216 bytes"), "{message}");
+    }
+
+    /// Over the door limit, only a `tools/call` that names a registered
+    /// server's tool is held to the bridged limit; a server that is not
+    /// registered, a native tool and a body that is not JSON stop at the door
+    /// limit, with the request's id echoed. Mutations: let every body up to
+    /// the outer limit through; count any prefixed tool name as bridged.
+    #[tokio::test]
+    async fn over_the_door_limit_only_a_call_to_a_registered_server_passes() {
+        let big = DOOR + 1024;
+        let body = call_body("mcp_rhsrv_t", big);
+        let read = read_body_under(&McpBridgeConfig::default(), &HeaderMap::new(), Body::from(body.clone()), servers(&["rhsrv"])).await;
+        assert_eq!(read.ok(), Some(body), "a call to a registered server's tool");
+        for (name, why) in [("mcp_other_t", "a server that is not registered"), ("noo_job_submit", "a native tool")] {
+            let body = call_body(name, big);
+            let len = body.len();
+            let refused = read_body_under(&McpBridgeConfig::default(), &HeaderMap::new(), Body::from(body), servers(&["rhsrv"]))
+                .await
+                .expect_err(why);
+            let v = answer(refused).await;
+            assert_eq!(v["id"], json!(3), "{why}");
+            assert_eq!(v["error"]["data"], json!({"name": "request_too_large", "limit_bytes": DOOR, "received_bytes": len}), "{why}");
+        }
+        let refused = read_body_under(&McpBridgeConfig::default(), &HeaderMap::new(), Body::from(vec![b' '; DOOR + 1]), no_lookup())
+            .await
+            .expect_err("not JSON");
+        assert_eq!(answer(refused).await["error"]["data"]["limit_bytes"], json!(DOOR));
+    }
+
+    /// A lowered setting is the limit a bridged call is held to, and the
+    /// point where reading stops.
+    #[tokio::test]
+    async fn a_lowered_setting_holds_a_bridged_call_to_it() {
+        let one = McpBridgeConfig { max_call_mib: 1 };
+        let body = call_body("mcp_rhsrv_t", 1 << 20);
+        let len = body.len();
+        let refused = read_body_under(&one, &HeaderMap::new(), Body::from(body), servers(&["rhsrv"])).await.expect_err("over 1 MiB");
+        let v = answer(refused).await;
+        assert_eq!(v["error"]["data"]["limit_bytes"], json!(1 << 20));
+        assert!(v["error"]["data"]["received_bytes"].as_u64().is_some_and(|n| n as usize <= len));
+    }
+
+    /// The server list cannot be read: the request is refused with an
+    /// internal error, never let through.
+    #[tokio::test]
+    async fn an_unreadable_server_list_refuses_a_large_call() {
+        let failing = || std::future::ready(Err::<Vec<String>, String>("the server list could not be read".into()));
+        let refused = read_body_under(&McpBridgeConfig::default(), &HeaderMap::new(), Body::from(call_body("mcp_rhsrv_t", DOOR)), failing)
+            .await
+            .expect_err("no server list");
+        let v = answer(refused).await;
+        assert_eq!(v["error"]["code"], json!(-32603));
+        assert_eq!(v["id"], json!(3));
     }
 }

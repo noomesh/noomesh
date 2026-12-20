@@ -160,6 +160,41 @@ mod tests {
         assert!(e.starts_with("reply_too_large: the node's reply is over the 10-byte limit"), "{e}");
     }
 
+    /// A 200 with no `content-length`: the body runs until the socket closes,
+    /// so only the count of bytes read can stop it.
+    async fn stub_without_length(body: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n").await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Without a declared length the cap is applied to the bytes as they are
+    /// read: a body of exactly the cap is read, one byte more is the named
+    /// error. Mutation: let the read run one byte past the cap.
+    #[tokio::test]
+    async fn a_capped_read_without_a_length_counts_the_bytes_it_reads() {
+        let body: &'static [u8] = b"{\"ok\":true}";
+        let base = stub_without_length(body).await;
+        let resp = get(&base).await;
+        assert_eq!(resp.content_length(), None, "the stub must not declare a length");
+        assert_eq!(json_2xx_capped(resp, "the node", body.len()).await.unwrap(), serde_json::json!({"ok": true}));
+        let base = stub_without_length(body).await;
+        let e = json_2xx_capped(get(&base).await, "the node", body.len() - 1).await.unwrap_err();
+        assert!(e.starts_with("reply_too_large: the node's reply is over the 10-byte limit"), "{e}");
+    }
+
     #[tokio::test]
     async fn a_body_cut_short_is_an_error_naming_the_upstream_and_status() {
         let base = stub_cut_short().await;
