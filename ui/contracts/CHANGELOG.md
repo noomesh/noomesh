@@ -15,6 +15,12 @@ serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics,
 harness_probe_wire}]}`. A field may be added without a new `schema`; it
 changes only if a field's meaning does. Additive.
 
+Added `GET /api/security/mcp-file-store` (operator only): whether the
+directory that keeps files a bridged MCP server returns takes a private file,
+whether the gateway's uid owns it, the account-directory count and how many
+are not private, the bytes held and the largest account's, and the size,
+account and retention limits. Counts and sizes only. Additive.
+
 ## 2026-12-15
 
 Added `POST /api/cluster/nodes/{node_id}/gpu/cards/hold` and

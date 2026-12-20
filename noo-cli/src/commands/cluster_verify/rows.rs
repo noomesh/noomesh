@@ -1101,6 +1101,17 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "mcp_file_store",
+        name: "MCP file store",
+        scope: Scope::Controller,
+        verdicts: &[Verdict::Warn, Verdict::Fail],
+        meaning: "Whether the directory that keeps files a bridged MCP server returns takes a private file, is owned by the gateway's uid, has private account directories, and has room under the per-account limit.",
+        clears: "Correct the directory's owner or permissions, or free or raise the limit: see docs/operating/runbooks/bridged-server-files-on-network-storage.md.",
+        findings: &[],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "metrics_scrape",
         name: "metrics scrape",
         scope: Scope::Controller,

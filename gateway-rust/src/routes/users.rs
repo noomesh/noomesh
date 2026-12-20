@@ -121,6 +121,10 @@ pub fn router() -> Router<Arc<AppState>> {
         // What the erase archive holds and how old its oldest copy is
         // (`erasure_archive.rs`): the controller verify row reads it.
         .route("/api/security/erasure-archive", get(erasure_archive_status))
+        // The directory for files a bridged MCP server returns: whether it
+        // takes a private file, who owns it, and how full the accounts are
+        // (`mcp_files.rs`): the controller verify row reads it.
+        .route("/api/security/mcp-file-store", get(mcp_file_store_status))
         // ── Orgs (noo_orgs) — the top tenant boundary (PR5) ──
         .route("/api/security/orgs", get(orgs_list).post(org_create))
         .route("/api/security/users/{username}/org", post(user_set_org))
@@ -1393,6 +1397,19 @@ async fn erasure_archive_status(
     _op: OperatorOrInternal,
 ) -> AppResult {
     Ok(Json(crate::erasure_archive::status(&state.db).await?))
+}
+
+/// GET /api/security/mcp-file-store — the directory that keeps files a bridged
+/// MCP server returns: whether it takes a private file now, whether the
+/// gateway's uid owns it, how many account directories it holds and how many
+/// of those are not private, the bytes held and the largest account's, and the
+/// size, account and retention limits. Counts and sizes only; no account or
+/// file name. Admin read.
+async fn mcp_file_store_status(
+    State(state): State<Arc<AppState>>,
+    _op: OperatorOrInternal,
+) -> AppResult {
+    Ok(Json(crate::mcp_files::store_report(&crate::mcp_files::Settings::current(&state)).await))
 }
 
 // ═══════════════════════════════════════════════════════════════

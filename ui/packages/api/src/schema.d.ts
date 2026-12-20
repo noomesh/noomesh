@@ -11663,6 +11663,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/security/mcp-file-store": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get mcp file store
+         * @description [native] GET /api/security/mcp-file-store — the directory that keeps files a bridged MCP server returns: whether it takes a private file now, whether the gateway's uid owns it, how many account directories it holds and how many of those are not private, the bytes held and the largest account's, and the size, account and retention limits. Counts and sizes only; no account or file name. Admin read.
+         */
+        get: operations["mcp_file_store_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -28175,6 +28195,28 @@ export interface operations {
         };
     };
     cluster_wait: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    mcp_file_store_status: {
         parameters: {
             query?: never;
             header?: never;

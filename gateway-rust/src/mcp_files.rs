@@ -262,6 +262,13 @@ async fn create_private(p: &Path) -> Result<tokio::fs::File, String> {
         .open(p)
         .await
         .map_err(|e| format!("the storage directory is not writable by the gateway: {e}"))?;
+    keep_only_if_private(f, p).await
+}
+
+/// The read-back of a file just made: one that is group- or world-accessible
+/// is closed and removed, and the store refused. Separate from the open so a
+/// test can hand it a file the directory made too open.
+async fn keep_only_if_private(f: tokio::fs::File, p: &Path) -> Result<tokio::fs::File, String> {
     let m = f.metadata().await.map_err(|e| format!("the storage directory cannot be read: {e}"))?;
     if mode_of(&m) & 0o077 != 0 {
         drop(f);
@@ -280,6 +287,57 @@ pub async fn probe(root: &Path) -> Result<(), String> {
     drop(f);
     let _ = tokio::fs::remove_file(&p).await;
     Ok(())
+}
+
+/// What `noo cluster verify` reads about the file store: counts and sizes
+/// only, never an account or a file name. Read-only apart from [`probe`]'s own
+/// file, which it removes. `owned` is whether the storage directory belongs to
+/// the uid this gateway runs as (null when it cannot be read); an account
+/// directory that is not 0700 is only counted.
+pub async fn store_report(settings: &Settings) -> Value {
+    use std::os::unix::fs::MetadataExt;
+    let root = settings.root.as_path();
+    let p = &settings.policy;
+    let probed = probe(root).await;
+    let usable = probed.is_ok();
+    let reason = probed.err();
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let owned = tokio::fs::metadata(root).await.ok().map(|m| m.uid() == euid);
+    let (mut accounts, mut open_accounts, mut held, mut largest) = (0u64, 0u64, 0u64, 0u64);
+    if let Ok(mut rd) = tokio::fs::read_dir(root).await {
+        while let Ok(Some(e)) = rd.next_entry().await {
+            if !e.file_name().to_string_lossy().starts_with("o_") {
+                continue;
+            }
+            let Ok(m) = e.metadata().await else { continue };
+            if !m.is_dir() {
+                continue;
+            }
+            accounts += 1;
+            if mode_of(&m) & 0o077 != 0 {
+                open_accounts += 1;
+            }
+            let used = held_bytes(&e.path()).await;
+            held = held.saturating_add(used);
+            largest = largest.max(used);
+        }
+    }
+    json!({
+        "dir": root.display().to_string(),
+        "usable": usable,
+        "reason": reason,
+        "owned": owned,
+        "accounts": accounts,
+        "accounts_not_private": open_accounts,
+        "held_bytes": held,
+        "largest_account_bytes": largest,
+        "limits": {
+            "file_bytes": p.file_bytes,
+            "account_bytes": p.account_bytes,
+            "retention_hours": retain_hours(p),
+        },
+    })
 }
 
 /// Bytes held (finished files only; files still arriving are counted by their
@@ -1031,6 +1089,83 @@ mod tests {
         assert!(all_files(&root).is_empty(), "{:?}", all_files(&root));
         assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o755, "the directory is left exactly as it was");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Mutation: drop the mode read-back in `keep_only_if_private` (keep the
+    /// file whatever its mode), or leave the file in place after refusing it.
+    #[tokio::test]
+    async fn a_new_file_the_directory_made_open_to_others_is_removed_and_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("readback");
+        let open = root.join("open.bin");
+        let private = root.join("private.bin");
+        for p in [&open, &private] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let f = tokio::fs::OpenOptions::new().write(true).open(&open).await.unwrap();
+        let e = keep_only_if_private(f, &open).await.unwrap_err();
+        assert!(e.contains("does not keep a file private") && e.contains("nothing was stored"), "{e}");
+        assert!(!open.exists(), "a file left open to others is removed");
+
+        let f = tokio::fs::OpenOptions::new().write(true).open(&private).await.unwrap();
+        keep_only_if_private(f, &private).await.expect("a private file is kept");
+        assert!(private.exists(), "a private file stays");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_store_report_counts_and_sizes_and_creates_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("report");
+        let settings = Settings { root: root.clone(), policy: BIG };
+        put(&root, "owner_a", None, b"hello", 1000).await;
+        put(&root, "owner_a", None, b"abcdefghij", 1000).await;
+        put(&root, "owner_b", None, b"xy", 1000).await;
+        let mut before = all_files(&root);
+        before.sort();
+
+        let r = store_report(&settings).await;
+        assert_eq!(r["usable"], true, "{r}");
+        assert_eq!(r["reason"], Value::Null);
+        assert_eq!(r["owned"], true, "a directory this process made is its own");
+        assert_eq!(r["accounts"], 2);
+        assert_eq!(r["accounts_not_private"], 0);
+        assert_eq!(r["held_bytes"], 17);
+        assert_eq!(r["largest_account_bytes"], 15);
+        assert_eq!(r["limits"]["file_bytes"], BIG.file_bytes);
+        assert_eq!(r["limits"]["account_bytes"], BIG.account_bytes);
+        assert_eq!(r["limits"]["retention_hours"], retain_hours(&BIG));
+        let mut shown = r.clone();
+        shown.as_object_mut().unwrap().remove("dir");
+        let text = shown.to_string();
+        assert!(!text.contains("owner_a") && !text.contains("owner_b") && !text.contains(".bin") && !text.contains("o_"), "no account or file is named: {text}");
+
+        let mut after = all_files(&root);
+        after.sort();
+        assert_eq!(before, after, "the report left exactly the files that were put");
+
+        // An account directory that is not private is counted, not changed.
+        let dir = owner_dir(&root, "owner_b");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = store_report(&settings).await;
+        assert_eq!(r["accounts_not_private"], 1, "{r}");
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o755, "the directory is left as it was");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_store_report_says_why_a_directory_is_not_usable() {
+        let base = scratch("reportbad");
+        let root = base.join("not-a-directory");
+        std::fs::write(&root, b"x").unwrap();
+        let r = store_report(&Settings { root: root.clone(), policy: BIG }).await;
+        assert_eq!(r["usable"], false, "{r}");
+        assert!(r["reason"].as_str().unwrap_or("").contains("not writable by the gateway"), "{r}");
+        assert_eq!(all_files(&base), vec![root.clone()], "nothing was made beside it");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
