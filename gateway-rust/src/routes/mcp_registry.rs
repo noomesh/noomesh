@@ -250,6 +250,30 @@ fn place_note(desired: &str) -> &'static str {
     }
 }
 
+/// Ask each node in `nodes` to reconcile now, so a change to what it is
+/// asked to run starts, stops or restarts within seconds rather than at its
+/// next periodic pass. The same fire-and-forget nudge a backend placement
+/// write sends: the change is stored either way, and the periodic pass is
+/// the fallback for a node that cannot be reached.
+fn nudge_hosting_nodes(state: &Arc<AppState>, server: &str, nodes: Vec<String>) {
+    for node in nodes {
+        tracing::debug!(server = %server, node = %node, "mcp_placement_nudge");
+        super::cluster::nudge_reconcile(state.clone(), node);
+    }
+}
+
+/// The nodes that host `id`, for a nudge. A failed read costs the nudge and
+/// nothing else: the write it follows has already been stored.
+async fn hosting_nodes_for_nudge(state: &Arc<AppState>, id: &str) -> Vec<String> {
+    match crate::repo::mcp_placements::hosting_nodes(&state.db, id).await {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            tracing::info!(server = %id, error = %e, "mcp_placement_nudge_skipped");
+            Vec::new()
+        }
+    }
+}
+
 // ───────────────────────────── handlers ─────────────────────────────
 
 async fn servers_list(
@@ -498,6 +522,9 @@ async fn server_update(
     .bind(&body.forward_identity)
     .execute(&state.db)
     .await?;
+    // The spec, kind and enabled flag are what the hosting nodes run.
+    let nodes = hosting_nodes_for_nudge(&state, &id).await;
+    nudge_hosting_nodes(&state, &id, nodes);
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerUpdate, &actor_label(&actor), &id)
@@ -523,10 +550,13 @@ async fn server_delete(
     actor: Option<Extension<AuthActor>>,
     Path(id): Path<String>,
 ) -> AppResult {
+    // Read before the delete: the placements go with the server.
+    let nodes = hosting_nodes_for_nudge(&state, &id).await;
     let res = sqlx::query("DELETE FROM noo_mcp_servers WHERE id = $1").bind(&id).execute(&state.db).await?;
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound(format!("no MCP server '{id}'")));
     }
+    nudge_hosting_nodes(&state, &id, nodes);
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerRemove, &actor_label(&actor), &id),
@@ -581,6 +611,7 @@ async fn placement_put(
     .bind(&desired)
     .execute(&state.db)
     .await?;
+    nudge_hosting_nodes(&state, &id, vec![node.clone()]);
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerPlace, &actor_label(&actor), &id)
@@ -605,6 +636,7 @@ async fn placement_delete(
     if res.rows_affected() == 0 {
         return Err(AppError::NotFound(format!("'{id}' is not placed on '{node}'")));
     }
+    nudge_hosting_nodes(&state, &id, vec![node.clone()]);
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerUnplace, &actor_label(&actor), &id)
@@ -832,5 +864,36 @@ mod tests {
         let list = crate::test_src::fn_body(&src, "async fn servers_list(");
         assert!(list.contains("p.desired_state = 'running') AS running_placements"));
         assert!(list.contains("\"running_placements\": r.get::<i64, _>(\"running_placements\")"));
+    }
+
+    /// Every write that changes what a node runs asks that node to reconcile
+    /// at once (part of noomesh-internal proposal 68), or a new placement
+    /// waits for the node's periodic pass: placement put and delete nudge the
+    /// named node, a registration update and a removal nudge every hosting
+    /// node, and a removal reads those nodes before the delete takes the
+    /// placements with it. Source pins, the style of
+    /// `desired_state_writers_nudge_the_node` in cluster.rs (the handlers
+    /// need a database and a node link). Mutations: drop any nudge; read the
+    /// hosting nodes after the delete.
+    #[test]
+    fn mcp_desired_state_writers_nudge_the_hosting_nodes() {
+        let src = crate::test_src::own_code(include_str!("mcp_registry.rs"));
+        for f in ["async fn placement_put(", "async fn placement_delete("] {
+            let b = crate::test_src::fn_body(&src, f);
+            assert!(b.contains("nudge_hosting_nodes(&state, &id, vec![node.clone()]);"), "{f} must nudge its node");
+        }
+        for f in ["async fn server_update(", "async fn server_delete("] {
+            let b = crate::test_src::fn_body(&src, f);
+            assert!(b.contains("hosting_nodes_for_nudge(&state, &id).await;"), "{f} must read the hosting nodes");
+            assert!(b.contains("nudge_hosting_nodes(&state, &id, nodes);"), "{f} must nudge them");
+        }
+        let del = crate::test_src::fn_body(&src, "async fn server_delete(");
+        let read = del.find("hosting_nodes_for_nudge(").expect("read");
+        let delete = del.find("DELETE FROM noo_mcp_servers").expect("delete");
+        assert!(read < delete, "the hosting nodes are read before the delete removes their placements");
+        let nudge = crate::test_src::fn_body(&src, "fn nudge_hosting_nodes(");
+        assert!(nudge.contains("super::cluster::nudge_reconcile(state.clone(), node);"), "the nudge is the backend placement's");
+        let read_fn = crate::test_src::fn_body(&src, "async fn hosting_nodes_for_nudge(");
+        assert!(read_fn.contains("crate::repo::mcp_placements::hosting_nodes(&state.db, id)"));
     }
 }
