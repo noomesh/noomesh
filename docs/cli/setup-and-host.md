@@ -240,7 +240,7 @@ stops instead of staging the last serving candidate of a class: the node and eve
 node after it are not staged (the nodes already staged are still waited for),
 and the roll names who is not serving what. Once it serves again,
 `noo upgrade --nodes` resumes. `noo upgrade --nodes --allow-unserved` (or
-`--all --allow-unserved`) stages the rest after the bound anyway, saying so. Before it changes anything, `--stack`/`--nodes`/`--all` stat every network mount
+`--all --allow-unserved`) stages the rest after the bound anyway, saying so. A node that is the only server of a class or embedding space cannot be covered while it restarts: it is staged after every other node (the controller's own node last of all), the roll names it and its groups before the node phase, and at the end says how many seconds those groups had no candidate (from its staging until it was seen serving again), or that it does not serve them yet. Before it changes anything, `--stack`/`--nodes`/`--all` stat every network mount
 (NFS, SMB, sshfs) under `NOO_DATA_ROOT`, `MODELS_DIR` and `HF_CACHE_DIR`, and ask
 docker about the gateway, each with a deadline (5 s, 30 s); a hung mount stops the
 upgrade with one line naming it (the `network mount` row of `noo cluster verify`
