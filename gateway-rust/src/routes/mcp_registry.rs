@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 PersonifAI LLC
 
-//! `/api/mcp/servers*` — the registry of EXTERNAL MCP servers
-//! phase A.
+//! `/api/mcp/servers*` — the registry of EXTERNAL MCP servers.
 //!
 //! Third-party tool servers and MHS device drivers arrive through the same
 //! door, so the cluster keeps ONE record of them: what a server is
 //! (`noo_mcp_servers`), where it runs (`noo_mcp_server_placements`, one
 //! row per node, in the same shape as backend placements), and what it
-//! offers (`noo_mcp_server_tools`, filled by the node-side discovery of
-//! phase B). This module is the record and its operator surface; nothing
-//! here starts a server or calls a tool — that is phases B and C, and the
-//! docs say so.
+//! offers (`noo_mcp_server_tools`, filled from what the hosting node
+//! reports). This module is the record and its operator surface; nothing
+//! here starts a server or calls a tool — a node starts what is placed on
+//! it when it next reconciles, and the bridge calls the tools.
 //!
 //! Rules that hold at the write boundary rather than in prose:
 //!
@@ -27,8 +26,7 @@
 //!   Empty means "operators only" — the safe default for a server that
 //!   was just registered.
 //! - **Registration is cluster-wide; placement is per node.** Any caller in
-//!   the audience will reach the tools through the gateway once phase C
-//!   lands; the placement only says which node hosts the process (stdio)
+//!   the audience reaches the tools through the gateway; the placement only says which node hosts the process (stdio)
 //!   or dials the endpoint (http).
 //! - **Owner is a uuid**, resolved from the caller's name at insert;
 //!   never a name column.
@@ -61,7 +59,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/mcp/servers/{id}/placements/{node}",
             put(placement_put).delete(placement_delete),
         )
-        // Node rail (phase B): the hosting node reports what it discovered.
+        // Node rail: the hosting node reports what it discovered.
         .route("/api/cluster/nodes/{node}/mcp/{id}/tools", axum::routing::post(node_tools_report))
 }
 
@@ -237,6 +235,21 @@ fn actor_label(actor: &Option<Extension<AuthActor>>) -> String {
     actor.as_ref().map(|Extension(a)| a.0.clone()).unwrap_or_else(|| "cluster".into())
 }
 
+// ───────────────────────────── reply notes ─────────────────────────────
+
+const REGISTER_NOTE: &str = "registered; place it with `noo mcp place <id> <node>` — its tools are listed once that node has started it (`noo mcp server show <id>`)";
+
+/// What a placement reply tells the operator will happen next. A node starts
+/// a `running` placement when it next reconciles and reports the tools it
+/// discovered; a `stopped` one is recorded and nothing starts.
+fn place_note(desired: &str) -> &'static str {
+    if desired == "running" {
+        "recorded; the node starts it when it next reconciles and reports its tools — `noo mcp server show <id>` lists them"
+    } else {
+        "recorded as not running; the node starts nothing until the placement is set to running"
+    }
+}
+
 // ───────────────────────────── handlers ─────────────────────────────
 
 async fn servers_list(
@@ -247,6 +260,7 @@ async fn servers_list(
         "SELECT s.id, s.transport, s.kind, s.enabled, s.audience, s.note, s.created_at, s.updated_at, \
                 s.forward_identity, u.username AS owner, \
                 (SELECT COUNT(*) FROM noo_mcp_server_placements p WHERE p.server_id = s.id) AS placements, \
+                (SELECT COUNT(*) FROM noo_mcp_server_placements p WHERE p.server_id = s.id AND p.desired_state = 'running') AS running_placements, \
                 (SELECT COUNT(*) FROM noo_mcp_server_tools t WHERE t.server_id = s.id) AS tools \
          FROM noo_mcp_servers s LEFT JOIN noo_users u ON u.user_uuid = s.owner_uuid \
          ORDER BY s.id",
@@ -266,6 +280,7 @@ async fn servers_list(
                 "owner": r.get::<Option<String>, _>("owner"),
                 "forward_identity": r.get::<String, _>("forward_identity"),
                 "placements": r.get::<i64, _>("placements"),
+                "running_placements": r.get::<i64, _>("running_placements"),
                 "tools": r.get::<i64, _>("tools"),
                 "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                 "updated_at": r.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"),
@@ -365,7 +380,7 @@ async fn server_create(
             .details(json!({ "transport": body.transport, "kind": body.kind, "audience": body.audience, "forward_identity": body.forward_identity })),
     )
     .await;
-    let mut reply = json!({ "status": "ok", "id": body.id, "forward_identity": body.forward_identity, "note": "registered; place it on a node with `noo mcp place <id> <node>` — tools are discovered when phase B lands" });
+    let mut reply = json!({ "status": "ok", "id": body.id, "forward_identity": body.forward_identity, "note": REGISTER_NOTE });
     if body.forward_identity == "signed" {
         reply["warning"] = json!(SIGNED_WARNING);
     }
@@ -573,7 +588,7 @@ async fn placement_put(
     )
     .await;
     Ok(Json(json!({ "status": "ok", "id": id, "node": node, "desired_state": desired,
-        "note": "recorded; the node-side supervisor that starts it arrives with phase B" })))
+        "note": place_note(&desired) })))
 }
 
 async fn placement_delete(
@@ -788,5 +803,34 @@ mod tests {
         let show = crate::test_src::fn_body(&src, "async fn server_get(");
         assert!(show.contains("\"forward_identity\"") && show.contains("jwks_path") && show.contains("\"kid\""));
         assert!(SIGNED_WARNING.contains("account name, role and team names"));
+    }
+
+    /// No text an operator reads here calls the node-side start "later": the
+    /// replies describe what happens now, and a `stopped` placement is not
+    /// promised a start. Mutation: put the old wording back in any reply, or
+    /// make the note ignore the desired state.
+    #[test]
+    fn replies_describe_what_the_node_does_now() {
+        let src = crate::test_src::own_code(include_str!("mcp_registry.rs"));
+        assert!(!src.contains("phase B"), "a reply or note still speaks of a phase that has landed");
+        assert!(REGISTER_NOTE.contains("noo mcp place <id> <node>") && REGISTER_NOTE.contains("noo mcp server show <id>"));
+        let running = place_note("running");
+        assert!(running.contains("reconciles") && running.contains("noo mcp server show <id>"));
+        let stopped = place_note("stopped");
+        assert!(stopped.contains("not running") && !stopped.contains("reconciles"), "a stopped placement is never promised a start");
+        let place = crate::test_src::fn_body(&src, "async fn placement_put(");
+        assert!(place.contains("place_note(&desired)"));
+        assert!(crate::test_src::fn_body(&src, "async fn server_create(").contains("REGISTER_NOTE"));
+    }
+
+    /// The list says how many placements are RUNNING, so the CLI can tell
+    /// "placed" from "placed and meant to run". Mutation: drop the count or
+    /// the `desired_state = 'running'` filter.
+    #[test]
+    fn the_list_counts_running_placements() {
+        let src = crate::test_src::own_code(include_str!("mcp_registry.rs"));
+        let list = crate::test_src::fn_body(&src, "async fn servers_list(");
+        assert!(list.contains("p.desired_state = 'running') AS running_placements"));
+        assert!(list.contains("\"running_placements\": r.get::<i64, _>(\"running_placements\")"));
     }
 }
