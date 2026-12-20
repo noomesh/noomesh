@@ -1299,7 +1299,7 @@ pub(crate) async fn resolve_backend_and_node(state: &AppState, requested_model: 
     let target_model = requested_model.unwrap_or("");
 
     // 1. NATS KV (authoritative — populated by real node heartbeats)
-    let inference_types = ["vllm", "vllm-secondary", "ollama", "llamacpp"];
+    // The kinds that may serve chat: `crate::engine::serves_chat`.
 
     // Container type alone does NOT mean a backend can serve chat. `ollama`
     // is a general runtime: one instance may host a chat model, another an
@@ -1355,7 +1355,7 @@ pub(crate) async fn resolve_backend_and_node(state: &AppState, requested_model: 
                             // either.
                             {
                                 for (bt, m) in &facts.running {
-                                    if !inference_types.contains(&crate::backend_key::kind_of(bt)) { continue; }
+                                    if !crate::engine::serves_chat(bt) { continue; }
                                     let m = m.as_str();
                                     if !m.is_empty() {
                                         let node_id = data.get("id")
