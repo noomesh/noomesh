@@ -935,6 +935,11 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    // A session whose bridged tools moved is told on this answer
+    // (`mcp_session::note_bridged`); `tools/list` records what it lists.
+    if req.method != "tools/list" {
+        crate::mcp_session::note_bridged(state, headers, Some(&caller.user)).await;
+    }
 
     match req.method.as_str() {
         "initialize" => {
@@ -954,14 +959,18 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
         "server/discover" => env.discover(SERVER_NAME, &instructions()),
 
         "tools/list" => {
+            let bridged: Vec<Value> = crate::mcp_bridge::catalog_for(state, Some(&caller.user))
+                .await
+                .iter()
+                .map(crate::mcp_bridge::ExternalTool::mcp_tool)
+                .collect();
+            crate::mcp_session::bridged_listed(headers, &bridged);
             let mut tools = tools_list();
             if let Some(arr) = tools.as_array_mut() {
                 // The task tools (i83 E1d): in process, owner-scoped to
                 // this caller — see `mcp_user_tasks`.
                 arr.extend(crate::mcp_user_tasks::tool_list());
-                for t in crate::mcp_bridge::catalog_for(state, Some(&caller.user)).await {
-                    arr.push(t.mcp_tool());
-                }
+                arr.extend(bridged);
             }
             env.tools_list(tools, SERVER_NAME)
         }
@@ -1582,6 +1591,31 @@ mod tests {
         let entry = op.split("async fn handle_over_tls(").nth(1).expect("operator door entry");
         let entry = &entry[..entry.find("async fn dispatch(").expect("dispatch")];
         assert!(entry.contains("mcp_session::with_list_changed(&headers, resp)"), "the operator door must pass its answer through with_list_changed");
+    }
+
+    /// Both doors look at the session's bridged tools before dispatch, as the
+    /// caller `tools/list` lists them for, and record what `tools/list`
+    /// answers. Mutation: drop either call, or look under another caller than
+    /// the one listed (the user door's look must be the account's own).
+    #[test]
+    fn both_doors_tell_a_session_when_its_bridged_tools_move() {
+        for (name, src, who) in [
+            ("user door", include_str!("mcp_external.rs"), "Some(&caller.user)"),
+            ("operator door", include_str!("mcp_local.rs"), "None"),
+        ] {
+            let handler = src.split("let req = &env.req;").nth(1).unwrap_or_else(|| panic!("{name}: no handler body"));
+            let dispatch = handler.find("match req.method.as_str()").unwrap_or_else(|| panic!("{name}: no dispatch"));
+            let note = handler.find(&format!("mcp_session::note_bridged(state, headers, {who})")).unwrap_or_else(|| panic!("{name}: no look before dispatch"));
+            assert!(note < dispatch, "{name}: the look comes before the answer is built");
+            let list = &handler[handler.find("\"tools/list\" =>").unwrap_or_else(|| panic!("{name}: no tools/list arm"))..];
+            let list = &list[..list.find("\"tools/call\"").unwrap_or(list.len())];
+            assert!(list.contains("mcp_session::bridged_listed(headers, &bridged)"), "{name}: tools/list records what it lists");
+        }
+        let user = include_str!("mcp_external.rs");
+        let list = &user[user.find("\"tools/list\" =>").expect("tools/list")..];
+        assert!(list[..list.find("\"tools/call\"").expect("tools/call")].contains("catalog_for(state, Some(&caller.user))"));
+        let op = include_str!("mcp_local.rs");
+        assert!(crate::test_src::fn_body(op, "async fn operator_bridged(").contains("catalog_for(state, None)"));
     }
 
     #[test]

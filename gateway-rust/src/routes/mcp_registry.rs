@@ -525,6 +525,7 @@ async fn server_update(
     // The spec, kind and enabled flag are what the hosting nodes run.
     let nodes = hosting_nodes_for_nudge(&state, &id).await;
     nudge_hosting_nodes(&state, &id, nodes);
+    crate::mcp_session::bridged_catalogue_moved();
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerUpdate, &actor_label(&actor), &id)
@@ -557,6 +558,7 @@ async fn server_delete(
         return Err(AppError::NotFound(format!("no MCP server '{id}'")));
     }
     nudge_hosting_nodes(&state, &id, nodes);
+    crate::mcp_session::bridged_catalogue_moved();
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerRemove, &actor_label(&actor), &id),
@@ -612,6 +614,7 @@ async fn placement_put(
     .execute(&state.db)
     .await?;
     nudge_hosting_nodes(&state, &id, vec![node.clone()]);
+    crate::mcp_session::bridged_catalogue_moved();
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerPlace, &actor_label(&actor), &id)
@@ -637,6 +640,7 @@ async fn placement_delete(
         return Err(AppError::NotFound(format!("'{id}' is not placed on '{node}'")));
     }
     nudge_hosting_nodes(&state, &id, vec![node.clone()]);
+    crate::mcp_session::bridged_catalogue_moved();
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::McpServerUnplace, &actor_label(&actor), &id)
@@ -709,6 +713,8 @@ async fn node_tools_report(
         n += 1;
     }
     tx.commit().await?;
+    // Sessions look at their bridged tools again on their next request.
+    crate::mcp_session::bridged_catalogue_moved();
     tracing::info!(server = %id, node = %node, tools = n, "mcp_catalog_reported");
     Ok(Json(json!({ "status": "ok", "id": id, "node": node, "tools": n })))
 }
@@ -875,6 +881,23 @@ mod tests {
     /// `desired_state_writers_nudge_the_node` in cluster.rs (the handlers
     /// need a database and a node link). Mutations: drop any nudge; read the
     /// hosting nodes after the delete.
+    /// Every write that can change what a caller is offered of the bridged
+    /// tools tells the sessions to look again (`mcp_session::note_bridged`).
+    /// Mutation: drop the call from any one of them.
+    #[test]
+    fn every_catalogue_writer_moves_the_bridged_generation() {
+        let src = include_str!("mcp_registry.rs");
+        for f in ["async fn server_update(", "async fn server_delete(", "async fn placement_put(", "async fn placement_delete(", "async fn node_tools_report("] {
+            assert!(
+                crate::test_src::fn_body(src, f).contains("crate::mcp_session::bridged_catalogue_moved();"),
+                "{f} must tell the MCP sessions the bridged catalogue moved"
+            );
+        }
+        let report = crate::test_src::fn_body(src, "async fn node_tools_report(");
+        let (commit, moved) = (report.find("tx.commit()").expect("commit"), report.find("bridged_catalogue_moved").expect("moved"));
+        assert!(commit < moved, "the sessions look again only after the new list is committed");
+    }
+
     #[test]
     fn mcp_desired_state_writers_nudge_the_hosting_nodes() {
         let src = crate::test_src::own_code(include_str!("mcp_registry.rs"));
