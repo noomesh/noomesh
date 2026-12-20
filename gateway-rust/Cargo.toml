@@ -133,12 +133,13 @@ x509-cert = { version = "0.3", default-features = false, features = ["pem"] }
 # VERIFICATION ONLY — this crate never mints or holds an RSA
 # private key; the birth key lives on the node and nowhere else.
 #
-# Not new code in the trust boundary: `rsa` 0.9 and its pkcs1/pkcs8/spki/
-# signature dependencies were already resolved in Cargo.lock, and x509-cert
-# above already parses the certificate. The algorithm is fixed by what the node
-# can produce with the openssl every enrolled host already has:
-# `openssl dgst -sha256 -sign` is RSA PKCS#1 v1.5 over SHA-256.
-rsa = { version = "0.9", features = ["sha2"] }
+# x509-cert above parses the certificate; `rsa` only verifies. The algorithm is
+# fixed by what the node can produce with the openssl every enrolled host
+# already has: `openssl dgst -sha256 -sign` is RSA PKCS#1 v1.5 over SHA-256.
+# rsa 0.10: PKCS#1 v1.5 is behind the `pkcs1v15` feature; sha2 is always
+# built and re-exported (the 0.9 `sha2` feature is gone); SPKI/PKCS#8 decoding
+# comes from the default `encoding` feature.
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 
 # Regex (security input validation)
 regex = "1"
