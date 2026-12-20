@@ -94,8 +94,8 @@ func ScrubbedEnv(resolved map[string]string, contained bool) []string {
 // secretsCache holds the parsed secrets file with the stat it was parsed
 // from. The next lookup stats the file again and re-reads it only when the
 // file's identity (inode), modification time or size differs, so a line
-// added by `noo node mcp-secret set` is seen by the next placement start or
-// retry with no watcher and no restart.
+// added by `noo node mcp-secret set` is seen by the next lookup with no
+// watcher and no restart.
 type secretsCache struct {
 	mu     sync.Mutex
 	path   string
@@ -163,9 +163,11 @@ func secretsPath() string {
 // shipping the fleet secret to whatever URL the placement named.
 //
 // The file is checked by a stat on every lookup and re-read only when it
-// changed (see secretsCache), so `noo node mcp-secret set` takes effect on
-// the next placement start or retry without restarting the agent. An
-// unreadable file reads as "no secrets" (the placement then reports the
+// changed (see secretsCache), so `noo node mcp-secret set` and `unset` take
+// effect without restarting the agent: a running server whose references
+// now resolve differently is restarted before its next call, or by the
+// next Apply, whichever comes first (Supervisor.Call, secretsFingerprint).
+// An unreadable file reads as "no secrets" (the placement then reports the
 // unresolved names) and is read again as soon as it changes.
 func SecretLookup(name string) (string, bool) {
 	m, err := secrets.get(secretsPath())
