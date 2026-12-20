@@ -37,7 +37,9 @@
 //! more, so one surprise failure does not empty it. Otherwise the roll waits
 //! for a pending node to serve again, bounded: [`APPLY_BUDGET_SECS`] for it
 //! to apply, then [`SERVING_BUDGET_SECS`] to serve. A group N was the only
-//! candidate of cannot be protected: it is said, not waited on. Such a node
+//! candidate of cannot be protected: unless the operator accepts the gap
+//! ([`ALLOW_SOLE_SERVER`], or `--allow-unserved`), the roll is refused before
+//! anything is staged ([`refuse_sole_servers`]). Accepted, such a node
 //! ([`sole_groups`]) is staged after every other rail node ([`sole_last`]),
 //! so every other node rolls while it still serves. The roll names it and its
 //! groups before the node phase, and when it serves again says how long those
@@ -358,7 +360,7 @@ impl Stagger {
 
     /// The nodes that were the only candidate of a group at the start, with
     /// those groups, in staging order.
-    fn sole_servers(&self) -> Vec<(String, Vec<String>)> {
+    pub(crate) fn sole_servers(&self) -> Vec<(String, Vec<String>)> {
         self.order.iter().map(|n| (n.clone(), sole_groups(n, &self.start))).filter(|(_, gs)| !gs.is_empty()).collect()
     }
 
@@ -570,6 +572,86 @@ fn describe(b: &[Blocked]) -> String {
         .join("; ")
 }
 
+/// The flag that accepts the gap a group's only server leaves while it
+/// restarts. Narrower than `--allow-unserved`, which also stages past a
+/// stagger bound; that one accepts this gap too, as it always has.
+pub(crate) const ALLOW_SOLE_SERVER: &str = "--allow-sole-server";
+
+/// The nodes to be rolled (`rail`, then `self_node`) that are the only
+/// serving candidate of some group in these views, with those groups, in
+/// staging order. Unreadable views name none, as they block nothing.
+pub(crate) fn sole_servers_in(classes: &Value, spaces: &Value, rail: &[String], self_node: Option<&str>) -> Vec<(String, Vec<String>)> {
+    Stagger::from_views(classes, spaces, rail, self_node).sole_servers()
+}
+
+/// Why a roll is refused before anything is staged: `sole` (from
+/// [`sole_servers_in`]) is not empty and the operator did not accept the gap.
+/// `again` is the operator's own roll command, to which the flag is added.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SoleRefusal {
+    /// The `✗` line.
+    pub msg: String,
+    /// One line per node: `<node>: <groups>`.
+    pub nodes: Vec<String>,
+    /// The guidance: (command, why).
+    pub guide: Vec<(String, String)>,
+    /// The `--json` error object.
+    pub json: Value,
+}
+
+/// [`SoleRefusal`] for `sole`, or `None` when no node to be rolled is a
+/// group's only server. Pure.
+pub(crate) fn sole_refusal(sole: &[(String, Vec<String>)], again: &str) -> Option<SoleRefusal> {
+    if sole.is_empty() {
+        return None;
+    }
+    let n = sole.len();
+    let msg = if n == 1 {
+        format!("roll refused: {} is the only server of {}, which would have nothing serving while it restarts", sole[0].0, sole[0].1.join(", "))
+    } else {
+        format!("roll refused: {n} nodes are each the only server of a model class or embedding space, which would have nothing serving while that node restarts")
+    };
+    let nodes: Vec<String> = sole.iter().map(|(node, groups)| format!("{node}: {}", groups.join(", "))).collect();
+    let accept = format!("{again} {ALLOW_SOLE_SERVER}");
+    let guide = vec![
+        ("noo cluster class list".to_string(),
+         "names the model each group serves; place it on a second node (`noo cluster place <node> <backend> <model>`) and the roll keeps it served".to_string()),
+        (accept.clone(),
+         "rolls anyway: those nodes go last, and the roll says how long each group had no candidate".to_string()),
+    ];
+    let json = serde_json::json!({
+        "error": msg,
+        "code": "sole_server",
+        "hint": accept,
+        "sole_servers": sole.iter().map(|(node, groups)| serde_json::json!({"node": node, "groups": groups})).collect::<Vec<_>>(),
+        "next": [crate::output::next_cmd("noo cluster class list", &[]), crate::output::next_cmd(&accept, &[])],
+    });
+    Some(SoleRefusal { msg, nodes, guide, json })
+}
+
+/// Before anything of a roll is staged: refuse (exit 6, a decision for the
+/// operator) when a node to be rolled is a group's only server. Errors go to
+/// stderr in every mode: one JSON object with `--json`, else the `✗` line,
+/// the nodes and the guidance.
+pub(crate) fn refuse_sole_servers(g: &Globals, rail: &[String], self_node: Option<&str>, again: &str) {
+    let (classes, spaces) = read_views(g);
+    let Some(r) = sole_refusal(&sole_servers_in(&classes, &spaces, rail, self_node), again) else { return };
+    if g.json {
+        eprintln!("{}", r.json);
+    } else {
+        eprintln!("{}", ui::status_line(Glyph::Err, &r.msg));
+        for line in &r.nodes {
+            eprintln!("    {}", ui::muted(line));
+        }
+        let entries: Vec<(&str, &str)> = r.guide.iter().map(|(c, w)| (c.as_str(), w.as_str())).collect();
+        for line in ui::guide_lines(&entries) {
+            eprintln!("{line}");
+        }
+    }
+    ui::pager_finish();
+    std::process::exit(crate::output::ExitCode::NeedsDecision as i32);
+}
+
 /// The two views a group is read from. Either may be unreadable (Null).
 fn read_views(g: &Globals) -> (Value, Value) {
     (
@@ -769,6 +851,69 @@ mod tests {
         st.finish_with(&mut p);
         assert_eq!(st.notes, vec!["solo: still no candidate: node_a does not serve it 60s after it was staged (`noo cluster class list`)".to_string()]);
         assert_eq!(st.json.iter().find(|r| r["outcome"] == "sole_unserved").unwrap()["secs"], 60);
+    }
+
+    /// One node to be rolled is a group's only server: the roll is refused,
+    /// naming it and its group, with both ways on (a second server, or the
+    /// flag on the operator's own command).
+    #[test]
+    fn a_single_sole_server_refuses_the_roll_and_names_it() {
+        let c = classes(&[("fast", &["node_c"]), ("chat", &["node_a", "node_c"])]);
+        let sole = sole_servers_in(&c, &Value::Null, &names(&["node_a", "node_c"]), None);
+        assert_eq!(sole, vec![("node_c".to_string(), names(&["fast"]))]);
+        let r = sole_refusal(&sole, "noo upgrade --all").expect("a sole server refuses");
+        assert_eq!(r.msg, "roll refused: node_c is the only server of fast, which would have nothing serving while it restarts");
+        assert_eq!(r.nodes, names(&["node_c: fast"]));
+        assert_eq!(r.guide[0].0, "noo cluster class list");
+        assert_eq!(r.guide[1].0, "noo upgrade --all --allow-sole-server");
+        assert_eq!(r.json, json!({
+            "error": r.msg,
+            "code": "sole_server",
+            "hint": "noo upgrade --all --allow-sole-server",
+            "sole_servers": [{"node": "node_c", "groups": ["fast"]}],
+            "next": [
+                {"kind": "command", "command": "noo cluster class list"},
+                {"kind": "command", "command": "noo upgrade --all --allow-sole-server"},
+            ],
+        }));
+    }
+
+    /// Several sole servers (the self node among the nodes rolled): one
+    /// refusal, every node and its groups, in staging order.
+    #[test]
+    fn several_sole_servers_are_all_named_in_one_refusal() {
+        let c = classes(&[("chat-default", &["node_b", "node_c"]), ("fast", &["node_c"]), ("gemma-12b", &["node_b"]), ("tiny", &["ctrl"])]);
+        let sole = sole_servers_in(&c, &Value::Null, &names(&["node_a", "node_b", "node_c"]), Some("ctrl"));
+        let r = sole_refusal(&sole, "noo upgrade --nodes").expect("refused");
+        assert!(r.msg.starts_with("roll refused: 3 nodes are each the only server"), "{}", r.msg);
+        assert_eq!(r.nodes, names(&["node_b: gemma-12b", "node_c: fast", "ctrl: tiny"]));
+        assert_eq!(r.json["sole_servers"].as_array().map(Vec::len), Some(3));
+        assert_eq!(r.json["hint"], "noo upgrade --nodes --allow-sole-server");
+    }
+
+    /// Every group keeps a second server, a sole server that is not being
+    /// rolled, or views that cannot be read: nothing to refuse.
+    #[test]
+    fn no_refusal_when_every_group_has_a_second_server() {
+        assert!(sole_refusal(&sole_servers_in(&classes(PAIR), &Value::Null, &names(&["node_a", "node_b"]), None), "noo upgrade --all").is_none());
+        let elsewhere = classes(&[("fast", &["node_z"]), ("chat-pair", &["node_a", "node_b"])]);
+        assert!(sole_servers_in(&elsewhere, &Value::Null, &names(&["node_a", "node_b"]), None).is_empty(), "node_z is not rolled");
+        assert!(sole_servers_in(&Value::Null, &Value::Null, &names(&["node_a"]), None).is_empty());
+    }
+
+    /// The refusal runs before the stack roll and anything of the node phase,
+    /// and only when neither flag accepts the gap; with a flag the stagger
+    /// rolls the node last as before.
+    #[test]
+    fn the_roll_refuses_before_staging_unless_a_flag_accepts_the_gap() {
+        let src = include_str!("upgrade.rs");
+        let f = crate::test_src::fn_body(src, "fn run_fleet_stages(");
+        let gate = f.find("if nodes && !(allow_sole_server || allow_unserved) {").expect("the refusal is gated on the node phase and both flags");
+        let refuse = f.find("roll_stagger::refuse_sole_servers(g, &rail, local_agent_node(&rail).as_deref(), again)").expect("the refusal");
+        let stack = f.find("upgrade_stack(g,").expect("the stack roll");
+        let node_phase = f.find("upgrade_nodes(g, allow_unserved,").expect("the node phase");
+        assert!(gate < refuse && refuse < stack && refuse < node_phase, "refused before anything is staged");
+        assert!(src.contains("\"--allow-sole-server\" => allow_sole_server = true"));
     }
 
     #[test]
