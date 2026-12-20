@@ -986,7 +986,7 @@ async fn handle_rpc(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8]) -> 
                 if let Some((server, tool_name)) = crate::mcp_bridge::split_name(name, &ids) {
                     let argv = Value::Object(args.clone());
                     return match crate::mcp_bridge::call(state, Some(&caller.user), &server, &tool_name, &argv, &crate::mcp_bridge::Origin { door: crate::caller_assertion::Door::User, consumer: Some(&caller.consumer) }).await {
-                        Ok(text) => env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": false }), SERVER_NAME),
+                        Ok(reply) => env.tool_result(started, crate::mcp_bridge::door_result(&reply), SERVER_NAME),
                         Err(e) => env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                     };
                 }

@@ -81,6 +81,42 @@ A registration may not set the header `X-Noo-Caller-Assertion` itself, in any
 mode, and the node agent removes any copy of it before it sets its own. The
 node-local secret headers (`--header K=$NAME`) keep working unchanged alongside.
 
+## Content a tool returns
+
+What the gateway hands the caller of a bridged tool, block by block:
+
+| The server returns | The caller gets |
+|---|---|
+| `text` | the text. Consecutive texts and notes are joined by a newline into one text block |
+| `resource_link` | a mesh-file handle (see [files a tool returns](../channels/mcp-your-client.md)) |
+| `image` | the image, unchanged, when it passes the rules below; otherwise a one-line note |
+| anything else (`audio`, an embedded `resource`, an unknown kind) | `[<kind> content omitted]`, the kind named |
+
+An image passes when its `mimeType` (trimmed, lowercased) is `image/png`,
+`image/jpeg`, `image/webp` or `image/gif`, its `data` is valid base64, it is at
+most 1 MiB decoded, and the images of the reply together stay within 4 MiB
+decoded (counted in order). A passing image keeps its `data` and `mimeType`
+exactly as the server sent them, in its place among the texts. Otherwise it is
+replaced by one of these notes:
+
+| Note | Why |
+|---|---|
+| `[image omitted: type image/svg+xml is not passed through]` | the type is not in the list (SVG never is) |
+| `[image omitted: no mimeType]` | the block has no `mimeType` |
+| `[image omitted: data is not valid base64]` | the data does not decode |
+| `[image omitted: 2.3 MiB exceeds the 1 MiB limit]` | one image is over 1 MiB decoded |
+| `[image omitted: the reply's images exceed the 4 MiB total]` | the image would take the reply past 4 MiB |
+
+1 MiB per image is about fifteen times a typical 40-70 KB screenshot and keeps
+what a client model takes in bounded; 4 MiB per reply bounds the memory of a
+door's answer and stays well under the node's 16 MiB reply limit (base64 adds
+a third on the wire, about 5.4 MiB). With no image in the reply, the answer is
+one text block.
+
+A caller that reads text only (chat, a scheduled run) gets a rendering in
+which an image reads `[image image/png 48 KiB]`: its type and size, never its
+data. Logs, audit rows and the call record hold counts and sizes only.
+
 ## For agents
 
 **Verify on every `tools/call`**, in this order. `initialize`,
