@@ -195,7 +195,11 @@ noo mcp external-setup
 ```
 
 `tools` speaks the MCP streamable-http handshake to the **operator** door
-(`/mcp/operator` on the gateway) and prints `name | source | description`;
+(`/mcp/operator` on the gateway) and prints `name | source | description`.
+It then reads the server registry and, under `not listed`, names each
+registered server with discovered tools that the door listed none of, and
+why: disabled, no running placement, or listed nowhere although enabled and
+placed (then the gateway's log says whether its catalog read failed);
 set `NOO_MCP_KEY` to your `mcp:operator` service key (`noo security
 service-key issue <you>-mcp --scopes mcp:operator --user <admin>`). The
 shared `NOO_MCP_TOKEN` is retired: it is never sent, and a leftover value
