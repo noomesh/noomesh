@@ -434,7 +434,7 @@ async fn dispatch(
                     let user = Some(caller.user.as_str());
                     let argv = Value::Object(args.clone());
                     return match crate::mcp_bridge::call(state, user, &server, &tool_name, &argv, &crate::mcp_bridge::Origin { door: crate::caller_assertion::Door::Operator, consumer: None }).await {
-                        Ok(text) => env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": false }), SERVER_NAME),
+                        Ok(reply) => env.tool_result(started, crate::mcp_bridge::door_result(&reply), SERVER_NAME),
                         Err(e) => env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                     };
                 }

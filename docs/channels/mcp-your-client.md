@@ -262,7 +262,7 @@ What to know:
 | How long | 7 days from the call by default (the result text states the real number of hours), then the bytes are deleted. The operator sets it: [`mcp_files`](../reference/config.md#mcp_files--files-a-bridged-servers-tool-returns-gateway) |
 | Limits | by default 1 GiB a file, 20 GiB and two transfers at a time per account, four files per result (the first three are operator settings). Over a limit the result text says `[file not stored: …]` with the reason and nothing is kept |
 | What you get | opaque bytes, always a download (`Content-Disposition: attachment`, `nosniff`), never rendered. The server's suggested file name is reduced to letters, digits, `.`, `_` and `-`; check the `sha256` yourself |
-| Not covered yet | `Range` and resume, a fetch from the operator door, and content embedded in the result (`image`, `audio`, embedded resources are still `[… content omitted]`) |
+| Not covered yet | `Range` and resume, a fetch from the operator door, and embedded `audio` and embedded resources (still `[… content omitted]`; an `image` passes under the [rules for returned content](../development/bridged-servers.md#content-a-tool-returns)) |
 
 A call made with no account behind it (a scheduled internal run) stores
 nothing and says so.
