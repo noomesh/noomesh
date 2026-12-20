@@ -4430,6 +4430,39 @@ pub(crate) fn fleet_node_count(fleet: &[Value]) -> Option<usize> {
     (!fleet.is_empty()).then_some(fleet.len())
 }
 
+/// The `default chat` FAIL, with the chat lanes the fleet reports still
+/// loading (i1085a): a lane that is loading is not a candidate yet, so right
+/// after a roll the row fails while those lanes come up. The row names them
+/// and the remedy is `--wait`, which waits for them (bounded). Any other
+/// verdict, or a fleet with no chat lane loading, is returned as it is.
+pub(crate) fn with_loading_chat_lanes(check: Check, fleet: &[Value]) -> Check {
+    if check.verdict != Verdict::Fail {
+        return check;
+    }
+    let loading: Vec<String> = fleet
+        .iter()
+        .flat_map(|n| {
+            let id = n["id"].as_str().unwrap_or("?");
+            n["lanes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|l| matches!(l["role"].as_str(), None | Some("") | Some("chat")))
+                .filter(|l| l["state"].as_str() == Some(warmup::LANE_LOADING))
+                .map(move |l| format!("{id}/{}={}", l["backend"].as_str().unwrap_or("?"), l["model"].as_str().unwrap_or("?")))
+        })
+        .collect();
+    if loading.is_empty() {
+        return check;
+    }
+    Check {
+        detail: format!("{}; still loading: {}", check.detail, loading.join(", ")),
+        remedy: Some("noo cluster verify --wait".into()),
+        ..check
+    }
+    .checked()
+}
+
 /// The `default chat` row: where an unpinned request (`default`, `auto`, no
 /// model) goes right now — chat-default's live candidates in routing order
 /// (the gateway's `routing_order`), and who is left out. `x` when none; `!`
@@ -10812,7 +10845,10 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         let model_classes = get_json_opt(g, "/api/cluster/model-classes", true, 15);
         checks.push(model_classes_check(model_classes.as_ref()));
         // Where an unpinned chat goes: chat-default's live candidates.
-        checks.push(default_chat_check(model_classes.as_ref(), fleet_has_gpu(&fleet), fleet_node_count(&fleet)));
+        checks.push(with_loading_chat_lanes(
+            default_chat_check(model_classes.as_ref(), fleet_has_gpu(&fleet), fleet_node_count(&fleet)),
+            &fleet,
+        ));
         let spaces = get_json_opt(g, "/api/cluster/embedding-spaces", true, 15);
         checks.push(embedding_spaces_check(spaces.as_ref()));
         // i1182a: with no reranker placed, rerank is the chat model's.
@@ -13120,6 +13156,61 @@ mod tests {
         assert!(warmup::node_still_starting(&n, now));
         n["status_reason"] = serde_json::Value::Null;
         assert!(!warmup::node_still_starting(&n, now), "unknown without the reason is judged, not waited on");
+    }
+
+    /// i1085a: a lane still loading is waited on; a lane down, missing or
+    /// unknown is judged at once, so `--wait` never holds a cause to act on.
+    #[test]
+    fn wait_polls_a_loading_lane_and_judges_every_other_lane_state() {
+        let now = 1_800_000_000;
+        let mut n = healthy(now);
+        assert!(!warmup::node_still_starting(&n, now), "a serving lane is not waited on");
+        n["lanes"][0]["state"] = serde_json::json!("loading");
+        n["lanes"][0]["reason"] = serde_json::json!("starting");
+        assert!(warmup::node_still_starting(&n, now), "a loading lane is starting");
+        assert_eq!(warmup::loading_lanes(&n), vec!["ollama=gemma4:12b".to_string()]);
+        for st in ["down", "missing", "unknown", "unplaced", "on_demand", "serving"] {
+            n["lanes"][0]["state"] = serde_json::json!(st);
+            assert!(!warmup::node_still_starting(&n, now), "{st} is judged, not waited on");
+            assert!(warmup::loading_lanes(&n).is_empty(), "{st}");
+        }
+    }
+
+    /// i1085a: the `default chat` FAIL names the chat lanes still loading
+    /// and points at `--wait`; an embed lane loading, or a row that holds,
+    /// is left as it is.
+    #[test]
+    fn default_chat_fail_names_the_chat_lanes_still_loading() {
+        let none = serde_json::json!({"classes": [{"name": "chat-default", "dynamic": true, "routing_order": []}]});
+        let fail = default_chat_check(Some(&none), None, None);
+        assert_eq!(fail.verdict, Verdict::Fail);
+        let fleet = vec![
+            serde_json::json!({"id": "node_a", "lanes": [
+                {"backend": "vllm:a", "model": "org/chat-a", "role": "chat", "state": "loading", "reason": "starting"},
+                {"backend": "ollama", "model": "harrier", "role": "embed", "state": "loading", "reason": "starting"}]}),
+            serde_json::json!({"id": "node_b", "lanes": [
+                {"backend": "llamacpp", "model": "m.gguf", "role": "chat", "state": "down", "reason": "not running"}]}),
+        ];
+        let c = with_loading_chat_lanes(fail.clone(), &fleet);
+        assert_eq!(c.verdict, Verdict::Fail, "loading is named, not passed");
+        assert!(c.detail.ends_with("; still loading: node_a/vllm:a=org/chat-a"), "{}", c.detail);
+        assert_eq!(c.remedy.as_deref(), Some("noo cluster verify --wait"));
+        let quiet = vec![fleet[1].clone()];
+        assert_eq!(with_loading_chat_lanes(fail.clone(), &quiet), fail, "no chat lane loading: the row as it was");
+        let ok = serde_json::json!({"classes": [{"name": "chat-default", "dynamic": true, "routing_order": [
+            {"node_id": "node_b", "backend": "vllm", "model": "HF", "gpu": true},
+            {"node_id": "node_c", "backend": "vllm", "model": "HF", "gpu": true}]}]});
+        let held = default_chat_check(Some(&ok), Some(true), Some(3));
+        assert_eq!(with_loading_chat_lanes(held.clone(), &fleet), held, "a row that holds is not touched");
+    }
+
+    /// The controller half judges the `default chat` row through the
+    /// loading-lanes note.
+    #[test]
+    fn the_default_chat_row_carries_the_loading_lanes() {
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        let call = own.find("checks.push(with_loading_chat_lanes(").expect("the row must pass through with_loading_chat_lanes");
+        assert!(own[call..].trim_start_matches("checks.push(with_loading_chat_lanes(").trim_start().starts_with("default_chat_check("), "it wraps the default chat row");
     }
 
     /// The `--wait` loop asks the one predicate the tests above pin.

@@ -470,6 +470,11 @@ when none). A fleet with no GPU node, or of one node, can have nothing
 better: there the row is OK and listed under "Worth doing later" (`tier:
 "later"` in `--json`), saying what a GPU node or a second node would add.
 A fleet that could not be read keeps the `!`.
+A chat lane still loading (right after a roll or a placement) is not a
+candidate yet: when the row fails it names those lanes, and `noo cluster
+verify --wait` waits for every lane still loading, as it does for a backend
+still starting, up to its cap of 310 s, then judges. A lane that is down or
+missing is judged at once.
 
 **Purposes.** Stack services name a purpose instead of a model:
 trellion's answers and ingestion send `knowledge`, conversation
