@@ -6755,6 +6755,10 @@ mod user_read_allowlist_tests {
         "/api/security/posture",
         "/api/security/users",
         "/api/security/service-keys",
+        // The ES256 key set and the MCP file store status (routes/users.rs).
+        // Mutation: list either in USER_READ_PATHS.
+        "/api/security/signing-keys",
+        "/api/security/mcp-file-store",
         "/api/config",
         "/api/config/search",
         "/api/settings",

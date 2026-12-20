@@ -268,6 +268,26 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 
+    /// A wait that holds the request takes one of the account's wait slots
+    /// (`crate::wait::SLOTS`, keyed on the caller's account) before it starts
+    /// waiting, and a full account is answered 429. The slot bound itself is
+    /// tested in `wait.rs`. A source check: the handler needs the gateway
+    /// state, which these tests have no database to build. Mutation: wait
+    /// without taking a slot, key it on anything but the account, or answer
+    /// a refusal other than TooManyRequests.
+    #[test]
+    fn a_holding_wait_takes_one_of_the_accounts_slots_first() {
+        let own = crate::test_src::own_code(include_str!("cluster_wait.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn cluster_wait(");
+        let who = body.find("let who = requester.as_ref().map(|Extension(r)| account_of(&r.sub).to_string())").expect("the slot is keyed on the caller's account");
+        let slot = body.find("let _slot = crate::wait::SLOTS").expect("a holding wait takes a slot");
+        let acquire = body[slot..].find(".acquire(&who,").map(|i| slot + i).expect("acquired under the account's key");
+        let refused = body[acquire..].find(".map_err(|msg| AppError::TooManyRequests {").map(|i| acquire + i).expect("a full account is answered 429");
+        let wait = body.find("crate::wait::wait_until(").expect("the wait");
+        assert!(who < slot && slot < acquire && acquire < refused && refused < wait, "the slot is taken before the wait starts");
+        assert!(body[refused..wait].contains("})?;"), "a refusal returns before waiting");
+    }
+
     /// Writers fire the wake: the heartbeat and the registration after their
     /// KV write, and the feed's node and placement listeners; the route is in
     /// the User read allow-list beside the node list it mirrors. Source pins
