@@ -424,6 +424,7 @@ impl NodeLink {
             method,
             path: path.to_string(),
             headers,
+            has_address: self.has_address(),
         }
     }
 
@@ -585,6 +586,8 @@ pub struct NodeRequest {
     /// Headers set with [`NodeRequest::header`], for the tunnel (the bus
     /// carries none).
     headers: Vec<(String, String)>,
+    /// The link has an HTTPS address for the agent ([`NodeLink::has_address`]).
+    has_address: bool,
 }
 
 impl NodeRequest {
@@ -645,7 +648,23 @@ impl NodeRequest {
 
     /// Send it.
     pub async fn send(self) -> Result<reqwest::Response, reqwest::Error> {
-        let Self { http, bus, is_control, body, timeout, count_key, tunnel, method, path, headers } = self;
+        let Self { http, bus, is_control, body, timeout, count_key, tunnel, method, path, headers, has_address } = self;
+        // A call whose answer may outgrow one bus message (a bridged tool
+        // call) goes down the node's tunnel or over HTTPS when it has either,
+        // and over the bus, once, only when it has neither. The bus target is
+        // kept for a first attempt that never reached the node.
+        let (bus, bus_if_nothing_reached) = match bus {
+            Some((target, cop)) if crate::node_rpc::reply_may_outgrow_bus(&cop) => {
+                let tunnel_live = tunnel.as_deref().is_some_and(|n| crate::tunnel::hub().live(n).is_some());
+                match (crate::node_rpc::outgrowing_route(tunnel_live, has_address), body.as_deref()) {
+                    (crate::node_rpc::Route::Bus, Some(bytes)) => {
+                        return once_over_the_bus(&target, &cop, bytes, timeout, &count_key).await;
+                    }
+                    _ => (None, Some((target, cop))),
+                }
+            }
+            other => (other, None),
+        };
         // Not for the bus: the node's tunnel, when it has one live; HTTPS
         // otherwise. A call whose body cannot be read back (a stream) stays
         // on HTTPS, as it does for the bus.
@@ -684,7 +703,16 @@ impl NodeRequest {
                 }
             }
             crate::node_rpc::note_https(&count_key, is_control);
-            return http.send().await;
+            let sent = http.send().await;
+            // No connection was made (or there is no HTTPS address and the
+            // tunnel closed before the call went down it): nothing reached
+            // the node, so the bus is a first attempt, not a repeat.
+            let nothing_reached = sent.as_ref().err().filter(|e| e.is_connect() || !has_address).map(ToString::to_string);
+            if let (Some(why), Some((target, cop)), Some(bytes)) = (nothing_reached, &bus_if_nothing_reached, body.as_deref()) {
+                tracing::warn!(node = %target.node, op = cop.op, error = %why, "no connection to the node for the call; sending it over the bus once");
+                return once_over_the_bus(target, cop, bytes, timeout, &count_key).await;
+            }
+            return sent;
         }
         let (Some((target, cop)), Some(body)) = (bus, body) else {
             crate::node_rpc::note_https(&count_key, is_control);
@@ -722,6 +750,30 @@ impl NodeRequest {
                 }
             }
         }
+    }
+}
+
+/// A call [`crate::node_rpc::reply_may_outgrow_bus`] names, over the bus,
+/// once. A request over one bus message is refused by name before anything
+/// is sent; a reply over it is refused by name (the node ran the call); a
+/// bus failure is the node being unreachable. Never repeated over another
+/// transport.
+async fn once_over_the_bus(
+    target: &crate::node_rpc::BusTarget,
+    cop: &crate::node_rpc::ControlOp,
+    body: &[u8],
+    timeout: Option<std::time::Duration>,
+    count_key: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    if let Some(refused) = crate::node_rpc::request_over_bus_limit(&target.node, body.len()) {
+        return Ok(refused);
+    }
+    match crate::node_rpc::call(target, cop, body, timeout).await {
+        Ok(reply) => {
+            crate::node_rpc::note_bus(count_key);
+            Ok(crate::node_rpc::bus_only_answer(&target.node, reply))
+        }
+        Err(reason) => Err(crate::node_rpc::unreachable_error(&target.node, &reason).await),
     }
 }
 
@@ -1127,6 +1179,34 @@ mod tests {
             .unwrap();
         assert_eq!(built.url().as_str(), "https://10.0.0.5:8081/pull");
         assert_eq!(built.timeout(), Some(&std::time::Duration::from_secs(2700)));
+    }
+
+    /// A bus test needs a live NATS server, which unit tests do not have; the
+    /// decisions are pure and tested in `node_rpc`, and this pins that `send`
+    /// takes them, in order. Mutation: drop the outgrowing-route step (the
+    /// bridged call takes the bus whatever else the node has), take the bus
+    /// after a failure that may have reached the node, or call the bus
+    /// before the request-size check.
+    #[test]
+    fn send_takes_the_bus_for_a_bridged_call_only_with_no_other_way_and_only_once() {
+        let own = crate::test_src::own_code(include_str!("node_link.rs"));
+        let send = crate::test_src::fn_body(&own, "pub async fn send(self)");
+        let decide = send.find("crate::node_rpc::reply_may_outgrow_bus(&cop)").expect("the call is recognised");
+        let route = send.find("crate::node_rpc::outgrowing_route(tunnel_live, has_address)").expect("the route is decided");
+        let tunnel = send.find("crate::tunnel::hub().live(node)").expect("the tunnel branch");
+        let generic_bus = send.find("crate::node_rpc::call(&target, &cop, &body, timeout)").expect("the general bus branch");
+        assert!(decide < route && route < tunnel && tunnel < generic_bus, "the bridged call is decided before any transport is tried");
+        assert!(
+            send.contains(".filter(|e| e.is_connect() || !has_address)"),
+            "only a first attempt that reached nothing goes on to the bus"
+        );
+        let once = crate::test_src::fn_body(&own, "async fn once_over_the_bus(");
+        let size = once.find("crate::node_rpc::request_over_bus_limit(&target.node, body.len())").expect("the size check");
+        let call = once.find("crate::node_rpc::call(target, cop, body, timeout)").expect("one bus call");
+        assert!(size < call, "a request over the bus limit is refused before anything is sent");
+        assert!(once.contains("crate::node_rpc::bus_only_answer(&target.node, reply)"));
+        assert_eq!(once.matches("crate::node_rpc::call(").count(), 1, "sent once");
+        assert!(!once.contains(".send()"), "never repeated over another transport");
     }
 
     // ── streams: an idle bound, never a total one ──────────────────────

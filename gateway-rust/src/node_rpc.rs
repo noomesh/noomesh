@@ -174,6 +174,87 @@ pub fn after_failure(op: &ControlOp) -> AfterFailure {
     }
 }
 
+// ── a call whose answer may outgrow one bus message ─────────────────────
+
+/// The most one bus message carries as a body, either way: the node's
+/// `maxReply` (`node-agent-go/internal/ctrlrpc/service.go`). The server's
+/// `max_payload` is 1 MB; the envelope header and framing take the rest.
+pub const BUS_BODY_LIMIT: usize = 900 << 10;
+
+/// Is `op` a call whose answer may be far larger than one bus message and
+/// that must not be asked twice? A bridged tool call: its reply may be as
+/// large as the node's 16 MiB limit, and by the time a reply is known to be
+/// too large for the bus the tool has run.
+pub fn reply_may_outgrow_bus(op: &ControlOp) -> bool {
+    op.op == "mcp.call"
+}
+
+/// Where such a call goes, given what the node offers at send time.
+/// [`Route::Https`] (its live tunnel, else HTTPS :8081) whenever the node has
+/// either: both carry any size, so the call is sent once and its answer read
+/// whole. [`Route::Bus`] only for a node with neither, where the request and
+/// the reply are each held to [`BUS_BODY_LIMIT`]. Pure.
+pub fn outgrowing_route(tunnel_live: bool, has_address: bool) -> Route {
+    if tunnel_live || has_address {
+        Route::Https
+    } else {
+        Route::Bus
+    }
+}
+
+/// 900 KiB, for the refusals below.
+fn bus_limit_words() -> String {
+    format!("{} KiB ({BUS_BODY_LIMIT} bytes)", BUS_BODY_LIMIT >> 10)
+}
+
+/// A 413 the gateway answers itself, shaped like the node's own refusals
+/// (`{"error": "<name>: ..."}`).
+fn bus_limit_response(body: Value) -> reqwest::Response {
+    into_response(BusReply {
+        status: 413,
+        content_type: Some("application/json".to_string()),
+        body: body.to_string().into_bytes(),
+        overflow: false,
+    })
+}
+
+/// The answer for a [`reply_may_outgrow_bus`] call to a node reached over the
+/// bus only whose request is over [`BUS_BODY_LIMIT`]: a 413 naming
+/// `request_too_large` and the limit, and nothing is sent. `None` when the
+/// request fits.
+pub fn request_over_bus_limit(node: &str, len: usize) -> Option<reqwest::Response> {
+    (len > BUS_BODY_LIMIT).then(|| {
+        bus_limit_response(json!({
+            "error": format!(
+                "request_too_large: the call request is {len} bytes and {node} is reached over the bus only \
+                 (no live tunnel, no HTTPS address), where one message carries at most {}; nothing was sent",
+                bus_limit_words()
+            ),
+            "limit_bytes": BUS_BODY_LIMIT,
+            "received_bytes": len,
+        }))
+    })
+}
+
+/// The answer to a [`reply_may_outgrow_bus`] call that went over the bus:
+/// the node's reply as the HTTPS call would have had it, except a reply the
+/// node could not fit in one message (`Noo-Overflow`), which becomes a 413
+/// naming `reply_too_large` and the limit. The node ran the call; it is not
+/// asked again.
+pub fn bus_only_answer(node: &str, r: BusReply) -> reqwest::Response {
+    if !r.overflow {
+        return into_response(r);
+    }
+    bus_limit_response(json!({
+        "error": format!(
+            "reply_too_large: the reply is over the {} one bus message carries and {node} is reached over the bus only \
+             (no live tunnel, no HTTPS address); the call ran once and is not repeated",
+            bus_limit_words()
+        ),
+        "limit_bytes": BUS_BODY_LIMIT,
+    }))
+}
+
 // ── counters ────────────────────────────────────────────────────────────
 
 /// Control calls by transport for one node (or one unattributed agent URL).
@@ -685,6 +766,105 @@ mod tests {
         ] {
             assert_eq!(after_failure(&op(m, p).unwrap()), want, "{m} {p}");
         }
+    }
+
+    // ── a call whose answer may outgrow one bus message ──
+
+    /// Only the bridged tool call is marked: every other op keeps the bus.
+    /// Mutation: mark nothing (the call takes the bus and a large reply
+    /// overflows), or mark every op.
+    #[test]
+    fn only_the_bridged_tool_call_may_outgrow_the_bus() {
+        for (m, p) in [
+            ("GET", "/health"),
+            ("GET", "/gpu"),
+            ("GET", "/stats/containers"),
+            ("GET", "/v1/models"),
+            ("POST", "/start"),
+            ("POST", "/stop"),
+            ("POST", "/restart"),
+            ("POST", "/reconcile"),
+            ("POST", "/clean"),
+            ("POST", "/pull"),
+            ("POST", "/api/skills/run"),
+            ("GET", "/api/mcp/servers"),
+            ("GET", "/logs/containers"),
+            ("GET", "/logs/x"),
+            ("POST", "/cleanup/images"),
+        ] {
+            assert!(!reply_may_outgrow_bus(&op(m, p).unwrap()), "{m} {p}");
+        }
+        assert!(reply_may_outgrow_bus(&op("POST", "/api/mcp/files/call").unwrap()));
+    }
+
+    /// Tunnel or HTTPS whenever the node has either; the bus only with
+    /// neither. Mutation: `&&` for `||`, or the bus first.
+    #[test]
+    fn a_call_that_may_outgrow_the_bus_takes_it_only_when_nothing_else_reaches_the_node() {
+        // (tunnel live, HTTPS address) -> route
+        assert_eq!(outgrowing_route(true, true), Route::Https);
+        assert_eq!(outgrowing_route(true, false), Route::Https);
+        assert_eq!(outgrowing_route(false, true), Route::Https);
+        assert_eq!(outgrowing_route(false, false), Route::Bus);
+    }
+
+    /// The bus limit is the node's `maxReply`, read from the Go file.
+    /// Mutation: change either side alone.
+    #[test]
+    fn the_bus_limit_is_the_node_agents_reply_limit() {
+        let go = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../node-agent-go/internal/ctrlrpc/service.go"),
+        )
+        .expect("the node agent's bus service is in this tree");
+        assert!(go.contains("maxReply = 900 << 10"), "maxReply changed: change BUS_BODY_LIMIT with it");
+        assert_eq!(BUS_BODY_LIMIT, 921_600);
+    }
+
+    async fn error_of(resp: reqwest::Response) -> (u16, Value) {
+        let status = resp.status().as_u16();
+        (status, resp.json().await.expect("a JSON refusal"))
+    }
+
+    /// A request over one bus message is refused by name with the limit and
+    /// its size; one at the limit is not. Mutation: `>=` for `>`, or no
+    /// refusal (the bus client then fails it as the node being unreachable).
+    #[tokio::test]
+    async fn a_request_over_one_bus_message_is_refused_by_name_with_the_limit() {
+        assert!(request_over_bus_limit("busonly", BUS_BODY_LIMIT).is_none());
+        let resp = request_over_bus_limit("busonly", BUS_BODY_LIMIT + 1).expect("refused");
+        let (status, v) = error_of(resp).await;
+        assert_eq!(status, 413);
+        let e = v["error"].as_str().unwrap();
+        assert!(e.starts_with("request_too_large: the call request is 921601 bytes and busonly is reached over the bus only"), "{e}");
+        assert!(e.contains("900 KiB (921600 bytes)") && e.ends_with("nothing was sent"), "{e}");
+        assert_eq!((v["limit_bytes"].as_u64(), v["received_bytes"].as_u64()), (Some(921_600), Some(921_601)));
+    }
+
+    /// A reply the node could not fit in one message is refused by name with
+    /// the limit; any other reply is the node's answer unchanged.
+    /// Mutation: pass the overflow through (the caller sees the node's
+    /// "read it over HTTPS"), or refuse every 413.
+    #[tokio::test]
+    async fn a_reply_over_one_bus_message_is_a_named_refusal_and_any_other_is_the_answer() {
+        let r = |status, overflow, body: &str| BusReply {
+            status,
+            content_type: Some("application/json".into()),
+            body: body.as_bytes().to_vec(),
+            overflow,
+        };
+        let (status, v) =
+            error_of(bus_only_answer("busonly", r(413, true, r#"{"detail":"reply exceeds the bus message limit; read it over HTTPS"}"#))).await;
+        assert_eq!(status, 413);
+        let e = v["error"].as_str().unwrap();
+        assert!(e.starts_with("reply_too_large: the reply is over the 900 KiB (921600 bytes) one bus message carries"), "{e}");
+        assert!(e.contains("busonly is reached over the bus only") && !e.contains("read it over"), "{e}");
+        assert_eq!(v["limit_bytes"].as_u64(), Some(921_600));
+        // Not an overflow: the node's own answer, a 413 of its own included.
+        let ok = bus_only_answer("busonly", r(200, false, r#"{"content":[]}"#));
+        assert_eq!(ok.status(), 200);
+        assert_eq!(ok.text().await.unwrap(), r#"{"content":[]}"#);
+        let own = bus_only_answer("busonly", r(413, false, r#"{"error":"request_too_large: the call request exceeds the 17825792-byte limit"}"#));
+        assert_eq!(error_of(own).await.1["error"], "request_too_large: the call request exceeds the 17825792-byte limit");
     }
 
     #[test]

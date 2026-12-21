@@ -4965,12 +4965,17 @@ pub(crate) fn mcp_file_store_check(body: Option<&Value>) -> Check {
 }
 
 /// The sizes bridged calls run under, in one line: the request and reply
-/// limits, and what every other door request is held to. None when the
-/// gateway does not report them (an older gateway).
+/// limits, what every other door request is held to, and (when the gateway
+/// reports it) the limit each way on a node reached over the bus only. None
+/// when the gateway does not report them (an older gateway).
 fn bridge_sizes_line(bridge: &Value) -> Option<String> {
     let (call, reply, door) = (bridge["max_call_bytes"].as_u64()?, bridge["max_reply_bytes"].as_u64()?, bridge["door_request_bytes"].as_u64()?);
+    let bus_only = bridge["bus_only_bytes"]
+        .as_u64()
+        .map(|n| format!("; {} each way on a node reached over the bus only", bridge_size(n)))
+        .unwrap_or_default();
     Some(format!(
-        "bridged calls: request ≤ {}, reply ≤ {} (other door requests ≤ {})",
+        "bridged calls: request ≤ {}, reply ≤ {} (other door requests ≤ {}{bus_only})",
         bridge_size(call),
         bridge_size(reply),
         bridge_size(door)
@@ -18905,6 +18910,16 @@ mod mcp_file_store_tests {
         let mut lowered = body(true, json!(true), 0, 1 << 20);
         lowered["bridge"]["max_call_bytes"] = json!(4 << 20);
         assert!(mcp_file_store_check(Some(&lowered)).detail.contains("request ≤ 4 MiB, reply ≤ 16 MiB"));
+        // A gateway that reports the bus-only limit: stated in the same line.
+        let mut bus = body(true, json!(true), 0, 1 << 20);
+        bus["bridge"]["bus_only_bytes"] = json!(900 << 10);
+        assert!(
+            mcp_file_store_check(Some(&bus)).detail.ends_with(
+                "; bridged calls: request ≤ 16 MiB, reply ≤ 16 MiB (other door requests ≤ 256 KiB; 900 KiB each way on a node reached over the bus only)"
+            ),
+            "{}",
+            mcp_file_store_check(Some(&bus)).detail
+        );
         let mut older = body(true, json!(true), 0, 1 << 20);
         older.as_object_mut().unwrap().remove("bridge");
         let c = mcp_file_store_check(Some(&older));

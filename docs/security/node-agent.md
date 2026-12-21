@@ -378,6 +378,7 @@ tunnel for it, and not otherwise:
 | Call | Takes |
 |---|---|
 | a small control op (`start`, `health`, ...) on a node with the bus | NATS, as before |
+| a bridged tool call (`mcp.call`), whose reply may be up to 16 MiB | the tunnel, else HTTPS :8081; NATS only for a node with neither (or when no HTTPS connection can be made), and there the request and the reply are each held to one bus message (900 KiB) and refused by name (`request_too_large`, `reply_too_large`) over it. Sent once, never repeated on another transport |
 | `NodeRequest::send` for anything else (container proxy, logs bodies, device blobs, pulls on a node without the bus), including a link built from an address | the tunnel, else HTTPS :8081 |
 | `backend_stream` / `NodeLink::stream` (inference SSE) | the tunnel, else HTTPS :8081 |
 
