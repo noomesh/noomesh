@@ -44,10 +44,13 @@ catalogue is not the gateway's current one comes back as a short event
 stream: `notifications/tools/list_changed`, then the answer itself. A
 client that honours the notice (legacy `initialize` advertises
 `listChanged: true`) fetches the list again, once per session. Tools
-from bridged MCP servers (`mcp_*`) change without a restart, whenever the
-hosting node re-lists them (every five minutes): a session is told the same
-way when the bridged tools it would be listed now differ from the ones it
-was listed (a name, description or input schema), once per change. Only
+from bridged MCP servers (`mcp_*`) change without a restart: a changed list
+is served once an operator confirms it (`noo mcp server upgrade`), and a tool
+the server stopped offering leaves at once
+([bridged-servers.md](../development/bridged-servers.md#a-changed-tool-list-waits-for-an-operator)).
+A session is told the same way when the bridged tools it would be listed now
+differ from the ones it was listed (a name, description or input schema),
+once per change; a change still waiting for confirmation tells it nothing. Only
 the tools the session's own account may see count: a change to a server
 outside its audience tells it nothing. A client without a session (the
 2026-07-28 protocol, or one that ignores the header) is not told: the list

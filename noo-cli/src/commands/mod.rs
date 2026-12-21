@@ -185,7 +185,7 @@ pub use jobs::{
     jobs_run, jobs_scheduler, jobs_status, jobs_submit, jobs_undrain,
 };
 pub use logs::{logs_containers, logs_errors, logs_query, logs_search, logs_status, logs_tail};
-pub use mcp::{mcp_export, mcp_external_setup, mcp_import, mcp_place, mcp_server_add, mcp_server_disable, mcp_server_enable, mcp_server_list, mcp_server_remove, mcp_server_show, mcp_tools, mcp_unplace};
+pub use mcp::{mcp_export, mcp_external_setup, mcp_import, mcp_place, mcp_server_add, mcp_server_disable, mcp_server_enable, mcp_server_list, mcp_server_remove, mcp_server_show, mcp_server_upgrade, mcp_tools, mcp_unplace};
 pub use memory::{
     memory_conversations, memory_embed, memory_embed_status, memory_embed_stop, memory_health,
     memory_search, memory_stats, memory_tool_stats,
@@ -309,10 +309,11 @@ pub(crate) fn confirm_destructive(g: &crate::Globals, yes: bool, action: &str, t
 /// are handed a sentence they must show verbatim (an add-on's `confirm`).
 pub(crate) fn confirm_prompt(g: &crate::Globals, yes: bool, prompt: &str) {
     use std::io::{BufRead as _, Write as _};
-    if yes {
+    let mode = confirm_mode(yes, g.json, unsafe { libc::isatty(0) } == 1);
+    if mode == ConfirmMode::Proceed {
         return;
     }
-    if g.json {
+    if mode == ConfirmMode::RefuseJson {
         crate::output::fail(
             true,
             crate::output::ExitCode::Generic,
@@ -321,7 +322,7 @@ pub(crate) fn confirm_prompt(g: &crate::Globals, yes: bool, prompt: &str) {
             Some(&format!("refusing to prompt in --json mode; would ask: {prompt}")),
         );
     }
-    if unsafe { libc::isatty(0) } != 1 {
+    if mode == ConfirmMode::RefuseNoTty {
         crate::output::fail(
             false,
             crate::output::ExitCode::Generic,
@@ -341,6 +342,32 @@ pub(crate) fn confirm_prompt(g: &crate::Globals, yes: bool, prompt: &str) {
     if ans != "y" && ans != "yes" {
         eprintln!("Aborted.");
         std::process::exit(crate::output::ExitCode::Generic as i32);
+    }
+}
+
+/// What [`confirm_prompt`] does, decided from `--yes`, `--json` and whether
+/// stdin is a terminal. Pure, so the refusals are tested without a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmMode {
+    /// `--yes`: no prompt.
+    Proceed,
+    /// `--json` without `--yes`: never prompt; refuse.
+    RefuseJson,
+    /// stdin is not a terminal and no `--yes`: refuse rather than block.
+    RefuseNoTty,
+    /// Ask on the terminal.
+    Ask,
+}
+
+pub(crate) fn confirm_mode(yes: bool, json: bool, tty: bool) -> ConfirmMode {
+    if yes {
+        ConfirmMode::Proceed
+    } else if json {
+        ConfirmMode::RefuseJson
+    } else if !tty {
+        ConfirmMode::RefuseNoTty
+    } else {
+        ConfirmMode::Ask
     }
 }
 

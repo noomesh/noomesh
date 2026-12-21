@@ -213,6 +213,25 @@ gone. The door refuses a key that is not bound to a user: bind one with
 or have the person log in and run `noo security service-key self`
 ([mcp-your-client.md](../channels/mcp-your-client.md)).
 
+### Confirm a bridged server's changed tool list
+
+```sh
+noo mcp server upgrade srv_a
+noo mcp server upgrade srv_a --reject
+noo mcp server upgrade srv_a --from-file servers.yaml
+```
+
+The doors serve each bridged server's approved tool list. A changed list the
+node reports waits until you confirm it: `upgrade` shows each tool added,
+removed or changed (input schema, description or both), asks, and adopts
+exactly that list in place; `--reject` keeps the approved list, and the same
+list is not raised again. `--expect <digest>` confirms only that list, and
+without a terminal `--yes` is required. `--from-file` changes the fields of
+an export entry (`spec`, `kind`, `audience`, `note`, `enabled`) in place
+instead. Nothing re-registers the server, re-enters a secret or restarts
+anything; see
+[bridged-servers.md](../development/bridged-servers.md#a-changed-tool-list-waits-for-an-operator).
+
 ## Related guides
 
 - [../channels/telegram.md](../channels/telegram.md) — Telegram channel setup
@@ -302,11 +321,12 @@ or have the person log in and run `noo security service-key self`
 | `noo mcp tools` | — | List the MCP hub's unified tool catalog via a streamable-http JSON-RPC exchange |
 | `noo mcp external-setup` | `[-G <gateway-url>] [--save]` | Hidden: retired recipe printer for the external MCP door; exits 2 |
 | `noo mcp server add` | `<id> --transport http --url <u> [--header K=$NAME]... [--kind tool\|device] [--audience a,b] [--note <t>] [--forward-identity none\|signed] [--disabled]` | Register an http MCP server the node dials; --forward-identity signed sends the caller |
-| `noo mcp server list` | — | List registered external MCP servers with placement and tool counts |
-| `noo mcp server show` | `<id>` | Show one external MCP server: spec, audience, placements, discovered tools |
+| `noo mcp server list` | — | List registered external MCP servers with placement, tool and pending-change counts |
+| `noo mcp server show` | `<id>` | Show one external MCP server: spec, audience, placements, served and pending tools |
 | `noo mcp server enable` | `<id>` | Enable a registered external MCP server |
 | `noo mcp server disable` | `<id>` | Disable a registered external MCP server without removing it |
 | `noo mcp server remove` | `<id> [-y\|--yes]` | Remove an external MCP server record and its placements; confirms unless -y |
+| `noo mcp server upgrade` | `<id> [--expect <digest>] [--reject] [-y\|--yes] \| <id> --from-file <export.yaml> [-y\|--yes]` | Adopt or reject a changed tool list, or apply an export's registration changes, in place |
 | `noo mcp place` | `<id> <node> [--stopped]` | Declare which registered node dials an external MCP server |
 | `noo mcp unplace` | `<id> <node>` | Remove an external MCP server's placement from a node |
 | `noo mcp import` | `[<file>] [--dry-run]` | Upsert external MCP servers and placements from a YAML data file |

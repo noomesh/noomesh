@@ -194,6 +194,7 @@ mod mesh_migrate;
 mod entitlement;
 mod jwks;
 mod mcp_session;
+mod mcp_approval;
 mod role_provision;
 mod system_provision;
 mod system_provision_cli;

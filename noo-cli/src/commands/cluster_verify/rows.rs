@@ -353,6 +353,17 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "bridged_tool_lists",
+        name: "bridged tool lists",
+        scope: Scope::Controller,
+        verdicts: &[Verdict::Warn],
+        meaning: "Whether a bridged MCP server's changed tool list waits for an operator's confirmation; the approved list is served until then.",
+        clears: "Review the change and confirm it with `noo mcp server upgrade <id>`, or keep the approved list with `noo mcp server upgrade <id> --reject`.",
+        findings: &[],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "bundle_fetch",
         name: "bundle fetch",
         scope: Scope::Node,

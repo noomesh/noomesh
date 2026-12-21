@@ -170,6 +170,10 @@ pub(crate) enum AuditKind {
     McpServerPlace,
     McpServerRegister,
     McpServerRemove,
+    McpServerToolsConfirmed,
+    McpServerToolsFirstList,
+    McpServerToolsPending,
+    McpServerToolsRejected,
     McpServerUnplace,
     McpServerUpdate,
     McpToolCall,
@@ -312,6 +316,10 @@ impl AuditKind {
             Self::McpServerPlace => "mcp_server_place",
             Self::McpServerRegister => "mcp_server_register",
             Self::McpServerRemove => "mcp_server_remove",
+            Self::McpServerToolsConfirmed => "mcp_server_tools_confirmed",
+            Self::McpServerToolsFirstList => "mcp_server_tools_first_list",
+            Self::McpServerToolsPending => "mcp_server_tools_pending",
+            Self::McpServerToolsRejected => "mcp_server_tools_rejected",
             Self::McpServerUnplace => "mcp_server_unplace",
             Self::McpServerUpdate => "mcp_server_update",
             Self::McpToolCall => "mcp_tool_call",
@@ -453,6 +461,11 @@ impl AuditKind {
             Self::McpServerPlace => Severity::Info,
             Self::McpServerRegister => Severity::Info,
             Self::McpServerRemove => Severity::Info,
+            Self::McpServerToolsConfirmed => Severity::Info,
+            Self::McpServerToolsFirstList => Severity::Info,
+            // A changed list waits for an operator: the entry stands out.
+            Self::McpServerToolsPending => Severity::Warning,
+            Self::McpServerToolsRejected => Severity::Info,
             Self::McpServerUnplace => Severity::Info,
             Self::McpServerUpdate => Severity::Info,
             Self::McpToolCall => Severity::Info,
@@ -591,6 +604,10 @@ impl AuditKind {
             "mcp_server_place" => Self::McpServerPlace,
             "mcp_server_register" => Self::McpServerRegister,
             "mcp_server_remove" => Self::McpServerRemove,
+            "mcp_server_tools_confirmed" => Self::McpServerToolsConfirmed,
+            "mcp_server_tools_first_list" => Self::McpServerToolsFirstList,
+            "mcp_server_tools_pending" => Self::McpServerToolsPending,
+            "mcp_server_tools_rejected" => Self::McpServerToolsRejected,
             "mcp_server_unplace" => Self::McpServerUnplace,
             "mcp_server_update" => Self::McpServerUpdate,
             "mcp_tool_call" => Self::McpToolCall,
@@ -730,6 +747,10 @@ impl AuditKind {
             Self::McpServerPlace,
             Self::McpServerRegister,
             Self::McpServerRemove,
+            Self::McpServerToolsConfirmed,
+            Self::McpServerToolsFirstList,
+            Self::McpServerToolsPending,
+            Self::McpServerToolsRejected,
             Self::McpServerUnplace,
             Self::McpServerUpdate,
             Self::McpToolCall,
@@ -1251,6 +1272,10 @@ mod tests {
         "mcp_server_place",
         "mcp_server_register",
         "mcp_server_remove",
+        "mcp_server_tools_confirmed",
+        "mcp_server_tools_first_list",
+        "mcp_server_tools_pending",
+        "mcp_server_tools_rejected",
         "mcp_server_unplace",
         "mcp_server_update",
         "mcp_tool_call",
@@ -1352,7 +1377,7 @@ mod tests {
         let mut want: Vec<String> = PINNED.iter().map(|s| s.to_string()).collect();
         want.sort();
         assert_eq!(got, want, "a kind was renamed, added or dropped: edit PINNED on purpose");
-        assert_eq!(PINNED.len(), 131);
+        assert_eq!(PINNED.len(), 135);
     }
 
     #[test]
