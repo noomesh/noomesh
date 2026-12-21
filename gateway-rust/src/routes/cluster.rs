@@ -691,7 +691,20 @@ const I300_BEAT_KEYS: &[(&str, BeatShape)] = &[
     // `{backend, at, unplaced_at}`. Read by the same row; each entry also
     // acknowledges (deletes) the tombstone it acted on (`ack_reaped`).
     ("reaped_backends", BeatShape::Objects(64)),
+    // A backend container the agent made that an adopted lane replaced, or
+    // whose backend it no longer runs: `{backend, container, sidecars?,
+    // created, seen_since, reason, removes_at?}` (node-agent-go
+    // reconcile/agent_leftovers.go). Read by the `leftover backends` row.
+    ("leftover_backends", BeatShape::Objects(16)),
+    // What the agent's leftover sweep or `noo cluster stop-backend` removed
+    // in the last 24 h: `{backend, containers, reason, at, by}`.
+    ("removed_leftovers", BeatShape::Objects(64)),
 ];
+
+/// Advertised in desired-config's `gateway_features`: this controller reads
+/// the leftover report, so an agent's sweep may remove the containers it made
+/// that an adopted lane replaced (an agent removes nothing without it).
+pub(crate) const REMOVE_AGENT_LEFTOVERS_FEATURE: &str = "remove_agent_leftovers";
 
 fn beat_shape_ok(v: &Value, shape: BeatShape) -> bool {
     match shape {
@@ -4598,6 +4611,12 @@ pub(crate) struct BackendStopBody {
     backend_type: Option<String>,
     #[serde(rename = "type")]
     type_field: Option<String>,
+    /// `noo cluster stop-backend` sends `true`: when an adopted lane serves
+    /// the backend on that node, the agent removes the container it made for
+    /// it before (a leftover from an earlier placement) instead of refusing.
+    /// Passed to the agent as is; the autonomy engine never sends it.
+    #[serde(default)]
+    leftover: bool,
 }
 
 /// POST /api/cluster/backends/stop — Stop a backend on a node.
@@ -4609,7 +4628,7 @@ pub(crate) async fn backends_stop(
         .or(body.backend_type)
         .or(body.type_field)
         .ok_or_else(|| AppError::BadRequest("backend type required".into()))?;
-    Ok(Json(stop_backend_core(&state, &body.node_id, &backend).await?))
+    Ok(Json(stop_backend_core_with(&state, &body.node_id, &backend, body.leftover).await?))
 }
 
 /// The backend STOP path, shared by the HTTP route and the autonomy engine
@@ -4619,13 +4638,33 @@ pub(crate) async fn stop_backend_core(
     node_id: &str,
     backend: &str,
 ) -> Result<Value, AppError> {
+    stop_backend_core_with(state, node_id, backend, false).await
+}
+
+/// The agent's `/stop` body: `leftover` only when the operator's
+/// `noo cluster stop-backend` asked for it.
+pub(crate) fn agent_stop_body(backend: &str, leftover: bool) -> Value {
+    if leftover {
+        json!({"backend": backend, "leftover": true})
+    } else {
+        json!({"backend": backend})
+    }
+}
+
+/// [`stop_backend_core`], with the operator's `leftover` flag.
+pub(crate) async fn stop_backend_core_with(
+    state: &AppState,
+    node_id: &str,
+    backend: &str,
+    leftover: bool,
+) -> Result<Value, AppError> {
     let link = crate::node_link::NodeLink::for_node(state, node_id).await?;
 
-    tracing::info!(node_id = %node_id, backend = %backend, "stopping backend");
+    tracing::info!(node_id = %node_id, backend = %backend, leftover, "stopping backend");
 
     let req = link
         .request(reqwest::Method::POST, "/stop")
-        .json(&json!({"backend": backend}));
+        .json(&agent_stop_body(backend, leftover));
 
     match req.timeout(std::time::Duration::from_secs(30)).send().await {
         Ok(resp) if resp.status().is_success() => {
@@ -5221,7 +5260,10 @@ async fn desired_config_get(
         // calls behave as they did before the drain existed.
         // `reap_unplaced_backends`: this gateway ships `unplaced`; an agent
         // acts on it only when this is listed.
-        "gateway_features": [crate::node_restart::FEATURE, crate::repo::backend_unplaced::FEATURE],
+        // `remove_agent_leftovers`: this gateway reads `leftover_backends` /
+        // `removed_leftovers`; an agent's leftover sweep removes only when
+        // this is listed (so not while a roll has one side older).
+        "gateway_features": [crate::node_restart::FEATURE, REMOVE_AGENT_LEFTOVERS_FEATURE, crate::repo::backend_unplaced::FEATURE],
         // i802, for `noo cluster show`: per Ollama chat model, the context the
         // daemon runs now, the decided one, why, and the model's ceiling.
         "chat_context_detail": chat_context_detail,
@@ -11461,6 +11503,9 @@ mod i300_beat_tests {
             "docker_engine": {"state": "ok", "version": "27.5.1", "kind": "dockerd"},
             "orphan_backends": [{"backend": "reranker", "container": "noo-reranker", "since": "2026-11-20T10:00:00Z"}],
             "reaped_backends": [{"backend": "vllm", "at": "2026-11-23T10:00:00.000Z", "unplaced_at": "2026-11-23T09:59:00.000Z"}],
+            "leftover_backends": [{"backend": "ollama", "container": "noo-ollama", "sidecars": ["noo-stunnel-ollama"], "created": "2026-11-25T10:00:00Z",
+                "seen_since": "2026-12-01T10:00:00Z", "reason": "adopted", "removes_at": "2026-12-01T10:10:00Z"}],
+            "removed_leftovers": [{"backend": "ollama", "containers": ["noo-ollama", "noo-stunnel-ollama"], "reason": "adopted", "at": "2026-12-01T10:10:00Z", "by": "sweep"}],
         })
     }
 
@@ -13167,6 +13212,28 @@ mod unplace_tombstone_tests {
         carry_i300(&mut data, &json!({"reaped_backends": [{"backend": "vllm", "at": "t", "unplaced_at": "u"}], "orphan_backends": []}));
         assert_eq!(data["reaped_backends"][0]["backend"], "vllm", "the report reaches the record");
         assert_eq!(data["orphan_backends"], json!([]));
+    }
+
+    /// The leftover sweep: the feature is advertised beside the reaper's, the
+    /// report reaches the record, and only the operator's stop asks the agent
+    /// for a leftover (the autonomy engine's idle stop keeps its meaning).
+    #[test]
+    fn leftover_feature_report_and_stop_flag() {
+        let own = own();
+        let dc = crate::test_src::fn_body(&own, "async fn desired_config_get(");
+        assert!(dc.contains("REMOVE_AGENT_LEFTOVERS_FEATURE, crate::repo::backend_unplaced::FEATURE]"), "the feature is advertised");
+        assert_eq!(REMOVE_AGENT_LEFTOVERS_FEATURE, "remove_agent_leftovers", "the agent reads this name");
+        let mut data = json!({"id": "n1"});
+        carry_i300(&mut data, &json!({"leftover_backends": [{"backend": "ollama", "container": "noo-ollama", "reason": "adopted"}],
+            "removed_leftovers": [{"backend": "ollama", "containers": ["noo-ollama"], "by": "sweep"}]}));
+        assert_eq!(data["leftover_backends"][0]["container"], "noo-ollama");
+        assert_eq!(data["removed_leftovers"][0]["by"], "sweep");
+        assert_eq!(agent_stop_body("ollama", true), json!({"backend": "ollama", "leftover": true}));
+        assert_eq!(agent_stop_body("ollama", false), json!({"backend": "ollama"}));
+        let core = crate::test_src::fn_body(&own, "pub(crate) async fn stop_backend_core(");
+        assert!(core.contains("stop_backend_core_with(state, node_id, backend, false)"), "the autonomy path never asks for a leftover");
+        let route = crate::test_src::fn_body(&own, "pub(crate) async fn backends_stop(");
+        assert!(route.contains("body.leftover"), "the route passes the operator's flag");
     }
 
     /// Removing a whole node writes no tombstone: its agent is going away.

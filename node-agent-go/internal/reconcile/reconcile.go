@@ -370,6 +370,17 @@ type Reconciler struct {
 	listManagedFn func(ctx context.Context) ([]dockerpkg.ManagedContainer, error)
 	stopBackendFn func(ctx context.Context, backend string) error
 	reapNow       func() time.Time
+
+	// The leftover sweep (agent_leftovers.go). passSeq numbers the passes
+	// (Once); leftoverSeen is each leftover's streak, by container id. Tick
+	// goroutine only. removeLeftoverFn: nil = r.docker.RemoveLeftoverBackend,
+	// a seam for tests only.
+	passSeq          uint64
+	leftoverSeen     map[string]*leftoverStreak
+	removeLeftoverFn func(ctx context.Context, g dockerpkg.HostGuard, l dockerpkg.LeftoverBackend) ([]string, error)
+	// nativeNowFn: nil = r.nativeBackends, the lane read again right
+	// before a removal. A seam for tests only.
+	nativeNowFn func(ctx context.Context) map[string]string
 }
 
 type ollamaPullState struct {
@@ -743,7 +754,8 @@ type phase struct {
 // agent left; converge each placement; restart an
 // engine its door's restart left stranded; then reap what was removed (the
 // harness; a backend container only on an explicit unplace, never on an
-// absent placement: reap_unplaced.go).
+// absent placement: reap_unplaced.go); then the containers this agent made
+// that an adopted lane has replaced (agent_leftovers.go).
 var reconcilePhases = []phase{
 	{"fetchDesired", (*Reconciler).fetchDesired},
 	{"offerWorkloadApprovals", (*Reconciler).offerWorkloadApprovals},
@@ -763,12 +775,14 @@ var reconcilePhases = []phase{
 	{"healDoorNamespaces", (*Reconciler).healDoorNamespaces},
 	{"reportAndCleanup", (*Reconciler).reportAndCleanup},
 	{"reapUnplacedBackends", (*Reconciler).reapUnplacedBackends},
+	{"sweepAgentLeftovers", (*Reconciler).sweepAgentLeftovers},
 	{"writeImageKeep", (*Reconciler).writeImageKeep},
 }
 
 // Once performs a single reconcile pass. Errors are logged, never fatal —
 // the next tick retries.
 func (r *Reconciler) Once(ctx context.Context) {
+	r.passSeq++
 	t := &tick{}
 	refusedBefore := standingStartRefusals()
 	defer func() { r.kickIfBackendsChanged(t, refusedBefore) }()

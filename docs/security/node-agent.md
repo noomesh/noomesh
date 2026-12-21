@@ -864,6 +864,62 @@ removes it. The generic settings writes refuse the `backend_unplaced:` key
 namespace, so the authority to change a setting is not the authority to have a
 container removed.
 
+### Removing a backend container an adopted runtime replaced
+
+When a node's backend of some kind is served by an adopted runtime (the
+controller's own node uses the stack's Ollama; a Mac uses its native Ollama),
+the container the agent made for that kind before, and its door, belong to no
+placement: the agent never converges an adopted backend, so nothing would stop
+them, and they keep a GPU reservation and their images. The reconcile pass
+sweeps them. It removes a container only when all of these hold:
+
+- it carries `noo.managed-by=node-agent-go` and `noo.backend=<backend>` and is
+  named exactly the backend's container; its door is taken with it only when
+  the door carries `noo.managed-by=node-agent-go` and
+  `noo.sidecar-for=<backend>` and is named exactly the backend's door. A name
+  alone, or a label alone, is never enough; a container with a compose
+  service, add-on or node workload label is never touched;
+- the adopted runtime serves the backend on this pass, so the container is not
+  the one any placement of the node runs;
+- the read is good (desired-config names the node, the controller is not away)
+  and the controller lists `remove_agent_leftovers` in `gateway_features`;
+- it is not the agent's first or second good read since it started (an apply
+  that replaces the agent restarts it, and the count starts again), and Docker
+  is not creating or removing the container or its door;
+- all of the above held on three consecutive passes and for at least 10
+  minutes since this agent run first saw it (two passes after the first at the
+  default 5-minute interval; quicker passes never shorten it). A pass that
+  ended early, a runtime that went down (a stack upgrade recreates it) or a new
+  container id starts the count again;
+- the host guard: desired-config's node id is this agent's node id;
+- the adopted runtime is read again right before the removal and still serves
+  the backend (the first read is at the start of the pass); if it does not
+  answer, nothing is removed and the count starts again.
+
+A door the agent made whose backend container is gone (no container carries
+`noo.backend=<backend>` or the backend's container name) is a leftover in its
+own right, by the door's ownership label, exact name and
+`noo.sidecar-for=<backend>`, under the same rules and grace.
+
+It then lists the containers again, re-judges each by its id, and stops and
+removes them by id (a stop timeout, no force). Volumes, bind-mounted model
+data, the PKI directory and images are never touched. Each removal logs
+`reconcile.removing_leftover_backend` with the container id, its labels and
+why, and is on the heartbeat for 24 h (`removed_leftovers`); each leftover is
+on it while it runs (`leftover_backends`), and `noo cluster verify` names it
+in the `leftover backends` row with its age and when it is removed. `noo
+cluster stop-backend <node> <backend>` removes it at once: for a backend an
+adopted runtime serves, the agent removes the container it made by the same
+ownership rules and host guard (the call's addressed node is this node), and
+leaves the runtime alone; with no such container it refuses as before
+(`backend_runtime_unmanaged`). Only `stop-backend` sends that request; other
+stop callers keep their meaning.
+
+A container whose `noo.backend` names a backend this agent does not run at all
+(a retired backend key) is reported in the same row and never removed: on an
+agent rolled back one release a newer agent's backend reads the same way. Remove
+it on the node by its exact name (`docker stop <name> && docker rm <name>`).
+
 **Leftover TEI containers.** The TEI engine was removed in 0.6.30. On its first
 reconcile pass after an upgrade the agent stops and removes the TEI containers
 an older agent made: `noo-tei`, `noo-tei-gpu`, their `noo-stunnel-tei` and
