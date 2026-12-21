@@ -4974,8 +4974,14 @@ fn bridge_sizes_line(bridge: &Value) -> Option<String> {
         .as_u64()
         .map(|n| format!("; {} each way on a node reached over the bus only", bridge_size(n)))
         .unwrap_or_default();
+    // The capacity for calls in flight (`mcp_bridge.in_flight_mib` and
+    // `calls_per_key`), when the gateway reports it.
+    let in_flight = match (bridge["in_flight_bytes"].as_u64(), bridge["calls_per_key"].as_u64()) {
+        (Some(bytes), Some(calls)) => format!(", ≤ {} in flight, ≤ {calls} per key", bridge_size(bytes)),
+        _ => String::new(),
+    };
     Some(format!(
-        "bridged calls: request ≤ {}, reply ≤ {} (other door requests ≤ {}{bus_only})",
+        "bridged calls: request ≤ {}, reply ≤ {}{in_flight} (other door requests ≤ {}{bus_only})",
         bridge_size(call),
         bridge_size(reply),
         bridge_size(door)
@@ -18919,6 +18925,18 @@ mod mcp_file_store_tests {
             ),
             "{}",
             mcp_file_store_check(Some(&bus)).detail
+        );
+        // A gateway that reports the capacity for calls in flight: in the
+        // same line, after the reply limit.
+        let mut capacity = body(true, json!(true), 0, 1 << 20);
+        capacity["bridge"]["in_flight_bytes"] = json!(64 << 20);
+        capacity["bridge"]["calls_per_key"] = json!(4);
+        assert!(
+            mcp_file_store_check(Some(&capacity)).detail.ends_with(
+                "; bridged calls: request ≤ 16 MiB, reply ≤ 16 MiB, ≤ 64 MiB in flight, ≤ 4 per key (other door requests ≤ 256 KiB)"
+            ),
+            "{}",
+            mcp_file_store_check(Some(&capacity)).detail
         );
         let mut older = body(true, json!(true), 0, 1 << 20);
         older.as_object_mut().unwrap().remove("bridge");

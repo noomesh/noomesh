@@ -315,21 +315,25 @@ own `noo-data` state. Set, `noo stack start` mounts that directory into the
 gateway at `/mcp-files` and the gateway uses it; nothing else changes. See
 [putting bridged-server files on network storage](../operating/runbooks/bridged-server-files-on-network-storage.md).
 
-### `mcp_bridge` — the size of a bridged tool call (gateway)
+### `mcp_bridge` — the size of a bridged tool call, and calls in flight (gateway)
 
 Every request to the MCP doors (`/mcp/user`, `/mcp/operator`) is limited to
 256 KiB, except a `tools/call` to a bridged server's tool, which may be larger.
-Change the limit with `noo config set mcp_bridge '{"max_call_mib": 8}'`; a
-gateway restart applies it. A value outside its range is refused when written,
-naming the key (`mcp_bridge.max_call_mib out of range: 0 (allowed 1 to 16)`); a
-value already in the file outside it is clamped where it is read.
+Two more keys set how much the gateway holds at once for bridged calls. Change
+them with `noo config set mcp_bridge '{"max_call_mib": 8}'` (any of the keys,
+together or alone); a gateway restart applies them. A value outside its range is
+refused when written, naming the key (`mcp_bridge.max_call_mib out of range: 0
+(allowed 1 to 16)`); a value already in the file outside it is clamped where it
+is read.
 
 | Key | Default | Range | What it is |
 |---|---|---|---|
 | `max_call_mib` | `16` | 1 to 16 | the largest bridged tool-call request, in MiB. 16 is the most the node agent accepts in this release (its limit is a constant, 16 MiB of arguments plus 1 MiB of envelope), so this is where an operator lowers it. A call over it is refused with `request_too_large`; see [Sizes](../development/bridged-servers.md#sizes) |
+| `in_flight_mib` | `64` | 33 to 4096 | the most the gateway holds at once, in MiB, for bridged calls in flight across every caller: request bodies over 256 KiB while they are read and sent, and replies as they arrive. The lowest value holds one call at the largest request (16 MiB) with the largest reply the gateway reads (17 MiB), so one call always runs when nothing else is in flight. A request that would pass it is refused with `bridge_busy`; see [Calls in flight](../development/bridged-servers.md#calls-in-flight) |
+| `calls_per_key` | `4` | 1 to 64 | the most bridged tool calls one service key has in flight at once, at either door. The next is refused with `bridge_busy` |
 
 The reply a bridged server may return (16 MiB) is a constant in this release; a
-longer one is refused with `reply_too_large`. `noo cluster verify` shows both
+longer one is refused with `reply_too_large`. `noo cluster verify` shows the
 limits on its `MCP file store` row.
 
 ### `cluster` — backends and placement (gateway + workers)

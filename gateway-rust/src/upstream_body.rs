@@ -30,17 +30,36 @@ pub async fn json_2xx(resp: reqwest::Response, upstream: &str) -> Result<Value, 
 /// [`json_2xx`] that reads at most `cap` bytes. A body over it is the named
 /// error `reply_too_large`, decided from the declared length when there is
 /// one and otherwise as soon as the bytes read pass `cap`.
-pub async fn json_2xx_capped(mut resp: reqwest::Response, upstream: &str, cap: usize) -> Result<Value, String> {
+pub async fn json_2xx_capped(resp: reqwest::Response, upstream: &str, cap: usize) -> Result<Value, String> {
+    json_2xx_capped_with(resp, upstream, cap, |_| Ok(())).await
+}
+
+/// [`json_2xx_capped`] that asks `keep` before it holds more of the body.
+/// `keep(total)` is called with the bytes the read is about to hold in all:
+/// once with the declared length when there is one, then with the running
+/// total before each chunk is kept. An `Err` ends the read with its text, and
+/// nothing more is read.
+pub async fn json_2xx_capped_with(
+    mut resp: reqwest::Response,
+    upstream: &str,
+    cap: usize,
+    mut keep: impl FnMut(usize) -> Result<(), String>,
+) -> Result<Value, String> {
     let status = resp.status().as_u16();
     let too_large = || format!("reply_too_large: {upstream}'s reply is over the {cap}-byte limit the gateway reads");
-    if resp.content_length().is_some_and(|n| n > cap as u64) {
-        return Err(too_large());
+    if let Some(n) = resp.content_length() {
+        if n > cap as u64 {
+            return Err(too_large());
+        }
+        keep(n as usize)?;
     }
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| unread(upstream, status, &e))? {
-        if bytes.len().saturating_add(chunk.len()) > cap {
+        let total = bytes.len().saturating_add(chunk.len());
+        if total > cap {
             return Err(too_large());
         }
+        keep(total)?;
         bytes.extend_from_slice(&chunk);
     }
     parse_json(&bytes, upstream, status)
@@ -158,6 +177,36 @@ mod tests {
         let base = stub("200 OK", None, body).await;
         let e = json_2xx_capped(get(&base).await, "the node", body.len() - 1).await.unwrap_err();
         assert!(e.starts_with("reply_too_large: the node's reply is over the 10-byte limit"), "{e}");
+    }
+
+    /// `keep` is asked before the read holds more: with a declared length it
+    /// is asked for that length before a byte is read, without one for the
+    /// running total; its refusal ends the read with its text. Mutation: skip
+    /// `keep`, or ask it after the bytes are kept.
+    #[tokio::test]
+    async fn a_capped_read_asks_keep_before_it_holds_more() {
+        let body: &'static [u8] = b"{\"ok\":true}";
+        for base in [stub("200 OK", None, body).await, stub_without_length(body).await] {
+            let mut asked: Vec<usize> = Vec::new();
+            let read = json_2xx_capped_with(get(&base).await, "the node", 1 << 20, |total| {
+                asked.push(total);
+                Ok(())
+            })
+            .await;
+            assert_eq!(read.unwrap(), serde_json::json!({"ok": true}));
+            assert_eq!(asked.last().copied(), Some(body.len()), "the last ask covers the whole body: {asked:?}");
+            assert!(asked.windows(2).all(|w| w[0] <= w[1]), "running totals: {asked:?}");
+
+            let mut asks = 0;
+            let e = json_2xx_capped_with(get(&base).await, "the node", 1 << 20, |total| {
+                asks += 1;
+                if total > 0 { Err(format!("bridge_busy: {total} bytes")) } else { Ok(()) }
+            })
+            .await
+            .unwrap_err();
+            assert!(e.starts_with("bridge_busy: "), "{e}");
+            assert_eq!(asks, 1, "the read stops at the first refusal");
+        }
     }
 
     /// A 200 with no `content-length`: the body runs until the socket closes,

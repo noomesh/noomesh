@@ -2238,6 +2238,9 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> impl IntoResp
     // The audit trail (i520): chain verify failures, and spool rows lost or held.
     body.push_str(&crate::audit_verify::metrics_text());
     body.push_str(&crate::audit_spool::metrics_text());
+    // Bridged MCP calls: refusals for capacity by reason, and the bytes held
+    // for calls in flight against `mcp_bridge.in_flight_mib`.
+    body.push_str(&crate::mcp_inflight::metrics_text());
 
     // Placed vLLMs' own metrics (backend_metrics.rs): allow-listed, labelled by the placement record.
     body.push_str(&crate::backend_metrics::metrics_text());
