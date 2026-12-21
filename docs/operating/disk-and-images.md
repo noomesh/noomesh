@@ -126,7 +126,12 @@ the next roll cleans.
 **Row `stack images`** judges a running container by image ID against the
 lock row whose digest resolves to its image's repository. Running containers
 of which it matches none is `fail` (`the check matched none of the …`): a
-check fault, which blocks.
+check fault, which blocks. A container the node agent made
+(`noo.managed-by=node-agent-go`, no compose service label: the controller's
+own node backend and its door, or one left over from an earlier placement) is
+not the stack's, since `noo upgrade --stack` neither makes nor replaces it: the
+row names it apart (`not the stack's: … the node agent made`) and does not
+judge it; the node's `leftover backends` row does.
 
 **Every deleter of images, and its gate.** Nothing else removes images.
 
