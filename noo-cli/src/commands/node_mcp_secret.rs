@@ -344,7 +344,15 @@ fn this_path() -> PathBuf {
     secrets_path(std::env::var(FILE_ENV).ok().as_deref())
 }
 
-const PICKUP: &str = "the node agent reads it on the next placement start or retry; no restart is needed";
+/// What a change to the file does to bridged servers, said once for `set`
+/// and once for `unset` so the text and its test cannot drift. The agent
+/// resolves each server's `$NAME` references again before every call
+/// (`mcpsrv.Supervisor.Call`): a running server whose value changed is
+/// restarted before that call, with no agent or placement restart.
+pub(crate) const SET_APPLIES: &str =
+    "applied to running servers: a server that uses it restarts with the new value before its next call; no restart is needed";
+pub(crate) const UNSET_APPLIES: &str =
+    "applied to running servers: a server that uses it refuses its next call, naming the missing reference";
 
 /// `noo node mcp-secret set <NAME> (--from-file <path> | --stdin) [--prefix <text>]`
 pub fn node_mcp_secret_set(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
@@ -377,7 +385,7 @@ pub(crate) fn set_on(g: &Globals, args: &[String], node: &Node, path: &Path) -> 
     }
     let verb = if replaced { "replaced" } else { "added" };
     ui::done(&format!("{verb} {name} in {}", path.display()));
-    println!("{}", ui::muted(PICKUP));
+    println!("{}", ui::muted(SET_APPLIES));
     Ok(0)
 }
 
@@ -414,7 +422,7 @@ pub(crate) fn unset_on(g: &Globals, args: &[String], node: &Node, path: &Path) -
         return Ok(0);
     }
     ui::done(&format!("removed {name} from {}", path.display()));
-    println!("{}", ui::muted("a placement that names it is unresolved from its next start or retry"));
+    println!("{}", ui::muted(UNSET_APPLIES));
     Ok(0)
 }
 
@@ -457,6 +465,20 @@ mod tests {
     fn me() -> (u32, u32) {
         // SAFETY: no preconditions.
         unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    /// The text after `set` and `unset` says what the agent does with the
+    /// change: running servers get it at their next call, with no restart.
+    /// Mutation: go back to "at the next placement start or retry".
+    #[test]
+    fn the_confirmation_says_the_change_reaches_running_servers() {
+        for line in [SET_APPLIES, UNSET_APPLIES] {
+            assert!(line.starts_with("applied to running servers:"), "{line}");
+            assert!(line.contains("next call"), "{line}");
+            assert!(!line.contains("next start") && !line.contains("retry"), "{line}");
+        }
+        assert!(SET_APPLIES.contains("new value"));
+        assert!(UNSET_APPLIES.contains("refuses"));
     }
 
     #[test]

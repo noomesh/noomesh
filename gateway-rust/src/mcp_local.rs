@@ -143,7 +143,6 @@ pub fn shared_router() -> Router<Arc<crate::state::AppState>> {
                 .get(mcp_protocol::method_not_allowed)
                 .delete(mcp_protocol::method_not_allowed),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(crate::mcp_external::MAX_RPC_BODY))
 }
 
 /// Every name under which the retired shared token could still reach
@@ -197,11 +196,20 @@ pub const MINT_HINT: &str =
 /// `tools/list` and `noo_tool_search`, so the search covers exactly what
 /// the door serves.
 async fn operator_catalog(state: &crate::state::AppState) -> Value {
+    operator_catalog_with(operator_bridged(state).await)
+}
+
+/// The bridged half of [`operator_catalog`]: every enabled, placed server's
+/// tools (the operator door is in every audience).
+async fn operator_bridged(state: &crate::state::AppState) -> Vec<Value> {
+    crate::mcp_bridge::catalog_for(state, None).await.iter().map(crate::mcp_bridge::ExternalTool::mcp_tool).collect()
+}
+
+/// The manifest, then `bridged`.
+fn operator_catalog_with(bridged: Vec<Value>) -> Value {
     let mut tools = tools_list();
     if let Some(arr) = tools.as_array_mut() {
-        for t in crate::mcp_bridge::catalog_for(state, None).await {
-            arr.push(t.mcp_tool());
-        }
+        arr.extend(bridged);
     }
     tools
 }
@@ -356,10 +364,16 @@ async fn authenticate_over_tls(
 async fn handle_over_tls(
     State(state): State<Arc<crate::state::AppState>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let caller = match authenticate_over_tls(&state.db, state.redis.as_ref(), &headers).await {
         Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    // Only a caller with a key has a body read for it, up to the size rule in
+    // `mcp_size`: 256 KiB, except a `tools/call` to a bridged server.
+    let body = match crate::mcp_size::read_body(&state, &headers, body).await {
+        Ok(b) => b,
         Err(resp) => return resp,
     };
     // A session opened under another tool catalogue is told to re-list
@@ -396,6 +410,11 @@ async fn dispatch(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    // As on the user door: a session whose bridged tools moved is told on
+    // this answer; `tools/list` records what it lists.
+    if req.method != "tools/list" {
+        crate::mcp_session::note_bridged(state, headers, None).await;
+    }
 
     match req.method.as_str() {
         "initialize" => {
@@ -412,7 +431,11 @@ async fn dispatch(
 
         "server/discover" => env.discover(SERVER_NAME, &instructions()),
 
-        "tools/list" => env.tools_list(operator_catalog(state).await, SERVER_NAME),
+        "tools/list" => {
+            let bridged = operator_bridged(state).await;
+            crate::mcp_session::bridged_listed(headers, &bridged);
+            env.tools_list(operator_catalog_with(bridged), SERVER_NAME)
+        }
 
         "tools/call" => {
             let started = std::time::Instant::now();
@@ -434,7 +457,7 @@ async fn dispatch(
                     let user = Some(caller.user.as_str());
                     let argv = Value::Object(args.clone());
                     return match crate::mcp_bridge::call(state, user, &server, &tool_name, &argv, &crate::mcp_bridge::Origin { door: crate::caller_assertion::Door::Operator, consumer: None }).await {
-                        Ok(text) => env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": false }), SERVER_NAME),
+                        Ok(reply) => env.tool_result(started, crate::mcp_bridge::door_result(&reply), SERVER_NAME),
                         Err(e) => env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                     };
                 }
@@ -568,7 +591,8 @@ mod tests {
         let src = include_str!("mcp_local.rs");
         let answer = crate::test_src::fn_body(src, "async fn native_answer(");
         assert!(answer.contains("operator_catalog(state)"), "the search must cover what tools/list lists");
-        assert!(crate::test_src::fn_body(src, "async fn dispatch(").contains("env.tools_list(operator_catalog(state).await"));
+        assert!(crate::test_src::fn_body(src, "async fn operator_catalog(").contains("operator_catalog_with(operator_bridged(state).await)"));
+        assert!(crate::test_src::fn_body(src, "async fn dispatch(").contains("env.tools_list(operator_catalog_with(bridged)"));
     }
 
     #[test]

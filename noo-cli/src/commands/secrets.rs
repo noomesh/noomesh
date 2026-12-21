@@ -710,9 +710,11 @@ pub const CORE_REGISTRY: &[SecretSpec] = &[
         consequence: "re-signs every EXCHANGED agent token under the new key: tokens already \
                       issued (≤5 min, hard cap 1 h) fail verification the moment the gateway \
                       restarts, the published `kid` changes, and any third party verifying \
-                      against /.well-known/jwks.json must re-fetch. Login and CLI tokens are \
-                      untouched — they stay HS256 under NOO_JWT_SECRET. Optional: absent means \
-                      HS256 for exchanged tokens too and an empty JWKS",
+                      against /.well-known/jwks.json must re-fetch. A rolling rotation avoids \
+                      that: the value may also carry PUBLIC KEY blocks, published for \
+                      verification only (docs/security/secrets.md, Rotating the signing key). \
+                      Login and CLI tokens are untouched — they stay HS256 under NOO_JWT_SECRET. \
+                      Optional: absent means HS256 for exchanged tokens too and an empty JWKS",
         consumers: &["noo-gateway"],
         required_when: Requirement::Optional,
     },
@@ -1217,6 +1219,23 @@ pub const CORE_REGISTRY: &[SecretSpec] = &[
                       expire. Revoke at login.tailscale.com/admin/settings/oauth AFTER the \
                       replacement is installed. Gateway-only: nothing else reads it",
         consumers: &["noo-gateway"],
+        required_when: Requirement::Optional,
+    },
+    // The decision endpoint's key: issued by the service the operator runs
+    // for the knowledge-disposition pass (TRELLION_DECISION_URL), delivered
+    // as a file by docker-compose.trellion.yml.
+    SecretSpec {
+        key: "TRELLION_DECISION_API_KEY",
+        class: Class::ProviderIssued,
+        gen_bytes: 0,
+        consequence: "the bearer key of the decision endpoint that the knowledge-disposition \
+                      pass asks (TRELLION_DECISION_URL). Issued by that service: install the \
+                      new key on the endpoint and here together. Until both match, the pass \
+                      gets no answers and backs off; it changes nothing about indexing, so \
+                      nothing else is affected",
+        // noo-trellion runs the pass; noo-trellion-intel extends that service
+        // and holds the same file, with its background loops off.
+        consumers: &["noo-trellion", "noo-trellion-intel"],
         required_when: Requirement::Optional,
     },
     SecretSpec {
@@ -7125,6 +7144,9 @@ mod tests {
                 "NOO_FILECRED_GOOGLE_CHAT_B64",
                 "NOO_TAILSCALE_API_KEY",
                 "NOO_TAILSCALE_OAUTH_CLIENT_SECRET",
+                // The decision endpoint's key, only for an install that
+                // sets TRELLION_DECISION_URL.
+                "TRELLION_DECISION_API_KEY",
                 // The two backup passphrases left this list on 2026-09-11
                 // Backup-controller.sh refuses to run
                 // without them, so "absent" is no longer a box that simply
@@ -7462,6 +7484,7 @@ mod tests {
             ("NOO_FILECRED_GOOGLE_CHAT_B64", "provider-issued", "manual"),
             ("NOO_TAILSCALE_API_KEY", "provider-issued", "manual"),
             ("NOO_TAILSCALE_OAUTH_CLIENT_SECRET", "provider-issued", "manual"),
+            ("TRELLION_DECISION_API_KEY", "provider-issued", "manual"),
             ("GRAFANA_PASSWORD", "provider-issued", "manual"),
             ("NOO_ADMIN_PASSWORD", "provider-issued", "manual"),
             // Were external-tool/refused until 2026-09-12, pointing at

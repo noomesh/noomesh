@@ -37,7 +37,14 @@
 //! more, so one surprise failure does not empty it. Otherwise the roll waits
 //! for a pending node to serve again, bounded: [`APPLY_BUDGET_SECS`] for it
 //! to apply, then [`SERVING_BUDGET_SECS`] to serve. A group N was the only
-//! candidate of cannot be protected: it is said, not waited on.
+//! candidate of cannot be protected: unless the operator accepts the gap
+//! ([`ALLOW_SOLE_SERVER`], or `--allow-unserved`), the roll is refused before
+//! anything is staged ([`refuse_sole_servers`]). Accepted, such a node
+//! ([`sole_groups`]) is staged after every other rail node ([`sole_last`]),
+//! so every other node rolls while it still serves. The roll names it and its
+//! groups before the node phase, and when it serves again says how long those
+//! groups had no candidate (from its staging until a read of the views sees it
+//! serving again; [`Stagger::finish`] reads once more after the combined wait).
 //!
 //! A bound that is hit STOPS the node phase: N and every node after it are
 //! not staged, the nodes already staged are waited for as usual, and the
@@ -216,6 +223,13 @@ pub(crate) fn sole_groups(node: &str, start: &BTreeMap<String, BTreeSet<String>>
     start.iter().filter(|(_, m)| m.len() == 1 && m.contains(node)).map(|(g, _)| g.clone()).collect()
 }
 
+/// `order` with the nodes that were the only candidate of some group at the
+/// start moved after every other node, each part keeping its order. Pure.
+pub(crate) fn sole_last(order: Vec<String>, start: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+    let (sole, rest): (Vec<String>, Vec<String>) = order.into_iter().partition(|n| !sole_groups(n, start).is_empty());
+    rest.into_iter().chain(sole).collect()
+}
+
 /// The staging order: `names` (sorted, the roll's own order) rearranged so a
 /// node never directly follows one it shares a group with while some other
 /// remaining node does not. Each step takes the first remaining node (by
@@ -259,6 +273,8 @@ pub(crate) trait Probe {
     fn applied(&mut self, node: &str, sha: &str) -> bool;
     /// Seconds since this wait began.
     fn elapsed(&mut self) -> u64;
+    /// Seconds on the roll's clock, which runs across waits.
+    fn now_secs(&mut self) -> u64;
     /// Wait one poll.
     fn pause(&mut self);
 }
@@ -267,6 +283,8 @@ pub(crate) trait Probe {
 struct Live<'a> {
     g: &'a Globals,
     t0: std::time::Instant,
+    /// When the stagger was read: the clock behind [`Probe::now_secs`].
+    origin: std::time::Instant,
 }
 
 impl Probe for Live<'_> {
@@ -279,6 +297,9 @@ impl Probe for Live<'_> {
     }
     fn elapsed(&mut self) -> u64 {
         self.t0.elapsed().as_secs()
+    }
+    fn now_secs(&mut self) -> u64 {
+        self.origin.elapsed().as_secs()
     }
     fn pause(&mut self) {
         std::thread::sleep(std::time::Duration::from_secs(POLL_SECS));
@@ -296,6 +317,10 @@ pub(crate) struct Stagger {
     /// Node -> its `inbound_checked_at` when it was staged (`None`: its
     /// record carried none).
     probed_at_stage: BTreeMap<String, Option<String>>,
+    /// Sole server -> the roll clock's seconds when it was staged.
+    staged_at: BTreeMap<String, u64>,
+    /// The roll clock's origin.
+    origin: std::time::Instant,
     /// `--allow-unserved`: a bound that is hit stages the node anyway
     /// (said) instead of stopping the node phase.
     allow_unserved: bool,
@@ -311,22 +336,42 @@ impl Stagger {
         let (classes, spaces) = read_views(g);
         let mut st = Stagger::from_views(&classes, &spaces, rail, self_node);
         st.allow_unserved = allow_unserved;
+        st.announce();
         st
     }
 
     pub(crate) fn from_views(classes: &Value, spaces: &Value, rail: &[String], self_node: Option<&str>) -> Stagger {
         let start: BTreeMap<String, BTreeSet<String>> =
             groups_now(classes, spaces).into_iter().filter(|(_, m)| !m.is_empty()).collect();
-        let mut order = stagger_order(rail, &node_groups(&start));
+        let mut order = sole_last(stagger_order(rail, &node_groups(&start)), &start);
         order.extend(self_node.map(str::to_string));
         Stagger {
             start,
             order,
             pending: BTreeMap::new(),
             probed_at_stage: BTreeMap::new(),
+            staged_at: BTreeMap::new(),
+            origin: std::time::Instant::now(),
             allow_unserved: false,
             notes: Vec::new(),
             json: Vec::new(),
+        }
+    }
+
+    /// The nodes that were the only candidate of a group at the start, with
+    /// those groups, in staging order.
+    pub(crate) fn sole_servers(&self) -> Vec<(String, Vec<String>)> {
+        self.order.iter().map(|n| (n.clone(), sole_groups(n, &self.start))).filter(|(_, gs)| !gs.is_empty()).collect()
+    }
+
+    /// Before the node phase: say which nodes are the only server of a group.
+    /// They roll last, and nothing can keep those groups served meanwhile.
+    pub(crate) fn announce(&mut self) {
+        for (node, groups) in self.sole_servers() {
+            let list = groups.join(", ");
+            let line = format!("{node}: the only node serving {list}; it rolls last, and {list} has no candidate while it restarts");
+            ui::say(&ui::status_line(Glyph::Warn, &line));
+            self.json.push(serde_json::json!({"node": node, "outcome": "sole", "groups": groups}));
         }
     }
 
@@ -334,7 +379,7 @@ impl Stagger {
     /// keeps enough other serving, not-pending candidates. [`Release::Stop`]
     /// when a bound is hit (unless `--allow-unserved`).
     pub(crate) fn before(&mut self, g: &Globals, node: &str) -> Release {
-        self.wait(&mut Live { g, t0: std::time::Instant::now() }, node)
+        self.wait(&mut Live { g, t0: std::time::Instant::now(), origin: self.origin }, node)
     }
 
     /// [`Stagger::before`] against any [`Probe`].
@@ -432,14 +477,17 @@ impl Stagger {
     }
 
     /// `p` was staged: it is pending until it has applied and serves again
-    /// in every group it started in. A group it alone served is said.
+    /// in every group it started in. The time a sole server is staged at is
+    /// kept, to measure how long its groups had no candidate.
     pub(crate) fn staged(&mut self, p: &super::provision::PendingApply) {
-        let sole = sole_groups(&p.node, &self.start);
-        if !sole.is_empty() {
-            let line = format!("{}: the only node serving {} when the roll started; those have no candidate while it restarts",
-                p.node, sole.join(", "));
-            ui::say(&ui::sub(&ui::status_line(Glyph::Warn, &line)));
-            self.notes.push(line);
+        let at = self.origin.elapsed().as_secs();
+        self.staged_at_secs(p, at);
+    }
+
+    /// [`Stagger::staged`] at `at` seconds on the roll clock.
+    fn staged_at_secs(&mut self, p: &super::provision::PendingApply, at: u64) {
+        if !sole_groups(&p.node, &self.start).is_empty() {
+            self.staged_at.insert(p.node.clone(), at);
         }
         if node_groups(&self.start).contains_key(&p.node) {
             self.pending.insert(p.node.clone(), p.sha.clone());
@@ -466,6 +514,39 @@ impl Stagger {
         }
         for n in back {
             self.pending.remove(&n);
+            let groups = sole_groups(&n, &self.start);
+            if let (Some(at), false) = (self.staged_at.remove(&n), groups.is_empty()) {
+                let secs = p.now_secs().saturating_sub(at);
+                let list = groups.join(", ");
+                self.notes.push(format!("{list}: no candidate from the staging of {n} until it was seen serving again {secs}s later"));
+                self.json.push(serde_json::json!({"node": n, "outcome": "sole_gap", "groups": groups, "secs": secs}));
+            }
+        }
+    }
+
+    /// After the roll's combined wait: one more read of the views (no new
+    /// wait), so a sole server staged last, with no staging after it to see
+    /// it return, still gets its gap said. One still not serving its groups
+    /// is said as such, with how long since it was staged.
+    pub(crate) fn finish(&mut self, g: &Globals) {
+        self.finish_with(&mut Live { g, t0: std::time::Instant::now(), origin: self.origin });
+    }
+
+    /// [`Stagger::finish`] against any [`Probe`].
+    pub(crate) fn finish_with(&mut self, p: &mut dyn Probe) {
+        if self.staged_at.is_empty() {
+            return;
+        }
+        let (classes, spaces, nodes) = p.views();
+        let now = groups_now(&classes, &spaces);
+        self.collect_returned(p, &now, &nodes);
+        let left: Vec<(String, u64)> = std::mem::take(&mut self.staged_at).into_iter().collect();
+        for (n, at) in left {
+            let groups = sole_groups(&n, &self.start);
+            let secs = p.now_secs().saturating_sub(at);
+            let list = groups.join(", ");
+            self.notes.push(format!("{list}: still no candidate: {n} does not serve it {secs}s after it was staged (`noo cluster class list`)"));
+            self.json.push(serde_json::json!({"node": n, "outcome": "sole_unserved", "groups": groups, "secs": secs}));
         }
     }
 
@@ -489,6 +570,86 @@ fn describe(b: &[Blocked]) -> String {
             if x.pending.is_empty() { "none".into() } else { x.pending.join(", ") }))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The flag that accepts the gap a group's only server leaves while it
+/// restarts. Narrower than `--allow-unserved`, which also stages past a
+/// stagger bound; that one accepts this gap too, as it always has.
+pub(crate) const ALLOW_SOLE_SERVER: &str = "--allow-sole-server";
+
+/// The nodes to be rolled (`rail`, then `self_node`) that are the only
+/// serving candidate of some group in these views, with those groups, in
+/// staging order. Unreadable views name none, as they block nothing.
+pub(crate) fn sole_servers_in(classes: &Value, spaces: &Value, rail: &[String], self_node: Option<&str>) -> Vec<(String, Vec<String>)> {
+    Stagger::from_views(classes, spaces, rail, self_node).sole_servers()
+}
+
+/// Why a roll is refused before anything is staged: `sole` (from
+/// [`sole_servers_in`]) is not empty and the operator did not accept the gap.
+/// `again` is the operator's own roll command, to which the flag is added.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SoleRefusal {
+    /// The `✗` line.
+    pub msg: String,
+    /// One line per node: `<node>: <groups>`.
+    pub nodes: Vec<String>,
+    /// The guidance: (command, why).
+    pub guide: Vec<(String, String)>,
+    /// The `--json` error object.
+    pub json: Value,
+}
+
+/// [`SoleRefusal`] for `sole`, or `None` when no node to be rolled is a
+/// group's only server. Pure.
+pub(crate) fn sole_refusal(sole: &[(String, Vec<String>)], again: &str) -> Option<SoleRefusal> {
+    if sole.is_empty() {
+        return None;
+    }
+    let n = sole.len();
+    let msg = if n == 1 {
+        format!("roll refused: {} is the only server of {}, which would have nothing serving while it restarts", sole[0].0, sole[0].1.join(", "))
+    } else {
+        format!("roll refused: {n} nodes are each the only server of a model class or embedding space, which would have nothing serving while that node restarts")
+    };
+    let nodes: Vec<String> = sole.iter().map(|(node, groups)| format!("{node}: {}", groups.join(", "))).collect();
+    let accept = format!("{again} {ALLOW_SOLE_SERVER}");
+    let guide = vec![
+        ("noo cluster class list".to_string(),
+         "names the model each group serves; place it on a second node (`noo cluster place <node> <backend> <model>`) and the roll keeps it served".to_string()),
+        (accept.clone(),
+         "rolls anyway: those nodes go last, and the roll says how long each group had no candidate".to_string()),
+    ];
+    let json = serde_json::json!({
+        "error": msg,
+        "code": "sole_server",
+        "hint": accept,
+        "sole_servers": sole.iter().map(|(node, groups)| serde_json::json!({"node": node, "groups": groups})).collect::<Vec<_>>(),
+        "next": [crate::output::next_cmd("noo cluster class list", &[]), crate::output::next_cmd(&accept, &[])],
+    });
+    Some(SoleRefusal { msg, nodes, guide, json })
+}
+
+/// Before anything of a roll is staged: refuse (exit 6, a decision for the
+/// operator) when a node to be rolled is a group's only server. Errors go to
+/// stderr in every mode: one JSON object with `--json`, else the `✗` line,
+/// the nodes and the guidance.
+pub(crate) fn refuse_sole_servers(g: &Globals, rail: &[String], self_node: Option<&str>, again: &str) {
+    let (classes, spaces) = read_views(g);
+    let Some(r) = sole_refusal(&sole_servers_in(&classes, &spaces, rail, self_node), again) else { return };
+    if g.json {
+        eprintln!("{}", r.json);
+    } else {
+        eprintln!("{}", ui::status_line(Glyph::Err, &r.msg));
+        for line in &r.nodes {
+            eprintln!("    {}", ui::muted(line));
+        }
+        let entries: Vec<(&str, &str)> = r.guide.iter().map(|(c, w)| (c.as_str(), w.as_str())).collect();
+        for line in ui::guide_lines(&entries) {
+            eprintln!("{line}");
+        }
+    }
+    ui::pager_finish();
+    std::process::exit(crate::output::ExitCode::NeedsDecision as i32);
 }
 
 /// The two views a group is read from. Either may be unreadable (Null).
@@ -546,8 +707,10 @@ mod tests {
         // Sorted, node_b and node_c (chat-default) would be adjacent. Each step
         // takes the first node sharing nothing with the one just placed:
         // node_a; node_b (nothing with node_a); node_d (nothing with node_b;
-        // node_c shares chat); node_c; then the self node.
-        assert_eq!(fleet().order, names(&["node_a", "node_b", "node_d", "node_c", "ctrl"]));
+        // node_c shares chat); node_c; then the self node. node_b and node_c
+        // each serve a group alone, so they move after node_a and node_d
+        // (and so follow each other: the wait holds node_c until node_b serves).
+        assert_eq!(fleet().order, names(&["node_a", "node_d", "node_b", "node_c", "ctrl"]));
     }
 
     /// Walk the fleet's roll with nobody back yet: who may go at once.
@@ -609,6 +772,150 @@ mod tests {
         assert!(sole_groups("node_a", &st.start).is_empty());
     }
 
+    /// node_c and node_b are each the only server of a group in `fleet()`;
+    /// node_a and node_d are not. They roll after node_a and node_d, the
+    /// self node after everything.
+    #[test]
+    fn a_groups_only_server_rolls_after_every_other_node() {
+        let st = fleet();
+        assert_eq!(st.order, names(&["node_a", "node_d", "node_b", "node_c", "ctrl"]));
+        let start = st.start.clone();
+        assert_eq!(sole_last(names(&["node_b", "node_a", "node_c", "node_d"]), &start), names(&["node_a", "node_d", "node_b", "node_c"]));
+        assert_eq!(sole_last(names(&["node_a", "node_d"]), &start), names(&["node_a", "node_d"]), "no sole server: unchanged");
+    }
+
+    #[test]
+    fn the_self_node_stays_last_even_when_it_is_a_sole_server() {
+        let st = Stagger::from_views(&classes(&[("solo", &["ctrl"]), ("pair", &["node_a", "node_b"])]), &Value::Null,
+            &names(&["node_a", "node_b"]), Some("ctrl"));
+        assert_eq!(st.order, names(&["node_a", "node_b", "ctrl"]));
+    }
+
+    #[test]
+    fn the_start_names_each_sole_server_and_its_groups() {
+        let mut st = fleet();
+        assert_eq!(st.sole_servers(), vec![("node_b".to_string(), names(&["gemma-12b"])), ("node_c".to_string(), names(&["fast"]))]);
+        st.announce();
+        assert_eq!(st.json, vec![
+            json!({"node": "node_b", "outcome": "sole", "groups": ["gemma-12b"]}),
+            json!({"node": "node_c", "outcome": "sole", "groups": ["fast"]}),
+        ]);
+        let mut none = Stagger::from_views(&classes(PAIR), &Value::Null, &names(&["node_a", "node_b"]), None);
+        none.announce();
+        assert!(none.json.is_empty(), "no sole server, no row");
+    }
+
+    /// node_a is the only server of `solo`. Staged at 100 s, it is seen
+    /// serving again at 160 s: the gap is the 60 s between.
+    #[test]
+    fn the_gap_of_a_sole_server_is_measured_from_staging_to_return() {
+        let rows: &[(&str, &[&str])] = &[("solo", &["node_a"]), ("pair", &["node_a", "node_b"])];
+        let serving = classes(rows);
+        let down = classes_with(rows, &[("solo", "node_a")]);
+        let mut st = Stagger::from_views(&serving, &Value::Null, &names(&["node_a", "node_b"]), None);
+        st.staged_at_secs(&pend("node_a"), 100);
+        let mut p = Fake::new(vec![down.clone(), down, serving], 30);
+        p.t = 100;
+        assert_eq!(st.wait(&mut p, "node_b"), Release::Stage);
+        assert!(st.pending.is_empty());
+        assert_eq!(st.notes, vec!["solo: no candidate from the staging of node_a until it was seen serving again 60s later".to_string()]);
+        assert_eq!(st.json.iter().find(|r| r["outcome"] == "sole_gap").unwrap()["secs"], 60);
+        // a node that is not a sole server records no gap
+        let mut st = Stagger::from_views(&classes(PAIR), &Value::Null, &names(&["node_a", "node_b"]), None);
+        st.staged_at_secs(&pend("node_a"), 0);
+        let mut p = Fake::new(vec![classes(PAIR)], 30);
+        st.wait(&mut p, "node_b");
+        assert!(st.notes.is_empty());
+    }
+
+    /// A sole server staged last has no staging after it to see it return:
+    /// the read after the combined wait says its gap, or that it does not
+    /// serve yet.
+    #[test]
+    fn the_last_sole_server_gets_its_gap_said_after_the_combined_wait() {
+        let rows: &[(&str, &[&str])] = &[("solo", &["node_a"])];
+        let serving = classes(rows);
+        let down = classes_with(rows, &[("solo", "node_a")]);
+        let mut st = Stagger::from_views(&serving, &Value::Null, &names(&["node_a"]), None);
+        st.staged_at_secs(&pend("node_a"), 10);
+        let mut p = Fake::new(vec![serving.clone()], 30);
+        p.t = 95;
+        st.finish_with(&mut p);
+        assert_eq!(st.notes, vec!["solo: no candidate from the staging of node_a until it was seen serving again 85s later".to_string()]);
+        assert!(st.pending.is_empty());
+
+        let mut st = Stagger::from_views(&serving, &Value::Null, &names(&["node_a"]), None);
+        st.staged_at_secs(&pend("node_a"), 10);
+        let mut p = Fake::new(vec![down], 30);
+        p.t = 70;
+        st.finish_with(&mut p);
+        assert_eq!(st.notes, vec!["solo: still no candidate: node_a does not serve it 60s after it was staged (`noo cluster class list`)".to_string()]);
+        assert_eq!(st.json.iter().find(|r| r["outcome"] == "sole_unserved").unwrap()["secs"], 60);
+    }
+
+    /// One node to be rolled is a group's only server: the roll is refused,
+    /// naming it and its group, with both ways on (a second server, or the
+    /// flag on the operator's own command).
+    #[test]
+    fn a_single_sole_server_refuses_the_roll_and_names_it() {
+        let c = classes(&[("fast", &["node_c"]), ("chat", &["node_a", "node_c"])]);
+        let sole = sole_servers_in(&c, &Value::Null, &names(&["node_a", "node_c"]), None);
+        assert_eq!(sole, vec![("node_c".to_string(), names(&["fast"]))]);
+        let r = sole_refusal(&sole, "noo upgrade --all").expect("a sole server refuses");
+        assert_eq!(r.msg, "roll refused: node_c is the only server of fast, which would have nothing serving while it restarts");
+        assert_eq!(r.nodes, names(&["node_c: fast"]));
+        assert_eq!(r.guide[0].0, "noo cluster class list");
+        assert_eq!(r.guide[1].0, "noo upgrade --all --allow-sole-server");
+        assert_eq!(r.json, json!({
+            "error": r.msg,
+            "code": "sole_server",
+            "hint": "noo upgrade --all --allow-sole-server",
+            "sole_servers": [{"node": "node_c", "groups": ["fast"]}],
+            "next": [
+                {"kind": "command", "command": "noo cluster class list"},
+                {"kind": "command", "command": "noo upgrade --all --allow-sole-server"},
+            ],
+        }));
+    }
+
+    /// Several sole servers (the self node among the nodes rolled): one
+    /// refusal, every node and its groups, in staging order.
+    #[test]
+    fn several_sole_servers_are_all_named_in_one_refusal() {
+        let c = classes(&[("chat-default", &["node_b", "node_c"]), ("fast", &["node_c"]), ("gemma-12b", &["node_b"]), ("tiny", &["ctrl"])]);
+        let sole = sole_servers_in(&c, &Value::Null, &names(&["node_a", "node_b", "node_c"]), Some("ctrl"));
+        let r = sole_refusal(&sole, "noo upgrade --nodes").expect("refused");
+        assert!(r.msg.starts_with("roll refused: 3 nodes are each the only server"), "{}", r.msg);
+        assert_eq!(r.nodes, names(&["node_b: gemma-12b", "node_c: fast", "ctrl: tiny"]));
+        assert_eq!(r.json["sole_servers"].as_array().map(Vec::len), Some(3));
+        assert_eq!(r.json["hint"], "noo upgrade --nodes --allow-sole-server");
+    }
+
+    /// Every group keeps a second server, a sole server that is not being
+    /// rolled, or views that cannot be read: nothing to refuse.
+    #[test]
+    fn no_refusal_when_every_group_has_a_second_server() {
+        assert!(sole_refusal(&sole_servers_in(&classes(PAIR), &Value::Null, &names(&["node_a", "node_b"]), None), "noo upgrade --all").is_none());
+        let elsewhere = classes(&[("fast", &["node_z"]), ("chat-pair", &["node_a", "node_b"])]);
+        assert!(sole_servers_in(&elsewhere, &Value::Null, &names(&["node_a", "node_b"]), None).is_empty(), "node_z is not rolled");
+        assert!(sole_servers_in(&Value::Null, &Value::Null, &names(&["node_a"]), None).is_empty());
+    }
+
+    /// The refusal runs before the stack roll and anything of the node phase,
+    /// and only when neither flag accepts the gap; with a flag the stagger
+    /// rolls the node last as before.
+    #[test]
+    fn the_roll_refuses_before_staging_unless_a_flag_accepts_the_gap() {
+        let src = include_str!("upgrade.rs");
+        let f = crate::test_src::fn_body(src, "fn run_fleet_stages(");
+        let gate = f.find("if nodes && !(allow_sole_server || allow_unserved) {").expect("the refusal is gated on the node phase and both flags");
+        let refuse = f.find("roll_stagger::refuse_sole_servers(g, &rail, local_agent_node(&rail).as_deref(), again)").expect("the refusal");
+        let stack = f.find("upgrade_stack(g,").expect("the stack roll");
+        let node_phase = f.find("upgrade_nodes(g, allow_unserved,").expect("the node phase");
+        assert!(gate < refuse && refuse < stack && refuse < node_phase, "refused before anything is staged");
+        assert!(src.contains("\"--allow-sole-server\" => allow_sole_server = true"));
+    }
+
     #[test]
     fn a_pair_is_split_whenever_a_third_node_can_sit_between() {
         let of = node_groups(&groups_now(&classes(&[("chat", &["a", "b"])]), &Value::Null));
@@ -648,6 +955,10 @@ mod tests {
         let before_self = body.find("stagger.before(g, me)").expect("a wait before the self node");
         let self_stage = body.find("upgrade_self_node(g, me, &mut failed, &mut pending)").expect("the self node");
         assert!(before_self < self_stage);
+        let settled = body.find("wait_and_settle_nodes(g, &pending").expect("the combined wait");
+        let finish = body.find("stagger.finish(g)").expect("the views are read once more after the combined wait");
+        let notes = body.find("for line in &stagger.notes").expect("the stagger's notes are printed");
+        assert!(settled < finish && finish < notes, "finish runs after the combined wait and before the notes print");
     }
 
     // ── the serving wait (0.6.29-rc.4 rehearsal) ─────────────────────────
@@ -679,6 +990,9 @@ mod tests {
             self.applied
         }
         fn elapsed(&mut self) -> u64 {
+            self.t
+        }
+        fn now_secs(&mut self) -> u64 {
             self.t
         }
         fn pause(&mut self) {

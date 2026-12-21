@@ -1077,3 +1077,140 @@ async fn the_door_header_is_sensitive_and_a_redirect_from_a_node_is_not_followab
     assert!(resp.headers().get("location").is_none());
     assert_eq!(resp.headers().get("x-keep").unwrap(), "1");
 }
+
+// ── a bridged tool call larger than one bus message ─────────────────────
+
+/// A bridged tool reply larger than one bus message: one text block and
+/// four images of 1 MiB each (the per-image limit and the per-reply total),
+/// about 5.4 MiB on the wire.
+fn large_tool_reply() -> (Vec<u8>, usize) {
+    let image = base64::engine::general_purpose::STANDARD.encode(vec![7u8; crate::mcp_bridge::MAX_IMAGE_BYTES]);
+    let mut content = vec![json!({"type": "text", "text": "four frames"})];
+    for _ in 0..4 {
+        content.push(json!({"type": "image", "data": image.as_str(), "mimeType": "image/png"}));
+    }
+    let body = json!({"content": content}).to_string().into_bytes();
+    (body, image.len())
+}
+
+/// A bridged call request with `n` bytes of arguments.
+fn large_call_request(n: usize) -> Value {
+    json!({"tool": "frames", "arguments": {"blob": "a".repeat(n)}})
+}
+
+/// A node for one bridged call over its tunnel: it reads the whole request
+/// (granting credit as the bytes arrive), counts the call, then answers
+/// `reply` and waits for the gateway's credit as a real node does.
+fn serve_bridged_call(sess: Arc<Session>, mut rx: mpsc::Receiver<Frame>, reply: Vec<u8>, calls: Arc<AtomicUsize>, got: Arc<Mutex<Vec<u8>>>) {
+    tokio::spawn(async move {
+        let mut open = None;
+        while let Some(f) = rx.recv().await {
+            match f.kind {
+                FRAME_OPEN => {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    open = Some(f.stream);
+                }
+                FRAME_DATA if open == Some(f.stream) => {
+                    got.lock().unwrap().extend_from_slice(&f.payload);
+                    sess.on_frame(credit_frame(f.stream, cost(f.payload.len())));
+                }
+                FRAME_END if open == Some(f.stream) => {
+                    let id = f.stream;
+                    sess.on_frame(head(id, 200, &[("content-type", "application/json")]));
+                    let mut window = WINDOW;
+                    for piece in reply.chunks(MAX_DATA) {
+                        while window < cost(piece.len()) {
+                            let Some(c) = rx.recv().await else { return };
+                            if c.kind == FRAME_CREDIT && c.stream == id {
+                                window += u32::from_be_bytes([c.payload[0], c.payload[1], c.payload[2], c.payload[3]]) as usize;
+                            }
+                        }
+                        window -= cost(piece.len());
+                        sess.on_frame(data(id, piece));
+                        tokio::task::yield_now().await;
+                    }
+                    sess.on_frame(end(id));
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// A node that advertises the bus AND a tunnel: a bridged call to it goes
+/// down the tunnel, so a 12 MiB request and a 5.4 MiB reply (images at the
+/// 1 MiB and 4 MiB limits) both arrive whole, and the tool is called once.
+/// Mutation: route the call over the bus while a tunnel is live (the bus
+/// cannot carry either body), or read the reply twice.
+#[tokio::test]
+async fn a_bridged_call_larger_than_one_bus_message_goes_down_the_tunnel_once() {
+    let node = "bridged-big";
+    let (sess, rx) = install(node);
+    let (reply, image_len) = large_tool_reply();
+    assert!(reply.len() > crate::node_rpc::BUS_BODY_LIMIT && image_len > crate::node_rpc::BUS_BODY_LIMIT);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let got = Arc::new(Mutex::new(Vec::new()));
+    serve_bridged_call(sess, rx, reply.clone(), calls.clone(), got.clone());
+    let link = crate::node_link::NodeLink::for_test_server(
+        &agent("10.255.255.1", ""),
+        node,
+        &json!({"control_transports": {"https_listener": true, "nats_rpc": true, "tunnel": true}}),
+    );
+    let request = large_call_request(12 << 20);
+    let resp = link
+        .request(Method::POST, "/api/mcp/frames/call")
+        .json(&request)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .expect("answered over the tunnel");
+    assert_eq!(resp.status(), 200);
+    let body = crate::upstream_body::json_2xx_capped(resp, "the node", crate::mcp_size::REPLY_READ_CAP).await.expect("read whole");
+    let out = crate::mcp_bridge::reply_content(&body).expect("a reply");
+    assert_eq!(out.image_totals(), (4, 4 * crate::mcp_bridge::MAX_IMAGE_BYTES), "every image arrived");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the tool was called once");
+    assert_eq!(got.lock().unwrap().len(), serde_json::to_vec(&request).unwrap().len(), "the request arrived whole");
+}
+
+/// The same call to a node with no live tunnel but an HTTPS address goes
+/// over HTTPS, where both bodies arrive whole and the tool is called once.
+#[tokio::test]
+async fn a_bridged_call_larger_than_one_bus_message_goes_over_https_once_without_a_tunnel() {
+    use axum::extract::DefaultBodyLimit;
+    let (reply, _) = large_tool_reply();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let got = Arc::new(AtomicUsize::new(0));
+    let (c2, g2) = (calls.clone(), got.clone());
+    // The node's :8081 stand-in answers any path (as `https_stand_in` does).
+    let app = axum::Router::new()
+        .fallback(move |body: Bytes| {
+            let (c, g, r) = (c2.clone(), g2.clone(), reply.clone());
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                g.store(body.len(), Ordering::SeqCst);
+                ([("content-type", "application/json")], r)
+            }
+        })
+        .layer(DefaultBodyLimit::disable());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let url = format!("http://{addr}");
+    let link = crate::node_link::NodeLink::for_test_server(
+        &url,
+        "bridged-big-https",
+        &json!({"control_transports": {"https_listener": true, "nats_rpc": true, "tunnel": true}}),
+    );
+    let request = large_call_request(12 << 20);
+    let resp = link
+        .request(Method::POST, "/api/mcp/frames/call")
+        .json(&request)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .expect("answered over HTTPS");
+    let body = crate::upstream_body::json_2xx_capped(resp, "the node", crate::mcp_size::REPLY_READ_CAP).await.expect("read whole");
+    assert_eq!(crate::mcp_bridge::reply_content(&body).unwrap().image_totals().0, 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the tool was called once");
+    assert_eq!(got.load(Ordering::SeqCst), serde_json::to_vec(&request).unwrap().len(), "the request arrived whole");
+}

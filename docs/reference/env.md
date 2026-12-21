@@ -315,7 +315,7 @@ trust declaration that is not in the local file.
 | `NOO_BACKEND_CAP_ADD` | `CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETUID` | capabilities a backend container keeps after `CapDrop ALL`; `none` keeps nothing. Only these may be named: `CHOWN DAC_OVERRIDE FOWNER FSETID SETGID SETUID KILL NET_BIND_SERVICE SYS_NICE IPC_LOCK SYS_RESOURCE AUDIT_WRITE`. Any other (`SYS_ADMIN`, `SYS_PTRACE`, `DAC_READ_SEARCH`, `NET_ADMIN`, `ALL`, …) is refused and logged, because each lets a container reach the host |
 | `NOO_CONTAINER_IMAGE_ALLOW`, `NOO_CONTAINER_RUN_USER` | `noo-browser` + the release namespace, `65534:65534` | what `POST /api/containers/start` **and a node-local MCP server** may run, and as whom |
 | `NOO_MCP_STDIO_FILE` | `/etc/noo/mcp-servers.json` | the **root-owned** file declaring this node's MCP servers. The controller cannot place one; absent = this node runs none. Each entry needs an `image` — the server runs in a container under the skills sandbox floor, and an entry without one is refused ([node-agent.md](../security/node-agent.md)) |
-| `NOO_MCP_SECRETS_FILE` | `/etc/noo/mcp-secrets.env` | the node-local `KEY=VALUE` file MCP `$NAME` references resolve against — never the agent's own environment. Write it with `noo node mcp-secret set` on the node, as root; the agent re-reads it when it changes, with no restart ([node-agent.md](../security/node-agent.md)) |
+| `NOO_MCP_SECRETS_FILE` | `/etc/noo/mcp-secrets.env` | the node-local `KEY=VALUE` file MCP `$NAME` references resolve against — never the agent's own environment. Write it with `noo node mcp-secret set` on the node, as root; the agent re-reads it when it changes, with no restart, and a running server that uses a changed name is restarted before its next call ([node-agent.md](../security/node-agent.md)) |
 | `NOO_ALLOW_OLLAMA_REGISTRY_PULL` | — | node agent: `1` lets a placed node `ollama pull` a registry tag the controller has not staged; unset, such a tag is refused (`ollama_registry_pull_refused`) and the remedy is `noo models fetch ollama:<tag>` on the controller ([models/weight-cache.md](../models/weight-cache.md)) |
 | `NOO_OLLAMA_REGISTRY` | `https://registry.ollama.ai` | the CLI on the controller: where `noo models fetch ollama:<tag>` reads manifests and blobs; for a mirror |
 | `NOO_MODEL_CACHE_URL` | — | the LAN weight cache to preseed from ([models/weight-cache.md](../models/weight-cache.md)); also the rail the helper image itself arrives on |
@@ -398,7 +398,13 @@ Variables the stack sets for them:
   `NOO_PROACTIVE_ENABLED`, `CLOUD_DEFAULT_PROVIDER`, `OPENAI_BASE_URL`,
   `TRELLION_EMBED_MAX_INFLIGHT` (requests in flight per
   process, default 1) and `TRELLION_EMBED_BATCH_MAX` (largest batch, default
-  32), the last two set in `noomesh.yaml` `compose_env`. Other `TRELLION_*`
+  32), the last two set in `noomesh.yaml` `compose_env`. The
+  knowledge-disposition pass (shadow mode, below) takes
+  `TRELLION_DECISION_URL`, `TRELLION_DECISION_MODEL`,
+  `TRELLION_DECISION_ENDPOINT_LOCAL`, `TRELLION_DECISION_MAX_PAGES_PER_HOUR`
+  and `TRELLION_DECISION_INTERVAL_S` from `compose_env`, and
+  `TRELLION_DECISION_API_KEY` from the secret store, delivered as the file
+  `TRELLION_DECISION_API_KEY_FILE` points at. Other `TRELLION_*`
   variables (`TRELLION_ENTITY_QUALITY`, `TRELLION_ENTITY_QUALITY_CONFIG`,
   `NOO_TRELLION_SCHEMA`, the rest of `TRELLION_EMBED_*`) are not passed
   through by compose; setting one means adding it to the service's
@@ -406,6 +412,24 @@ Variables the stack sets for them:
   (default `/data/video_memory`; the directory keeps its historical name), and
   the deprecated `NOO_VIDEO_MEMORY_PATH` is still honoured with a warning
   (the new name wins when both differ).
+- **Knowledge disposition, shadow mode** (the `trellion` service only). The
+  pass asks a decision endpoint what it would do
+  with each knowledge page: embed it, graph it, or hold it out. It records
+  the answer beside what the page actually gets and changes nothing about
+  indexing; page text is sent to the endpoint and is not stored by the pass.
+  **Off unless `TRELLION_DECISION_URL` is set.** Run the endpoint on your own
+  machines, reachable only inside the mesh: page titles, headers and text are
+  sent to it. Each empty value keeps trellion's own default; their meanings
+  and bounds are in trellion's `docs/configuration.md`.
+
+  | Variable | Where | Effect |
+  |---|---|---|
+  | `TRELLION_DECISION_URL` | `compose_env` | the endpoint; unset, the pass does not run |
+  | `TRELLION_DECISION_MODEL` | `compose_env` | the model name sent with each request |
+  | `TRELLION_DECISION_ENDPOINT_LOCAL` | `compose_env` | `true` is your statement that the endpoint runs on your own hardware and makes no outside calls; only then are documents of restricted audiences (personal, team) asked too |
+  | `TRELLION_DECISION_MAX_PAGES_PER_HOUR` | `compose_env` | the most pages asked per hour |
+  | `TRELLION_DECISION_INTERVAL_S` | `compose_env` | the pause between passes when there is nothing to ask |
+  | `TRELLION_DECISION_API_KEY` | secret store | the endpoint's bearer key: `noo security secrets rotate TRELLION_DECISION_API_KEY --set-from-stdin`, then recreate `noo-trellion` |
 - **Intelligent tier** (its bundled overlay, `addons/trellion_intel/docker-compose.yml`): reads
   `RETRIEVAL_TRACKER_PATH` / `RETRIEVAL_BANDIT_PATH` plus the trellion
   variables above.

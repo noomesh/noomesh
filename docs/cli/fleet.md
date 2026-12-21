@@ -8,6 +8,7 @@ Does not cover: the Docker stack on THIS host (`noo stack`), or memory and the k
 
 - `noo cluster` is the **fleet**: nodes, their desired state, enrollment and teardown. `noo stack` (Stack & data) is the Docker stack on **this host** — start, stop, rebuild, clean.
 - `noo cluster place` **declares** that a node should run a backend with a model and lets the node-agent converge to it; `noo cluster down` is the older **imperative** stop call and is not remembered across an agent restart.
+- `noo cluster place` takes the engines it accepts from the gateway (`GET /api/cluster/engines`), once per run, so an engine the gateway learns needs no new CLI. A gateway that does not answer or is older than the route gives the CLI's built-in list (`vllm`, `vllm-secondary`, `ollama`, `llamacpp`, `airllm`, `reranker`, `harness`) without an error; `-v` says which list was used. An engine in neither is refused with the engines it could have been.
 - `noo inference run` sends one prompt to the gateway (a plain model call with `--raw`); `noo inference agent` runs the coordinator's full agentic loop (plan, tools, reflect); `noo jobs run` queues the prompt through the scheduler and polls the job. `noo inference batch` runs a file of many prompts as one batch, in parallel, and prints every answer. `noo chat` (Agents & channels) is the streaming conversation.
 - `noo models` is the **catalog** (search, info, recommendations, pull through the gateway's Ollama proxy); getting a model onto a **specific node** is `noo cluster ship-model`, `sync-model-files` or a placement.
 - `noo autonomy` is the self-healing engine (condition → action patrols); `noo heartbeat` (Stack & data) is the cron scheduler for user-facing tasks.
@@ -102,6 +103,17 @@ noo cluster status
 Columns are `node | status | bus | load | running | can-run` (`running` =
 backends live now, `can-run` = backends the node is able to host); a node
 off the NATS bus gets a warning line. `--watch 5` redraws on a TTY.
+
+A node whose tunnel to the controller closes, and whose agent then answers
+neither an immediate dial nor a second one 5 s later, reads `unknown` with
+the reason `disconnected` and leaves routing within a few seconds. That
+says the controller has no path to the agent, not that the host is down (an
+agent restart shows it briefly). A heartbeat or a new tunnel clears it. A
+host that vanishes without closing its connection (power lost, cable
+pulled) is noticed by the tunnel's keepalive first, about 45 s; a node that
+holds no tunnel reads `offline` once its heartbeat is 120 s old, as before.
+Alerts keep their own timings.
+
 The tailnet-native
 alternative is `noo cluster invite`, which prints
 `noo enroll --via-tailnet https://<controller> --ts-authkey <key>` (needs
@@ -280,6 +292,11 @@ and `--force` does not pass any of them (it passes fit verdicts only):
 | `gpu_in_use` | a card another vLLM placement on the node already uses; the message names it. Two share a card only when both set `GPU_MEMORY_UTILIZATION` and the two sum to at most 1.0 (unset counts as 0.9). A vLLM placement with no `--gpu` holds cards `0` to `N-1` (`N` is its `GPU_COUNT`, default 1) |
 | `gpu_unpinned_multi` | a vLLM placement with no `--gpu` that uses more than one GPU, beside a placement bound to named cards (or the reverse): its cards are implicit and could overlap, so name them |
 | `backend_key_invalid` | a backend key that is not `<kind>` or `<kind>:<lane>` |
+
+A backend that is not an engine the gateway knows (`vllm`, `vllm-secondary`,
+`ollama`, `llamacpp`, `airllm`, `reranker` or `harness`) is refused too, with the
+code `engine_unknown` and a message that names those engines; a mistyped name is
+refused and never placed.
 
 A model larger than the cards you name (weights known, against
 `GPU_MEMORY_UTILIZATION` times those cards' memory) is a does-not-fit 409
@@ -465,6 +482,11 @@ when none). A fleet with no GPU node, or of one node, can have nothing
 better: there the row is OK and listed under "Worth doing later" (`tier:
 "later"` in `--json`), saying what a GPU node or a second node would add.
 A fleet that could not be read keeps the `!`.
+A chat lane still loading (right after a roll or a placement) is not a
+candidate yet: when the row fails it names those lanes, and `noo cluster
+verify --wait` waits for every lane still loading, as it does for a backend
+still starting, up to its cap of 310 s, then judges. A lane that is down or
+missing is judged at once.
 
 **Purposes.** Stack services name a purpose instead of a model:
 trellion's answers and ingestion send `knowledge`, conversation
@@ -1087,12 +1109,17 @@ the GPU and the mesh's, without lease ids to copy:
 ```bash
 noo cluster gpu mode node-a              # the current mode, and how long a hold has lasted
 noo cluster gpu mode node-a user         # drain, hold with purpose "user", wait until the GPU is free
-noo cluster gpu mode node-a mesh         # check the GPU is free, release with resume-now, wait until vLLM is warm
+noo cluster gpu mode node-a mesh         # check the GPU is free, release with resume-now, wait until the engines it paused are back
 noo cluster gpu mode node-a user --for 2h  # the same, and the node hands the GPU back after 2 hours
 ```
 
-The mode is read from the node's GPU lease, never stored: no lease and vLLM
-serving is `mesh`; a hold whose `purpose` is `user` is `user`; a hold for an
+`mesh` waits for the engines the hold paused (the node's `paused_backends`),
+until each is running and healthy, and for vLLM to be warm. When the node sends
+no such list, it waits for its vLLM container if it reports one. A node that
+paused nothing and runs no vLLM is released, and the verb says it waited for
+nothing.
+
+The mode is read from the node's GPU lease, never stored: no lease is `mesh`; a hold whose `purpose` is `user` is `user`; a hold for an
 add-on workload is shown as `workload <addon>/<name>`; any other hold is
 `held (manual)`. `noo cluster status` and the `gpu` row of `noo cluster
 verify` name the mode, and for `user` the row adds how long the hold has

@@ -972,6 +972,7 @@ pub(crate) fn admit(
 /// to. Anything less is refused with the remedy. After the upgrade the node
 /// must still answer the gateway's signed challenge.
 async fn upgrade(
+    State(state): State<Arc<AppState>>,
     caller: Option<Extension<crate::auth::ClusterNode>>,
     peer: Option<Extension<Option<crate::node_identity::VerifiedPeer>>>,
     thumb: Option<Extension<Option<crate::node_identity::PeerThumbprint>>>,
@@ -994,10 +995,10 @@ async fn upgrade(
     // Limits before anything is buffered: the frame as well as the message.
     ws.max_frame_size(MAX_DATA + 64 * 1024)
         .max_message_size(MAX_DATA + 64 * 1024)
-        .on_upgrade(move |socket| run_socket(socket, node, thumbprint, remote.ip()))
+        .on_upgrade(move |socket| run_socket(state, socket, node, thumbprint, remote.ip()))
 }
 
-async fn run_socket(mut socket: WebSocket, node: String, thumbprint: String, peer_ip: std::net::IpAddr) {
+async fn run_socket(state: Arc<AppState>, mut socket: WebSocket, node: String, thumbprint: String, peer_ip: std::net::IpAddr) {
     if let Err(e) = handshake(&mut socket, &node, &thumbprint).await {
         tracing::warn!(node = %node, error = %e, "node tunnel handshake refused");
         let refused = json!({"t": "refused", "reason": e});
@@ -1022,11 +1023,17 @@ async fn run_socket(mut socket: WebSocket, node: String, thumbprint: String, pee
         prev.close("superseded by a newer tunnel from the same node");
     }
     tracing::info!(node = %node, "node tunnel up");
+    crate::node_presence::tunnel_up(&state, &node);
     let (sink, stream) = socket.split();
     drive(sess.clone(), sink, stream, out_rx).await;
     sess.close("the connection ended");
     hub().remove(&node, sess.conn_id);
     tracing::info!(node = %node, reason = %sess.reason(), "node tunnel down");
+    // A session a newer tunnel superseded says nothing about the node; the
+    // current one closing is what is judged (node_presence).
+    if hub().live(&node).is_none() {
+        crate::node_presence::tunnel_closed(&state, &node);
+    }
 }
 
 /// The `host:port` key for an observed peer address.

@@ -34,7 +34,7 @@ an allow-list.
 | Set placement `env` | Only keys on the [tuning allow-list](#placement-env-allow-list) |
 | Run a skill in the skills sandbox (`POST /api/skills/run`) | Non-root, `CapDrop ALL`, `no-new-privileges`, pid cap, no host network, bind sources under the declared skill roots (or inline `files`) |
 | Start a managed container (`POST /api/containers/start`) | The same floor as a skill, plus an image allow-list |
-| Place an external MCP server | `streamable_http` only — a URL the node dials out to. **A stdio server cannot be placed at all**; those are declared on the node |
+| Place an external MCP server | `streamable_http` only — a URL the node dials out to. Any other transport from the controller is refused as `mcp_transport_not_dialled`; servers that run on the node are declared on the node |
 | Call a tool on a placed MCP server, read logs, read metrics, run inference, clean disk, restart the agent | Controller identity required — see [Who is the controller](#who-is-the-controller) |
 | Preseed a model weight from the controller's store | Only against a **digest the controller states in its artifact manifest** |
 | Benchmark the running chat model (`POST /bench`) | Controller identity required, one bench at a time, 600 s in all — see [Harness profile](#harness-profile) |
@@ -378,6 +378,7 @@ tunnel for it, and not otherwise:
 | Call | Takes |
 |---|---|
 | a small control op (`start`, `health`, ...) on a node with the bus | NATS, as before |
+| a bridged tool call (`mcp.call`), whose reply may be up to 16 MiB | the tunnel, else HTTPS :8081; NATS only for a node with neither (or when no HTTPS connection can be made), and there the request and the reply are each held to one bus message (900 KiB) and refused by name (`request_too_large`, `reply_too_large`) over it. Sent once, never repeated on another transport |
 | `NodeRequest::send` for anything else (container proxy, logs bodies, device blobs, pulls on a node without the bus), including a link built from an address | the tunnel, else HTTPS :8081 |
 | `backend_stream` / `NodeLink::stream` (inference SSE) | the tunnel, else HTTPS :8081 |
 
@@ -1026,6 +1027,14 @@ so the controller may place them freely. That is the transport to reach for.
 arguments, its working directory and its environment, which the node
 **executes**. The controller may not supply one, in any shape.
 
+The rule the agent applies to every controller placement is the positive one:
+its transport is exactly `streamable_http`. `stdio` is refused with its own
+message. Any other value, including `container` (the transport of a server
+the node declares in its own file, below) and an unknown or differently
+spelled one, is refused on the refusals channel with a reason that begins
+`mcp_transport_not_dialled:`, and nothing starts. The node's own entries are
+not controller placements, and keep the `container` transport.
+
 An earlier pass bounded this with an agent-side command allow-list and kept
 the placement. That is not enough, and the reason is worth stating because
 it generalises: the commands an operator would allow-list for MCP are
@@ -1145,11 +1154,17 @@ sudo "$(command -v noo)" node mcp-secret unset EXAMPLE_AUTH
   honours it.
 
 **No restart.** The agent checks the file's inode, modification time and size
-at each lookup and re-reads it when they changed, so a value written here is
-used by the next placement start or retry. A placement that failed with
-`unresolved secret reference(s)` is retried on the agent's next reconcile
-tick, so it starts once the name exists. A missing file reads as no secrets;
-an unreadable one reads as no secrets until it is readable again.
+at each lookup and re-reads it when they changed. Before every call to a
+bridged server it resolves that server's `$NAME` references again; when what
+they resolve to changed since the server started, that one server is
+restarted first. So after `set` the next call carries the new value, and
+after `unset` the next call is refused with `unresolved secret reference(s)
+[NAME]` and nothing is sent. The agent's reconcile tick does the same for a
+server nobody is calling. A server that uses no `$NAME`, or whose names did
+not change, is not restarted. A placement that failed with `unresolved secret
+reference(s)` starts on its next call or tick once the name exists. A missing
+file reads as no secrets; an unreadable one reads as no secrets until it is
+readable again.
 
 A server's environment is **built**, never inherited: `LANG`, `LC_ALL`, `TZ`
 plus its own resolved values (`PATH` and `HOME` come from the image). The

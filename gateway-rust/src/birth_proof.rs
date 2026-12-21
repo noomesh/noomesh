@@ -66,10 +66,10 @@ use base64::Engine as _;
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier;
-use rsa::RsaPublicKey;
-// rsa 0.9 is built on digest 0.10 (its digest-0.11 line, 0.10, is still a
-// release candidate), so the hash it is parameterised by must be the sha2
-// 0.10 it re-exports, not the crate's own sha2 0.11.
+use rsa::PublicKey;
+// The hash the verifier is parameterised by is the sha2 that `rsa` re-exports,
+// so the two can never be on different digest lines. With rsa 0.10 that is
+// sha2 0.11 (digest 0.11), the same line the rest of this crate uses.
 use rsa::sha2::Sha256;
 
 /// How far a node's clock may be from the controller's. The same ±300 s the
@@ -214,7 +214,7 @@ fn split_header(raw: &str) -> Result<(i64, Vec<u8>), ProofError> {
 /// `x509-cert` is already a direct dependency (the cert-expiry heartbeat
 /// parses `notAfter` with it), so this adds no parser to the trust boundary —
 /// only the `rsa` verifier, which was already in the lock graph.
-fn public_key(cert_pem: &str) -> Result<RsaPublicKey, ProofError> {
+fn public_key(cert_pem: &str) -> Result<PublicKey, ProofError> {
     use x509_cert::der::{Decode as _, Encode as _};
     use x509_cert::Certificate;
 
@@ -240,7 +240,7 @@ fn public_key(cert_pem: &str) -> Result<RsaPublicKey, ProofError> {
         .subject_public_key_info()
         .to_der()
         .map_err(|e| ProofError::BadBirthCert(format!("SPKI: {e}")))?;
-    RsaPublicKey::from_public_key_der(&spki)
+    PublicKey::from_public_key_der(&spki)
         .map_err(|e| ProofError::BadBirthCert(format!("not an RSA public key: {e}")))
 }
 
@@ -294,7 +294,7 @@ mod tests {
     use rsa::pkcs1v15::SigningKey;
     use rsa::pkcs8::DecodePrivateKey;
     use rsa::signature::{SignatureEncoding, Signer};
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
 
     // Two real birth keypairs, generated once with the same openssl invocation
     // `noo enroll` uses (RSA, self-signed, /CN=noo-birth-<host>) and
@@ -318,7 +318,7 @@ mod tests {
     /// Sign exactly the way `noo-fetch.sh` does: `openssl dgst -sha256 -sign`
     /// is RSA PKCS#1 v1.5 over SHA-256, which is what this builds.
     fn proof(key_pem: &str, purpose: Purpose, node: &str, sha: &str, ts: i64) -> String {
-        let key = RsaPrivateKey::from_pkcs8_pem(key_pem).expect("fixture key");
+        let key = PrivateKey::from_pkcs8_pem(key_pem).expect("fixture key");
         let signing: SigningKey<Sha256> = SigningKey::new(key);
         let sig = signing.sign(signed_message(purpose, node, sha, ts).as_bytes());
         format!(
@@ -346,6 +346,8 @@ mod tests {
         }
     }
 
+    /// SECURITY-CRITICAL (mutant target): a signature by a different key.
+    ///
     /// A node that legitimately holds a birth key must not be able to stamp
     /// its neighbour's row — which is why the node name is signed, not just
     /// sent.
@@ -394,6 +396,8 @@ mod tests {
         );
     }
 
+    /// SECURITY-CRITICAL (mutant target): a tampered message (sha, purpose).
+    ///
     /// A proof is for ONE bundle and ONE route. Either binding, cut, and the
     /// signature stops verifying.
     #[test]
@@ -500,6 +504,100 @@ mod tests {
             verify(Some(proof), Purpose::Fetch, "fixture-node", SHA, Some(CERT_B), ts),
             Err(ProofError::BadSignature)
         );
+    }
+
+    /// Rebuild a header around raw signature bytes, so a test can change the
+    /// signature and nothing else.
+    fn header_with(ts: i64, sig: &[u8]) -> String {
+        format!("{ts}.{}", base64::engine::general_purpose::STANDARD.encode(sig))
+    }
+
+    /// The signature bytes of a good proof, and its timestamp.
+    fn good_sig(now: i64) -> Vec<u8> {
+        let p = proof(KEY_A, Purpose::Fetch, "host9", SHA, now);
+        let (_, b64) = p.split_once('.').expect("proof shape");
+        base64::engine::general_purpose::STANDARD.decode(b64).expect("proof base64")
+    }
+
+    /// SECURITY-CRITICAL (mutant target): a signature that is not exactly the
+    /// key's signature over these bytes is refused. Truncated, extended, one
+    /// bit flipped, all zeros, all ones (not below the modulus), a single
+    /// byte: every one is `BadSignature`, never a pass and never a panic.
+    #[test]
+    fn a_truncated_or_altered_signature_is_refused() {
+        let now = 1_757_000_000;
+        let good = good_sig(now);
+        // The fixture keys are 2048-bit: a PKCS#1 v1.5 signature is 256 bytes.
+        assert_eq!(good.len(), 256, "fixture shape");
+        verify(Some(&header_with(now, &good)), Purpose::Fetch, "host9", SHA, Some(CERT_A), now)
+            .expect("the untouched signature verifies");
+
+        let mut flipped = good.clone();
+        flipped[128] ^= 0x01;
+        let mut extended = good.clone();
+        extended.push(0);
+        let cases: [(&str, Vec<u8>); 7] = [
+            ("last byte cut", good[..good.len() - 1].to_vec()),
+            ("half", good[..good.len() / 2].to_vec()),
+            ("one byte", vec![good[0]]),
+            ("one byte appended", extended),
+            ("one bit flipped", flipped),
+            ("all zeros", vec![0u8; good.len()]),
+            ("all ones", vec![0xffu8; good.len()]),
+        ];
+        for (what, sig) in cases {
+            assert_eq!(
+                verify(Some(&header_with(now, &sig)), Purpose::Fetch, "host9", SHA, Some(CERT_A), now),
+                Err(ProofError::BadSignature),
+                "{what} must be refused"
+            );
+        }
+    }
+
+    /// SECURITY-CRITICAL (mutant target): the node name and the timestamp are
+    /// signed too. A good signature moved to another name, or to another
+    /// second inside the window, is refused. (The sha and the purpose:
+    /// `the_sha_and_the_purpose_are_both_bound`.)
+    #[test]
+    fn a_tampered_message_is_refused() {
+        let now = 1_757_000_000;
+        let sig = good_sig(now);
+        assert_eq!(
+            verify(Some(&header_with(now, &sig)), Purpose::Fetch, "host8", SHA, Some(CERT_A), now),
+            Err(ProofError::BadSignature),
+            "another node name"
+        );
+        assert_eq!(
+            verify(Some(&header_with(now + 1, &sig)), Purpose::Fetch, "host9", SHA, Some(CERT_A), now),
+            Err(ProofError::BadSignature),
+            "another timestamp, inside the window"
+        );
+    }
+
+    /// A recorded cert whose public key cannot be read is `BadBirthCert`,
+    /// both for a proof and for the enrolment check (`usable_birth_cert`).
+    #[test]
+    fn a_malformed_public_key_is_refused_as_a_bad_birth_cert() {
+        let now = 1_757_000_000;
+        let p = proof(KEY_A, Purpose::Fetch, "host9", SHA, now);
+        // The real cert, cut after its first few body lines: valid base64,
+        // DER that ends early.
+        let mut cut: Vec<&str> = CERT_A.lines().take(4).collect();
+        cut.push("-----END CERTIFICATE-----");
+        let cut = cut.join("\n");
+        let not_der = "-----BEGIN CERTIFICATE-----\nAAECAwQFBgcICQ==\n-----END CERTIFICATE-----\n";
+        let not_base64 = "-----BEGIN CERTIFICATE-----\n@@@@\n-----END CERTIFICATE-----\n";
+        for (what, cert) in [("cut DER", cut.as_str()), ("not DER", not_der), ("not base64", not_base64)] {
+            assert!(
+                matches!(
+                    verify(Some(&p), Purpose::Fetch, "host9", SHA, Some(cert), now),
+                    Err(ProofError::BadBirthCert(_))
+                ),
+                "{what} must be refused as a bad birth cert"
+            );
+            assert!(!usable_birth_cert(cert), "{what} is not a usable birth cert");
+        }
+        assert!(usable_birth_cert(CERT_A), "the fixture cert is usable");
     }
 
     /// The signed string is a WIRE FORMAT: three signers build it (this crate,

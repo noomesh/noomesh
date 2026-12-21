@@ -86,5 +86,5 @@ and a file made before you shortened it keeps the retention it was made with.
 
 - Change only `compose_env.MCP_FILES_DIR` (and the `mcp_files` retention and limit keys). Never set `NOO_MCP_FILES_DIR` by hand: compose derives it.
 - Never chown, chmod or delete under the storage directory yourself; the gateway owns what is in it, and the sweep removes it. Deleting an account directory by hand loses that account's files, which is allowed only to free space the operator asked you to free.
-- Check, read-only: `mcp_files_storage` in the gateway's log after a restart. A warning names the reason (not writable, not private). There is no verify row.
+- Check, read-only: `noo cluster verify` has an `MCP file store` row: it reports whether the directory takes a private file, whether the gateway's uid owns it, how many account directories are not private, and how full the fullest account is against its limit. The `mcp_files_storage` line in the gateway's log after a restart names the reason (not writable, not private) too.
 - A refused file is not an outage: the tool's result says `[file not stored: …]`. Fix the directory's owner, group or mode on the storage side, then restart the gateway.

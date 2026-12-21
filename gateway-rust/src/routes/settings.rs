@@ -780,6 +780,18 @@ async fn config_update_section(
             "config_update_refused");
         return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
     }
+    // A value outside its documented range is refused by name, before it is
+    // written, so the file never holds one the gateway would have to clamp.
+    if let Some(reason) = crate::config::mcp_bridge_write_refused(&section, &body) {
+        crate::audit::record(
+            &state.db,
+            AuditEvent::new(AuditKind::ConfigUpdateRefused, &actor_name(&actor), &format!("config:{section}"))
+                .outcome(crate::audit::Outcome::custom("refused"))
+                .details(json!({ "section": section, "keys": top_level_keys(&body), "reason": reason })),
+        )
+        .await;
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": reason }))).into_response();
+    }
 
     // Mutate the FRESH on-disk document under the config lock — merging into
     // the startup cache silently reverted out-of-band edits (WP-C hazard 1).
@@ -865,6 +877,9 @@ async fn settings_update(
     let creds = credential_paths(&body);
     if !creds.is_empty() {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(credential_write_refusal(&creds))).into_response();
+    }
+    if let Some(reason) = body.get("mcp_bridge").and_then(|sec| crate::config::mcp_bridge_write_refused("mcp_bridge", sec)) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": reason }))).into_response();
     }
     // Deep-merge into the FRESH on-disk document under the config lock.
     let overlay = body.clone();
