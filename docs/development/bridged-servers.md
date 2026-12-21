@@ -235,3 +235,63 @@ with the tool taking its address; a tool that returns a large result returns it
 as a file (see [Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns)).
 `noo cluster verify` shows the effective limits in one line on its
 `MCP file store` row.
+
+## Calls in flight
+
+Two settings bound how much the gateway holds at once for bridged calls:
+
+| Setting | Default | Range | What it counts |
+|---|---|---|---|
+| `mcp_bridge.in_flight_mib` | 64 | 33 to 4096 | bytes held gateway-wide for bridged calls in flight: a request body over 256 KiB while it is read and sent, and a reply as it arrives |
+| `mcp_bridge.calls_per_key` | 4 | 1 to 64 | bridged tool calls one service key has in flight at once, at either door |
+
+Set them with `noo config set mcp_bridge '{"in_flight_mib": 128, "calls_per_key": 8}'`;
+a gateway restart applies them. A value outside its range is refused when
+written, naming the key. The lowest `in_flight_mib` (33) holds one call at the
+largest request and the largest reply, so a single call always runs when
+nothing else is in flight.
+
+How a call is counted:
+
+- The key is checked first. A caller without a valid key has nothing reserved
+  and no body read.
+- Before a byte of the body is read, a request whose `Content-Length` is over
+  256 KiB reserves that length and one of its key's calls. A request with no
+  `Content-Length` reserves the per-call maximum (`max_call_mib`) while it is
+  read. Once read, the reservation becomes the size received; a body that
+  turns out to be 256 KiB or less gives everything back.
+- A bridged `tools/call` of 256 KiB or less needs no bytes: it takes one of
+  its key's calls when it is dispatched.
+- A reply is counted as it arrives, chunk by chunk, until the call returns. It
+  is not reserved at its 17 MiB maximum up front: most replies are small, and
+  that reservation would let only three bridged calls run at once under the
+  default 64 MiB.
+- Everything is given back when the request ends, however it ends.
+
+A limit that is reached refuses at once; nothing waits for room. The refusal
+is named `bridge_busy`:
+
+- Before anything ran (the byte budget for a request body, or the key's
+  calls): a JSON-RPC error with code `-32031`, HTTP 200, whose message starts
+  `bridge_busy:` and names the setting and its value, for example
+  `bridge_busy: this key has 4 bridged tool calls in flight, the most
+  mcp_bridge.calls_per_key allows; nothing ran, retry when one of them has
+  answered`. `error.data` is `{"name": "bridge_busy", "limit":
+  "calls_per_key" | "request_bytes", "setting": "mcp_bridge.…", "limit_value":
+  N, "retry": true}`. Nothing reached the node, so a client may send the same
+  call again: after one of its own calls has answered for `calls_per_key`, or
+  after a short pause (a second or more, growing on repeats) for
+  `request_bytes`.
+- While a reply was being read (the byte budget filled while it arrived): a
+  tool error beginning `bridge_busy:` that says the tool ran and its reply was
+  not kept. The tool has run; sending the call again runs it again, so a
+  client retries only a call that is safe to repeat.
+
+`noo cluster verify` shows both settings on its `MCP file store` row
+(`≤ 64 MiB in flight, ≤ 4 per key`). The gateway's `/metrics` counts the
+refusals in `noo_mcp_bridge_busy_total{reason}` and shows the bytes held now in
+`noo_mcp_bridge_in_flight_bytes` (see
+[Monitoring](../operating/monitoring.md#the-gateway-metrics-endpoint)).
+
+Not built: waiting in a queue for room, a limit per bridged server, and
+streaming a request body to the node without holding it in the gateway.

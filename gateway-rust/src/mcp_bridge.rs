@@ -569,7 +569,12 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 // Not retried on the next node: the call may have run.
-                let parsed = crate::upstream_body::json_2xx_capped(resp, &format!("'{server}' on {node}"), crate::mcp_size::REPLY_READ_CAP).await;
+                // The reply counts against `mcp_bridge.in_flight_mib` as it
+                // arrives (each chunk is held before it is kept) until this
+                // call returns; a reply that would pass it ends the read with
+                // `bridge_busy` saying the tool ran.
+                let mut held = crate::mcp_inflight::gate(&state.config.mcp_bridge).hold();
+                let parsed = crate::upstream_body::json_2xx_capped_with(resp, &format!("'{server}' on {node}"), crate::mcp_size::REPLY_READ_CAP, |total| held.grow_to(total).map_err(|busy| busy.message())).await;
                 // A file the server named becomes a handle in the caller's
                 // storage before the result is flattened to text.
                 let out = match parsed {

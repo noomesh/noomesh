@@ -130,6 +130,7 @@ mod mcp_user_tasks;
 mod mcp_bridge;
 mod mcp_files;
 mod mcp_size;
+mod mcp_inflight;
 mod mcp_protocol;
 mod confine;
 mod entity_cleanup_task;
