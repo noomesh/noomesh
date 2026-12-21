@@ -47,6 +47,7 @@ mod gpu_held;
 mod hf_hub;
 mod network_mount;
 mod key_bindings;
+mod mcp_tool_lists;
 pub(crate) mod rows;
 
 /// One invariant, judged.
@@ -11019,6 +11020,8 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         checks.push(agent_mail_check(get_json_opt(g, "/api/agents/directory?all=true", true, 15).as_ref()));
         // i1748a: where files a bridged MCP server returns are kept.
         checks.push(mcp_file_store_check(get_json_opt(g, "/api/security/mcp-file-store", true, 15).as_ref()));
+        // A bridged server's changed tool list waiting for confirmation.
+        checks.push(mcp_tool_lists::mcp_tool_lists_check(get_json_opt(g, "/api/mcp/servers", true, 15).as_ref()));
         // The ES256 key set, so a rolling rotation is not left half done.
         checks.push(signing_keys_check(get_json_opt(g, "/api/security/signing-keys", true, 15).as_ref()));
         // i669: the node agents Prometheus scrapes, against the registry.

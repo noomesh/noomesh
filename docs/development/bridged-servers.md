@@ -119,6 +119,64 @@ A caller that reads text only (chat, a scheduled run) gets a rendering in
 which an image reads `[image image/png 48 KiB]`: its type and size, never its
 data. Logs, audit rows and the call record hold counts and sizes only.
 
+## A changed tool list waits for an operator
+
+The hosting node re-lists a bridged server every few minutes and reports its
+tools to the controller. The controller keeps an **approved** copy of each
+server's list and the doors serve only that copy. When a server's list changes
+(a tool added or removed, an input schema or a description changed), the
+change is held as **pending**: callers keep the approved list until an operator
+confirms the change on the controller.
+
+- **A new registration.** The first list its node reports is approved by the
+  act of registering it, once, and audited as the first list.
+- **On upgrade to this version.** Every existing server's list, as the
+  controller holds it then, becomes its approved list. Nothing is raised for
+  what is already served; a change after that waits.
+- **A tool the server no longer offers** leaves what the doors serve at once
+  (it cannot be called) and is shown in the pending change.
+- **What counts as a change.** The mesh computes a digest over each tool's
+  name, input schema and description in a canonical form (key order and
+  spacing do not count). Nothing the server says about its own version decides
+  it.
+
+While a change waits, `noo mcp server list` and `show` say how many tools it
+touches, `noo cluster verify` prints a `bridged tool lists` warning row, and
+one operator alert is raised for that change. To review and confirm it:
+
+```bash
+noo mcp server upgrade srv_a                  # shows the change, then asks
+noo mcp server upgrade srv_a --yes --expect sha256:<digest>
+noo mcp server upgrade srv_a --reject         # keep the approved list
+```
+
+The command lists each tool added (`+`), removed (`-`) and changed (`~`),
+saying whether its input schema, its description or both changed, with a
+changed description shown before and after. It confirms only the list it
+showed: if the server changed again in between, the controller refuses and
+nothing is adopted. `--expect` pins that list from a script; without a
+terminal, `--yes` is required. A rejected list is not raised again; a further
+change is. Confirming does not re-register the server, re-enter a secret,
+change a placement or restart anything: the doors serve the new list at once,
+and a client with a session is told the list changed on its next request.
+Each step is in the audit log (`mcp_server_tools_pending`, `_confirmed`,
+`_rejected`, `_first_list`) with the actor, the digest and the counts.
+
+The same verb changes a registration in place from an export:
+`noo mcp export -f servers.yaml`, edit the server's entry, then
+`noo mcp server upgrade srv_a --from-file servers.yaml`. It shows each field
+that differs (`spec`, `kind`, `audience`, `note`, `enabled`), asks, and
+updates only those; a field the entry leaves out is kept, and the transport is
+not changed in place. Secrets are never part of it: a header names a `$NAME`
+the node resolves (`noo node mcp-secret set` on that node). If the server's
+tool list differs after the change, that waits for confirmation like any
+other. `noo mcp export` does not carry the approved list, and `noo mcp import`
+never approves one.
+
+This gates the tool LIST only. What an existing tool does can still change when
+the server changes; the server's audience, the identity it is sent and the
+node's sandbox bound what it may reach.
+
 ## For agents
 
 **Verify on every `tools/call`**, in this order. `initialize`,

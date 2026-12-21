@@ -99,6 +99,7 @@ pub mod graph;
 pub mod heartbeat;
 pub mod kb_docs;
 pub mod kb_grants;
+pub mod mcp_approvals;
 pub mod mcp_placements;
 pub mod node_model_set_retry;
 pub mod node_workload_placements;
@@ -251,7 +252,7 @@ mod ratchet {
     ("routes/inference_batch/tests.rs", 2),
     ("routes/intelligence.rs", 19),
     ("routes/knowledge.rs", 5),
-    ("routes/mcp_registry.rs", 14),
+    ("routes/mcp_registry.rs", 11),
     ("routes/memory.rs", 30),
     ("routes/operator_certs.rs", 3),
     ("routes/ops.rs", 1),

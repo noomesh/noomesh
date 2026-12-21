@@ -1,5 +1,15 @@
 # Contract changes
 
+## 2026-12-21
+
+Added `POST /api/mcp/servers/{id}/upgrade` (operator only): confirm, or with
+`reject: true` reject, the changed tool list waiting for a bridged MCP server.
+`expect` (required) is the digest of the pending list; any other digest is
+refused with 409 and nothing changes. `GET /api/mcp/servers` gains
+`pending_changes` and `pending_digest` on each server; `GET
+/api/mcp/servers/{id}` gains `approval` (the approved list's digest, who
+approved it and when, and the pending change with its diff). Additive.
+
 ## 2026-12-20
 
 Added `GET /api/security/signing-keys` (operator only): the ES256 key set the

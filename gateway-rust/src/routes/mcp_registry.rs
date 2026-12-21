@@ -30,6 +30,11 @@
 //!   or dials the endpoint (http).
 //! - **Owner is a uuid**, resolved from the caller's name at insert;
 //!   never a name column.
+//! - **A changed tool list waits for an operator.** What the doors serve is
+//!   the server's approved list; a node's report of a different list is held
+//!   as pending until `POST /api/mcp/servers/{id}/upgrade` confirms or
+//!   rejects that exact list (`mcp_approval`). The first list of a new
+//!   registration is approved by registering it.
 
 use crate::audit::{AuditEvent, AuditKind};
 use std::sync::Arc;
@@ -55,6 +60,8 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/mcp/servers/{id}",
             get(server_get).put(server_update).delete(server_delete),
         )
+        // Confirm or reject the changed tool list waiting for a server.
+        .route("/api/mcp/servers/{id}/upgrade", axum::routing::post(server_upgrade))
         .route(
             "/api/mcp/servers/{id}/placements/{node}",
             put(placement_put).delete(placement_delete),
@@ -237,7 +244,7 @@ fn actor_label(actor: &Option<Extension<AuthActor>>) -> String {
 
 // ───────────────────────────── reply notes ─────────────────────────────
 
-const REGISTER_NOTE: &str = "registered; place it with `noo mcp place <id> <node>` — its tools are listed once that node has started it (`noo mcp server show <id>`)";
+const REGISTER_NOTE: &str = "registered; place it with `noo mcp place <id> <node>` — its tools are listed once that node has started it (`noo mcp server show <id>`). The first tool list the node reports is approved by this registration; a later change waits for `noo mcp server upgrade <id>`";
 
 /// What a placement reply tells the operator will happen next. A node starts
 /// a `running` placement when it next reconciles and reports the tools it
@@ -291,9 +298,24 @@ async fn servers_list(
     )
     .fetch_all(&state.db)
     .await?;
+    // How many tools each server's pending change touches.
+    let pending: std::collections::HashMap<String, (usize, String)> = crate::repo::mcp_approvals::all(&state.db)
+        .await?
+        .into_iter()
+        .filter_map(|(id, a)| {
+            let digest = a.pending_digest.clone()?;
+            let n = pending_diff(&a).map(|d| d.total()).unwrap_or(0);
+            Some((id, (n, digest)))
+        })
+        .collect();
     let servers: Vec<Value> = rows
         .iter()
         .map(|r| {
+            let id = r.get::<String, _>("id");
+            let (pending_changes, pending_digest) = match pending.get(&id) {
+                Some((n, d)) => (*n, Some(d.clone())),
+                None => (0, None),
+            };
             json!({
                 "id": r.get::<String, _>("id"),
                 "transport": r.get::<String, _>("transport"),
@@ -306,6 +328,8 @@ async fn servers_list(
                 "placements": r.get::<i64, _>("placements"),
                 "running_placements": r.get::<i64, _>("running_placements"),
                 "tools": r.get::<i64, _>("tools"),
+                "pending_changes": pending_changes,
+                "pending_digest": pending_digest,
                 "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                 "updated_at": r.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"),
             })
@@ -440,6 +464,7 @@ async fn server_get(
         .iter()
         .map(|t| json!({ "name": t.get::<String, _>("name"), "description": t.get::<String, _>("description"), "discovered_at": t.get::<chrono::DateTime<chrono::Utc>, _>("discovered_at") }))
         .collect();
+    let approval = approval_json(crate::repo::mcp_approvals::get(&state.db, &id).await?.as_ref()).map_err(AppError::Internal)?;
     Ok(Json(json!({
         "id": r.get::<String, _>("id"),
         "transport": r.get::<String, _>("transport"),
@@ -456,7 +481,43 @@ async fn server_get(
         "updated_at": r.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"),
         "placements": placements,
         "tools": tools,
+        "approval": approval,
     })))
+}
+
+/// The pending change of a stored gate, against its approved list. `None`
+/// when nothing is pending.
+fn pending_diff(a: &crate::repo::mcp_approvals::ApprovalRow) -> Option<crate::mcp_approval::Diff> {
+    let pending = crate::mcp_approval::tools_from_json(a.pending_tools.as_ref()?).ok()?;
+    let approved = crate::mcp_approval::tools_from_json(&a.approved_tools).ok()?;
+    Some(crate::mcp_approval::diff(&approved, &pending))
+}
+
+/// The `approval` object of `GET /api/mcp/servers/{id}`: the approved list's
+/// digest, who approved it and when, and the change waiting for an operator,
+/// with its difference. `approved: false` for a registration whose first
+/// list has not arrived.
+fn approval_json(row: Option<&crate::repo::mcp_approvals::ApprovalRow>) -> Result<Value, String> {
+    let Some(a) = row else {
+        return Ok(json!({ "approved": false, "pending": Value::Null }));
+    };
+    let approved = crate::mcp_approval::tools_from_json(&a.approved_tools)?;
+    let pending = match (&a.pending_digest, &a.pending_tools) {
+        (Some(digest), Some(tools)) => {
+            let d = crate::mcp_approval::diff(&approved, &crate::mcp_approval::tools_from_json(tools)?);
+            json!({ "digest": digest, "since": a.pending_since, "changes": d.total(), "diff": d.to_json() })
+        }
+        _ => Value::Null,
+    };
+    Ok(json!({
+        "approved": true,
+        "digest": crate::mcp_approval::digest(&approved),
+        "tools": approved.len(),
+        "approved_at": a.approved_at,
+        "approved_by": a.approved_by,
+        "pending": pending,
+        "rejected_digest": a.rejected_digest,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -667,9 +728,14 @@ struct ReportedTool {
 /// POST /api/cluster/nodes/{node}/mcp/{id}/tools — a node's discovery
 /// report. Node-rail route: the token must name the
 /// node in the path, and the server must be PLACED on that node — a node
-/// cannot describe a server it does not host. The catalog is replaced
-/// whole; an empty list means the server answered with no tools, and is
-/// recorded as such rather than left stale.
+/// cannot describe a server it does not host.
+///
+/// The report is decided by `mcp_approval::on_report`: the doors keep
+/// serving the approved list; a different list is held as pending for an
+/// operator (`noo mcp server upgrade <id>`), with an audit entry and one
+/// operator alert per digest; a tool the server no longer offers stops being
+/// served at once; the first list of a registration with no approved list is
+/// approved. An empty list means the server answered with no tools.
 async fn node_tools_report(
     State(state): State<Arc<AppState>>,
     caller: Option<Extension<crate::auth::ClusterNode>>,
@@ -681,42 +747,153 @@ async fn node_tools_report(
             return Err(AppError::Forbidden(format!("node {actor} may not report for {node}")));
         }
     }
-    let placed: Option<String> = sqlx::query_scalar(
-        "SELECT server_id FROM noo_mcp_server_placements WHERE server_id = $1 AND node_id = $2",
-    )
-    .bind(&id)
-    .bind(&node)
-    .fetch_optional(&state.db)
-    .await?;
-    if placed.is_none() {
+    if !crate::repo::mcp_approvals::is_placed(&state.db, &id, &node).await? {
         return Err(AppError::BadRequest(format!("'{id}' is not placed on '{node}'")));
     }
+    let reported: Vec<crate::mcp_approval::Tool> = body
+        .tools
+        .into_iter()
+        .map(|t| crate::mcp_approval::Tool {
+            name: t.name,
+            description: t.description,
+            input_schema: t.input_schema.unwrap_or_else(crate::mcp_approval::object_schema),
+        })
+        .collect();
     let mut tx = state.db.begin().await?;
-    sqlx::query("DELETE FROM noo_mcp_server_tools WHERE server_id = $1").bind(&id).execute(&mut *tx).await?;
-    let mut n = 0usize;
-    for t in &body.tools {
-        if t.name.trim().is_empty() {
-            continue;
-        }
-        sqlx::query(
-            "INSERT INTO noo_mcp_server_tools (server_id, name, description, input_schema, discovered_at) \
-             VALUES ($1, $2, $3, $4, now()) \
-             ON CONFLICT (server_id, name) DO UPDATE SET description = EXCLUDED.description, \
-                 input_schema = EXCLUDED.input_schema, discovered_at = now()",
-        )
-        .bind(&id)
-        .bind(&t.name)
-        .bind(&t.description)
-        .bind(t.input_schema.clone().unwrap_or_else(|| json!({"type": "object"})))
-        .execute(&mut *tx)
-        .await?;
-        n += 1;
+    // One report or upgrade of this server at a time.
+    if !crate::repo::mcp_approvals::lock_server(&mut *tx, &id).await? {
+        return Err(AppError::NotFound(format!("no MCP server '{id}'")));
     }
+    let stored = crate::repo::mcp_approvals::get(&mut *tx, &id).await?;
+    let gate = crate::mcp_approval::gate_from(
+        stored.as_ref().map(|a| &a.approved_tools),
+        stored.as_ref().and_then(|a| a.pending_digest.as_deref()),
+        stored.as_ref().and_then(|a| a.rejected_digest.as_deref()),
+    )
+    .map_err(AppError::Internal)?;
+    let decision = crate::mcp_approval::on_report(&gate, reported);
+    let reported_json = crate::mcp_approval::tools_json(&decision.reported);
+    match &decision.outcome {
+        crate::mcp_approval::Outcome::NoList => {}
+        crate::mcp_approval::Outcome::FirstList => {
+            crate::repo::mcp_approvals::insert_first(&mut *tx, &id, &reported_json, "first list").await?;
+        }
+        crate::mcp_approval::Outcome::Raised(_) => {
+            crate::repo::mcp_approvals::raise_pending(&mut *tx, &id, &reported_json, &decision.digest).await?;
+        }
+        crate::mcp_approval::Outcome::Unchanged
+        | crate::mcp_approval::Outcome::StillPending
+        | crate::mcp_approval::Outcome::StillRejected => {
+            crate::repo::mcp_approvals::set_reported(&mut *tx, &id, &reported_json).await?;
+        }
+    }
+    let n = crate::repo::mcp_approvals::replace_served(&mut tx, &id, &decision.served).await?;
     tx.commit().await?;
     // Sessions look at their bridged tools again on their next request.
     crate::mcp_session::bridged_catalogue_moved();
-    tracing::info!(server = %id, node = %node, tools = n, "mcp_catalog_reported");
-    Ok(Json(json!({ "status": "ok", "id": id, "node": node, "tools": n })))
+    let reporter = format!("node:{node}");
+    match &decision.outcome {
+        crate::mcp_approval::Outcome::FirstList => {
+            crate::audit::record(
+                &state.db,
+                AuditEvent::new(AuditKind::McpServerToolsFirstList, &reporter, &id)
+                    .details(json!({ "digest": decision.digest, "tools": n, "node": node })),
+            )
+            .await;
+        }
+        crate::mcp_approval::Outcome::Raised(d) => {
+            crate::audit::record(
+                &state.db,
+                AuditEvent::new(AuditKind::McpServerToolsPending, &reporter, &id)
+                    .details(json!({ "digest": decision.digest, "counts": d.counts(), "node": node })),
+            )
+            .await;
+            crate::operator_alert::send_operator_alert_detached_with(
+                &state,
+                crate::mcp_approval::pending_alert(&id, &decision.digest, d),
+                crate::mcp_approval::ALERT_COOLDOWN_SECS,
+            )
+            .await;
+        }
+        _ => {}
+    }
+    let outcome = decision.outcome.word();
+    tracing::info!(server = %id, node = %node, tools = n, outcome, "mcp_catalog_reported");
+    Ok(Json(json!({ "status": "ok", "id": id, "node": node, "tools": n, "outcome": outcome, "digest": decision.digest })))
+}
+
+#[derive(Deserialize)]
+struct UpgradeBody {
+    /// The digest of the pending list the operator was shown: only that list
+    /// is confirmed or rejected.
+    expect: String,
+    #[serde(default)]
+    reject: bool,
+}
+
+/// POST /api/mcp/servers/{id}/upgrade — confirm (or with `reject: true`,
+/// reject) the changed tool list waiting for a server, in place.
+///
+/// `expect` must be the digest of the list that waits now; anything else is
+/// refused and nothing changes, so a second change that arrived after the
+/// operator looked is never adopted unseen. Confirming makes the pending list
+/// the approved list and the doors serve it at once (connected sessions are
+/// told the list changed); rejecting keeps the approved list and the same
+/// digest is not raised again. Nothing here touches the registration, a
+/// placement, a secret, or any process: no node is asked to reconcile.
+async fn server_upgrade(
+    State(state): State<Arc<AppState>>,
+    _op: Operator,
+    actor: Option<Extension<AuthActor>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpgradeBody>,
+) -> AppResult {
+    let who = actor_label(&actor);
+    let mut tx = state.db.begin().await?;
+    if !crate::repo::mcp_approvals::lock_server(&mut *tx, &id).await? {
+        return Err(AppError::NotFound(format!("no MCP server '{id}'")));
+    }
+    let stored = crate::repo::mcp_approvals::get(&mut *tx, &id).await?;
+    let pending_digest = stored.as_ref().and_then(|a| a.pending_digest.clone());
+    crate::mcp_approval::check_expect(pending_digest.as_deref(), &body.expect).map_err(|r| AppError::Conflict(r.message(&id)))?;
+    let (Some(a), Some(digest)) = (stored, pending_digest) else {
+        return Err(AppError::Conflict(crate::mcp_approval::Refusal::NothingPending.message(&id)));
+    };
+    let Some(pending_json) = a.pending_tools.as_ref() else {
+        return Err(AppError::Conflict(crate::mcp_approval::Refusal::NothingPending.message(&id)));
+    };
+    let approved = crate::mcp_approval::tools_from_json(&a.approved_tools).map_err(AppError::Internal)?;
+    let pending = crate::mcp_approval::tools_from_json(pending_json).map_err(AppError::Internal)?;
+    if body.reject {
+        let d = crate::mcp_approval::diff(&approved, &pending);
+        if !crate::repo::mcp_approvals::reject_pending(&mut *tx, &id, &digest).await? {
+            return Err(AppError::Conflict(crate::mcp_approval::Refusal::NothingPending.message(&id)));
+        }
+        tx.commit().await?;
+        crate::audit::record(
+            &state.db,
+            AuditEvent::new(AuditKind::McpServerToolsRejected, &who, &id).details(json!({ "digest": digest, "counts": d.counts() })),
+        )
+        .await;
+        return Ok(Json(json!({ "status": "ok", "id": id, "rejected": digest, "diff": d.to_json() })));
+    }
+    let reported = a.reported_tools.as_ref().map(crate::mcp_approval::tools_from_json).transpose().map_err(AppError::Internal)?;
+    let adoption = crate::mcp_approval::adopt(&approved, &pending, reported.as_deref());
+    let approved_json = crate::mcp_approval::tools_json(&adoption.approved);
+    if !crate::repo::mcp_approvals::adopt_pending(&mut *tx, &id, &digest, &who, &approved_json).await? {
+        return Err(AppError::Conflict(crate::mcp_approval::Refusal::NothingPending.message(&id)));
+    }
+    let n = crate::repo::mcp_approvals::replace_served(&mut tx, &id, &adoption.served).await?;
+    tx.commit().await?;
+    // What the doors serve changed: sessions are told on their next request.
+    crate::mcp_session::bridged_catalogue_moved();
+    crate::audit::record(
+        &state.db,
+        AuditEvent::new(AuditKind::McpServerToolsConfirmed, &who, &id)
+            .details(json!({ "digest": digest, "counts": adoption.diff.counts(), "served": n })),
+    )
+    .await;
+    Ok(Json(json!({ "status": "ok", "id": id, "adopted": digest, "tools": n, "diff": adoption.diff.to_json() })))
 }
 
 #[cfg(test)]
@@ -887,15 +1064,99 @@ mod tests {
     #[test]
     fn every_catalogue_writer_moves_the_bridged_generation() {
         let src = include_str!("mcp_registry.rs");
-        for f in ["async fn server_update(", "async fn server_delete(", "async fn placement_put(", "async fn placement_delete(", "async fn node_tools_report("] {
+        for f in ["async fn server_update(", "async fn server_delete(", "async fn placement_put(", "async fn placement_delete(", "async fn node_tools_report(", "async fn server_upgrade("] {
             assert!(
                 crate::test_src::fn_body(src, f).contains("crate::mcp_session::bridged_catalogue_moved();"),
                 "{f} must tell the MCP sessions the bridged catalogue moved"
             );
         }
-        let report = crate::test_src::fn_body(src, "async fn node_tools_report(");
-        let (commit, moved) = (report.find("tx.commit()").expect("commit"), report.find("bridged_catalogue_moved").expect("moved"));
-        assert!(commit < moved, "the sessions look again only after the new list is committed");
+        for f in ["async fn node_tools_report(", "async fn server_upgrade("] {
+            let body = crate::test_src::fn_body(src, f);
+            let (commit, moved) = (body.rfind("tx.commit()").expect("commit"), body.find("bridged_catalogue_moved").expect("moved"));
+            assert!(commit < moved, "{f}: the sessions look again only after the new list is committed");
+        }
+    }
+
+    /// A report is decided by the gate and the doors are given what it
+    /// decided to serve, never the reported list itself; the alert and the
+    /// pending audit entry go out for a newly raised change only. Mutation:
+    /// write the reported list to the served table, or skip the decision.
+    #[test]
+    fn a_report_serves_what_the_gate_decided() {
+        let src = crate::test_src::own_code(include_str!("mcp_registry.rs"));
+        let report = crate::test_src::fn_body(&src, "async fn node_tools_report(");
+        assert!(report.contains("crate::mcp_approval::on_report(&gate, reported)"));
+        assert!(report.contains("replace_served(&mut tx, &id, &decision.served)"));
+        assert!(!report.contains("INSERT INTO noo_mcp_server_tools"), "the served list is written in one place");
+        assert!(report.contains("lock_server(&mut *tx, &id)"), "one report or upgrade of a server at a time");
+        let raised = report.split("crate::mcp_approval::Outcome::Raised(d) =>").nth(1).expect("the raised arm");
+        let raised = raised.split("_ => {}").next().unwrap_or_default();
+        assert!(raised.contains("AuditKind::McpServerToolsPending") && raised.contains("pending_alert(&id, &decision.digest, d)"));
+        assert!(report.contains("AuditKind::McpServerToolsFirstList"));
+        assert_eq!(report.matches("send_operator_alert").count(), 1, "the alert is raised in the one arm");
+    }
+
+    /// The upgrade checks the operator's digest before it writes anything,
+    /// adopts or rejects only under that digest, and changes nothing but the
+    /// gate and the served list: no registration field, no placement, no
+    /// nudge, no restart. Mutation: write before the check, or nudge a node.
+    #[test]
+    fn the_upgrade_acts_on_the_shown_digest_and_nothing_else() {
+        let src = crate::test_src::own_code(include_str!("mcp_registry.rs"));
+        let up = crate::test_src::fn_body(&src, "async fn server_upgrade(");
+        let check = up.find("check_expect(").expect("the digest check");
+        for write in ["reject_pending(", "adopt_pending(", "replace_served("] {
+            assert!(check < up.find(write).unwrap_or_else(|| panic!("{write}")), "{write} runs only after the digest check");
+        }
+        assert!(up.contains("adopt_pending(&mut *tx, &id, &digest, &who, &approved_json)") && up.contains("reject_pending(&mut *tx, &id, &digest)"));
+        for never in ["nudge", "noo_mcp_servers SET", "placements", "spec"] {
+            assert!(!up.contains(never), "the upgrade touches {never}");
+        }
+        assert!(up.contains("AuditKind::McpServerToolsConfirmed") && up.contains("AuditKind::McpServerToolsRejected"));
+        assert!(up.contains("_op: Operator"), "operator only");
+    }
+
+    /// No registration write approves a tool list: create, update (the path
+    /// `noo mcp import` uses for an existing id) and the bodies they accept
+    /// carry no approval. Mutation: let an update or an import body set the
+    /// approved list.
+    #[test]
+    fn registration_writes_never_approve_a_list() {
+        let src = crate::test_src::own_code(include_str!("mcp_registry.rs"));
+        for f in ["async fn server_create(", "async fn server_update(", "struct CreateBody", "struct UpdateBody"] {
+            let b = crate::test_src::fn_body(&src, f);
+            for word in ["approv", "pending", "mcp_approvals"] {
+                assert!(!b.contains(word), "{f} names {word}");
+            }
+        }
+    }
+
+    /// The show answer carries the gate: approved or not, the pending change
+    /// with its diff. Mutation: drop the pending object.
+    #[test]
+    fn show_carries_the_pending_change() {
+        assert_eq!(approval_json(None).unwrap(), json!({ "approved": false, "pending": Value::Null }));
+        let approved = json!([{"name": "read", "description": "Read", "input_schema": {"type": "object"}}]);
+        let pending = json!([{"name": "read", "description": "Read", "input_schema": {"type": "object"}},
+                             {"name": "send", "description": "Send", "input_schema": {"type": "object"}}]);
+        let row = crate::repo::mcp_approvals::ApprovalRow {
+            approved_tools: approved,
+            approved_at: chrono::Utc::now(),
+            approved_by: "alice".into(),
+            reported_tools: Some(pending.clone()),
+            pending_tools: Some(pending),
+            pending_digest: Some("sha256:00".into()),
+            pending_since: Some(chrono::Utc::now()),
+            rejected_digest: None,
+        };
+        let v = approval_json(Some(&row)).unwrap();
+        assert_eq!(v["approved"], true);
+        assert_eq!(v["tools"], 1);
+        assert_eq!(v["pending"]["digest"], "sha256:00");
+        assert_eq!(v["pending"]["changes"], 1);
+        assert_eq!(v["pending"]["diff"]["added"][0]["name"], "send");
+        assert_eq!(pending_diff(&row).map(|d| d.total()), Some(1));
+        assert!(REGISTER_NOTE.contains("noo mcp server upgrade <id>"));
     }
 
     #[test]

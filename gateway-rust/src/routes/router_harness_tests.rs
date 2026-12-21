@@ -475,6 +475,7 @@ const I241_ROWS: &[(&str, &str, &str)] = &[
     ("GET", "/api/mcp/servers/{id}", "Operator"),
     ("PUT", "/api/mcp/servers/{id}", "Operator"),
     ("DELETE", "/api/mcp/servers/{id}", "Operator"),
+    ("POST", "/api/mcp/servers/{id}/upgrade", "Operator"),
     ("PUT", "/api/mcp/servers/{id}/placements/{node}", "Operator"),
     ("DELETE", "/api/mcp/servers/{id}/placements/{node}", "Operator"),
     ("GET", "/api/security/bootstrap-tokens", "Operator"),
