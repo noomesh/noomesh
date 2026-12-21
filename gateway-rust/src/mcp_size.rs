@@ -269,6 +269,9 @@ pub(crate) fn report(cfg: &McpBridgeConfig) -> Value {
         "max_call_bytes": l.bridged_call,
         "max_reply_bytes": NODE_REPLY_BYTES,
         "door_request_bytes": l.door,
+        // A node reached over the bus only (no live tunnel, no HTTPS
+        // address): each way, one bus message.
+        "bus_only_bytes": crate::node_rpc::BUS_BODY_LIMIT,
     })
 }
 
@@ -400,7 +403,7 @@ mod tests {
     fn the_report_states_the_effective_limits() {
         assert_eq!(
             report(&McpBridgeConfig::default()),
-            json!({"max_call_bytes": MAX, "max_reply_bytes": MAX, "door_request_bytes": DOOR})
+            json!({"max_call_bytes": MAX, "max_reply_bytes": MAX, "door_request_bytes": DOOR, "bus_only_bytes": 900 << 10})
         );
         assert_eq!(report(&McpBridgeConfig { max_call_mib: 2 })["max_call_bytes"], json!(2 << 20));
         assert_eq!(REPLY_READ_CAP, 17 << 20);

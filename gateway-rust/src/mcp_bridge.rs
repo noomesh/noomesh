@@ -526,6 +526,7 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
         return Err(format!("'{server}' is not placed on any node"));
     }
     let mut last_err = String::new();
+    let mut refused: Option<String> = None;
     let mut incapable: Vec<&str> = Vec::new();
     for node in &nodes {
         let link = match crate::node_link::NodeLink::for_node(state, node).await {
@@ -589,13 +590,52 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
             Ok(resp) => {
                 let st = resp.status();
                 let text = resp.text().await.unwrap_or_default();
+                match size_refusal(&text) {
+                    // The tool ran and its reply is over a limit: that is the
+                    // call's answer. Another node would run it again.
+                    Some(SizeRefusal::Reply(e)) => {
+                        record(state, server, tool, user, false, started, &meta).await;
+                        return Err(e);
+                    }
+                    // Nothing ran: a node with a wider path may still take it.
+                    Some(SizeRefusal::Request(e)) => refused = Some(e),
+                    None => {}
+                }
                 last_err = format!("{node}: HTTP {st} {}", text.chars().take(200).collect::<String>());
             }
             Err(e) => last_err = format!("{node}: {e}"),
         }
     }
     record(state, server, tool, user, false, started, &meta).await;
+    if let Some(e) = refused {
+        return Err(e);
+    }
     Err(no_node_error(server, signed, &incapable, nodes.len(), &last_err))
+}
+
+/// A node's refusal of a call for its size, by its stable name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SizeRefusal {
+    /// `request_too_large`: nothing ran.
+    Request(String),
+    /// `reply_too_large`: the tool ran; its reply is over a limit.
+    Reply(String),
+}
+
+/// Read a node's non-2xx answer for a size refusal: its `error` text when it
+/// begins `request_too_large:` or `reply_too_large:` (the node agent's own
+/// limits, and the bus limit on a node reached over the bus only).
+pub(crate) fn size_refusal(text: &str) -> Option<SizeRefusal> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let e = v.get("error")?.as_str()?;
+    let e: String = e.chars().take(400).collect();
+    if e.starts_with("reply_too_large:") {
+        Some(SizeRefusal::Reply(e))
+    } else if e.starts_with("request_too_large:") {
+        Some(SizeRefusal::Request(e))
+    } else {
+        None
+    }
 }
 
 /// What `call` does with one hosting node, decided before anything is sent.
@@ -1202,5 +1242,57 @@ mod image_content_tests {
         }
         let body = crate::test_src::fn_body(&src, "pub async fn call(");
         assert!(body.contains("blocks = r.blocks(), images, image_bytes"), "the one counting line");
+    }
+}
+
+#[cfg(test)]
+mod size_refusal_tests {
+    use super::*;
+
+    /// The node agent's own refusals (its HTTPS route) and the bus limit on a
+    /// node reached over the bus only are read by name; anything else is
+    /// not a size refusal. Mutation: read `detail`, drop the colon, or swap
+    /// the two kinds.
+    #[test]
+    fn a_size_refusal_is_read_by_its_name() {
+        let node_reply = r#"{"error":"reply_too_large: the bridged server's reply exceeds the 16 MiB limit","server":"s","tool":"t"}"#;
+        assert_eq!(
+            size_refusal(node_reply),
+            Some(SizeRefusal::Reply("reply_too_large: the bridged server's reply exceeds the 16 MiB limit".into()))
+        );
+        let node_request = r#"{"error":"request_too_large: the call request exceeds the 17825792-byte limit"}"#;
+        assert!(matches!(size_refusal(node_request), Some(SizeRefusal::Request(e)) if e.ends_with("17825792-byte limit")));
+        let bus = crate::node_rpc::BUS_BODY_LIMIT;
+        let bus_reply = json!({"error": format!("reply_too_large: the reply is over the 900 KiB ({bus} bytes) one bus message carries"), "limit_bytes": bus}).to_string();
+        assert!(matches!(size_refusal(&bus_reply), Some(SizeRefusal::Reply(_))));
+        for other in [
+            r#"{"detail":"reply exceeds the bus message limit; read it over HTTPS"}"#,
+            r#"{"error":"MCP server \"s\" is not running: exited"}"#,
+            r#"{"error":"reply_too_large"}"#,
+            r#"{"error":"the reply_too_large: case"}"#,
+            "reply_too_large: not JSON",
+            "",
+        ] {
+            assert_eq!(size_refusal(other), None, "{other}");
+        }
+    }
+
+    /// A reply refusal ends the call at that node: the tool ran, and the next
+    /// node would run it again. A request refusal lets the next node try, and
+    /// is the call's error when none takes it. Mutation: let a reply refusal
+    /// fall through to the next node, or answer "no node could run" when a
+    /// node refused the request by name.
+    #[test]
+    fn a_reply_refusal_ends_the_call_and_a_request_refusal_is_its_error() {
+        let src = crate::test_src::own_code(include_str!("mcp_bridge.rs"));
+        let body = crate::test_src::fn_body(&src, "pub async fn call(");
+        let arm = body.split("Some(SizeRefusal::Reply(e)) =>").nth(1).expect("the reply arm");
+        let arm = arm.split("Some(SizeRefusal::Request(e))").next().unwrap_or_default();
+        assert!(arm.contains("return Err(e);"), "{arm}");
+        assert!(body.contains("Some(SizeRefusal::Request(e)) => refused = Some(e),"));
+        let tail = body.rsplit("for node in &nodes").next().unwrap_or_default();
+        let named = tail.find("if let Some(e) = refused").expect("the named refusal");
+        let generic = tail.find("no_node_error(").expect("the generic error");
+        assert!(named < generic, "a named request refusal comes before the generic error");
     }
 }

@@ -111,7 +111,9 @@ replaced by one of these notes:
 what a client model takes in bounded; 4 MiB per reply bounds the memory of a
 door's answer and stays well under the node's 16 MiB reply limit (base64 adds
 a third on the wire, about 5.4 MiB). With no image in the reply, the answer is
-one text block.
+one text block. On a node reached over the bus only (see [Sizes](#sizes)) the
+whole reply is held to 900 KiB, so images there come to about 670 KiB decoded
+per reply at most.
 
 A caller that reads text only (chat, a scheduled run) gets a rendering in
 which an image reads `[image image/png 48 KiB]`: its type and size, never its
@@ -193,6 +195,15 @@ How large a call to a bridged tool, and its answer, may be:
 | The call request the node agent accepts | 17 MiB (16 MiB of arguments plus 1 MiB for the tool name and caller assertion). Not adjustable in this release: the node agent has no setting for it, so the gateway is where it is lowered |
 | The reply the node agent reads from the server | 16 MiB. Not adjustable in this release |
 | The answer the gateway reads from the node | 17 MiB (the reply limit plus 1 MiB of envelope) |
+| A call to a node reached over the bus only (no live tunnel and no HTTPS address) | 900 KiB each way: the request and the reply each travel as one bus message |
+
+The gateway sends a bridged call down the hosting node's tunnel when one is
+live, else over HTTPS to the node agent: both carry any size, so the limits
+above are the ones that apply. It uses the bus only for a node that has
+neither, and there both bodies are held to one bus message. When no
+connection to the node can be made over HTTPS, nothing has reached it, and
+the call goes over the bus once instead. Once a call may have reached the
+node, the gateway never repeats it over another transport.
 
 The 256 KiB limit holds for every other request. A call is checked after the
 key is: a caller with no valid key has no body read. Set the call limit with
@@ -208,10 +219,16 @@ Two refusals carry a stable name:
   N, "received_bytes": M}`. When reading stopped at the limit, the message says
   "more than" the limit and `received_bytes` is what had been read. The node
   agent answers a call request over its own limit with HTTP 413 and the same
-  name in its error text, which the tool error shows.
-- `reply_too_large`: the server's reply is over 16 MiB (the node agent), or the
-  node's answer is over what the gateway reads. It is a tool error beginning
-  `reply_too_large`, never a truncated or unparseable reply.
+  name in its error text; a call request over 900 KiB to a node reached over
+  the bus only is refused the same way by the gateway, before anything is sent
+  (`request_too_large: the call request is N bytes and <node> is reached over
+  the bus only ...`). Another hosting node may still take the call; when none
+  does, the tool error is that text, beginning `request_too_large`.
+- `reply_too_large`: the server's reply is over 16 MiB (the node agent), the
+  node's answer is over what the gateway reads, or, on a node reached over the
+  bus only, the reply is over the 900 KiB one bus message carries. It is a tool
+  error beginning `reply_too_large`, never a truncated or unparseable reply.
+  The tool has run, so the call ends there: it is not sent to another node.
 
 Input larger than these limits belongs in a file the caller placed in storage,
 with the tool taking its address; a tool that returns a large result returns it
