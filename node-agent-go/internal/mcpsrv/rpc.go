@@ -30,11 +30,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/noomesh/noomesh/node-agent-go/internal/containerdial"
 )
 
 // Tool is one entry of a server's catalog, in the shape the gateway records.
@@ -262,18 +265,64 @@ type httpClient struct {
 	url     string
 	headers map[string]string
 	http    *http.Client
+	// setup bounds what must be quick on a live server: connecting, the
+	// handshake and the catalog. A tools/call is bounded by its context.
+	setup   time.Duration
 	nextID  atomic.Int64
 	session atomic.Value // string
 	initOK  atomic.Bool
 }
 
+// setupTimeout is the bound on connecting to a bridged server and on its
+// answer to `initialize` and `tools/list`, so a dead one is reported soon
+// however long the tool call waiting on it may run.
+const setupTimeout = 10 * time.Second
+
 func newHTTPClient(url string, headers map[string]string, hc *http.Client) *httpClient {
-	if hc == nil {
-		hc = &http.Client{Timeout: 120 * time.Second}
-	}
-	c := &httpClient{url: url, headers: headers, http: hc}
+	return newHTTPClientWithSetup(url, headers, hc, setupTimeout)
+}
+
+func newHTTPClientWithSetup(url string, headers map[string]string, hc *http.Client, setup time.Duration) *httpClient {
+	c := &httpClient{url: url, headers: headers, http: bridgeClient(hc, setup), setup: setup}
 	c.session.Store("")
 	return c
+}
+
+// bridgeClient derives a bridged server's own HTTP client from the agent's
+// shared one: the same TLS material and dialer, no total timeout (a tool runs
+// as long as its caller asked; the call's context bounds it), and at most
+// `setup` to connect. `hc` itself is not changed.
+func bridgeClient(hc *http.Client, setup time.Duration) *http.Client {
+	var out http.Client
+	if hc != nil {
+		out = *hc
+	}
+	out.Timeout = 0
+	rt := out.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	base, ok := rt.(*http.Transport)
+	if !ok {
+		return &out // not ours to bound; the handshake still has `setup`
+	}
+	t := base.Clone()
+	if t.DialContext == nil {
+		containerdial.ApplyDial(t)
+	}
+	dial := t.DialContext
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		late := fmt.Errorf("no connection to %s within %s", addr, setup)
+		dctx, cancel := context.WithTimeoutCause(ctx, setup, late)
+		defer cancel()
+		conn, err := dial(dctx, network, addr)
+		if err != nil && context.Cause(dctx) == late {
+			return nil, late
+		}
+		return conn, err
+	}
+	out.Transport = t
+	return &out
 }
 
 // MaxReplyBytes is the largest reply this agent reads from a bridged server
@@ -408,11 +457,24 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 	return resp.Result, nil
 }
 
+// setupCall is `call` for the requests a live server answers at once: at most
+// `setup`, or what is left of the caller's own deadline when that is less.
+func (c *httpClient) setupCall(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	late := fmt.Errorf("the server did not answer %s within %s", method, c.setup)
+	sctx, cancel := context.WithTimeoutCause(ctx, c.setup, late)
+	defer cancel()
+	res, err := c.call(sctx, method, params)
+	if err != nil && context.Cause(sctx) == late {
+		return nil, late
+	}
+	return res, err
+}
+
 func (c *httpClient) Initialize(ctx context.Context) error {
 	if c.initOK.Load() {
 		return nil
 	}
-	_, err := c.call(ctx, "initialize", map[string]any{
+	_, err := c.setupCall(ctx, "initialize", map[string]any{
 		"protocolVersion": "2025-06-18",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "noo-node-agent", "version": "1"},
@@ -420,7 +482,9 @@ func (c *httpClient) Initialize(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("initialize: %w", err)
 	}
-	_, _ = c.post(ctx, rpcRequest{JSONRPC: "2.0", Method: "notifications/initialized"})
+	nctx, cancel := context.WithTimeout(ctx, c.setup)
+	defer cancel()
+	_, _ = c.post(nctx, rpcRequest{JSONRPC: "2.0", Method: "notifications/initialized"})
 	c.initOK.Store(true)
 	return nil
 }
@@ -429,7 +493,7 @@ func (c *httpClient) ListTools(ctx context.Context) ([]Tool, error) {
 	if err := c.Initialize(ctx); err != nil {
 		return nil, err
 	}
-	res, err := c.call(ctx, "tools/list", map[string]any{})
+	res, err := c.setupCall(ctx, "tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
 	}
@@ -446,4 +510,10 @@ func (c *httpClient) CallTool(ctx context.Context, name string, args json.RawMes
 	return c.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
 }
 
-func (c *httpClient) Close() error { return nil }
+// Close drops the idle connections of this server's own transport.
+func (c *httpClient) Close() error {
+	if t, ok := c.http.Transport.(*http.Transport); ok {
+		t.CloseIdleConnections()
+	}
+	return nil
+}
