@@ -10,11 +10,15 @@ import (
 	"github.com/noomesh/noomesh/node-agent-go/internal/logring"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/auth"
 	"github.com/noomesh/noomesh/node-agent-go/internal/backendrt"
@@ -457,6 +461,11 @@ var OwnLog = logring.New(2000)
 // OwnLogName is the container name the CLI uses for the agent itself.
 const OwnLogName = "noo-node-agent"
 
+// ownLogAlias is what `noo cluster logs <node> agent` asks for: the CLI
+// puts "noo-" before the service name its help lists. No container has this
+// name on any kind of node, so it always means the agent itself.
+const ownLogAlias = "noo-agent"
+
 func (s *Server) handleContainerLogs(w http.ResponseWriter, r *http.Request) {
 	containerName := r.PathValue("container")
 	if containerName == "" {
@@ -469,6 +478,9 @@ func (s *Server) handleContainerLogs(w http.ResponseWriter, r *http.Request) {
 		if v, err := strconv.Atoi(t); err == nil {
 			tail = v
 		}
+	}
+	if containerName == ownLogAlias {
+		containerName = OwnLogName
 	}
 	if containerName == OwnLogName {
 		lines := OwnLog.Tail(tail)
@@ -512,6 +524,17 @@ func (s *Server) handleContainerLogs(w http.ResponseWriter, r *http.Request) {
 	since := r.URL.Query().Get("since")
 
 	lines, notice, err := s.docker.ContainerLogsWithNotice(r.Context(), containerName, tail, since)
+	if cerrdefs.IsNotFound(err) {
+		// 409, not 404: the gateway takes a 404 over the bus for an agent
+		// that lacks the op and asks again over HTTPS, so on a node with no
+		// HTTPS address the reason would not reach the caller.
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "no_container",
+			"detail": fmt.Sprintf("this node has no container named %s; its host services with a log to read are %s",
+				containerName, strings.Join(slices.Sorted(maps.Keys(HostServiceUnits)), ", ")),
+		})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": err.Error()})
 		return
