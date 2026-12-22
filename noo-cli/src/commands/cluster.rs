@@ -2944,15 +2944,21 @@ pub(crate) fn parse_stop_backend_with(a: &mut Args) -> Result<(String, String, b
 }
 
 /// The body `noo cluster stop-backend` posts to `/api/cluster/backends/stop`.
+/// `leftover`: when the node's backend of this kind is served by an adopted
+/// runtime (the stack's Ollama on a controller, a Mac's native Ollama), the
+/// agent removes the container it made for it before, a leftover from an
+/// earlier placement, instead of refusing the whole kind; the adopted runtime
+/// is never touched. An agent that predates it ignores the key.
 pub(crate) fn stop_backend_body(node: &str, backend: &str) -> serde_json::Value {
-    serde_json::json!({"backend": backend, "node_id": node})
+    serde_json::json!({"backend": backend, "node_id": node, "leftover": true})
 }
 
 /// `noo cluster stop-backend NODE BACKEND [-y/--yes]` — POST
 /// /api/cluster/backends/stop for one node: the agent stops the backend's
 /// container (with its drain timeout) and removes it and its door. It
 /// changes no placement: the remedy for a container `noo cluster verify`
-/// reports running with no placement. A placed backend comes back on the
+/// reports running with no placement, and for one left over beside an
+/// adopted runtime (`leftover backends`). A placed backend comes back on the
 /// agent's next pass; unplace it instead (`noo cluster unplace`).
 pub fn cluster_stop_backend(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let (node, backend, yes) = parse_stop_backend_with(&mut Args::new(args))?;
@@ -2964,7 +2970,7 @@ pub fn cluster_stop_backend(g: &Globals, args: &[String]) -> Result<i32, Unhandl
     }
     ui::done(&format!("stop {backend} on {node}: {}", ui::state(resp["status"].as_str().unwrap_or("unknown"))));
     ui::guide(&[
-        (&format!("noo cluster verify {node}"), "the `unplaced backends` row reads clear once the node reports"),
+        (&format!("noo cluster verify {node}"), "the `unplaced backends` and `leftover backends` rows read clear once the node reports"),
         (&format!("noo cluster place {node} {backend} <model>"), "declares it instead, if it should run"),
     ]);
     Ok(0)
@@ -5026,7 +5032,7 @@ mod stop_backend_tests {
         assert!(!parse_stop_backend_with(&mut Args::new(&a)).expect("parses").2, "asks without -y");
         let a = argv(&["node-a"]);
         assert!(parse_stop_backend_with(&mut Args::new(&a)).is_err(), "a backend is required");
-        assert_eq!(stop_backend_body("node-a", "reranker"), serde_json::json!({"backend": "reranker", "node_id": "node-a"}));
+        assert_eq!(stop_backend_body("node-a", "reranker"), serde_json::json!({"backend": "reranker", "node_id": "node-a", "leftover": true}));
         let src = crate::test_src::own_code(include_str!("cluster.rs"));
         let f = crate::test_src::fn_body(&src, "pub fn cluster_stop_backend(");
         assert!(f.contains("post_json(g, \"/api/cluster/backends/stop\", &stop_backend_body(&node, &backend), true, 60)"), "the existing stop route");

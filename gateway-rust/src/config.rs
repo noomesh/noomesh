@@ -447,22 +447,43 @@ mod mcp_files_config_tests {
 /// release), so the gateway is where an operator lowers it.
 pub const BRIDGE_CALL_LOWEST_MIB: u64 = 1;
 pub const BRIDGE_CALL_HIGHEST_MIB: u64 = 16;
+/// Limits on `mcp_bridge.in_flight_mib`. The lowest holds one call at the
+/// highest request size (16 MiB) together with the largest reply the gateway
+/// reads (17 MiB), so a single call always runs when nothing else is in
+/// flight, whatever `max_call_mib` is.
+pub const BRIDGE_IN_FLIGHT_LOWEST_MIB: u64 = 33;
+pub const BRIDGE_IN_FLIGHT_HIGHEST_MIB: u64 = 4096;
+/// Limits on `mcp_bridge.calls_per_key`.
+pub const BRIDGE_CALLS_PER_KEY_LOWEST: u64 = 1;
+pub const BRIDGE_CALLS_PER_KEY_HIGHEST: u64 = 64;
 
 /// `mcp_bridge` in noomesh.yaml: how large a tool call to a bridged server
-/// may be at the MCP doors. Every other door request stays at 256 KiB. The
-/// accessor clamps; the field keeps what was written, and a write through
-/// `PUT /api/config/mcp_bridge` outside the range is refused by name
-/// ([`mcp_bridge_write_refused`]).
+/// may be at the MCP doors, and how much the gateway holds for bridged calls
+/// at once. Every other door request stays at 256 KiB. The accessors clamp;
+/// the fields keep what was written, and a write through
+/// `PUT /api/config/mcp_bridge` outside a range is refused by name
+/// ([`mcp_bridge_write_refused`]). A gateway restart applies them.
 #[derive(Debug, Deserialize, Clone)]
 pub struct McpBridgeConfig {
     /// The largest bridged tool-call request, in MiB.
     #[serde(default = "default_mcp_bridge_max_call_mib")]
     pub max_call_mib: u64,
+    /// The most the gateway holds at once for bridged calls in flight
+    /// (request bodies being read and sent, replies being read), in MiB.
+    #[serde(default = "default_mcp_bridge_in_flight_mib")]
+    pub in_flight_mib: u64,
+    /// The most bridged tool calls one key has in flight at once.
+    #[serde(default = "default_mcp_bridge_calls_per_key")]
+    pub calls_per_key: u64,
 }
 
 impl Default for McpBridgeConfig {
     fn default() -> Self {
-        Self { max_call_mib: default_mcp_bridge_max_call_mib() }
+        Self {
+            max_call_mib: default_mcp_bridge_max_call_mib(),
+            in_flight_mib: default_mcp_bridge_in_flight_mib(),
+            calls_per_key: default_mcp_bridge_calls_per_key(),
+        }
     }
 }
 
@@ -471,24 +492,42 @@ impl McpBridgeConfig {
     pub fn max_call_bytes(&self) -> usize {
         (self.max_call_mib.clamp(BRIDGE_CALL_LOWEST_MIB, BRIDGE_CALL_HIGHEST_MIB) as usize) << 20
     }
+
+    /// The bytes held for bridged calls in flight, gateway-wide: 33 MiB to 4 GiB.
+    pub fn in_flight_bytes(&self) -> usize {
+        (self.in_flight_mib.clamp(BRIDGE_IN_FLIGHT_LOWEST_MIB, BRIDGE_IN_FLIGHT_HIGHEST_MIB) as usize) << 20
+    }
+
+    /// Bridged calls one key has in flight: 1 to 64.
+    pub fn key_call_cap(&self) -> usize {
+        self.calls_per_key.clamp(BRIDGE_CALLS_PER_KEY_LOWEST, BRIDGE_CALLS_PER_KEY_HIGHEST) as usize
+    }
 }
 
 fn default_mcp_bridge_max_call_mib() -> u64 { 16 }
+fn default_mcp_bridge_in_flight_mib() -> u64 { 64 }
+fn default_mcp_bridge_calls_per_key() -> u64 { 4 }
 
-/// The refusal, if a write to `section` sets `max_call_mib` outside its range
-/// (or to something that is not a whole number). Pure; the config route calls
-/// it before anything is written.
+/// The refusal, if a write to `section` sets `max_call_mib`, `in_flight_mib`
+/// or `calls_per_key` outside its range (or to something that is not a whole
+/// number). Pure; the config route calls it before anything is written.
 pub fn mcp_bridge_write_refused(section: &str, body: &serde_json::Value) -> Option<String> {
     if section != "mcp_bridge" {
         return None;
     }
-    let v = body.get("max_call_mib")?;
-    match v.as_u64() {
-        Some(n) if (BRIDGE_CALL_LOWEST_MIB..=BRIDGE_CALL_HIGHEST_MIB).contains(&n) => None,
-        _ => Some(format!(
-            "mcp_bridge.max_call_mib out of range: {v} (allowed {BRIDGE_CALL_LOWEST_MIB} to {BRIDGE_CALL_HIGHEST_MIB})"
-        )),
-    }
+    [
+        ("max_call_mib", BRIDGE_CALL_LOWEST_MIB, BRIDGE_CALL_HIGHEST_MIB),
+        ("in_flight_mib", BRIDGE_IN_FLIGHT_LOWEST_MIB, BRIDGE_IN_FLIGHT_HIGHEST_MIB),
+        ("calls_per_key", BRIDGE_CALLS_PER_KEY_LOWEST, BRIDGE_CALLS_PER_KEY_HIGHEST),
+    ]
+    .into_iter()
+    .find_map(|(key, lowest, highest)| {
+        let v = body.get(key)?;
+        match v.as_u64() {
+            Some(n) if (lowest..=highest).contains(&n) => None,
+            _ => Some(format!("mcp_bridge.{key} out of range: {v} (allowed {lowest} to {highest})")),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -545,6 +584,58 @@ mod mcp_bridge_config_tests {
         assert!(refused(serde_json::json!(16)).is_none());
         assert!(mcp_bridge_write_refused("mcp_bridge", &serde_json::json!({})).is_none(), "a write of other keys is not this check's business");
         assert!(mcp_bridge_write_refused("mcp_files", &serde_json::json!({"max_call_mib": 0})).is_none(), "scoped to its section");
+    }
+
+    /// Mutation: change a default.
+    #[test]
+    fn no_section_holds_sixty_four_mib_in_flight_and_four_calls_per_key() {
+        for c in [AppConfig::default().mcp_bridge, serde_yaml::from_str::<AppConfig>("{}").unwrap().mcp_bridge, bridge(serde_json::json!({}))] {
+            assert_eq!((c.in_flight_bytes(), c.key_call_cap()), (64 << 20, 4));
+        }
+        let c = bridge(serde_json::json!({"in_flight_mib": 256, "calls_per_key": 8}));
+        assert_eq!((c.in_flight_bytes(), c.key_call_cap(), c.max_call_bytes()), (256 << 20, 8, 16 << 20));
+    }
+
+    /// Mutation: drop a clamp or move a bound.
+    #[test]
+    fn an_in_flight_value_already_in_the_file_is_clamped_where_it_is_read() {
+        assert_eq!(bridge(serde_json::json!({"in_flight_mib": 1})).in_flight_bytes(), 33 << 20);
+        assert_eq!(bridge(serde_json::json!({"in_flight_mib": 100000})).in_flight_bytes(), 4096 << 20);
+        assert_eq!(bridge(serde_json::json!({"calls_per_key": 0})).key_call_cap(), 1);
+        assert_eq!(bridge(serde_json::json!({"calls_per_key": 1000})).key_call_cap(), 64);
+    }
+
+    /// A budget below one call's maximum is refused when written: the lowest
+    /// accepted is 33 MiB, one 16 MiB request with a 17 MiB reply. Mutation:
+    /// lower the floor, or let either key through outside its range.
+    #[test]
+    fn an_in_flight_budget_below_one_call_or_a_per_key_cap_outside_its_range_is_refused_by_name() {
+        let refused = |k: &str, v: serde_json::Value| {
+            let mut one = serde_json::Map::new();
+            one.insert(k.to_string(), v);
+            mcp_bridge_write_refused("mcp_bridge", &serde_json::Value::Object(one))
+        };
+        assert_eq!(
+            refused("in_flight_mib", serde_json::json!(32)).as_deref(),
+            Some("mcp_bridge.in_flight_mib out of range: 32 (allowed 33 to 4096)")
+        );
+        assert!(refused("in_flight_mib", serde_json::json!(33)).is_none());
+        assert!(refused("in_flight_mib", serde_json::json!(4096)).is_none());
+        assert!(refused("in_flight_mib", serde_json::json!(4097)).is_some());
+        assert!(refused("in_flight_mib", serde_json::json!("64")).is_some());
+        assert_eq!(
+            refused("calls_per_key", serde_json::json!(0)).as_deref(),
+            Some("mcp_bridge.calls_per_key out of range: 0 (allowed 1 to 64)")
+        );
+        assert!(refused("calls_per_key", serde_json::json!(1)).is_none());
+        assert!(refused("calls_per_key", serde_json::json!(64)).is_none());
+        assert!(refused("calls_per_key", serde_json::json!(65)).is_some());
+        // One bad key among good ones is still refused, by its name.
+        let mixed = mcp_bridge_write_refused("mcp_bridge", &serde_json::json!({"max_call_mib": 8, "in_flight_mib": 10, "calls_per_key": 4}));
+        assert!(mixed.is_some_and(|m| m.starts_with("mcp_bridge.in_flight_mib out of range: 10")));
+        let lowest = McpBridgeConfig { in_flight_mib: 0, ..McpBridgeConfig::default() }.in_flight_bytes();
+        let largest_call = McpBridgeConfig { max_call_mib: 1000, ..McpBridgeConfig::default() }.max_call_bytes();
+        assert!(lowest >= largest_call + crate::mcp_size::REPLY_READ_CAP, "the lowest budget holds one call at its largest request and reply");
     }
 
     /// Mutation: drop the check from either route that writes the config.

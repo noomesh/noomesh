@@ -30,17 +30,36 @@ pub async fn json_2xx(resp: reqwest::Response, upstream: &str) -> Result<Value, 
 /// [`json_2xx`] that reads at most `cap` bytes. A body over it is the named
 /// error `reply_too_large`, decided from the declared length when there is
 /// one and otherwise as soon as the bytes read pass `cap`.
-pub async fn json_2xx_capped(mut resp: reqwest::Response, upstream: &str, cap: usize) -> Result<Value, String> {
+pub async fn json_2xx_capped(resp: reqwest::Response, upstream: &str, cap: usize) -> Result<Value, String> {
+    json_2xx_capped_with(resp, upstream, cap, |_| Ok(())).await
+}
+
+/// [`json_2xx_capped`] that asks `keep` before it holds more of the body.
+/// `keep(total)` is called with the bytes the read is about to hold in all:
+/// once with the declared length when there is one, then with the running
+/// total before each chunk is kept. An `Err` ends the read with its text, and
+/// nothing more is read.
+pub async fn json_2xx_capped_with(
+    mut resp: reqwest::Response,
+    upstream: &str,
+    cap: usize,
+    mut keep: impl FnMut(usize) -> Result<(), String>,
+) -> Result<Value, String> {
     let status = resp.status().as_u16();
     let too_large = || format!("reply_too_large: {upstream}'s reply is over the {cap}-byte limit the gateway reads");
-    if resp.content_length().is_some_and(|n| n > cap as u64) {
-        return Err(too_large());
+    if let Some(n) = resp.content_length() {
+        if n > cap as u64 {
+            return Err(too_large());
+        }
+        keep(n as usize)?;
     }
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| unread(upstream, status, &e))? {
-        if bytes.len().saturating_add(chunk.len()) > cap {
+        let total = bytes.len().saturating_add(chunk.len());
+        if total > cap {
             return Err(too_large());
         }
+        keep(total)?;
         bytes.extend_from_slice(&chunk);
     }
     parse_json(&bytes, upstream, status)
@@ -160,6 +179,36 @@ mod tests {
         assert!(e.starts_with("reply_too_large: the node's reply is over the 10-byte limit"), "{e}");
     }
 
+    /// `keep` is asked before the read holds more: with a declared length it
+    /// is asked for that length before a byte is read, without one for the
+    /// running total; its refusal ends the read with its text. Mutation: skip
+    /// `keep`, or ask it after the bytes are kept.
+    #[tokio::test]
+    async fn a_capped_read_asks_keep_before_it_holds_more() {
+        let body: &'static [u8] = b"{\"ok\":true}";
+        for base in [stub("200 OK", None, body).await, stub_without_length(body).await] {
+            let mut asked: Vec<usize> = Vec::new();
+            let read = json_2xx_capped_with(get(&base).await, "the node", 1 << 20, |total| {
+                asked.push(total);
+                Ok(())
+            })
+            .await;
+            assert_eq!(read.unwrap(), serde_json::json!({"ok": true}));
+            assert_eq!(asked.last().copied(), Some(body.len()), "the last ask covers the whole body: {asked:?}");
+            assert!(asked.windows(2).all(|w| w[0] <= w[1]), "running totals: {asked:?}");
+
+            let mut asks = 0;
+            let e = json_2xx_capped_with(get(&base).await, "the node", 1 << 20, |total| {
+                asks += 1;
+                if total > 0 { Err(format!("bridge_busy: {total} bytes")) } else { Ok(()) }
+            })
+            .await
+            .unwrap_err();
+            assert!(e.starts_with("bridge_busy: "), "{e}");
+            assert_eq!(asks, 1, "the read stops at the first refusal");
+        }
+    }
+
     /// A 200 with no `content-length`: the body runs until the socket closes,
     /// so only the count of bytes read can stop it.
     async fn stub_without_length(body: &'static [u8]) -> String {
@@ -178,6 +227,51 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}")
+    }
+
+    /// A 200 that declares `len` bytes and then sends none of them, holding
+    /// the socket open: only a decision made from the declared length can
+    /// end the read before the upstream gives up.
+    async fn stub_declared_then_silent(len: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n\r\n");
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    drop(sock);
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// A reply that declares its length is held at that length before a
+    /// byte of its body arrives: when `keep` cannot hold it, the read ends at
+    /// once with `keep`'s text, without waiting for a body the upstream has
+    /// not sent. Mutation: ask `keep` only as the chunks arrive.
+    #[tokio::test]
+    async fn a_declared_length_is_asked_of_keep_before_any_body_byte_arrives() {
+        let base = stub_declared_then_silent(1000).await;
+        let resp = get(&base).await;
+        assert_eq!(resp.content_length(), Some(1000), "the stub must declare its length");
+        let mut asked: Vec<usize> = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            json_2xx_capped_with(resp, "the node", 1 << 20, |total| {
+                asked.push(total);
+                Err(format!("bridge_busy: {total} bytes"))
+            }),
+        )
+        .await
+        .expect("the read ends on the declared length, without waiting for the body");
+        assert_eq!(read.unwrap_err(), "bridge_busy: 1000 bytes");
+        assert_eq!(asked, vec![1000]);
     }
 
     /// Without a declared length the cap is applied to the bytes as they are

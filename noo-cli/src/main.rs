@@ -737,6 +737,7 @@ const NATIVE: &[(&[&str], Handler)] = &[
     (&["mcp", "server", "enable"], commands::mcp_server_enable),
     (&["mcp", "server", "disable"], commands::mcp_server_disable),
     (&["mcp", "server", "remove"], commands::mcp_server_remove),
+    (&["mcp", "server", "upgrade"], commands::mcp_server_upgrade),
     (&["mcp", "place"], commands::mcp_place),
     (&["mcp", "unplace"], commands::mcp_unplace),
     (&["mcp", "import"], commands::mcp_import),

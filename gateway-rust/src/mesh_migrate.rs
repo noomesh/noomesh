@@ -2647,7 +2647,58 @@ ALTER TABLE noo_mcp_calls ADD COLUMN IF NOT EXISTS forward_mode text NOT NULL DE
 ALTER TABLE noo_mcp_calls ADD COLUMN IF NOT EXISTS forwarded_sub text;
 CREATE UNIQUE INDEX IF NOT EXISTS noo_mcp_calls_request_id_idx ON noo_mcp_calls (request_id) WHERE request_id IS NOT NULL;
 "#,
+}, Migration {
+    revision: MCP_TOOL_APPROVALS_REVISION,
+    down_revision: Some(MCP_FORWARD_IDENTITY_REVISION),
+    // A bridged MCP server's approved tool list (`mcp_approval`): the copy
+    // the doors serve, who approved it and when, the list the hosting node
+    // last reported, a changed list held for an operator's confirmation
+    // (`noo mcp server upgrade`) with its digest, and the digest last
+    // rejected. One row per registration with an approved list; it goes with
+    // the server.
+    //
+    // Every existing server that has tools on record is brought in: the list
+    // the controller holds for it now becomes its approved list (and its
+    // last reported list), so nothing it serves today waits for anyone. A
+    // server with no tools on record gets no row: its first reported list is
+    // approved by its registration, as for a new one. The served list
+    // (`noo_mcp_server_tools`) is read, never written.
+    sql: r#"
+CREATE TABLE IF NOT EXISTS noo_mcp_server_approvals (
+    server_id       text PRIMARY KEY REFERENCES noo_mcp_servers(id) ON DELETE CASCADE,
+    approved_tools  jsonb NOT NULL DEFAULT '[]'::jsonb,
+    approved_at     timestamptz NOT NULL DEFAULT now(),
+    approved_by     text NOT NULL,
+    reported_tools  jsonb,
+    pending_tools   jsonb,
+    pending_digest  text,
+    pending_since   timestamptz,
+    rejected_digest text,
+    updated_at      timestamptz NOT NULL DEFAULT now()
+);
+WITH held AS (
+    SELECT server_id,
+           jsonb_agg(jsonb_build_object('name', name, 'description', description, 'input_schema', input_schema) ORDER BY name) AS tools
+    FROM noo_mcp_server_tools
+    GROUP BY server_id
+)
+INSERT INTO noo_mcp_server_approvals (server_id, approved_tools, approved_by, reported_tools)
+SELECT server_id, tools, 'brought in at upgrade', tools FROM held
+ON CONFLICT (server_id) DO NOTHING;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'noo_app') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON noo_mcp_server_approvals TO noo_app;
+    END IF;
+END $$;
+"#,
 }];
+
+/// A bridged MCP server's approved tool list and a changed list held for an
+/// operator's confirmation, on the bridged-server identity mode (129):
+/// numbered at the end of the chain. A constant so a renumber at rebase is
+/// one line.
+pub const MCP_TOOL_APPROVALS_REVISION: &str = "130_mcp_tool_approvals";
 
 /// The bridged-server identity mode and the call audit columns, on the
 /// request trace's cached tokens (128): numbered at the end of the chain. A
@@ -4581,8 +4632,8 @@ mod request_trace_ttft_migration_tests {
         }
     }
 
-    /// The bridged-server identity mode and the call audit columns: the chain
-    /// head. Adds only: columns guarded by IF NOT EXISTS, defaults that read
+    /// The bridged-server identity mode and the call audit columns, before
+    /// the approved tool lists (130). Adds only: columns guarded by IF NOT EXISTS, defaults that read
     /// `none`, the mode constrained to the three words, and one partial unique
     /// index on the call's request id. No grant changes: the calls table
     /// stays INSERT-only.
@@ -4592,7 +4643,7 @@ mod request_trace_ttft_migration_tests {
         assert_eq!(m.revision, "129_mcp_forward_identity");
         assert!(m.revision.len() <= VERSION_COLUMN_LEN);
         assert_eq!(m.down_revision, Some(REQUEST_TRACE_CACHED_TOKENS_REVISION));
-        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(MCP_FORWARD_IDENTITY_REVISION), "the chain head");
+        assert_eq!(MIGRATIONS.iter().find(|n| n.down_revision == Some(MCP_FORWARD_IDENTITY_REVISION)).map(|n| n.revision), Some(MCP_TOOL_APPROVALS_REVISION));
         assert!(m.sql.contains("forward_identity text NOT NULL DEFAULT 'none'"));
         assert!(m.sql.contains("CHECK (forward_identity IN ('none', 'signed', 'headers'))"));
         assert!(m.sql.contains("forward_mode text NOT NULL DEFAULT 'none'"));
@@ -4603,6 +4654,33 @@ mod request_trace_ttft_migration_tests {
         for banned in ["DROP", "DELETE", "UPDATE ", "GRANT", "REVOKE"] {
             assert!(!m.sql.contains(banned), "{banned}: this migration only adds");
         }
+    }
+
+    /// The approved tool lists: the chain head. Creates one table, brings in
+    /// every server that has tools on record with that list as its approved
+    /// and last reported list, writes nothing else (the served list is read,
+    /// never written; no pending item is raised for what is already served),
+    /// and grants the app role as 065 does. Mutation: raise a pending item in
+    /// the migration, or rewrite the served list.
+    #[test]
+    fn mcp_tool_approvals_is_the_head_and_brings_existing_lists_in() {
+        let m = MIGRATIONS.iter().find(|m| m.revision == MCP_TOOL_APPROVALS_REVISION).expect("in the chain");
+        assert_eq!(m.revision, "130_mcp_tool_approvals");
+        assert!(m.revision.len() <= VERSION_COLUMN_LEN);
+        assert_eq!(m.down_revision, Some(MCP_FORWARD_IDENTITY_REVISION));
+        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(MCP_TOOL_APPROVALS_REVISION), "the chain head");
+        assert!(m.sql.contains("CREATE TABLE IF NOT EXISTS noo_mcp_server_approvals ("));
+        assert!(m.sql.contains("server_id       text PRIMARY KEY REFERENCES noo_mcp_servers(id) ON DELETE CASCADE"));
+        assert!(m.sql.contains("FROM noo_mcp_server_tools"), "existing lists are read from what is served now");
+        assert!(m.sql.contains("INSERT INTO noo_mcp_server_approvals (server_id, approved_tools, approved_by, reported_tools)"));
+        assert!(m.sql.contains("SELECT server_id, tools, 'brought in at upgrade', tools FROM held"), "approved and reported are the held list");
+        assert!(m.sql.contains("ON CONFLICT (server_id) DO NOTHING"));
+        let insert = &m.sql[m.sql.find("INSERT INTO").unwrap()..];
+        assert!(!insert.contains("pending_"), "no pending item is raised for what is already served");
+        for banned in ["DROP", "DELETE FROM", "UPDATE ", "INSERT INTO noo_mcp_server_tools", "REVOKE"] {
+            assert!(!m.sql.contains(banned), "{banned}: this migration only adds");
+        }
+        assert!(m.sql.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON noo_mcp_server_approvals TO noo_app;"));
     }
 
     /// The release script (`scripts/mesh-migration-head.sh`) takes the

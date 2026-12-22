@@ -428,6 +428,16 @@ var (
 		if len(rs) > 0 {
 			p["reaped_backends"] = rs
 		}
+		// The leftover sweep's account (reconcile/agent_leftovers.go):
+		// `leftover_backends` once judged (`[]` is "none"), and the
+		// `removed_leftovers` of the last 24 h when there are any.
+		ls, ljudged, lrs := backendreap.ReportLeftovers(time.Now())
+		if ljudged {
+			p["leftover_backends"] = ls
+		}
+		if len(lrs) > 0 {
+			p["removed_leftovers"] = lrs
+		}
 	}}
 
 	secLogShip = payloadSection{name: "logShip", stage: "log_ship", add: func(r *Reporter, p map[string]any) {

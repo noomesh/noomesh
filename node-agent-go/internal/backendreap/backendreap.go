@@ -11,6 +11,13 @@
 //   - `orphan_backends`: each container the agent owns that no placement
 //     wants and no unplace names (`{backend, container, since}`). Reported,
 //     NEVER removed: an absent placement is not an instruction.
+//   - `leftover_backends`: each backend container the agent made that an
+//     adopted lane has replaced, or whose backend this agent no longer runs
+//     (`{backend, container, sidecars, created, seen_since, reason,
+//     removes_at?}`). Reason `adopted` is removed by the reconciler's sweep
+//     after the grace (`removes_at`); reason `retired` is reported only.
+//   - `removed_leftovers`: each one the sweep or `noo cluster stop-backend`
+//     removed (`{backend, containers, reason, at, by}`), kept 24 h.
 //
 // A package-level singleton for the reason modelpresence is one: the
 // producer (reconcile) and the consumer (heartbeat) are wired at different
@@ -42,12 +49,77 @@ type Orphan struct {
 	Since     string `json:"since"`
 }
 
+// Leftover is one backend container the agent made that no placement of
+// this node runs any more (see the package comment).
+type Leftover struct {
+	Backend   string   `json:"backend"`
+	Container string   `json:"container"`
+	Sidecars  []string `json:"sidecars,omitempty"`
+	// Created is the container's creation time; SeenSince when this agent
+	// run first judged it a leftover (RFC 3339).
+	Created   string `json:"created"`
+	SeenSince string `json:"seen_since"`
+	// Reason: `adopted` (an adopted lane serves the backend now) or
+	// `retired` (this agent no longer runs the backend at all).
+	Reason string `json:"reason"`
+	// RemovesAt is when the sweep removes it; absent when it will not.
+	RemovesAt string `json:"removes_at,omitempty"`
+}
+
+// RemovedLeftover is one leftover the agent removed. By is `sweep` (the
+// reconciler) or `stop-backend` (the operator's call).
+type RemovedLeftover struct {
+	Backend    string   `json:"backend"`
+	Containers []string `json:"containers"`
+	Reason     string   `json:"reason"`
+	At         string   `json:"at"`
+	By         string   `json:"by"`
+	at         time.Time
+}
+
 var (
 	mu       sync.Mutex
 	reaped   []Reaped
 	orphans  []Orphan
 	judgedOK bool
+
+	leftovers       []Leftover
+	leftoversJudged bool
+	removedLeft     []RemovedLeftover
 )
+
+// SetLeftovers replaces the leftover list with the latest judgement.
+func SetLeftovers(list []Leftover) {
+	mu.Lock()
+	defer mu.Unlock()
+	leftovers = append([]Leftover{}, list...)
+	sort.Slice(leftovers, func(i, j int) bool { return leftovers[i].Container < leftovers[j].Container })
+	leftoversJudged = true
+}
+
+// RecordRemovedLeftover adds one removal at now.
+func RecordRemovedLeftover(backend string, containers []string, reason, by string, now time.Time) {
+	mu.Lock()
+	defer mu.Unlock()
+	removedLeft = append(removedLeft, RemovedLeftover{Backend: backend, Containers: append([]string{}, containers...),
+		Reason: reason, At: now.UTC().Format(time.RFC3339), By: by, at: now})
+}
+
+// ReportLeftovers is what the heartbeat sends: the leftovers with whether a
+// judgement has been made (false: omit the key), and the removals of the
+// last 24 h.
+func ReportLeftovers(now time.Time) (ls []Leftover, judged bool, rs []RemovedLeftover) {
+	mu.Lock()
+	defer mu.Unlock()
+	kept := removedLeft[:0]
+	for _, r := range removedLeft {
+		if now.Sub(r.at) <= Keep {
+			kept = append(kept, r)
+		}
+	}
+	removedLeft = kept
+	return append([]Leftover{}, leftovers...), leftoversJudged, append([]RemovedLeftover{}, removedLeft...)
+}
 
 // RecordReaped adds one removal at now.
 func RecordReaped(backend, unplacedAt string, now time.Time) {
@@ -87,4 +159,5 @@ func Reset() {
 	mu.Lock()
 	defer mu.Unlock()
 	reaped, orphans, judgedOK = nil, nil, false
+	leftovers, leftoversJudged, removedLeft = nil, false, nil
 }

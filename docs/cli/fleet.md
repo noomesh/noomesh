@@ -157,6 +157,17 @@ noo cluster stop-backend gpu-2 reranker     # stop and remove it (asks first; -y
 noo cluster place gpu-2 reranker <file>.gguf # or declare it
 ```
 
+A container the agent made for a backend that the node's adopted runtime now
+serves (the controller's own node uses the stack's Ollama) is left over from an
+earlier placement. The agent removes it and its door itself, about 10 minutes
+after it first sees it (three reconcile passes), and never removes the adopted
+runtime; `noo cluster verify` names it in the `leftover backends` row until
+then, with its age. To remove it at once:
+
+```sh
+noo cluster stop-backend ctrl ollama        # removes the agent's old container and door; the stack's ollama keeps serving
+```
+
 An ollama unloads an idle model after its keep_alive (5 minutes by
 default) and loads it again, cold, on the next request. `--keep-warm`
 declares an ollama chat model warm on any ollama runtime (agent-run,

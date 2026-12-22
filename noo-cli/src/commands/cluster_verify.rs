@@ -47,6 +47,7 @@ mod gpu_held;
 mod hf_hub;
 mod network_mount;
 mod key_bindings;
+mod mcp_tool_lists;
 pub(crate) mod rows;
 
 /// One invariant, judged.
@@ -573,6 +574,7 @@ pub(crate) fn node_checks(n: &Value, controller_tag: &str, cli_version: &str, no
     out.extend(vllm_compute_check(n));
     out.extend(removed_engine_check(n));
     out.extend(unplaced_backends_check(n));
+    out.extend(leftover_backends_check(n, now_unix));
     out.extend(hardened_images_check(n));
 
     // 6c''. Vendor telemetry (docs/security/telemetry.md): no running
@@ -2536,6 +2538,71 @@ pub(crate) fn unplaced_backends_check(n: &Value) -> Option<Check> {
         .join("; ");
     Some(warn(NAME, lines.join("; "), Some(remedy)))
 }
+
+/// The `leftover backends` row, from the agent's `leftover_backends` and
+/// `removed_leftovers` (node-agent-go reconcile/agent_leftovers.go): backend
+/// containers the node agent made that belong to no placement of the node
+/// any more. Reason `adopted` (an adopted lane, the stack's or a Mac's native
+/// runtime, serves the backend now): the agent removes the container and its
+/// door after its grace (`removes_at`), and `noo cluster stop-backend` does it
+/// now. Reason `retired` (a backend this agent no longer runs): reported only,
+/// removed by hand by its exact name. WARN while any runs; a removal in the
+/// last 24 h is a note. No row when the agent reports neither.
+pub(crate) fn leftover_backends_check(n: &Value, now_unix: i64) -> Option<Check> {
+    const NAME: &str = "leftover backends";
+    let id = n["id"].as_str().unwrap_or("?");
+    let left = n["leftover_backends"].as_array();
+    let removed = n["removed_leftovers"].as_array();
+    if left.is_none() && removed.is_none() {
+        return None;
+    }
+    let notes: Vec<String> = removed
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let names: Vec<&str> = r["containers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let by = if r["by"].as_str() == Some("stop-backend") { "by `noo cluster stop-backend`" } else { "by the node agent" };
+            format!("removed `{}` on `{id}` at `{}` {by}: left over from an earlier placement", names.join("`, `"), r["at"].as_str().unwrap_or("?"))
+        })
+        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut remedies: Vec<String> = Vec::new();
+    for l in left.into_iter().flatten() {
+        let b = l["backend"].as_str().unwrap_or("?");
+        let ctr = l["container"].as_str().unwrap_or("?");
+        let doors: Vec<&str> = l["sidecars"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let what = if doors.is_empty() { format!("`{ctr}`") } else { format!("`{ctr}` (and its door `{}`)", doors.join("`, `")) };
+        let age = l["created"].as_str().and_then(parse_rfc3339_unix).map(|c| format!("created {} ago", age_str(now_unix - c))).unwrap_or_else(|| "created at an unknown time".to_string());
+        if l["reason"].as_str() == Some("retired") {
+            lines.push(format!(
+                "{what} on `{id}` is left over from an earlier placement: `{b}` is a backend this node agent no longer runs; {age}; the agent does not remove it (a backend it does not know may be a newer agent's)"
+            ));
+            let rm: Vec<String> = std::iter::once(ctr).chain(doors.iter().copied()).map(|c| format!("docker stop {c} && docker rm {c}")).collect();
+            remedies.push(format!("{}   # on {id}", rm.join(" && ")));
+            continue;
+        }
+        let when = match l["removes_at"].as_str() {
+            Some(at) => format!("the node agent removes it after its {LEFTOVER_GRACE} grace (at `{at}`)"),
+            None => "the node agent is not removing it yet (its controller does not advertise the sweep, or its last read was not good)".to_string(),
+        };
+        lines.push(format!("{what} on `{id}` is left over from an earlier placement: `{b}` is served by the node's adopted runtime now; {age}; {when}"));
+        remedies.push(format!("noo cluster stop-backend {id} {b}   # removes it now; the adopted {b} keeps serving"));
+    }
+    if lines.is_empty() {
+        let mut detail = "no backend container left over from an earlier placement".to_string();
+        if !notes.is_empty() {
+            detail = format!("{detail}; {}", notes.join("; "));
+        }
+        return Some(ok(NAME, detail));
+    }
+    lines.extend(notes);
+    remedies.dedup();
+    Some(warn(NAME, lines.join("; "), Some(remedies.join("; "))))
+}
+
+/// The node agent's leftover grace (node-agent-go reconcile/agent_leftovers.go
+/// `leftoverGrace`), as the row prints it.
+pub(crate) const LEFTOVER_GRACE: &str = "10 min";
 
 /// The `unsupported engine space` row: an embedding space whose model no node
 /// serves and that names a Hugging Face repo id (`org/name`), the shape a
@@ -4974,8 +5041,14 @@ fn bridge_sizes_line(bridge: &Value) -> Option<String> {
         .as_u64()
         .map(|n| format!("; {} each way on a node reached over the bus only", bridge_size(n)))
         .unwrap_or_default();
+    // The capacity for calls in flight (`mcp_bridge.in_flight_mib` and
+    // `calls_per_key`), when the gateway reports it.
+    let in_flight = match (bridge["in_flight_bytes"].as_u64(), bridge["calls_per_key"].as_u64()) {
+        (Some(bytes), Some(calls)) => format!(", ≤ {} in flight, ≤ {calls} per key", bridge_size(bytes)),
+        _ => String::new(),
+    };
     Some(format!(
-        "bridged calls: request ≤ {}, reply ≤ {} (other door requests ≤ {}{bus_only})",
+        "bridged calls: request ≤ {}, reply ≤ {}{in_flight} (other door requests ≤ {}{bus_only})",
         bridge_size(call),
         bridge_size(reply),
         bridge_size(door)
@@ -11013,6 +11086,8 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         checks.push(agent_mail_check(get_json_opt(g, "/api/agents/directory?all=true", true, 15).as_ref()));
         // i1748a: where files a bridged MCP server returns are kept.
         checks.push(mcp_file_store_check(get_json_opt(g, "/api/security/mcp-file-store", true, 15).as_ref()));
+        // A bridged server's changed tool list waiting for confirmation.
+        checks.push(mcp_tool_lists::mcp_tool_lists_check(get_json_opt(g, "/api/mcp/servers", true, 15).as_ref()));
         // The ES256 key set, so a rolling rotation is not left half done.
         checks.push(signing_keys_check(get_json_opt(g, "/api/security/signing-keys", true, 15).as_ref()));
         // i669: the node agents Prometheus scrapes, against the registry.
@@ -11748,6 +11823,9 @@ pub(crate) struct StackContainer {
     /// an agent-managed backend has no service label).
     pub project: String,
     pub service: String,
+    /// Its `noo.managed-by` label: `node-agent-go` on a backend container
+    /// (or door) the node agent made, which is not the stack's.
+    pub managed_by: String,
 }
 
 /// What the stack's last whole-stack start ran: the launcher's
@@ -11951,13 +12029,14 @@ pub(crate) fn stack_images_check(lock: Option<&[LockImage]>, containers: Result<
 /// image ID, running, compose project and service labels.
 pub(crate) const STACK_INSPECT_FORMAT: &str = concat!(
     r#"{{.Name}}|{{.Config.Image}}|{{.Image}}|{{.State.Running}}|"#,
-    r#"{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}"#,
+    r#"{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|"#,
+    r#"{{index .Config.Labels "noo.managed-by"}}"#,
 );
 
 /// One [`STACK_INSPECT_FORMAT`] line. A 4-field line (no labels) parses with
 /// empty labels.
 pub(crate) fn parse_stack_container(l: &str) -> Option<StackContainer> {
-    let p: Vec<&str> = l.trim().splitn(6, '|').collect();
+    let p: Vec<&str> = l.trim().splitn(7, '|').collect();
     let label = |i: usize| p.get(i).map(|s| s.trim()).filter(|s| *s != "<no value>").unwrap_or("").to_string();
     (p.len() >= 4).then(|| StackContainer {
         name: p[0].trim_start_matches('/').to_string(),
@@ -11966,6 +12045,7 @@ pub(crate) fn parse_stack_container(l: &str) -> Option<StackContainer> {
         running: p[3] == "true",
         project: label(4),
         service: label(5),
+        managed_by: label(6),
     })
 }
 
@@ -12021,17 +12101,38 @@ pub(crate) fn stack_rows_here(root: &std::path::Path) -> Vec<Check> {
 }
 
 /// [`stack_rows_here`], pure: leftovers leave `stack images` and get their
-/// own row.
+/// own row. A container the node agent made (`noo.managed-by=node-agent-go`,
+/// no compose service: the controller's own node backend and its door, or one
+/// left over from an earlier placement) is not the stack's: `noo upgrade
+/// --stack` neither makes nor replaces it, so `stack images` does not judge
+/// it and says so; the node's own rows (`leftover backends`, `door pin`)
+/// judge it.
 pub(crate) fn stack_rows(lock: Option<&[LockImage]>, containers: Result<Vec<StackContainer>, String>, active: Option<&ActiveServices>, prefix: &str) -> Vec<Check> {
     match containers {
         Err(e) => vec![stack_images_check(lock, Err(e), prefix)],
         Ok(cs) => {
+            let (agent, cs): (Vec<StackContainer>, Vec<StackContainer>) = cs.into_iter().partition(agent_made);
             let (stack, left) = split_leftovers(&cs, active);
-            let mut out = vec![stack_images_check(lock, Ok(&stack), prefix)];
+            let mut images = stack_images_check(lock, Ok(&stack), prefix);
+            if !agent.is_empty() {
+                let names: Vec<&str> = agent.iter().map(|c| c.name.as_str()).collect();
+                images.detail.push_str(&format!(
+                    "; not the stack's: {} container(s) the node agent made ({}), judged by the node's `leftover backends` row, not by this one",
+                    agent.len(),
+                    names.join(", ")
+                ));
+            }
+            let mut out = vec![images];
             out.extend(stack_leftovers_check(&left));
             out
         }
     }
+}
+
+/// A container the node agent made: its ownership label, and no compose
+/// service (compose owns any container that carries one).
+pub(crate) fn agent_made(c: &StackContainer) -> bool {
+    c.managed_by == "node-agent-go" && c.service.is_empty()
 }
 
 /// One object per row, every row (the default table's fold is not applied:
@@ -16014,6 +16115,43 @@ mod tests {
         assert!(own.contains("out.extend(unplaced_backends_check(n));"), "the row is in the run");
     }
 
+    /// A backend container the agent made beside an adopted lane is a WARN
+    /// naming it, its door, its age and when the agent removes it, with a
+    /// stop-backend that works; a retired backend's container is named with
+    /// its exact removal; a removal is a note; no report, no row.
+    #[test]
+    fn leftover_backends_row_names_the_container_its_age_and_what_happens() {
+        use serde_json::json;
+        let now = parse_rfc3339_unix("2026-12-21T10:00:00Z").unwrap();
+        let n = json!({"id": "ctrl", "leftover_backends": [{"backend": "ollama", "container": "noo-ollama", "sidecars": ["noo-stunnel-ollama"],
+            "created": "2026-11-25T10:00:00Z", "seen_since": "2026-12-21T09:55:00Z", "reason": "adopted", "removes_at": "2026-12-21T10:05:00Z"}]});
+        let c = leftover_backends_check(&n, now).expect("a row");
+        assert_eq!((c.name, c.verdict), ("leftover backends", Verdict::Warn));
+        assert!(c.detail.contains("`noo-ollama` (and its door `noo-stunnel-ollama`) on `ctrl` is left over from an earlier placement"), "{}", c.detail);
+        assert!(c.detail.contains("created 26d ago"), "{}", c.detail);
+        assert!(c.detail.contains("the node agent removes it after its 10 min grace (at `2026-12-21T10:05:00Z`)"), "{}", c.detail);
+        let r = c.remedy.as_deref().unwrap();
+        assert!(r.starts_with("noo cluster stop-backend ctrl ollama"), "{r}");
+        assert!(!r.contains("noo upgrade --stack") && !r.contains("-f"), "{r}");
+        // No removes_at: the agent will not remove it yet, and says so.
+        let n = json!({"id": "ctrl", "leftover_backends": [{"backend": "ollama", "container": "noo-ollama", "created": "2026-11-25T10:00:00Z", "reason": "adopted"}]});
+        assert!(leftover_backends_check(&n, now).unwrap().detail.contains("the node agent is not removing it yet"));
+        // A retired backend: reported, removed by hand, by its exact name.
+        let n = json!({"id": "node_a", "leftover_backends": [{"backend": "harness", "container": "noo-harness", "created": "2026-11-11T10:00:00Z", "reason": "retired"}]});
+        let c = leftover_backends_check(&n, now).unwrap();
+        assert!(c.detail.contains("`harness` is a backend this node agent no longer runs") && c.detail.contains("the agent does not remove it"), "{}", c.detail);
+        assert_eq!(c.remedy.as_deref(), Some("docker stop noo-harness && docker rm noo-harness   # on node_a"));
+        // Removed in the last 24 h: a note on an ok row.
+        let n = json!({"id": "ctrl", "leftover_backends": [], "removed_leftovers": [{"backend": "ollama", "containers": ["noo-ollama", "noo-stunnel-ollama"],
+            "reason": "adopted", "at": "2026-12-21T09:58:00Z", "by": "sweep"}]});
+        let c = leftover_backends_check(&n, now).unwrap();
+        assert_eq!(c.verdict, Verdict::Ok);
+        assert_eq!(c.detail, "no backend container left over from an earlier placement; removed `noo-ollama`, `noo-stunnel-ollama` on `ctrl` at `2026-12-21T09:58:00Z` by the node agent: left over from an earlier placement");
+        assert!(leftover_backends_check(&json!({"id": "ctrl"}), now).is_none(), "not reported: no guess");
+        let own = crate::test_src::own_code(include_str!("cluster_verify.rs"));
+        assert!(own.contains("out.extend(leftover_backends_check(n, now_unix));"), "the row is in the run");
+    }
+
     /// i1182a: a space bound to a Hugging Face model no node serves WARNs
     /// naming `embedding-space migrate`; a served space, an Ollama tag and an
     /// unread list do not.
@@ -18920,6 +19058,18 @@ mod mcp_file_store_tests {
             "{}",
             mcp_file_store_check(Some(&bus)).detail
         );
+        // A gateway that reports the capacity for calls in flight: in the
+        // same line, after the reply limit.
+        let mut capacity = body(true, json!(true), 0, 1 << 20);
+        capacity["bridge"]["in_flight_bytes"] = json!(64 << 20);
+        capacity["bridge"]["calls_per_key"] = json!(4);
+        assert!(
+            mcp_file_store_check(Some(&capacity)).detail.ends_with(
+                "; bridged calls: request ≤ 16 MiB, reply ≤ 16 MiB, ≤ 64 MiB in flight, ≤ 4 per key (other door requests ≤ 256 KiB)"
+            ),
+            "{}",
+            mcp_file_store_check(Some(&capacity)).detail
+        );
         let mut older = body(true, json!(true), 0, 1 << 20);
         older.as_object_mut().unwrap().remove("bridge");
         let c = mcp_file_store_check(Some(&older));
@@ -20160,7 +20310,7 @@ mod image_retention_row_tests {
         assert!(src.contains("checks.push(image_retention_row_here(&crate::envfile::repo_root()));"));
     }
     fn sc(name: &str, image: &str, id: &str, running: bool) -> StackContainer {
-        StackContainer { name: name.into(), config_image: image.into(), image_id: id.into(), running, project: String::new(), service: String::new() }
+        StackContainer { name: name.into(), config_image: image.into(), image_id: id.into(), running, project: String::new(), service: String::new(), managed_by: String::new() }
     }
 
     /// Captured fixtures (tests/fixtures/image-retention/README.md says
@@ -20336,7 +20486,7 @@ mod image_retention_row_tests {
             held: vec![crate::commands::image_retention::LocalImage { id: cur.clone(), refs: vec![format!("ghcr.io/noomesh/stunnel@sha256:{d}")] }],
         }];
         let c = |name: &str, image: &str, id: &str, svc: &str| StackContainer {
-            name: name.into(), config_image: image.into(), image_id: id.into(), running: true, project: "noomesh".into(), service: svc.into(),
+            name: name.into(), config_image: image.into(), image_id: id.into(), running: true, project: "noomesh".into(), service: svc.into(), managed_by: String::new(),
         };
         let cs = vec![
             c("noo-stunnel-ollama", "ghcr.io/noomesh/stunnel:v0.6.2", &old, "stunnel-ollama"),
@@ -20391,6 +20541,46 @@ mod image_retention_row_tests {
         let none = parse_stack_container("/x|i|sha256:1|true|<no value>|<no value>").unwrap();
         assert_eq!((none.project.as_str(), none.service.as_str()), ("", ""));
         assert!(STACK_INSPECT_FORMAT.contains(r#"{{index .Config.Labels "com.docker.compose.service"}}"#));
+        let made = parse_stack_container("/noo-ollama|ghcr.io/noomesh/ollama:v0.6.30|sha256:606f|true|pai-assistant||node-agent-go").unwrap();
+        assert_eq!((made.service.as_str(), made.managed_by.as_str()), ("", "node-agent-go"));
+        assert!(agent_made(&made));
+        assert!(STACK_INSPECT_FORMAT.ends_with(r#"{{index .Config.Labels "noo.managed-by"}}"#));
+    }
+
+    /// A container the node agent made (the controller's own node backend, or
+    /// one left over from an earlier placement) is not the stack's: `stack
+    /// images` does not fail on it, never prints `noo upgrade --stack` for it,
+    /// and names it apart. A compose service carrying the label is still the
+    /// stack's.
+    #[test]
+    fn stack_images_does_not_judge_a_container_the_node_agent_made() {
+        let d = "0fab7bd0".repeat(8);
+        let cur = format!("sha256:{}", "c".repeat(64));
+        let old = format!("sha256:606ff6d5aad3{}", "0".repeat(52));
+        let lock = vec![LockImage {
+            lock_ref: format!("ollama@sha256:{d}"),
+            held: vec![crate::commands::image_retention::LocalImage { id: cur.clone(), refs: vec![format!("ghcr.io/noomesh/ollama@sha256:{d}")] }],
+        }];
+        let c = |name: &str, id: &str, svc: &str, by: &str| StackContainer {
+            name: name.into(), config_image: format!("ghcr.io/noomesh/ollama@sha256:{d}"), image_id: id.into(), running: true,
+            project: "noomesh".into(), service: svc.into(), managed_by: by.into(),
+        };
+        let cs = vec![c("noo-ollama-embed", &cur, "ollama-embed", ""), c("noo-ollama", &old, "", "node-agent-go")];
+        let rows = stack_rows(Some(&lock), Ok(cs.clone()), None, "noo");
+        let si = rows.iter().find(|r| r.name == "stack images").unwrap();
+        assert_eq!(si.verdict, Verdict::Ok, "{si:?}");
+        assert!(si.detail.contains("not the stack's: 1 container(s) the node agent made (noo-ollama)"), "{}", si.detail);
+        assert!(si.remedy.as_deref() != Some("noo upgrade --stack"));
+        // Without the label it is judged as before: the FAIL with the roll.
+        let mut unlabelled = cs.clone();
+        unlabelled[1].managed_by = String::new();
+        let si = stack_rows(Some(&lock), Ok(unlabelled), None, "noo").remove(0);
+        assert_eq!(si.verdict, Verdict::Fail, "{si:?}");
+        // A compose service with the agent's label stays the stack's.
+        let mut compose = cs.clone();
+        compose[1].service = "ollama".into();
+        let si = stack_rows(Some(&lock), Ok(compose), None, "noo").remove(0);
+        assert_eq!(si.verdict, Verdict::Fail, "{si:?}");
     }
 
     #[test]

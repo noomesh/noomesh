@@ -1209,6 +1209,94 @@ mod tests {
         assert!(!once.contains(".send()"), "never repeated over another transport");
     }
 
+    /// A bridged tool call to `base` as `request` builds it for a node that
+    /// advertises the bus, with a bus client that has no server behind it: a
+    /// bus attempt fails at once and is reported as the node being
+    /// unreachable, so a test can see whether `send` took the bus.
+    async fn bridged_call_with_a_bus(base: &str, node: &str, args: usize) -> NodeRequest {
+        let path = "/api/mcp/files/call";
+        let mut req = NodeLink::for_test_server(base, node, &json!({}))
+            .request(Method::POST, path)
+            .json(&json!({"tool": "t", "arguments": {"blob": "a".repeat(args)}}))
+            .timeout(std::time::Duration::from_secs(10));
+        let cop = crate::node_rpc::control_op(&Method::POST, path).expect("a bridged call is a control op");
+        assert!(crate::node_rpc::reply_may_outgrow_bus(&cop));
+        req.bus = Some((crate::node_rpc::BusTarget { nats: crate::state::unconnected_bus().await, node: node.to_string() }, cop));
+        req.tunnel = None;
+        req
+    }
+
+    fn went_over_the_bus(e: &reqwest::Error) -> bool {
+        format!("{e:?}").contains("noo-node-unreachable")
+    }
+
+    /// A node with an HTTPS address that takes the connection and then drops
+    /// it: the request may have reached the node, so the error is the
+    /// answer. The call is not sent again, over the bus or over HTTPS.
+    /// Mutation: take the bus after any HTTPS error.
+    #[tokio::test]
+    async fn a_bridged_call_that_reached_the_node_over_https_is_not_sent_over_the_bus() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                drop(sock);
+            }
+        });
+        let req = bridged_call_with_a_bus(&format!("http://{addr}"), "https-drop-n", 64).await;
+        assert!(req.has_address);
+        let e = req.send().await.expect_err("the connection was dropped");
+        assert!(!e.is_connect(), "the connection was made: {e:?}");
+        assert!(!went_over_the_bus(&e), "the call may have reached the node; it must not go over the bus: {e:?}");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1, "one HTTPS attempt");
+    }
+
+    /// No connection could be made to the node's HTTPS address: nothing
+    /// reached it, so the bus is a first attempt (here it fails, the node is
+    /// reported unreachable).
+    #[tokio::test]
+    async fn a_bridged_call_with_no_connection_goes_over_the_bus_once() {
+        let addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let e = bridged_call_with_a_bus(&format!("http://{addr}"), "https-refused-n", 64)
+            .await
+            .send()
+            .await
+            .expect_err("nothing listens");
+        assert!(went_over_the_bus(&e), "{e:?}");
+    }
+
+    /// A node with no tunnel and no HTTPS address: a request over one bus
+    /// message is refused by name before anything is sent, and one within it
+    /// goes over the bus. Mutations: drop the size check in
+    /// `once_over_the_bus`; drop the outgrowing-route step from `send`.
+    #[tokio::test]
+    async fn a_bus_only_bridged_call_over_one_message_is_refused_before_anything_is_sent() {
+        let addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let mut big = bridged_call_with_a_bus(&format!("http://{addr}"), "bus-only-n", crate::node_rpc::BUS_BODY_LIMIT).await;
+        big.has_address = false;
+        let resp = big.send().await.expect("refused by the gateway itself");
+        assert_eq!(resp.status().as_u16(), 413);
+        let v: Value = resp.json().await.expect("a JSON refusal");
+        let e = v["error"].as_str().unwrap_or_default();
+        assert!(e.starts_with("request_too_large: ") && e.contains("bus-only-n is reached over the bus only"), "{e}");
+        let mut small = bridged_call_with_a_bus(&format!("http://{addr}"), "bus-only-n", 64).await;
+        small.has_address = false;
+        let e = small.send().await.expect_err("the bus has no server here");
+        assert!(went_over_the_bus(&e), "{e:?}");
+    }
+
     // ── streams: an idle bound, never a total one ──────────────────────
 
     /// The stream client is built with no total timeout and the idle bound;

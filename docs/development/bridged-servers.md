@@ -119,6 +119,64 @@ A caller that reads text only (chat, a scheduled run) gets a rendering in
 which an image reads `[image image/png 48 KiB]`: its type and size, never its
 data. Logs, audit rows and the call record hold counts and sizes only.
 
+## A changed tool list waits for an operator
+
+The hosting node re-lists a bridged server every few minutes and reports its
+tools to the controller. The controller keeps an **approved** copy of each
+server's list and the doors serve only that copy. When a server's list changes
+(a tool added or removed, an input schema or a description changed), the
+change is held as **pending**: callers keep the approved list until an operator
+confirms the change on the controller.
+
+- **A new registration.** The first list its node reports is approved by the
+  act of registering it, once, and audited as the first list.
+- **On upgrade to this version.** Every existing server's list, as the
+  controller holds it then, becomes its approved list. Nothing is raised for
+  what is already served; a change after that waits.
+- **A tool the server no longer offers** leaves what the doors serve at once
+  (it cannot be called) and is shown in the pending change.
+- **What counts as a change.** The mesh computes a digest over each tool's
+  name, input schema and description in a canonical form (key order and
+  spacing do not count). Nothing the server says about its own version decides
+  it.
+
+While a change waits, `noo mcp server list` and `show` say how many tools it
+touches, `noo cluster verify` prints a `bridged tool lists` warning row, and
+one operator alert is raised for that change. To review and confirm it:
+
+```bash
+noo mcp server upgrade srv_a                  # shows the change, then asks
+noo mcp server upgrade srv_a --yes --expect sha256:<digest>
+noo mcp server upgrade srv_a --reject         # keep the approved list
+```
+
+The command lists each tool added (`+`), removed (`-`) and changed (`~`),
+saying whether its input schema, its description or both changed, with a
+changed description shown before and after. It confirms only the list it
+showed: if the server changed again in between, the controller refuses and
+nothing is adopted. `--expect` pins that list from a script; without a
+terminal, `--yes` is required. A rejected list is not raised again; a further
+change is. Confirming does not re-register the server, re-enter a secret,
+change a placement or restart anything: the doors serve the new list at once,
+and a client with a session is told the list changed on its next request.
+Each step is in the audit log (`mcp_server_tools_pending`, `_confirmed`,
+`_rejected`, `_first_list`) with the actor, the digest and the counts.
+
+The same verb changes a registration in place from an export:
+`noo mcp export -f servers.yaml`, edit the server's entry, then
+`noo mcp server upgrade srv_a --from-file servers.yaml`. It shows each field
+that differs (`spec`, `kind`, `audience`, `note`, `enabled`), asks, and
+updates only those; a field the entry leaves out is kept, and the transport is
+not changed in place. Secrets are never part of it: a header names a `$NAME`
+the node resolves (`noo node mcp-secret set` on that node). If the server's
+tool list differs after the change, that waits for confirmation like any
+other. `noo mcp export` does not carry the approved list, and `noo mcp import`
+never approves one.
+
+This gates the tool LIST only. What an existing tool does can still change when
+the server changes; the server's audience, the identity it is sent and the
+node's sandbox bound what it may reach.
+
 ## For agents
 
 **Verify on every `tools/call`**, in this order. `initialize`,
@@ -235,3 +293,63 @@ with the tool taking its address; a tool that returns a large result returns it
 as a file (see [Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns)).
 `noo cluster verify` shows the effective limits in one line on its
 `MCP file store` row.
+
+## Calls in flight
+
+Two settings bound how much the gateway holds at once for bridged calls:
+
+| Setting | Default | Range | What it counts |
+|---|---|---|---|
+| `mcp_bridge.in_flight_mib` | 64 | 33 to 4096 | bytes held gateway-wide for bridged calls in flight: a request body over 256 KiB while it is read and sent, and a reply as it arrives |
+| `mcp_bridge.calls_per_key` | 4 | 1 to 64 | bridged tool calls one service key has in flight at once, at either door |
+
+Set them with `noo config set mcp_bridge '{"in_flight_mib": 128, "calls_per_key": 8}'`;
+a gateway restart applies them. A value outside its range is refused when
+written, naming the key. The lowest `in_flight_mib` (33) holds one call at the
+largest request and the largest reply, so a single call always runs when
+nothing else is in flight.
+
+How a call is counted:
+
+- The key is checked first. A caller without a valid key has nothing reserved
+  and no body read.
+- Before a byte of the body is read, a request whose `Content-Length` is over
+  256 KiB reserves that length and one of its key's calls. A request with no
+  `Content-Length` reserves the per-call maximum (`max_call_mib`) while it is
+  read. Once read, the reservation becomes the size received; a body that
+  turns out to be 256 KiB or less gives everything back.
+- A bridged `tools/call` of 256 KiB or less needs no bytes: it takes one of
+  its key's calls when it is dispatched.
+- A reply is counted as it arrives, chunk by chunk, until the call returns. It
+  is not reserved at its 17 MiB maximum up front: most replies are small, and
+  that reservation would let only three bridged calls run at once under the
+  default 64 MiB.
+- Everything is given back when the request ends, however it ends.
+
+A limit that is reached refuses at once; nothing waits for room. The refusal
+is named `bridge_busy`:
+
+- Before anything ran (the byte budget for a request body, or the key's
+  calls): a JSON-RPC error with code `-32031`, HTTP 200, whose message starts
+  `bridge_busy:` and names the setting and its value, for example
+  `bridge_busy: this key has 4 bridged tool calls in flight, the most
+  mcp_bridge.calls_per_key allows; nothing ran, retry when one of them has
+  answered`. `error.data` is `{"name": "bridge_busy", "limit":
+  "calls_per_key" | "request_bytes", "setting": "mcp_bridge.…", "limit_value":
+  N, "retry": true}`. Nothing reached the node, so a client may send the same
+  call again: after one of its own calls has answered for `calls_per_key`, or
+  after a short pause (a second or more, growing on repeats) for
+  `request_bytes`.
+- While a reply was being read (the byte budget filled while it arrived): a
+  tool error beginning `bridge_busy:` that says the tool ran and its reply was
+  not kept. The tool has run; sending the call again runs it again, so a
+  client retries only a call that is safe to repeat.
+
+`noo cluster verify` shows both settings on its `MCP file store` row
+(`≤ 64 MiB in flight, ≤ 4 per key`). The gateway's `/metrics` counts the
+refusals in `noo_mcp_bridge_busy_total{reason}` and shows the bytes held now in
+`noo_mcp_bridge_in_flight_bytes` (see
+[Monitoring](../operating/monitoring.md#the-gateway-metrics-endpoint)).
+
+Not built: waiting in a queue for room, a limit per bridged server, and
+streaming a request body to the node without holding it in the gateway.
