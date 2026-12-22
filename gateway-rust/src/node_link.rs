@@ -324,7 +324,7 @@ impl NodeLink {
         if self.base.is_empty() {
             let node: String = self.node_id.as_deref().unwrap_or("").chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-            return format!("{NO_ADDRESS_SCHEME}://{node}/no_https_address_and_no_live_tunnel");
+            return format!("{NO_ADDRESS_SCHEME}://{node}/{NO_ADDRESS_REASON}");
         }
         format!("{}{}", self.base.trim_end_matches('/'), path)
     }
@@ -696,7 +696,8 @@ impl NodeRequest {
                                 tracing::warn!(node = %node, error = %e, "call over the tunnel failed; reading over HTTPS once");
                                 crate::node_rpc::note_fallback(&count_key);
                             } else {
-                                return Err(crate::node_rpc::unreachable_error(node, "tunnel-lost").await);
+                                let reason = if matches!(e, crate::tunnel::TunnelError::Timeout { .. }) { TIMED_OUT } else { "tunnel-lost" };
+                                return Err(crate::node_rpc::unreachable_error(node, reason).await);
                             }
                         }
                     }
@@ -834,6 +835,50 @@ pub fn backend_stream_on(
 /// The scheme of [`NodeLink::url`] for a link with no address (the same one
 /// [`crate::node_rpc::unreachable_error`] uses): reqwest refuses it.
 const NO_ADDRESS_SCHEME: &str = "noo-node-unreachable";
+/// What that URL says.
+const NO_ADDRESS_REASON: &str = "no_https_address_and_no_live_tunnel";
+
+/// Did [`NodeRequest::send`] fail before anything was sent to the node? Only
+/// then may a call that must not run twice go to another node: no connection
+/// was made, the node has no address, nobody listens on its bus subject, or
+/// the message was never published. Every other error (a timeout, a lost
+/// connection or tunnel, a bus error) leaves open that the node has the call.
+pub(crate) fn nothing_sent(e: &reqwest::Error) -> bool {
+    if e.is_connect() {
+        return true;
+    }
+    unreachable_reason(e).is_some_and(|reason| {
+        matches!(reason, NO_ADDRESS_REASON | "no-responders" | "payload-too-large") || reason.starts_with(crate::node_rpc::NOT_SENT)
+    })
+}
+
+/// The reason a call over the bus or the tunnel gives when its time ran out.
+const TIMED_OUT: &str = "timeout";
+
+/// Did the time given to the call run out, on whichever transport it took?
+pub(crate) fn timed_out(e: &reqwest::Error) -> bool {
+    e.is_timeout() || unreachable_reason(e) == Some(TIMED_OUT)
+}
+
+/// A failed send as a caller may read it: what happened, without the node's
+/// address.
+pub(crate) fn send_error_text(e: reqwest::Error) -> String {
+    if let Some(reason) = unreachable_reason(&e) {
+        // What follows "not-sent" can name a file on the controller.
+        let reason = if reason.starts_with(crate::node_rpc::NOT_SENT) { crate::node_rpc::NOT_SENT } else { reason };
+        return format!("the node is unreachable ({reason})");
+    }
+    if e.is_connect() {
+        return "no connection to the node could be made".to_string();
+    }
+    e.without_url().to_string()
+}
+
+/// The reason token of an error made by [`crate::node_rpc::unreachable_error`]
+/// or for a link with no address.
+fn unreachable_reason(e: &reqwest::Error) -> Option<&str> {
+    e.url().filter(|u| u.scheme() == NO_ADDRESS_SCHEME).map(|u| u.path().trim_start_matches('/'))
+}
 
 /// A node reached only over its outbound transports, asked for something
 /// that needs a direct HTTPS address (`what`): which, and how to give it one.
@@ -1272,6 +1317,35 @@ mod tests {
             .await
             .expect_err("nothing listens");
         assert!(went_over_the_bus(&e), "{e:?}");
+    }
+
+    /// Which failures leave the node without the call. Mutation: read a bus
+    /// timeout, a bus error or a lost tunnel as "nothing was sent", or drop
+    /// one of the reasons that are.
+    #[tokio::test]
+    async fn only_a_failure_before_sending_says_nothing_was_sent() {
+        let not_sent = format!("{}: no signing key", crate::node_rpc::NOT_SENT);
+        for (reason, want) in [
+            // (reason, nothing was sent)
+            ("no-responders", true),
+            ("payload-too-large", true),
+            (not_sent.as_str(), true),
+            ("timeout", false),
+            ("bus-error", false),
+            ("tunnel-lost", false),
+        ] {
+            let e = crate::node_rpc::unreachable_error("node_a", reason).await;
+            assert_eq!(nothing_sent(&e), want, "{reason}: {e}");
+            assert_eq!(timed_out(&e), reason == "timeout", "{reason}: {e}");
+            // The caller reads the reason token, and nothing of a signing
+            // failure's own text.
+            let token = reason.split(':').next().unwrap_or_default();
+            assert_eq!(send_error_text(e), format!("the node is unreachable ({token})"));
+        }
+        // A node with no address and no live tunnel.
+        let e = NodeLink::for_test_server("", "node_a", &json!({})).request(Method::POST, "/api/mcp/srv_a/call").send().await.expect_err("nowhere to send it");
+        assert!(nothing_sent(&e), "{e}");
+        assert_eq!(send_error_text(e), format!("the node is unreachable ({NO_ADDRESS_REASON})"));
     }
 
     /// A node with no tunnel and no HTTPS address: a request over one bus

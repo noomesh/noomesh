@@ -545,6 +545,13 @@ fn failure_reason(kind: async_nats::client::RequestErrorKind) -> &'static str {
     }
 }
 
+/// Begins the reason of a bus call that failed before it was published.
+pub(crate) const NOT_SENT: &str = "not-sent";
+
+fn not_sent(why: String) -> String {
+    format!("{NOT_SENT}: {why}")
+}
+
 /// One control call over the bus. `Ok` carries whatever the node answered,
 /// including a refusal (403) or an error status from the handler; `Err` is a
 /// transport failure, with a short reason.
@@ -554,7 +561,7 @@ pub async fn call(
     body: &[u8],
     timeout: Option<Duration>,
 ) -> Result<BusReply, String> {
-    let signer = leaf_signer()?;
+    let signer = leaf_signer().map_err(not_sent)?;
     call_with(t, cop, body, timeout, signer.as_ref()).await
 }
 
@@ -568,7 +575,7 @@ pub async fn call_with(
     let total = timeout.unwrap_or(if cop.asynchronous { DEFAULT_ASYNC } else { DEFAULT_SYNC }).min(MAX_TIMEOUT);
     let op_id = if cop.asynchronous { format!("op{}", uuid::Uuid::new_v4().simple()) } else { String::new() };
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let env = build_envelope(signer, cop, &t.node, &op_id, total, body, now_unix(), &nonce)?;
+    let env = build_envelope(signer, cop, &t.node, &op_id, total, body, now_unix(), &nonce).map_err(not_sent)?;
 
     let mut headers = async_nats::HeaderMap::new();
     headers.insert("Noo-Envelope", env.to_string());

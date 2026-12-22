@@ -623,6 +623,9 @@ func (s *Supervisor) restartForSecrets(srv *server) {
 // the missing reference. A server whose start failed is started again here
 // only when its secrets changed since that attempt; every other retry stays
 // with Apply.
+//
+// NotStarted tells a call that never reached the server from one that may
+// have run.
 func (s *Supervisor) Call(ctx context.Context, id, tool string, args json.RawMessage) (json.RawMessage, error) {
 	s.mu.Lock()
 	srv, ok := s.live[id]
@@ -637,10 +640,10 @@ func (s *Supervisor) Call(ctx context.Context, id, tool string, args json.RawMes
 	}
 	s.mu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("no MCP server %q is placed on this node", id)
+		return nil, &notStartedError{fmt.Errorf("no MCP server %q is placed on this node", id)}
 	}
 	if client == nil {
-		return nil, fmt.Errorf("MCP server %q is not running: %s", id, lastErr)
+		return nil, &notStartedError{fmt.Errorf("MCP server %q is not running: %s", id, lastErr)}
 	}
 	return client.CallTool(ctx, tool, args)
 }
