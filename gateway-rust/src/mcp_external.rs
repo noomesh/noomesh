@@ -1915,3 +1915,41 @@ mod admit_order_tests {
         assert!(r.is_err());
     }
 }
+
+#[cfg(test)]
+mod bridged_call_limit_tests {
+    use super::*;
+
+    /// A bridged `tools/call` at the user door takes one of its key's calls
+    /// (`mcp_bridge.calls_per_key`) before anything runs: with the key's one
+    /// call already in flight, the next is answered `bridge_busy` naming that
+    /// limit, under its own id. On a real catalogue (`NOO_TEST_DSN`): the
+    /// door reads the registered servers to know the call is bridged.
+    #[tokio::test]
+    async fn a_bridged_call_past_its_keys_limit_is_refused_busy_at_the_user_door() {
+        let Some(db) = crate::repo::node_model_set_retry::test_pool().await else {
+            eprintln!("NOO_TEST_DSN unset: the user door's per-key bridged call limit not exercised");
+            return;
+        };
+        let server = format!("rhbusyu{}", std::process::id());
+        crate::repo::mcp_approvals::register_server_for_test(&db, &server).await;
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        let gate = crate::mcp_inflight::Gate::new(&crate::config::McpBridgeConfig { calls_per_key: 1, ..Default::default() });
+        let (door, most) = (256 << 10, 16 << 20);
+        let mut first = gate.admit("svc:k1", Some(100), door, most).expect("a small request");
+        first.bridged_call().expect("the key's one call");
+        let mut ticket = gate.admit("svc:k1", Some(100), door, most).expect("a small request");
+        let caller = Caller { consumer: "svc:k1".into(), user: "alice".into(), user_scopes: Vec::new(), user_role: crate::auth::Role::User };
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": format!("mcp_{server}_t"), "arguments": {}}}).to_string();
+        let resp = handle_rpc(&state, &headers, caller, body.as_bytes(), &mut ticket).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        crate::repo::mcp_approvals::forget_server_for_test(&db, &server).await;
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["id"], json!(7), "{v}");
+        assert_eq!(v["error"]["code"], json!(crate::mcp_inflight::ERR_BRIDGE_BUSY), "{v}");
+        assert_eq!(v["error"]["data"]["limit"], json!("calls_per_key"), "{v}");
+        drop(first);
+    }
+}

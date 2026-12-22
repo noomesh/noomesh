@@ -544,6 +544,18 @@ mod tests {
         assert!(empty.served.is_empty());
     }
 
+    /// An approved list that is empty is still an approved list: a later
+    /// report with tools is a change that waits for an operator, and nothing
+    /// new is served meanwhile. Mutation: read an empty approved list as no
+    /// list, so the next report is adopted as a first list.
+    #[test]
+    fn an_empty_approved_list_holds_a_later_list_for_an_operator() {
+        let gate = Gate { approved: Some(Vec::new()), ..Default::default() };
+        let d = on_report(&gate, base());
+        assert!(matches!(d.outcome, Outcome::Raised(_)), "{:?}", d.outcome);
+        assert!(d.served.is_empty(), "{:?}", d.served);
+    }
+
     /// An upgrade acts only on the digest the operator was shown: a stale
     /// one, or nothing pending, is refused and adopts nothing. The prefix may
     /// be left off. Mutation: accept any digest, or a prefix of one.

@@ -126,3 +126,21 @@ func TestStopBackendRemovesADoorLeftAlone(t *testing.T) {
 		t.Fatalf("status %d removed %v: %s", w.Code, *removed, w.Body.String())
 	}
 }
+
+// The leftover path is only for a backend an adopted lane serves: for a
+// backend no lane serves, the container this agent made is the placement's
+// own, and the operator's stop with the leftover flag never removes it as a
+// leftover.
+func TestStopBackendLeftoverFlagWithNoAdoptedLaneRemovesNothing(t *testing.T) {
+	cs := append(agentMadeOllama(), dockerpkg.ManagedContainer{ID: "id-llamacpp", Name: dockerpkg.ContainerNameFor("llamacpp"),
+		Labels: map[string]string{"noo.managed-by": "node-agent-go", "noo.backend": "llamacpp"}})
+	s, removed, guards := leftoverServer(t, cs)
+	w := httptest.NewRecorder()
+	s.handleStopBackend(w, stopBody(`{"backend":"llamacpp","leftover":true}`, "node-a"))
+	if len(*removed) != 0 || len(*guards) != 0 {
+		t.Fatalf("status %d removed %v guards %+v: %s", w.Code, *removed, *guards, w.Body.String())
+	}
+	if w.Code == http.StatusOK {
+		t.Fatalf("answered 200 with no adopted lane: %s", w.Body.String())
+	}
+}
