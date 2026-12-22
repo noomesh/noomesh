@@ -237,6 +237,7 @@ mod chat_affinity;
 mod chat_context;
 mod context_cut;
 mod node_tier;
+mod node_timing;
 mod operator_alert;
 mod posture;
 mod preflight;
@@ -510,6 +511,11 @@ async fn main() -> Result<()> {
             tracing::error!("{msg}");
             eprintln!("noo-gateway: {msg}");
             std::process::exit(2);
+        }
+        // A node timing outside its limits, or a key that is not a setting, is
+        // refused by name, not a reason to stay down: it is not delivered.
+        for why in crate::node_timing::load_refusals(&yaml) {
+            tracing::error!("node_timing_refused: {why}; not delivered (nodes get the default of a setting that is refused)");
         }
     }
 
