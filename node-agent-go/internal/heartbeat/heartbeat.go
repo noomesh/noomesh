@@ -175,6 +175,11 @@ type Reporter struct {
 	// keys it declares, which it refused and why, sent as `node_local`.
 	nodeLocal atomic.Pointer[func() any]
 
+	// nodeTiming reports the controller-delivered timing settings in force
+	// here (reconcile.NodeTimingReport), sent as `node_timing`:
+	// {leftover_grace_secs, reconcile_every_secs}. nil = not wired.
+	nodeTiming atomic.Pointer[func() any]
+
 	// backendCaps reports the backend containers' capability set and what
 	// the node's environment asked for that is not grantable, sent as
 	// `backend_caps`. nil = not wired (no Docker backends here).
@@ -447,6 +452,17 @@ func (r *Reporter) SetOllamaVerify(f func() any) { r.ollamaVerify.Store(&f) }
 
 // SetNodeLocal installs the provider of `node_local`.
 func (r *Reporter) SetNodeLocal(f func() any) { r.nodeLocal.Store(&f) }
+
+// SetNodeTiming installs the provider of `node_timing`.
+func (r *Reporter) SetNodeTiming(f func() any) { r.nodeTiming.Store(&f) }
+
+func (r *Reporter) nodeTimingReport() any {
+	f := r.nodeTiming.Load()
+	if f == nil || *f == nil {
+		return nil
+	}
+	return (*f)()
+}
 
 func (r *Reporter) nodeLocalReport() any {
 	f := r.nodeLocal.Load()

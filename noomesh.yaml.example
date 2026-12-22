@@ -203,6 +203,14 @@ inference:
 heartbeat:
   tz: America/New_York
 
+# Node agent timings, set here once: the controller delivers them to every
+# node, and no node's own file is edited. `noo config set node_timing '{...}'`
+# applies without a restart. Out of range, or another key, is refused. These
+# are the defaults (docs/reference/config.md, `node_timing`).
+# node_timing:
+#   leftover_grace_secs: 600    # 120 to 86400
+#   reconcile_every_secs: 300   # 30 to 300
+
 cluster:
   default_backend: vllm
   backends:

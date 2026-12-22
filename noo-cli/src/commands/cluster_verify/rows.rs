@@ -1600,7 +1600,7 @@ pub(crate) const ROWS: &[Row] = &[
         name: "leftover backends",
         scope: Scope::Node,
         verdicts: &[Verdict::Warn],
-        meaning: "Whether a backend container the node agent made is left over from an earlier placement: its backend is now served by the node's adopted runtime (the stack's, or a Mac's native one), so the agent removes the container and its door after a 10-minute grace; or its backend is one this agent no longer runs, which is reported and never removed. Each removal of the last 24 h is noted.",
+        meaning: "Whether a backend container the node agent made is left over from an earlier placement: its backend is now served by the node's adopted runtime (the stack's, or a Mac's native one), so the agent removes the container and its door after the leftover grace (10 minutes unless `node_timing.leftover_grace_secs` in the controller's noomesh.yaml says otherwise); or its backend is one this agent no longer runs, which is reported and never removed. Each removal of the last 24 h is noted.",
         clears: "Wait for the grace, or `noo cluster stop-backend <node> <backend>` removes it now (the adopted runtime keeps serving); a retired backend's container: `docker stop <name> && docker rm <name>` on the node.",
         findings: &[],
         shown_as: None,

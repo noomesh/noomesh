@@ -80,7 +80,7 @@ func (s *Server) stopLeftoverBeside(w http.ResponseWriter, r *http.Request, back
 		"why", "operator stop-backend: left over from an earlier placement beside the adopted "+runtime+" runtime")
 	removed, err := remove(r.Context(), g, l)
 	if len(removed) > 0 {
-		backendreap.RecordRemovedLeftover(backend, removed, "adopted", "stop-backend", time.Now())
+		backendreap.RecordRemovedLeftover(backend, l.Key(), removed, "adopted", "stop-backend", time.Now())
 	}
 	if err != nil {
 		slog.Warn("stop_backend.remove_leftover_failed", "backend", backend, "removed", removed, "error", err)

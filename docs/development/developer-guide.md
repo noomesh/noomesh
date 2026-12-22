@@ -477,11 +477,16 @@ A timer that is also an operator setting keeps its shipped default pinned in
 the setting is a key in `noomesh.yaml` (such as the `alerts` section): the
 `default_*` function in `config.rs` that gives the default is the `NAMED` row,
 keyed on that function's name, and the bounds are clamped where the value is
-read. On the node agent it is a node-local key (the Ollama re-verify,
-`NOO_OLLAMA_VERIFY_EVERY_S`): declare it in the node-local `Keys` with a range
-check, document it in the node's local file section, and never add it to the
-rendered agent env, whose older appliers refuse a key they do not know. Either
-way the limits are bounds on a setting, not timers: name them without the timer
+read. A timer of the node agent is set on the controller too, under
+`node_timing` (the leftover grace, the reconcile tick): add it to `SETTINGS` in
+`gateway-rust/src/node_timing.rs` and to `applyNodeTiming` in
+`node-agent-go/internal/reconcile/node_timing.go` with the same default and
+limits. Desired-config delivers it, both sides check the range, and a side that
+predates it leaves the node on the default. The Ollama re-verify
+(`NOO_OLLAMA_VERIFY_EVERY_S`) is a node-local key instead: declared in the
+node-local `Keys` with a range check, documented in the node's local file
+section, and never in the rendered agent env, whose older appliers refuse a key
+they do not know. Either way the limits are bounds on a setting, not timers: name them without the timer
 keywords above (`LOWEST` and `HIGHEST` in Rust, `...LowestSecs` and
 `...HighestSecs` in Go, not `MIN_INTERVAL`), because a keyword in the name
 counts them as timers. Say in the doc what a value too short and a value too

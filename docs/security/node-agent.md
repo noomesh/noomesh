@@ -38,6 +38,7 @@ an allow-list.
 | Call a tool on a placed MCP server, read logs, read metrics, run inference, clean disk, restart the agent | Controller identity required — see [Who is the controller](#who-is-the-controller) |
 | Preseed a model weight from the controller's store | Only against a **digest the controller states in its artifact manifest** |
 | Benchmark the running chat model (`POST /bench`) | Controller identity required, one bench at a time, 600 s in all — see [Harness profile](#harness-profile) |
+| Set two of the agent's timings (desired-config `node_timing`: the leftover grace, 120 to 86400 s, and the reconcile tick, 30 to 300 s) | Those two whole numbers and nothing else, held in memory: no other name is read, nothing is written to the node's config or environment, and a value outside its range is refused on the node with the one in force kept — see [`node_timing`](../reference/config.md#node_timing--node-agent-timings-delivered-to-every-node-gateway) |
 | Set the node's harness profile (desired-config `harness_profile`) | Numbers and enums the agent applies to its own bounds; the env on the box still wins — see [Harness profile](#harness-profile) |
 | Have a backend container removed after an explicit unplace (desired-config `unplaced`) | Only that node's own record, at most 24 h old, seen on two consecutive good reads, for a container the agent labelled and named, created before the unplace — see [Removing a backend after an unplace](#removing-a-backend-after-an-unplace) |
 
@@ -843,7 +844,9 @@ agent stops a backend on one only when all of these hold:
 - the read is good: desired-config answered and decoded, it names the node,
   and the controller is not away; and it is not the first good read since
   the agent started;
-- the same record (backend, role, time) was in two consecutive good reads;
+- the same record (backend, role, time) was in two consecutive good reads (one
+  reconcile interval apart when no event asks for a pass, so a shorter
+  `node_timing.reconcile_every_secs` shortens this wait too);
 - the controller lists `reap_unplaced_backends` in `gateway_features`;
 - no placement of the backend remains;
 - the container carries `noo.managed-by=node-agent-go` and
@@ -886,11 +889,14 @@ sweeps them. It removes a container only when all of these hold:
 - it is not the agent's first or second good read since it started (an apply
   that replaces the agent restarts it, and the count starts again), and Docker
   is not creating or removing the container or its door;
-- all of the above held on three consecutive passes and for at least 10
-  minutes since this agent run first saw it (two passes after the first at the
-  default 5-minute interval; quicker passes never shorten it). A pass that
-  ended early, a runtime that went down (a stack upgrade recreates it) or a new
-  container id starts the count again;
+- all of the above held on three consecutive passes and for at least the grace,
+  10 minutes by default, since this agent run first saw it (two passes after
+  the first at the default 5-minute interval; quicker passes never shorten it).
+  A pass that ended early, a runtime that went down, a stack runtime that was
+  recreated since the last pass (a stack upgrade; its container id changed,
+  however quickly it came back) or a new container id starts the count again. A
+  Mac's native runtime has no container id: its restart starts the count again
+  only when a pass finds it down;
 - the host guard: desired-config's node id is this agent's node id;
 - the adopted runtime is read again right before the removal and still serves
   the backend (the first read is at the start of the pass); if it does not
@@ -906,14 +912,38 @@ removes them by id (a stop timeout, no force). Volumes, bind-mounted model
 data, the PKI directory and images are never touched. Each removal logs
 `reconcile.removing_leftover_backend` with the container id, its labels and
 why, and is on the heartbeat for 24 h (`removed_leftovers`); each leftover is
-on it while it runs (`leftover_backends`), and `noo cluster verify` names it
-in the `leftover backends` row with its age and when it is removed. `noo
+on it while it runs (`leftover_backends`, with its container id, and off it as
+soon as the agent has removed it), and `noo cluster verify` names it in the
+`leftover backends` row with its age, the node's grace and when it is removed. `noo
 cluster stop-backend <node> <backend>` removes it at once: for a backend an
 adopted runtime serves, the agent removes the container it made by the same
 ownership rules and host guard (the call's addressed node is this node), and
 leaves the runtime alone; with no such container it refuses as before
 (`backend_runtime_unmanaged`). Only `stop-backend` sends that request; other
 stop callers keep their meaning.
+
+**How long the agent waits** is two settings of the controller's
+`noomesh.yaml`, delivered to every node with its desired state:
+`node_timing.leftover_grace_secs` (120 to 86400; unset, 600) and
+`node_timing.reconcile_every_secs` (30 to 300; unset, 300), how often a pass
+runs when no event asks for one. A node applies a change in the pass that reads
+it, with no restart; nothing on the node declares them. How to set them, when
+they apply and how releases mix is in the
+[`node_timing` reference](../reference/config.md#node_timing--node-agent-timings-delivered-to-every-node-gateway).
+
+The three consecutive passes are not a setting: they hold at any grace, so at
+the default tick a grace under 600 still takes about 10 minutes, and removal
+within about 2 minutes needs a grace of 120 and a tick of 60 or less. The tick
+is never longer than half of `NOO_OLLAMA_VERIFY_EVERY_S`. The agent checks both
+ranges itself: a value out of range or not a whole number is refused and logged
+once, and the value in force stays.
+
+The grace counts from when this agent run first saw the leftover, so a shorter
+one includes the time already passed: lowering it can remove an eligible
+leftover on the next pass. A return from a longer grace to the default does the
+same (`null`, a value out of range in the controller's file, or a controller
+that predates the key). The controller refuses a misspelled key when it is
+written.
 
 A container whose `noo.backend` names a backend this agent does not run at all
 (a retired backend key) is reported in the same row and never removed: on an
@@ -1341,7 +1371,8 @@ Ollama on a Mac is report-only), a hand pull is not.
 is `600` (10 minutes). Declare it in the node's local file,
 `/etc/noo-node-agent.local.env`, and restart the agent (the agent reads it
 once, at start). A model is due once that long has passed since its last
-check. The reconcile pass that runs the checks ticks every 5 minutes, or every
+check. The reconcile pass that runs the checks ticks every 5 minutes (or the
+controller's shorter [`node_timing.reconcile_every_secs`](../reference/config.md#node_timing--node-agent-timings-delivered-to-every-node-gateway)), or every
 half of this setting when that is shorter, so at the default the tick is still
 5 minutes and a model is checked within 1.5 times the setting. A check that has
 run longer than the setting lets the next model's check start beside it.

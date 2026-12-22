@@ -13,9 +13,10 @@
 //     NEVER removed: an absent placement is not an instruction.
 //   - `leftover_backends`: each backend container the agent made that an
 //     adopted lane has replaced, or whose backend this agent no longer runs
-//     (`{backend, container, sidecars, created, seen_since, reason,
-//     removes_at?}`). Reason `adopted` is removed by the reconciler's sweep
-//     after the grace (`removes_at`); reason `retired` is reported only.
+//     (`{backend, container, container_id?, sidecars, created, seen_since,
+//     reason, removes_at?, grace_secs?}`). Reason `adopted` is removed by the
+//     reconciler's sweep after the grace (`removes_at`); reason `retired` is
+//     reported only. One the agent removed is off the list from then on.
 //   - `removed_leftovers`: each one the sweep or `noo cluster stop-backend`
 //     removed (`{backend, containers, reason, at, by}`), kept 24 h.
 //
@@ -25,6 +26,7 @@
 package backendreap
 
 import (
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -52,9 +54,12 @@ type Orphan struct {
 // Leftover is one backend container the agent made that no placement of
 // this node runs any more (see the package comment).
 type Leftover struct {
-	Backend   string   `json:"backend"`
-	Container string   `json:"container"`
-	Sidecars  []string `json:"sidecars,omitempty"`
+	Backend   string `json:"backend"`
+	Container string `json:"container"`
+	// ContainerID is Docker's id of Container, so a removed container is
+	// told from a new one under the same name. An older agent sends none.
+	ContainerID string   `json:"container_id,omitempty"`
+	Sidecars    []string `json:"sidecars,omitempty"`
 	// Created is the container's creation time; SeenSince when this agent
 	// run first judged it a leftover (RFC 3339).
 	Created   string `json:"created"`
@@ -64,6 +69,9 @@ type Leftover struct {
 	Reason string `json:"reason"`
 	// RemovesAt is when the sweep removes it; absent when it will not.
 	RemovesAt string `json:"removes_at,omitempty"`
+	// GraceSecs is this node's leftover grace, sent with RemovesAt. An older
+	// agent sends none; its grace is 600.
+	GraceSecs int `json:"grace_secs,omitempty"`
 }
 
 // RemovedLeftover is one leftover the agent removed. By is `sweep` (the
@@ -75,6 +83,8 @@ type RemovedLeftover struct {
 	At         string   `json:"at"`
 	By         string   `json:"by"`
 	at         time.Time
+	// id is the container id the leftover was reported under.
+	id string
 }
 
 var (
@@ -88,21 +98,64 @@ var (
 	removedLeft     []RemovedLeftover
 )
 
-// SetLeftovers replaces the leftover list with the latest judgement.
+// afterRemoval is entry e once r is removed. An entry of another container id
+// is unchanged. Everything it names removed: false, no entry. A door that
+// stayed when its backend container went is still running, so the entry names
+// the door until the next judgement does (its own age and removal time are
+// not known here).
+func afterRemoval(e Leftover, r RemovedLeftover) (Leftover, bool) {
+	if r.id == "" || e.ContainerID != r.id {
+		return e, true
+	}
+	var left []string
+	for _, n := range append([]string{e.Container}, e.Sidecars...) {
+		if !slices.Contains(r.Containers, n) {
+			left = append(left, n)
+		}
+	}
+	if len(left) == 0 {
+		return Leftover{}, false
+	}
+	return Leftover{Backend: e.Backend, Container: left[0], Sidecars: left[1:], SeenSince: e.SeenSince, Reason: e.Reason}, true
+}
+
+// SetLeftovers replaces the leftover list with the latest judgement, less
+// what was removed since the containers it judged were listed (a stop-backend
+// call can remove one while a pass runs).
 func SetLeftovers(list []Leftover) {
 	mu.Lock()
 	defer mu.Unlock()
-	leftovers = append([]Leftover{}, list...)
+	leftovers = []Leftover{}
+	for _, e := range list {
+		keep := true
+		for _, r := range removedLeft {
+			if e, keep = afterRemoval(e, r); !keep {
+				break
+			}
+		}
+		if keep {
+			leftovers = append(leftovers, e)
+		}
+	}
 	sort.Slice(leftovers, func(i, j int) bool { return leftovers[i].Container < leftovers[j].Container })
 	leftoversJudged = true
 }
 
-// RecordRemovedLeftover adds one removal at now.
-func RecordRemovedLeftover(backend string, containers []string, reason, by string, now time.Time) {
+// RecordRemovedLeftover adds one removal at now, of the leftover reported
+// under container id, and takes what it removed off the leftover list.
+func RecordRemovedLeftover(backend, id string, containers []string, reason, by string, now time.Time) {
 	mu.Lock()
 	defer mu.Unlock()
-	removedLeft = append(removedLeft, RemovedLeftover{Backend: backend, Containers: append([]string{}, containers...),
-		Reason: reason, At: now.UTC().Format(time.RFC3339), By: by, at: now})
+	r := RemovedLeftover{Backend: backend, Containers: append([]string{}, containers...),
+		Reason: reason, At: now.UTC().Format(time.RFC3339), By: by, at: now, id: id}
+	removedLeft = append(removedLeft, r)
+	kept := []Leftover{}
+	for _, e := range leftovers {
+		if e, keep := afterRemoval(e, r); keep {
+			kept = append(kept, e)
+		}
+	}
+	leftovers = kept
 }
 
 // ReportLeftovers is what the heartbeat sends: the leftovers with whether a

@@ -38,10 +38,14 @@ import (
 //     container is not being created or removed (Docker state `created` or
 //     `removing`);
 //  5. the grace: rules 1-4 held on leftoverPasses consecutive passes AND for
-//     at least leftoverGrace since this agent run first saw it. A pass that
-//     ended early (a failed read, Docker not answering), a lane that went
-//     down (a stack upgrade recreates it), or a different container id
-//     starts the count again;
+//     at least the grace (leftoverPeriod: the controller's
+//     node_timing.leftover_grace_secs, 10 minutes by default, never under
+//     2) since this agent run first saw it. A shorter grace counts the time
+//     already seen, so it can be over on the next pass. A pass that ended
+//     early (a failed read, Docker not answering), a lane that went down, a
+//     stack runtime recreated since the last pass (another container id,
+//     however quickly it came back), or a different container id of the
+//     leftover starts the count again;
 //  6. the host guard: desired-config's node id is this agent's node id;
 //  7. the adopted lane is read again right before the removal and still
 //     serves the backend (a failed read keeps it, and its grace starts
@@ -63,18 +67,19 @@ import (
 // bind-mounted model data, the PKI dir and images are never touched. Each
 // removal is logged with the container id, its labels and why, and is on the
 // heartbeat for 24 h (`removed_leftovers`); each leftover is on it while it
-// runs (`leftover_backends`), read by `noo cluster verify`'s `leftover
-// backends` row.
+// runs (`leftover_backends`, until the removal), read by the `leftover
+// backends` row of `noo cluster verify`.
 
 // leftoverFeature is the gateway_features entry that lets the sweep act.
 const leftoverFeature = "remove_agent_leftovers"
 
-// leftoverGrace and leftoverPasses: two passes after the first sighting at
-// the default interval (defaultInterval, 5 min), and never less than 10
-// minutes however often nudges run a pass. Long enough that a container
-// being created or handed over is never caught mid-way (a handover
-// finishes within one pass); short enough that a GPU reservation is not held
-// for an afternoon.
+// leftoverGrace is the grace unless the controller delivers another
+// (`node_timing.leftover_grace_secs`; node_timing.go); leftoverPasses is not
+// a setting. By default: two passes after the first sighting at the default
+// interval (defaultInterval, 5 min), and never less than 10 minutes however
+// often nudges run a pass. Long enough that a container being created or
+// handed over is never caught mid-way (a handover finishes within one pass);
+// short enough that a GPU reservation is not held for an afternoon.
 const (
 	leftoverGrace  = 10 * time.Minute
 	leftoverPasses = 3
@@ -88,6 +93,8 @@ const (
 
 // leftoverStreak is one container's run of consecutive leftover judgements.
 type leftoverStreak struct {
+	// runtime is the adopted runtime's container id the streak began beside.
+	runtime  string
 	first    time.Time
 	passes   int
 	lastPass uint64
@@ -147,13 +154,17 @@ type leftoverInput struct {
 	native         map[string]string
 	containers     []dockerpkg.ManagedContainer
 	now            time.Time
+	// runtimeID is the adopted runtime's container id ("" when it has none:
+	// a native one); runtimeUnread: it could not be read this pass.
+	runtimeID     string
+	runtimeUnread bool
 }
 
 // goodLeftoverRead is rule 3 and the host guard: a removal may follow this
 // read at all.
 func goodLeftoverRead(in leftoverInput) bool {
 	d := in.desired
-	if d == nil || d.Node == nil || in.controllerAway || !slices.Contains(d.GatewayFeatures, leftoverFeature) {
+	if d == nil || d.Node == nil || in.controllerAway || in.runtimeUnread || !slices.Contains(d.GatewayFeatures, leftoverFeature) {
 		return false
 	}
 	return dockerpkg.HostGuard{About: d.Node.NodeID, Self: in.self}.Check() == nil
@@ -168,6 +179,10 @@ func inFlight(c dockerpkg.ManagedContainer) bool {
 // streaks, and returns the ones to remove now and the heartbeat report.
 func (r *Reconciler) judgeLeftovers(in leftoverInput) ([]leftoverFound, []backendreap.Leftover) {
 	good := goodLeftoverRead(in)
+	grace := r.leftoverPeriod()
+	// When the sweep acts at the earliest on the ticker alone: the grace, or
+	// the passes it also needs when those take longer.
+	due := max(grace, (leftoverPasses-1)*r.tickInterval())
 	next := map[string]*leftoverStreak{}
 	var acts []leftoverFound
 	report := []backendreap.Leftover{}
@@ -178,8 +193,8 @@ func (r *Reconciler) judgeLeftovers(in leftoverInput) ([]leftoverFound, []backen
 		}
 		key := f.lf.Key()
 		st := r.leftoverSeen[key]
-		if st == nil || st.lastPass+1 != r.passSeq {
-			st = &leftoverStreak{first: in.now}
+		if st == nil || st.lastPass+1 != r.passSeq || (f.reason == leftoverAdopted && st.runtime != in.runtimeID) {
+			st = &leftoverStreak{first: in.now, runtime: in.runtimeID}
 		}
 		st.passes++
 		st.lastPass = r.passSeq
@@ -195,20 +210,22 @@ func (r *Reconciler) judgeLeftovers(in leftoverInput) ([]leftoverFound, []backen
 			next[key] = st
 		}
 		entry := backendreap.Leftover{
-			Backend:   f.lf.Backend,
-			Container: c.Name,
-			Created:   time.Unix(c.Created, 0).UTC().Format(time.RFC3339),
-			SeenSince: st.first.UTC().Format(time.RFC3339),
-			Reason:    f.reason,
+			Backend:     f.lf.Backend,
+			Container:   c.Name,
+			ContainerID: key,
+			Created:     time.Unix(c.Created, 0).UTC().Format(time.RFC3339),
+			SeenSince:   st.first.UTC().Format(time.RFC3339),
+			Reason:      f.reason,
 		}
 		if !f.lf.DoorOnly() {
 			entry.Sidecars = f.lf.DoorNames()
 		}
 		if removable {
-			entry.RemovesAt = st.first.Add(leftoverGrace).UTC().Format(time.RFC3339)
+			entry.RemovesAt = st.first.Add(due).UTC().Format(time.RFC3339)
+			entry.GraceSecs = int(grace / time.Second)
 		}
 		report = append(report, entry)
-		if removable && r.goodReads >= 2 && st.passes >= leftoverPasses && !in.now.Before(st.first.Add(leftoverGrace)) {
+		if removable && r.goodReads >= 2 && st.passes >= leftoverPasses && !in.now.Before(st.first.Add(grace)) {
 			acts = append(acts, f)
 		}
 	}
@@ -240,6 +257,10 @@ func (r *Reconciler) sweepAgentLeftovers(ctx context.Context, t *tick) bool {
 		slog.Warn("reconcile.docker_list_failed", "error", err, "effect", "no leftover sweep this pass")
 		return true
 	}
+	runtimeID, err := r.adoptedID(ctx)
+	if err != nil {
+		slog.Warn("reconcile.adopted_runtime_unread", "error", err, "effect", "no leftover is removed this pass; the grace starts again")
+	}
 	away, _ := ctrlreach.Down()
 	now := r.reapClock()
 	acts, report := r.judgeLeftovers(leftoverInput{
@@ -249,6 +270,8 @@ func (r *Reconciler) sweepAgentLeftovers(ctx context.Context, t *tick) bool {
 		native:         t.native,
 		containers:     containers,
 		now:            now,
+		runtimeID:      runtimeID,
+		runtimeUnread:  err != nil,
 	})
 	backendreap.SetLeftovers(report)
 	if len(acts) == 0 {
@@ -269,6 +292,19 @@ func (r *Reconciler) sweepAgentLeftovers(ctx context.Context, t *tick) bool {
 		r.removeLeftover(ctx, t, f, remove, now)
 	}
 	return true
+}
+
+// adoptedID is the adopted runtime's container id (adoptedIDFn in tests).
+// Only the stack's runtime is a container; a native one has none, and its
+// restart is seen only by a pass that finds it down.
+func (r *Reconciler) adoptedID(ctx context.Context) (string, error) {
+	if r.adoptedIDFn != nil {
+		return r.adoptedIDFn(ctx)
+	}
+	if r.docker == nil || r.native.Runtime() != dockerpkg.OllamaLaneStack {
+		return "", nil
+	}
+	return r.docker.StackOllamaID(ctx)
 }
 
 // nativeNow reads the adopted lane now (nativeNowFn in tests). A read that
@@ -311,7 +347,7 @@ func (r *Reconciler) removeLeftover(ctx context.Context, t *tick, f leftoverFoun
 	if len(removed) == 0 {
 		return
 	}
-	backendreap.RecordRemovedLeftover(f.lf.Backend, removed, f.reason, "sweep", now)
+	backendreap.RecordRemovedLeftover(f.lf.Backend, f.lf.Key(), removed, f.reason, "sweep", now)
 	delete(r.leftoverSeen, f.lf.Key())
 	t.noteBackendChange()
 }

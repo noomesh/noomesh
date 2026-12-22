@@ -66,6 +66,8 @@ import (
 	"github.com/noomesh/noomesh/node-agent-go/internal/refusals"
 )
 
+// defaultInterval is the reconcile tick unless the controller delivers another
+// (`node_timing.reconcile_every_secs`; node_timing.go).
 const defaultInterval = 5 * time.Minute
 
 type placement struct {
@@ -166,6 +168,11 @@ type desiredConfig struct {
 	// agent removes a backend container on. Absent on a controller that
 	// predates it, which then never has a container removed.
 	Unplaced []unplacedTombstone `json:"unplaced"`
+	// The node timing settings of the controller's noomesh.yaml. Raw, so a
+	// value of the wrong type is refused alone (applyNodeTiming) and never
+	// fails the whole fetch. Absent on a controller that predates it: the
+	// defaults.
+	NodeTiming json.RawMessage `json:"node_timing"`
 }
 
 // Reconciler pulls desired config and converges the node toward it.
@@ -381,6 +388,13 @@ type Reconciler struct {
 	// nativeNowFn: nil = r.nativeBackends, the lane read again right
 	// before a removal. A seam for tests only.
 	nativeNowFn func(ctx context.Context) map[string]string
+	// adoptedIDFn: nil = the docker read (adoptedID), the container id of the adopted
+	// runtime. A seam for tests only.
+	adoptedIDFn func(ctx context.Context) (string, error)
+	// leftoverHold and passEvery are the leftover grace and the reconcile
+	// tick the controller delivered (node_timing.go).
+	leftoverHold secsSetting
+	passEvery    secsSetting
 }
 
 type ollamaPullState struct {
@@ -564,9 +578,15 @@ func (r *Reconciler) Run(ctx context.Context) {
 	settle, stopSettle := settleTimer(started, time.Now())
 	defer stopSettle()
 
-	t := time.NewTicker(r.ollamaVerify.tickInterval())
+	every := r.tickInterval()
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
+		// A pass may have applied another tick (node_timing).
+		if now := r.tickInterval(); now != every {
+			every = now
+			t.Reset(every)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -882,6 +902,7 @@ func (r *Reconciler) publishProfileAndEmbedTarget(ctx context.Context, t *tick) 
 	// Before the empty-state return below: the profile is the node's, not a
 	// placement's (the inference proxy reads first_byte_secs from it).
 	applyHarnessProfile(t.desired.HarnessProfile)
+	r.applyNodeTiming(t.desired.NodeTiming)
 	declareAddonWorkloads(t.desired)
 	r.recordChatPlacement(t.desired.Placements)
 	r.recordChatContexts(t.desired.ChatContexts)

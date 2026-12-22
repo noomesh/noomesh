@@ -722,7 +722,10 @@ pub fn cluster_show(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // The hardware each role runs on and the node's usage profile live in
     // the desired state; a failed read leaves them off rather than failing
     // the screen.
-    println!("{}", ui::kv(&[("harness", harness_show_cell(n))]));
+    println!("{}", ui::kv(&[
+        ("harness", harness_show_cell(n)),
+        ("node timing", node_timing_cell(n, desired.as_ref().map(|d| &d["node_timing"]))),
+    ]));
     print!("{}", role_capabilities_section_with(n, desired.as_ref().map(|d| &d["placements"])));
     // ── chat context (i802) ─────────────────────────────────────────────
     if let Some(rows) = desired.as_ref().and_then(|d| d["chat_context_detail"].as_array()).filter(|r| !r.is_empty()) {
@@ -867,6 +870,28 @@ pub(crate) fn harness_show_cell(n: &serde_json::Value) -> String {
         (Some(st), Some(k)) => format!("{st} (kind {k})"),
         (Some(st), None) => st.to_string(),
     }
+}
+
+/// The node timing row of `noo cluster show`: the settings in force on the
+/// node (its heartbeat's `node_timing`), and, for one that is not yet what the
+/// controller delivers (desired-config's `node_timing`), the delivered value.
+/// `reconcile at least every`: a node ticks sooner when its Ollama re-verify
+/// needs it, so the setting is the longest time between passes.
+pub(crate) fn node_timing_cell(n: &serde_json::Value, delivered: Option<&serde_json::Value>) -> String {
+    let Some(in_force) = n["node_timing"].as_object() else {
+        return ui::muted("not reported (an older agent or gateway)").to_string();
+    };
+    [("leftover_grace_secs", "leftover grace"), ("reconcile_every_secs", "reconcile at least every")]
+        .iter()
+        .filter_map(|(key, label)| {
+            let now = in_force.get(*key)?.as_u64()?;
+            Some(match delivered.and_then(|d| d[*key].as_u64()) {
+                Some(sent) if sent != now => format!("{label} {now} s {}", ui::warn(&format!("(the controller delivers {sent} s; the node has not applied it)"))),
+                _ => format!("{label} {now} s"),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The usage profile row: the effective profile and whether it was set or is
@@ -2220,7 +2245,7 @@ mod placement_env_tests {
         assert_eq!(super::reranker_role("harness", Some("harness")).unwrap().as_deref(), Some("harness"));
     }
 
-    use super::{capabilities_cell, chat_context_line, current_env_for, merge_placement_env, other_role_for_same_model, parse_env_change, removed_engine_refusal, render_fit, role_capabilities_section, role_capabilities_section_with, target_cell, usage_cell, memory_limit_line, mem_cell, harness_cell, harness_show_cell, vendor_kinds_row};
+    use super::{capabilities_cell, chat_context_line, current_env_for, merge_placement_env, other_role_for_same_model, parse_env_change, removed_engine_refusal, render_fit, role_capabilities_section, role_capabilities_section_with, target_cell, usage_cell, memory_limit_line, mem_cell, harness_cell, harness_show_cell, node_timing_cell, vendor_kinds_row};
     use serde_json::json;
 
     /// i1182a: the TEI engine was removed in 0.6.30; the CLI refuses early with the
@@ -2272,6 +2297,22 @@ mod placement_env_tests {
         assert_eq!(current_env_for(&placements, "ollama", Some("embed"), "nomic-embed-code"), json!({"OLLAMA_NUM_PARALLEL": "2"}));
         assert_eq!(current_env_for(&placements, "ollama", Some("embed"), "harrier"), json!({"OLLAMA_NUM_PARALLEL": "4"}));
         assert_eq!(current_env_for(&placements, "ollama", Some("embed"), "bge-m3"), serde_json::Value::Null);
+    }
+
+    /// The settings in force on the node; one the node has not applied names
+    /// what the controller delivers; an agent that reports none is said so.
+    #[test]
+    fn show_renders_the_node_timing_in_force_beside_what_is_delivered() {
+        let n = json!({"node_timing": {"leftover_grace_secs": 600, "reconcile_every_secs": 60}});
+        let same = json!({"leftover_grace_secs": 600, "reconcile_every_secs": 60});
+        assert_eq!(node_timing_cell(&n, Some(&same)), "leftover grace 600 s, reconcile at least every 60 s");
+        // An older gateway delivers none, and a failed read says nothing.
+        assert_eq!(node_timing_cell(&n, Some(&serde_json::Value::Null)), "leftover grace 600 s, reconcile at least every 60 s");
+        assert_eq!(node_timing_cell(&n, None), "leftover grace 600 s, reconcile at least every 60 s");
+        let out = node_timing_cell(&n, Some(&json!({"leftover_grace_secs": 120, "reconcile_every_secs": 60})));
+        assert!(out.contains("leftover grace 600 s") && out.contains("the controller delivers 120 s"), "{out}");
+        assert_eq!(out.matches("the controller delivers").count(), 1, "{out}");
+        assert!(node_timing_cell(&json!({}), Some(&same)).contains("not reported"));
     }
 
     /// i802: one line per Ollama chat model: running, decided and why,
