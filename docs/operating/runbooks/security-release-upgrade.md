@@ -427,11 +427,11 @@ principal holds `>` in both directions, so only the node's grant changed.
 **One ordering does matter, from 0.5.40.** The turn subject became
 `harness.turn.<node>.<conversation>` and the grant narrowed to match
 (`harness.turn.<id>.>`). A harness still on an older release publishes the
-old, node-less subject, which the narrowed grant refuses — so **upgrade the
-nodes' harnesses before re-rendering `users.conf`**. The gateway listens on
-both shapes for this one release, so the other order (render last) is safe
-and the reverse is a silent outage: the old harness's publishes are refused
-asynchronously and every dispatched turn times out.
+old, node-less subject, which the narrowed grant refuses, and a current
+gateway accepts turns only on the node-scoped subject. So **upgrade the
+nodes' harnesses to noo-cli 0.5.41 or later before upgrading the gateway or
+re-rendering `users.conf`**. The reverse is a silent outage: every turn
+dispatched to the old harness times out.
 Until the render runs, a node harness placement binds nothing and runs
 nothing — and NATS drops a denied publish and returns success to the caller,
 so it will not announce itself.

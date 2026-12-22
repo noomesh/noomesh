@@ -13,8 +13,8 @@
 //!
 //! - `harness.run.<node>` — a request carrying the [`TurnRequest`]; the
 //!   harness acks it (or nobody does, and the gateway runs the turn).
-//! - `harness.turn.<conversation>` — the loop's events, relayed onto the
-//!   caller's sink by [`crate::websocket::relay_turn`], ending with the
+//! - `harness.turn.<node>.<conversation>` — the loop's events, relayed onto
+//!   the caller's sink by [`crate::websocket::relay_turn`], ending with the
 //!   harness's `harness_result` carrying the `CoordinatorResult`.
 //!
 //! The credential the harness gets is a user JWT for the turn
@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 
 use crate::auth::Role;
 use crate::state::AppState;
-use crate::websocket::{legacy_turn_subject, relay_turn, turn_subject, TurnSink, HARNESS_RESULT_EVENT};
+use crate::websocket::{relay_turn, TurnEvents, TurnSink, HARNESS_RESULT_EVENT};
 
 use super::turn_cancel;
 use super::CoordinatorResult;
@@ -541,17 +541,9 @@ pub async fn try_dispatch<S: TurnSink>(
 
     // Subscribe BEFORE the handoff so no event can slip past.
     //
-    // The scoped subject names the node we are handing this turn to, so
-    // only a harness holding THAT node's credential can reach this
-    // subscription. The legacy subject is listened on as
-    // well, for one release: the harness is a rail asset, and a node whose
-    // harness has not been upgraded yet still publishes the old shape.
-    // While the legacy subscription exists, the pre-246 exposure exists on
-    // it too — remove it, and `legacy_turn_subject`, once every node's
-    // harness is at noo-cli 0.5.41 or later — the release this shipped in.
-    let scoped = state.nats.subscribe(turn_subject(&node, conversation_id)).await?;
-    let legacy = state.nats.subscribe(legacy_turn_subject(conversation_id)).await?;
-    let events = futures::stream::select(scoped, legacy);
+    // The subject names the node we are handing this turn to, and turns are
+    // accepted only there.
+    let events = TurnEvents::subscribe(&state.nats, &node, conversation_id).await?;
     let turn_id = turn_cancel::new_turn_id();
     let req = TurnRequest {
         conversation_id: conversation_id.to_string(),
