@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -29,6 +30,24 @@ const maxCallBytes = 17 << 20
 
 // requestTooLarge names the refusal for a call request over maxCallBytes.
 const requestTooLarge = "request_too_large"
+
+// A bridged call's deadline is the request's `timeout_secs`, up to
+// maxCallTimeout; a request that names none gets defaultCallTimeout.
+const (
+	defaultCallTimeout = 120 * time.Second
+	maxCallTimeout     = 600 * time.Second
+)
+
+// callTimeout is the deadline for a requested `timeout_secs`.
+func callTimeout(secs int) time.Duration {
+	switch {
+	case secs <= 0:
+		return defaultCallTimeout
+	case secs >= int(maxCallTimeout/time.Second):
+		return maxCallTimeout
+	}
+	return time.Duration(secs) * time.Second
+}
 
 // assertionShapeOK: three non-empty base64url segments, within the bound.
 // A shape check only; the agent never parses or verifies the token.
@@ -101,17 +120,18 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "caller_assertion_missing"})
 		return
 	}
-	timeout := 120 * time.Second
-	if req.TimeoutS > 0 && req.TimeoutS <= 600 {
-		timeout = time.Duration(req.TimeoutS) * time.Second
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	timeout := callTimeout(req.TimeoutS)
+	late := fmt.Errorf("deadline exceeded: MCP server %q did not answer tool %q within %s (the tool may still be running)", server, req.Tool, timeout)
+	ctx, cancel := context.WithTimeoutCause(r.Context(), timeout, late)
 	defer cancel()
 	if req.CallerAssertion != "" {
 		ctx = mcpsrv.WithCallerAssertion(ctx, req.CallerAssertion)
 	}
 	res, err := s.mcp.Call(ctx, server, req.Tool, req.Arguments)
 	if err != nil {
+		if context.Cause(ctx) == late {
+			err = late
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "server": server, "tool": req.Tool})
 		return
 	}

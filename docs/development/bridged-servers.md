@@ -294,6 +294,21 @@ as a file (see [Files a bridged tool returns](../channels/mcp-your-client.md#fil
 `noo cluster verify` shows the effective limits in one line on its
 `MCP file store` row.
 
+## How long a call may run
+
+| What | Limit |
+|---|---|
+| A tool call, from the node agent to the server | the `timeout_secs` of the call request the node agent receives, up to 600 seconds (a larger value counts as 600); 120 seconds when it names none |
+| Connecting to an HTTP server, and its answers to `initialize` and `tools/list` | 10 seconds each. Not adjustable in this release |
+
+The gateway's doors and chat name no `timeout_secs`, so a call made through
+them has 120 seconds. The limit covers the whole reply, also one sent as an
+event stream: a progress frame does not extend it. A call that reaches it is a
+tool error that names the server, the tool and the limit (`deadline exceeded:
+MCP server "srv_a" did not answer tool "render" within 2m0s (the tool may still
+be running)`). A tool that needs longer returns an id at once and offers a
+second tool that reads the result.
+
 ## Calls in flight
 
 Two settings bound how much the gateway holds at once for bridged calls:
