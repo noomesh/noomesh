@@ -264,29 +264,17 @@ impl TurnSink for WsWriter {
 
 /// The NATS subject a turn's events travel on: `harness.turn.<node>.<conversation>`.
 ///
-/// The node comes FIRST, and it is the publisher's own id — the harness
+/// The node comes FIRST, and it is the publisher's own id: the harness
 /// puts its `NODE_ID` there, and the gateway subscribes to the subject of
-/// the node it dispatched to. That is what makes the subject checkable by
-/// the bus: the node grant is `harness.turn.<id>.>`, so a node holding only
-/// its own credential cannot publish into a conversation another node is
-/// serving. Before this the subject was
-/// `harness.turn.<conversation>` under a `harness.turn.>` grant, and every
-/// node could write assistant text and tool results into any transcript.
+/// the node it dispatched to ([`TurnEvents`]). That is what makes the
+/// subject checkable by the bus: the node grant is `harness.turn.<id>.>`.
+/// Turns are accepted only on this subject.
 ///
 /// Both tokens go through the same replacement `ready_subject` uses. A `.`
 /// in a node id is not cosmetic here: it would split the token and widen
 /// what the grant written against `<id>` actually covers.
 pub fn turn_subject(node: &str, conversation_id: &str) -> String {
     format!("harness.turn.{}.{}", subject_token(node), subject_token(conversation_id))
-}
-
-/// The pre-246 shape. The gateway still LISTENS on it for one release so a
-/// harness that has not been upgraded over the rail keeps working; nothing
-/// publishes it any more. Delete with the second subscription in
-/// `dispatch::try_dispatch` once every node's harness is at noo-cli 0.5.41
-/// or later — the release this shipped in.
-pub fn legacy_turn_subject(conversation_id: &str) -> String {
-    format!("harness.turn.{}", subject_token(conversation_id))
 }
 
 fn subject_token(s: &str) -> String {
@@ -357,21 +345,32 @@ pub fn retry_safe(event: &Value) -> bool {
 /// returns, so a longer wait only delays reporting a crashed harness.
 const RESULT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The one source a turn's events are relayed from: the subject of the node
+/// the turn was handed to. [`relay_turn`] takes nothing else, and
+/// [`TurnEvents::subscribe`] is the only way to make one.
+pub struct TurnEvents(async_nats::Subscriber);
+
+impl TurnEvents {
+    /// `node` is the node the turn is dispatched to. Subscribe BEFORE the
+    /// handoff, so no event can slip past.
+    pub async fn subscribe(nats: &async_nats::Client, node: &str, conversation_id: &str) -> anyhow::Result<Self> {
+        Ok(Self(nats.subscribe(turn_subject(node, conversation_id)).await?))
+    }
+}
+
 /// Forward a turn's events from its NATS subject onto `sink` until the
 /// harness's result (or an `error`) arrives, the subscription ends, or
 /// `deadline` passes. Returns the terminal event when there was one:
 /// the `harness_result` event (with `result`) or the `error` event.
 pub async fn relay_turn<S: TurnSink>(
-    // A stream rather than one `Subscriber`: for the rollout window the
-    // gateway listens on the scoped subject AND the legacy one, merged.
-    mut sub: impl futures::Stream<Item = async_nats::Message> + Unpin,
+    mut events: TurnEvents,
     sink: &S,
     deadline: std::time::Duration,
 ) -> Option<Value> {
     use futures::StreamExt;
     let mut until = tokio::time::Instant::now() + deadline;
     loop {
-        let msg = match tokio::time::timeout_at(until, sub.next()).await {
+        let msg = match tokio::time::timeout_at(until, events.0.next()).await {
             Ok(Some(m)) => m,
             Ok(None) | Err(_) => return None,
         };
@@ -728,7 +727,6 @@ mod relay_tests {
     fn turn_subjects_never_carry_subject_syntax() {
         assert_eq!(turn_subject("host3", "abc-123"), "harness.turn.host3.abc-123");
         assert_eq!(turn_subject("host3", "a.b*c>d e"), "harness.turn.host3.a_b_c_d_e");
-        assert_eq!(legacy_turn_subject("a.b*c>d e"), "harness.turn.a_b_c_d_e");
     }
 
     /// The node token is what the grant is written against. A node id with
@@ -747,6 +745,104 @@ mod relay_tests {
     fn the_node_is_the_first_token_after_the_prefix() {
         let subj = turn_subject("host3", "conv-1");
         assert_eq!(subj.strip_prefix("harness.turn.").and_then(|r| r.split('.').next()), Some("host3"));
+    }
+
+    /// NATS subject matching: `*` is one token, a trailing `>` is the rest.
+    fn subject_matches(pattern: &str, subject: &str) -> bool {
+        let mut have = subject.split('.');
+        for want in pattern.split('.') {
+            match (want, have.next()) {
+                (">", Some(_)) => return true,
+                ("*", Some(_)) => {}
+                (w, Some(h)) if w == h => {}
+                _ => return false,
+            }
+        }
+        have.next().is_none()
+    }
+
+    /// A bus for one client, in process: enough of the NATS text protocol to
+    /// deliver what is published to what is subscribed. Also returns every
+    /// subject the client subscribed to, in order.
+    async fn loopback_bus() -> (async_nats::Client, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let subscribed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = subscribed.clone();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = sock.into_split();
+            let mut rd = BufReader::new(rd);
+            let info = json!({
+                "server_id": "test", "server_name": "test", "version": "2.10.0", "go": "go1.22",
+                "host": "127.0.0.1", "port": addr.port(), "proto": 1, "headers": true,
+                "max_payload": 1_048_576, "client_id": 1, "auth_required": false, "tls_required": false,
+            });
+            wr.write_all(format!("INFO {info}\r\n").as_bytes()).await.unwrap();
+            let mut subs: Vec<(String, String)> = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let words: Vec<&str> = line.split_whitespace().collect();
+                match words.as_slice() {
+                    ["PING"] => wr.write_all(b"PONG\r\n").await.unwrap(),
+                    ["SUB", subject, sid] => {
+                        subs.push((subject.to_string(), sid.to_string()));
+                        record.lock().unwrap().push(subject.to_string());
+                    }
+                    ["PUB", subject, len] => {
+                        let len: usize = len.parse().unwrap();
+                        let mut payload = vec![0u8; len + 2]; // with its CRLF
+                        rd.read_exact(&mut payload).await.unwrap();
+                        for (_, sid) in subs.iter().filter(|(pattern, _)| subject_matches(pattern, subject)) {
+                            wr.write_all(format!("MSG {subject} {sid} {len}\r\n").as_bytes()).await.unwrap();
+                            wr.write_all(&payload).await.unwrap();
+                        }
+                    }
+                    _ => {} // CONNECT, UNSUB, PONG
+                }
+            }
+        });
+        (async_nats::connect(format!("nats://{addr}")).await.expect("connect to the loopback bus"), subscribed)
+    }
+
+    #[derive(Default)]
+    struct RecordingSink(std::sync::Mutex<Vec<(String, Value)>>);
+
+    impl TurnSink for RecordingSink {
+        async fn send_event(&self, event_type: &str, data: Value) -> bool {
+            self.0.lock().unwrap().push((event_type.to_string(), data));
+            true
+        }
+    }
+
+    /// Turns are accepted only on the node-scoped subject: a turn handed to
+    /// `node_a` is relayed, and ended, by what `node_a` publishes for that
+    /// conversation, and by nothing on any other subject.
+    #[tokio::test]
+    async fn turns_are_accepted_only_on_the_node_scoped_subject() {
+        let (nats, subscribed) = loopback_bus().await;
+        let events = TurnEvents::subscribe(&nats, "node_a", "c1").await.unwrap();
+
+        // One connection, so the bus sees these before node_a's own events.
+        for subject in ["harness.turn.c1", "harness.turn.node_b.c1", "harness.turn.node_a.c2"] {
+            for event in [json!({"type": "content", "text": subject}), json!({"type": HARNESS_RESULT_EVENT, "result": subject})] {
+                nats.publish(subject.to_string(), serde_json::to_vec(&event).unwrap().into()).await.unwrap();
+            }
+        }
+        let harness = NatsTurnSink::new(nats.clone(), "node_a", "c1");
+        assert!(harness.send_event("content", json!("hello")).await);
+        assert!(harness.send_event(HARNESS_RESULT_EVENT, json!({"result": "node_a"})).await);
+
+        let sink = RecordingSink::default();
+        let terminal = relay_turn(events, &sink, std::time::Duration::from_secs(10)).await.expect("node_a's result ends the turn");
+        assert_eq!(terminal["result"], "node_a");
+        assert_eq!(*sink.0.lock().unwrap(), vec![("content".to_string(), json!({"text": "hello"}))]);
+        assert_eq!(*subscribed.lock().unwrap(), vec!["harness.turn.node_a.c1".to_string()], "one subscription per turn");
     }
 }
 

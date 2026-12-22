@@ -328,9 +328,8 @@ request object beside `op`.
 A harness publishes the loop's events on
 `harness.turn.<node>.<conversation>`, where `<node>` is its own `NODE_ID`
 (the bus grant is written against it). The gateway subscribes before it
-hands the turn over, so no event is lost. It also still listens on the
-legacy subject `harness.turn.<conversation>` for harnesses older than
-noo-cli 0.5.41; nothing should publish it.
+hands the turn over, so no event is lost. Turns are accepted only on this
+subject; a harness must be from noo-cli 0.5.41 or later to publish it.
 
 Each message is a JSON object with a `type`. A string payload is
 `{"type": "<event>", "text": "..."}`; an object payload has its fields
