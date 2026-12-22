@@ -824,6 +824,19 @@ async fn a_read_the_tunnel_lost_is_repeated_over_https_once_but_a_write_never_is
     assert!(err.to_string().contains(node) && err.to_string().contains("tunnel-lost"), "{err}");
     let https_after = crate::node_rpc::counts().get(node).map(|c| c.https_other + c.https_control).unwrap_or(0);
     assert_eq!(https_before, https_after, "the write was not sent over HTTPS");
+    assert!(!crate::node_link::timed_out(&err), "a lost tunnel is not a timeout: {err}");
+
+    // The node says nothing for the call's whole time: named as a timeout,
+    // and the node may still have the call.
+    let node = "route-silent-write";
+    let (_sess, _rx) = install(node);
+    let err = tunnelled_link(node, &url)
+        .request(Method::POST, "/api/containers/start")
+        .timeout(Duration::from_millis(80))
+        .send()
+        .await
+        .expect_err("nothing answers");
+    assert!(crate::node_link::timed_out(&err) && !crate::node_link::nothing_sent(&err), "{err}");
 }
 
 #[tokio::test]

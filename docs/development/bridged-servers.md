@@ -179,6 +179,12 @@ node's sandbox bound what it may reach.
 
 ## For agents
 
+**Make a repeated call harmless where you can.** The gateway sends a call to a
+second node only when it did not start on the first (see
+[A server placed on several nodes](#a-server-placed-on-several-nodes)), but a
+caller may call again after an error that says the tool may have run. Take an
+id for the work from the caller, and answer a repeat with the first result.
+
 **Verify on every `tools/call`**, in this order. `initialize`,
 `notifications/*` and `tools/list` carry no assertion by design and must not
 require one.
@@ -306,8 +312,41 @@ them has 120 seconds. The limit covers the whole reply, also one sent as an
 event stream: a progress frame does not extend it. A call that reaches it is a
 tool error that names the server, the tool and the limit (`deadline exceeded:
 MCP server "srv_a" did not answer tool "render" within 2m0s (the tool may still
-be running)`). A tool that needs longer returns an id at once and offers a
-second tool that reads the result.
+be running)`). The gateway waits 10 seconds longer than that for the node, so
+this error is the one that arrives. A tool that needs longer returns an id at
+once and offers a second tool that reads the result.
+
+## A server placed on several nodes
+
+A call goes to the first hosting node, in node-id order. Another node is asked
+only when the call certainly did not start on the one before, so a tool that
+changes something is not run twice by the gateway:
+
+| What happened on a node | Another node is tried |
+|---|---|
+| No connection to the node, or no way to reach it | yes |
+| The node says the server is not placed or not running there, its handshake failed, or nothing listens at its address | yes |
+| The node refused the request before running it (its size, its authorization, too many calls at once) | yes |
+| The call reached its deadline, or the node did not answer in time | no |
+| The connection to the node was lost once the request was on its way | no |
+| The server answered with a redirect, and there is no connection to the address it names | no |
+| The server answered with an error of its own (an HTTP error status, a JSON-RPC error) | no |
+| The reply was too large, or could not be read | no |
+
+Where no other node is tried because the call failed part-way, the caller gets
+that node's error as a tool error ending `'render' may have run there, so the
+call was not sent to another node`. Check whether the tool did its work before
+calling it again. The error does not repeat the node's or the server's address.
+The gateway does not read a tool's `readOnlyHint` or
+`idempotentHint`: every tool is treated as one that must not run twice.
+
+The node agent says which case it is in the `started` field of its error
+answer: `false` when the call was never handed to the server, `true` when it
+may have run. When an HTTP server refuses a call that names a session (404, or
+400), the call counts as one that may have run and is not sent again; the next
+call starts a new session. For an agent that does not send the field, the gateway decides
+from the status and the error text, and treats what it cannot place as a call
+that may have run.
 
 ## Calls in flight
 

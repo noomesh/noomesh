@@ -56,6 +56,34 @@ type Client interface {
 	Close() error
 }
 
+// notStartedError marks a failed call whose `tools/call` was never handed to
+// the server. Its text is the cause's own.
+type notStartedError struct{ err error }
+
+func (e *notStartedError) Error() string { return e.err.Error() }
+func (e *notStartedError) Unwrap() error { return e.err }
+
+// NotStarted reports whether a failed Call certainly never reached the
+// server, so that running it on another node runs it once. False for every
+// error that leaves it open: a deadline, a connection lost once the request
+// was on its way, an answer from the server itself.
+func NotStarted(err error) bool {
+	var n *notStartedError
+	return errors.As(err, &n)
+}
+
+// dialError marks a connection to a bridged server that was never made.
+// `post` decides what it says about the call: after a redirect the server has
+// already had the request.
+type dialError struct{ err error }
+
+func (e *dialError) Error() string { return e.err.Error() }
+func (e *dialError) Unwrap() error { return e.err }
+
+// redirectedKey carries a request's *atomic.Bool, set once a redirect of it
+// is followed.
+type redirectedKey struct{}
+
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      *int64          `json:"id,omitempty"`
@@ -248,7 +276,13 @@ func (c *pipeClient) ListTools(ctx context.Context) ([]Tool, error) {
 
 func (c *pipeClient) CallTool(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 	if err := c.Initialize(ctx); err != nil {
-		return nil, err
+		return nil, &notStartedError{err}
+	}
+	select {
+	case <-c.done:
+		// The server ended before this call: nothing is written to it.
+		return nil, &notStartedError{errors.New("server stream closed")}
+	default:
 	}
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
@@ -298,6 +332,16 @@ func bridgeClient(hc *http.Client, setup time.Duration) *http.Client {
 		out = *hc
 	}
 	out.Timeout = 0
+	follow := out.CheckRedirect
+	if follow == nil {
+		follow = tenRedirects
+	}
+	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if r, ok := req.Context().Value(redirectedKey{}).(*atomic.Bool); ok {
+			r.Store(true)
+		}
+		return follow(req, via)
+	}
 	rt := out.Transport
 	if rt == nil {
 		rt = http.DefaultTransport
@@ -316,13 +360,24 @@ func bridgeClient(hc *http.Client, setup time.Duration) *http.Client {
 		dctx, cancel := context.WithTimeoutCause(ctx, setup, late)
 		defer cancel()
 		conn, err := dial(dctx, network, addr)
-		if err != nil && context.Cause(dctx) == late {
-			return nil, late
+		if err != nil {
+			if context.Cause(dctx) == late {
+				err = late
+			}
+			return nil, &dialError{err}
 		}
-		return conn, err
+		return conn, nil
 	}
 	out.Transport = t
 	return &out
+}
+
+// tenRedirects is net/http's own rule for a client that names none.
+func tenRedirects(_ *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 // MaxReplyBytes is the largest reply this agent reads from a bridged server
@@ -359,6 +414,8 @@ func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, er
 	if err != nil {
 		return nil, err
 	}
+	var redirected atomic.Bool
+	ctx = context.WithValue(ctx, redirectedKey{}, &redirected)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(b))
 	if err != nil {
 		return nil, err
@@ -376,15 +433,32 @@ func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, er
 			req.Header.Set(CallerAssertionHeader, a)
 		}
 	}
-	if sid, _ := c.session.Load().(string); sid != "" {
-		req.Header.Set("Mcp-Session-Id", sid)
+	// A handshake starts a session, so it names none.
+	sent, _ := c.session.Load().(string)
+	if msg.Method == "initialize" {
+		sent = ""
+	}
+	if sent != "" {
+		req.Header.Set("Mcp-Session-Id", sent)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// No connection for the first hop: no server had the request. Once a
+		// redirect was followed, the server that answered with it did.
+		var d *dialError
+		if errors.As(err, &d) && !redirected.Load() {
+			return nil, &notStartedError{err}
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
+	if sent != "" && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest) {
+		// How a server answers a session it no longer holds (404 in the MCP
+		// transport, 400 from some servers). The status does not prove that
+		// the tool did not run, so this call is not sent again; the next one
+		// starts with a new handshake.
+		c.endSession(sent)
+	} else if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		c.session.Store(sid)
 	}
 	if resp.StatusCode == http.StatusAccepted {
@@ -409,6 +483,14 @@ func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, er
 		return nil, fmt.Errorf("response is not JSON-RPC: %s", truncate(string(payload), 120))
 	}
 	return &out, nil
+}
+
+// endSession forgets session `sid`, so the next request is preceded by a
+// handshake. A session another call has started since is kept.
+func (c *httpClient) endSession(sid string) {
+	if c.session.CompareAndSwap(sid, "") {
+		c.initOK.Store(false)
+	}
 }
 
 // lastSSEData returns the payload of the last `data:` line — the response
@@ -502,7 +584,7 @@ func (c *httpClient) ListTools(ctx context.Context) ([]Tool, error) {
 
 func (c *httpClient) CallTool(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 	if err := c.Initialize(ctx); err != nil {
-		return nil, err
+		return nil, &notStartedError{err}
 	}
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)

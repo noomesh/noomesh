@@ -80,9 +80,13 @@ func assertionShapeOK(a string) bool {
 // handler only runs the call on the live server and returns the MCP
 // result verbatim. Controller-only by the certificate principal, like
 // every other command route on this agent.
+//
+// Every error answer carries `started`: false when the call was certainly
+// never handed to the server, true when it may have run. The gateway tries
+// another hosting node only on false.
 func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 	if s.mcp == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "no MCP supervisor on this agent"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "no MCP supervisor on this agent", "started": false})
 		return
 	}
 	server := r.PathValue("server")
@@ -100,11 +104,12 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
-				"error": requestTooLarge + ": the call request exceeds the " + strconv.Itoa(maxCallBytes) + "-byte limit",
+				"error":   requestTooLarge + ": the call request exceeds the " + strconv.Itoa(maxCallBytes) + "-byte limit",
+				"started": false,
 			})
 			return
 		}
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "body must be {\"tool\": name, \"arguments\": {...}}"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "body must be {\"tool\": name, \"arguments\": {...}}", "started": false})
 		return
 	}
 	switch req.ForwardIdentity {
@@ -113,11 +118,11 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 		req.CallerAssertion = ""
 	case "signed":
 		if !assertionShapeOK(req.CallerAssertion) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "caller_assertion_missing"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "caller_assertion_missing", "started": false})
 			return
 		}
 	default:
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "caller_assertion_missing"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "caller_assertion_missing", "started": false})
 		return
 	}
 	timeout := callTimeout(req.TimeoutS)
@@ -129,10 +134,11 @@ func (s *Server) handleMCPCall(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.mcp.Call(ctx, server, req.Tool, req.Arguments)
 	if err != nil {
-		if context.Cause(ctx) == late {
+		started := !mcpsrv.NotStarted(err)
+		if started && context.Cause(ctx) == late {
 			err = late
 		}
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "server": server, "tool": req.Tool})
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "server": server, "tool": req.Tool, "started": started})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
