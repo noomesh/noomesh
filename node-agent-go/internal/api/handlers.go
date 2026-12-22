@@ -48,6 +48,12 @@ type backendStartReq struct {
 
 type backendStopReq struct {
 	Backend string `json:"backend"`
+	// Leftover: the operator's `noo cluster stop-backend`. When an adopted
+	// lane serves the backend, it removes the container this agent made for
+	// it before (stop_leftover.go) instead of refusing. Other callers (the
+	// autonomy engine's idle stop) never send it, so their meaning is
+	// unchanged.
+	Leftover bool `json:"leftover,omitempty"`
 }
 
 type cleanReq struct {
@@ -270,6 +276,10 @@ func (s *Server) handleStopBackend(w http.ResponseWriter, r *http.Request) {
 	// daemon error — which reads as a broken node rather than the true
 	// answer, which is that the backend is not this agent's to stop.
 	if _, isNative := s.nativeBackends(r.Context())[req.Backend]; isNative {
+		if req.Leftover {
+			s.stopLeftoverBeside(w, r, req.Backend)
+			return
+		}
 		writeJSON(w, http.StatusNotImplemented, map[string]string{
 			"error":   "backend_runtime_unmanaged",
 			"backend": req.Backend,

@@ -616,10 +616,15 @@ pub fn mcp_server_list(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         if s["enabled"].as_bool().unwrap_or(false) { ui::state("enabled") } else { ui::state("disabled") },
         s["placements"].as_i64().unwrap_or(0).to_string(),
         s["tools"].as_i64().unwrap_or(0).to_string(),
+        pending_line(s["pending_changes"].as_i64().unwrap_or(0)).unwrap_or_else(|| ui::dash().to_string()),
         s["audience"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",")).filter(|x| !x.is_empty()).unwrap_or_else(|| "operators".into()),
         s["forward_identity"].as_str().unwrap_or("none").to_string(),
     ]).collect();
-    print!("{}", ui::table(&[Col::left("id"), Col::left("transport"), Col::left("kind"), Col::left("state"), Col::right("nodes"), Col::right("tools"), Col::left("audience"), Col::left("fwd")], &rows));
+    print!("{}", ui::table(&[Col::left("id"), Col::left("transport"), Col::left("kind"), Col::left("state"), Col::right("nodes"), Col::right("tools"), Col::left("pending"), Col::left("audience"), Col::left("fwd")], &rows));
+    if let Some(s) = servers.iter().find(|s| s["pending_changes"].as_i64().unwrap_or(0) > 0) {
+        let id = s["id"].as_str().unwrap_or("<id>");
+        println!("{}", ui::note(&format!("a changed tool list waits for confirmation; the approved list is served until then: `noo mcp server upgrade {id}`")));
+    }
     Ok(0)
 }
 
@@ -666,7 +671,42 @@ pub fn mcp_server_show(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     for t in tools {
         println!("  {}  {}", t["name"].as_str().unwrap_or("?"), ui::muted(&truncate(t["description"].as_str().unwrap_or(""), 70)));
     }
+    println!("{}", ui::section("tool list"));
+    for line in approval_lines(id, &s["approval"]) {
+        println!("  {line}");
+    }
     Ok(0)
+}
+
+/// `N changes pending` for a server's list row and show line; `None` when
+/// nothing waits.
+pub(crate) fn pending_line(n: i64) -> Option<String> {
+    (n > 0).then(|| format!("{n} change{} pending", if n == 1 { "" } else { "s" }))
+}
+
+/// The `tool list` section of `noo mcp server show`: what is approved, by
+/// whom, and the change that waits, with the command that confirms it.
+pub(crate) fn approval_lines(id: &str, approval: &Value) -> Vec<String> {
+    if approval.is_null() {
+        return vec!["approval not reported (a gateway older than this CLI)".to_string()];
+    }
+    if approval["approved"].as_bool() != Some(true) {
+        return vec!["no approved list yet: the first list the node reports is approved by the registration".to_string()];
+    }
+    let mut out = vec![format!(
+        "{} tools approved ({}, {})",
+        approval["tools"].as_i64().unwrap_or(0),
+        approval["approved_by"].as_str().unwrap_or("?"),
+        approval["approved_at"].as_str().unwrap_or("?"),
+    )];
+    let pending = &approval["pending"];
+    if let Some(digest) = pending["digest"].as_str() {
+        let n = pending["changes"].as_i64().unwrap_or(0);
+        out.push(format!("{} ({digest}); the approved list is served until then", pending_line(n).unwrap_or_else(|| "a change pending".into())));
+        out.extend(tool_diff_lines(&pending["diff"]).into_iter().map(|l| format!("  {l}")));
+        out.push(format!("confirm: noo mcp server upgrade {id}   reject: noo mcp server upgrade {id} --reject"));
+    }
+    out
 }
 
 /// Why `noo mcp server show` has no tools to list, from the placements it
@@ -711,6 +751,233 @@ pub fn mcp_server_remove(g: &Globals, args: &[String]) -> Result<i32, Unhandled>
     let resp = crate::http::delete_json(g, &format!("/api/mcp/servers/{}", super::urlencode(&id)), true, 15);
     if g.json { println!("{resp}"); return Ok(0); }
     ui::done(&format!("'{id}' removed"));
+    Ok(0)
+}
+
+const SERVER_UPGRADE_USAGE: &str = "usage: noo mcp server upgrade <id> [--expect <digest>] [--reject] [-y|--yes]\n       \
+noo mcp server upgrade <id> --from-file <export.yaml> [-y|--yes]\n\n\
+The first form shows the changed tool list waiting for <id> and confirms it (or, with --reject, keeps the \
+approved list); --expect confirms only that exact list. The second changes the registration fields an \
+export carries (spec, kind, audience, note, enabled). Both ask first; without a terminal pass --yes. \
+Neither re-registers the server, re-enters a secret, changes a placement or restarts anything.";
+
+/// One line per tool a pending change touches: `+` added, `-` removed, `~`
+/// changed with whether its input schema, its description or both changed;
+/// a changed description is shown before and after.
+pub(crate) fn tool_diff_lines(diff: &Value) -> Vec<String> {
+    let empty = Vec::new();
+    let mut out = Vec::new();
+    for t in diff["added"].as_array().unwrap_or(&empty) {
+        out.push(format!("+ {}  added: {}", t["name"].as_str().unwrap_or("?"), truncate(t["description"].as_str().unwrap_or(""), 160)));
+    }
+    for r in diff["removed"].as_array().unwrap_or(&empty) {
+        out.push(format!("- {}  removed: no longer offered, and already not served", r.as_str().unwrap_or("?")));
+    }
+    for c in diff["changed"].as_array().unwrap_or(&empty) {
+        let schema = c["schema"].as_bool() == Some(true);
+        let description = c["description"].as_bool() == Some(true);
+        let what = match (schema, description) {
+            (true, true) => "input schema and description changed",
+            (true, false) => "input schema changed",
+            (false, true) => "description changed",
+            (false, false) => "changed",
+        };
+        out.push(format!("~ {}  {what}", c["name"].as_str().unwrap_or("?")));
+        if description {
+            out.push(format!("    before: {}", truncate(c["description_before"].as_str().unwrap_or(""), 160)));
+            out.push(format!("    after:  {}", truncate(c["description_after"].as_str().unwrap_or(""), 160)));
+        }
+    }
+    out
+}
+
+/// Whether the digest an operator typed is the pending one. The `sha256:`
+/// prefix may be left off; a prefix of the hex is not the digest.
+pub(crate) fn same_digest(typed: &str, digest: &str) -> bool {
+    let t = typed.trim();
+    let t = t.strip_prefix("sha256:").unwrap_or(t);
+    !t.is_empty() && digest.strip_prefix("sha256:").unwrap_or(digest) == t
+}
+
+/// `noo mcp server upgrade <id> [--expect <digest>] [--reject] [-y]` — show
+/// the changed tool list waiting for a server, ask, and confirm or reject it
+/// in place (`POST /api/mcp/servers/{id}/upgrade`). With `--from-file`, change
+/// the registration in place instead ([`registration_upgrade`]).
+pub fn mcp_server_upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
+    let mut id: Option<String> = None;
+    let mut yes = false;
+    let mut reject = false;
+    let mut expect: Option<String> = None;
+    let mut from_file: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-y" | "--yes" => yes = true,
+            "--reject" => reject = true,
+            "--expect" => expect = Some(it.next().ok_or(Unhandled)?.clone()),
+            "--from-file" => from_file = Some(it.next().ok_or(Unhandled)?.clone()),
+            "-h" | "--help" => { println!("{SERVER_UPGRADE_USAGE}"); return Ok(0); }
+            t if t.starts_with('-') => return Err(Unhandled),
+            t if id.is_none() => id = Some(t.to_string()),
+            _ => return Err(Unhandled),
+        }
+    }
+    let Some(id) = id else {
+        println!("{SERVER_UPGRADE_USAGE}");
+        return Err(Unhandled);
+    };
+    if let Some(file) = from_file {
+        if reject || expect.is_some() {
+            println!("{SERVER_UPGRADE_USAGE}");
+            return Err(Unhandled);
+        }
+        return registration_upgrade(g, &id, &file, yes);
+    }
+    let path = format!("/api/mcp/servers/{}", super::urlencode(&id));
+    let s = crate::http::get_json(g, &path, true, 15);
+    let approval = &s["approval"];
+    if approval.is_null() {
+        fail(g.json, ExitCode::Generic, "not_supported", "this gateway does not keep approved tool lists: upgrade the controller first", None);
+    }
+    let pending = &approval["pending"];
+    let Some(digest) = pending["digest"].as_str() else {
+        if g.json {
+            println!("{}", json!({ "id": id, "pending": Value::Null }));
+        } else if approval["approved"].as_bool() == Some(true) {
+            ui::done(&format!("nothing waits for '{id}': it serves its approved list ({} tools)", approval["tools"].as_i64().unwrap_or(0)));
+        } else {
+            ui::done(&format!("nothing waits for '{id}': no tool list has been reported yet"));
+        }
+        return Ok(0);
+    };
+    if let Some(e) = &expect {
+        if !same_digest(e, digest) {
+            fail(
+                g.json,
+                ExitCode::Generic,
+                "pending_changed",
+                &format!("the tool list waiting for '{id}' is {digest}, not {e}; nothing was adopted"),
+                Some(&format!("noo mcp server upgrade {id}")),
+            );
+        }
+    }
+    if !g.json {
+        println!("{}", ui::header(&id, Some(if reject { "reject a changed tool list" } else { "changed tool list" })));
+        for line in tool_diff_lines(&pending["diff"]) {
+            println!("  {line}");
+        }
+        println!("{}", ui::muted(&format!("digest {digest}")));
+    }
+    let verb = if reject { "reject" } else { "adopt" };
+    super::confirm_prompt(g, yes, &format!("{verb} this tool list for '{id}'?"));
+    // The gateway acts only on this digest: a list that changed again after
+    // it was shown is refused there, and nothing is adopted.
+    let resp = crate::http::post_json(g, &format!("{path}/upgrade"), &json!({ "expect": digest, "reject": reject }), true, 15);
+    if g.json {
+        println!("{resp}");
+        return Ok(0);
+    }
+    if reject {
+        ui::done(&format!("'{id}': the changed tool list is rejected; the approved list is still served"));
+        println!("{}", ui::note("the same list is not raised again; a further change is"));
+    } else {
+        ui::done(&format!("'{id}': the new tool list is approved and served ({} tools)", resp["tools"].as_i64().unwrap_or(0)));
+        println!("{}", ui::note("a connected MCP client with a session is told the list changed on its next request"));
+    }
+    Ok(0)
+}
+
+/// The registration fields `upgrade --from-file` may change: the ones `noo mcp
+/// import` updates on an existing id. Never a secret (a header holds a `$NAME`
+/// reference; the value stays on the node), never the transport, a placement
+/// or the tool list.
+const REGISTRATION_FIELDS: [&str; 5] = ["spec", "kind", "audience", "note", "enabled"];
+
+/// The fields of a file's entry that differ from the live record, as (field,
+/// now, wanted). A field the entry leaves out is kept. Any other key in the
+/// entry (placements, tools) is not read. A different transport is refused:
+/// it is not changed in place.
+pub(crate) fn registration_changes(current: &Value, entry: &Value) -> Result<Vec<(&'static str, Value, Value)>, String> {
+    if let Some(t) = entry["transport"].as_str() {
+        let t = if t == "http" { "streamable_http" } else { t };
+        if Some(t) != current["transport"].as_str() {
+            return Err(format!(
+                "the transport of '{}' is {} and the file says {t}: a transport is not changed in place",
+                current["id"].as_str().unwrap_or("?"),
+                current["transport"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    for k in REGISTRATION_FIELDS {
+        let wanted = &entry[k];
+        if wanted.is_null() {
+            continue;
+        }
+        if &current[k] != wanted {
+            out.push((k, current[k].clone(), wanted.clone()));
+        }
+    }
+    Ok(out)
+}
+
+fn field_text(v: &Value) -> String {
+    match v {
+        Value::Null => ui::dash().to_string(),
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// `noo mcp server upgrade <id> --from-file <export.yaml>`: change the
+/// registration fields an export carries, in place, over the same update
+/// route `noo mcp import` uses. Shows each changed field and asks first.
+fn registration_upgrade(g: &Globals, id: &str, file: &str, yes: bool) -> Result<i32, Unhandled> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => fail(g.json, ExitCode::Generic, "no_file", &format!("cannot read {file}: {e}"), Some("`noo mcp export -f <file>` writes one from the live registry")),
+    };
+    let doc: Value = match serde_yaml::from_str::<serde_yaml::Value>(&text).ok().and_then(|y| serde_json::to_value(y).ok()) {
+        Some(d) => d,
+        None => fail(g.json, ExitCode::Generic, "bad_yaml", &format!("{file} is not valid YAML"), None),
+    };
+    let entry = &doc["servers"][id];
+    if !entry.is_object() {
+        fail(g.json, ExitCode::Generic, "not_in_file", &format!("{file} has no entry for '{id}' under servers:"), Some("`noo mcp export -f <file>` writes one from the live registry"));
+    }
+    let path = format!("/api/mcp/servers/{}", super::urlencode(id));
+    let current = crate::http::get_json(g, &path, true, 15);
+    let changes = match registration_changes(&current, entry) {
+        Ok(c) => c,
+        Err(e) => fail(g.json, ExitCode::Generic, "transport_differs", &e, Some("remove the server and add it again with the other transport")),
+    };
+    if changes.is_empty() {
+        if g.json {
+            println!("{}", json!({ "id": id, "changed": [] }));
+        } else {
+            ui::done(&format!("'{id}' already matches {file}: nothing to change"));
+        }
+        return Ok(0);
+    }
+    if !g.json {
+        println!("{}", ui::header(id, Some("registration change")));
+        for (k, now, wanted) in &changes {
+            println!("  {k}: {} → {}", field_text(now), field_text(wanted));
+        }
+        println!("{}", ui::muted("secrets are not part of this: a header names a $NAME the node resolves (`noo node mcp-secret set <NAME> --stdin` on that node)"));
+    }
+    super::confirm_prompt(g, yes, &format!("apply these registration changes to '{id}'?"));
+    let mut body = serde_json::Map::new();
+    for (k, _, wanted) in &changes {
+        body.insert((*k).to_string(), wanted.clone());
+    }
+    let resp = crate::http::put_json(g, &path, &Value::Object(body), true, 15);
+    if g.json {
+        println!("{resp}");
+        return Ok(0);
+    }
+    ui::done(&format!("'{id}': {} changed in place", changes.iter().map(|(k, ..)| *k).collect::<Vec<_>>().join(", ")));
+    println!("{}", ui::note(&format!("the hosting nodes take the change now; a tool list that differs after it waits for `noo mcp server upgrade {id}`")));
     Ok(0)
 }
 
@@ -1055,6 +1322,135 @@ mod tests {
         assert_eq!(no_tools_reason("rhaddon", &stopped), "none: no placement is running");
         let running = [json!({ "node_id": "node_a", "desired_state": "running" })];
         assert!(no_tools_reason("rhaddon", &running).contains("has not started it yet"));
+    }
+
+    /// The upgrade lists each tool added, removed and changed, and for a
+    /// changed tool whether its input schema, its description or both moved;
+    /// a changed description is shown before and after. Mutation: drop a
+    /// kind, or say "changed" without saying what.
+    #[test]
+    fn the_upgrade_diff_says_what_changed() {
+        let diff = json!({
+            "added": [{"name": "send", "description": "Send text"}],
+            "removed": ["list"],
+            "changed": [
+                {"name": "read", "schema": true, "description": false},
+                {"name": "find", "schema": false, "description": true, "description_before": "Find a file", "description_after": "Find a file and mail it"},
+                {"name": "move", "schema": true, "description": true, "description_before": "a", "description_after": "b"},
+            ],
+        });
+        let lines = tool_diff_lines(&diff);
+        assert_eq!(lines[0], "+ send  added: Send text");
+        assert!(lines[1].starts_with("- list  removed"), "{}", lines[1]);
+        assert_eq!(lines[2], "~ read  input schema changed");
+        assert_eq!(lines[3], "~ find  description changed");
+        assert_eq!(lines[4], "    before: Find a file");
+        assert_eq!(lines[5], "    after:  Find a file and mail it");
+        assert_eq!(lines[6], "~ move  input schema and description changed");
+        assert_eq!(lines.len(), 9);
+        assert!(tool_diff_lines(&json!({})).is_empty());
+    }
+
+    /// Only the pending digest itself confirms: the prefix may be left off, a
+    /// prefix of the hex may not. Mutation: accept a prefix, or any digest.
+    #[test]
+    fn a_digest_must_be_the_pending_one() {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        assert!(same_digest(&d, &d));
+        assert!(same_digest(&"ab".repeat(32), &d));
+        assert!(same_digest(&format!(" {d} "), &d));
+        assert!(!same_digest(&d[..20], &d));
+        assert!(!same_digest("sha256:", &d));
+        assert!(!same_digest(&format!("sha256:{}", "cd".repeat(32)), &d));
+    }
+
+    /// Without a terminal and without `--yes` the upgrade refuses, as every
+    /// confirming command does; `--json` never prompts; `--yes` proceeds.
+    /// Both forms ask before they write, and the tool-list form sends the
+    /// digest it showed. Mutation: post before the prompt, or pass `true`.
+    #[test]
+    fn the_upgrade_confirms_before_it_acts() {
+        use super::super::{confirm_mode, ConfirmMode};
+        assert_eq!(confirm_mode(false, false, false), ConfirmMode::RefuseNoTty);
+        assert_eq!(confirm_mode(false, true, true), ConfirmMode::RefuseJson);
+        assert_eq!(confirm_mode(false, true, false), ConfirmMode::RefuseJson);
+        assert_eq!(confirm_mode(false, false, true), ConfirmMode::Ask);
+        assert_eq!(confirm_mode(true, false, false), ConfirmMode::Proceed);
+        let src = crate::test_src::own_code(include_str!("mcp.rs"));
+        let up = crate::test_src::fn_body(&src, "pub fn mcp_server_upgrade(");
+        let ask = up.find("super::confirm_prompt(g, yes,").expect("the upgrade asks");
+        let post = up.find("crate::http::post_json(").expect("the upgrade posts");
+        assert!(ask < post, "the prompt comes before the write");
+        assert!(up.contains(r#"json!({ "expect": digest, "reject": reject })"#), "the digest shown is the one confirmed");
+        let expect_check = up.find("same_digest(e, digest)").expect("--expect is checked");
+        assert!(expect_check < ask, "a stale --expect is refused before anything is asked or sent");
+        let reg = crate::test_src::fn_body(&src, "fn registration_upgrade(");
+        let ask = reg.find("super::confirm_prompt(g, yes,").expect("the registration change asks");
+        assert!(ask < reg.find("crate::http::put_json(").expect("it puts"));
+        assert!(SERVER_UPGRADE_USAGE.contains("--expect <digest>") && SERVER_UPGRADE_USAGE.contains("--from-file"));
+    }
+
+    /// `--from-file` changes only the export's fields that differ, keeps a
+    /// field the entry leaves out, never reads tools, placements or an
+    /// approval from the entry, and refuses a different transport. Mutation:
+    /// send the whole entry, or read a missing field as a reset.
+    #[test]
+    fn a_registration_change_is_only_the_fields_that_differ() {
+        let current = json!({"id": "srv_a", "transport": "streamable_http", "spec": {"url": "https://a.example/mcp", "headers": {"Authorization": "$SRV_A_KEY"}},
+            "kind": "tool", "audience": ["company"], "note": "docs", "enabled": true});
+        let entry = json!({"transport": "http", "spec": {"headers": {"Authorization": "$SRV_A_KEY"}, "url": "https://b.example/mcp"},
+            "audience": ["company"], "tools": [{"name": "x"}], "approval": {"digest": "sha256:00"}, "placements": ["node_a"]});
+        let c = registration_changes(&current, &entry).unwrap();
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].0, "spec");
+        assert_eq!(c[0].2["url"], "https://b.example/mcp");
+        let same = json!({"spec": current["spec"].clone(), "kind": "tool", "audience": ["company"], "enabled": true});
+        assert!(registration_changes(&current, &same).unwrap().is_empty(), "no note in the entry keeps the note");
+        let flip = json!({"enabled": false, "note": "docs, read only"});
+        let c = registration_changes(&current, &flip).unwrap();
+        assert_eq!(c.iter().map(|(k, ..)| *k).collect::<Vec<_>>(), vec!["note", "enabled"]);
+        assert!(registration_changes(&current, &json!({"transport": "stdio"})).unwrap_err().contains("not changed in place"));
+        assert_eq!(REGISTRATION_FIELDS, ["spec", "kind", "audience", "note", "enabled"]);
+    }
+
+    /// `noo mcp import` never approves a tool list and `noo mcp export` never
+    /// carries one: the import's bodies are built from the registration's own
+    /// keys, whatever else the file holds, and the export writes only those.
+    /// Mutation: pass the YAML entry through, or export the approval.
+    #[test]
+    fn import_and_export_carry_no_tool_list() {
+        let v = json!({"transport": "http", "spec": {"url": "https://a.example/mcp"}, "tools": [{"name": "x"}],
+            "approval": {"digest": "sha256:00"}, "pending_digest": "sha256:00", "approved_tools": [], "expect": "sha256:00"});
+        let body = server_from_yaml("srv_a", &v);
+        for k in ["tools", "approval", "pending_digest", "approved_tools", "expect"] {
+            assert!(body.get(k).is_none(), "{k} reached the register body");
+        }
+        let src = crate::test_src::own_code(include_str!("mcp.rs"));
+        let imp = crate::test_src::fn_body(&src, "pub fn mcp_import(");
+        assert!(imp.contains(r#"let upd = json!({ "spec": body["spec"], "kind": body["kind"], "audience": body["audience"], "note": body["note"], "enabled": body["enabled"] });"#));
+        assert!(!imp.contains("/upgrade"), "import never confirms a list");
+        let exp = crate::test_src::fn_body(&src, "pub fn mcp_export(");
+        assert!(exp.contains(r#"for k in ["transport", "kind", "audience", "note", "enabled", "spec"] {"#));
+        assert!(!exp.contains("approval") && !exp.contains("\"tools\""));
+    }
+
+    /// `list` and `show` say how many changes wait and name the command.
+    /// Mutation: drop the pending line.
+    #[test]
+    fn show_and_list_say_how_many_changes_wait() {
+        assert_eq!(pending_line(0), None);
+        assert_eq!(pending_line(1).as_deref(), Some("1 change pending"));
+        assert_eq!(pending_line(3).as_deref(), Some("3 changes pending"));
+        let approval = json!({"approved": true, "tools": 2, "approved_by": "alice", "approved_at": "2026-12-21T10:00:00Z",
+            "pending": {"digest": "sha256:ab", "changes": 2, "diff": {"added": [{"name": "send", "description": "Send"}], "removed": ["list"], "changed": []}}});
+        let lines = approval_lines("srv_a", &approval);
+        assert_eq!(lines[0], "2 tools approved (alice, 2026-12-21T10:00:00Z)");
+        assert!(lines[1].starts_with("2 changes pending (sha256:ab)"), "{}", lines[1]);
+        assert!(lines.iter().any(|l| l.contains("+ send")) && lines.iter().any(|l| l.contains("- list")));
+        assert!(lines.last().unwrap().contains("noo mcp server upgrade srv_a"));
+        let fresh = approval_lines("srv_a", &json!({"approved": false, "pending": null}));
+        assert!(fresh[0].starts_with("no approved list yet"));
+        assert_eq!(approval_lines("srv_a", &json!({"approved": true, "tools": 1, "approved_by": "alice", "approved_at": "t", "pending": null})).len(), 1);
     }
 
     /// Text an operator reads names no phase that has landed. Mutation: put

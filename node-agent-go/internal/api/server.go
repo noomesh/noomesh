@@ -112,6 +112,10 @@ type Server struct {
 	// workloadOps overrides the docker client for the add-on workload
 	// actuator (tests only).
 	workloadOps workloadOps
+	// listManaged / removeLeftover override the docker client for the
+	// leftover stop (stop_leftover.go; tests only).
+	listManaged    func(ctx context.Context) ([]dockerpkg.ManagedContainer, error)
+	removeLeftover func(ctx context.Context, g dockerpkg.HostGuard, l dockerpkg.LeftoverBackend) ([]string, error)
 	// managed is the lifecycle of the node workloads this agent provisioned
 	// (label noo.managed-by=agent, i300 F5b). The actuator routes them here;
 	// every other workload keeps the container path. nil = none.

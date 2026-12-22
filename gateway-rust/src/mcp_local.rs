@@ -366,19 +366,18 @@ async fn handle_over_tls(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let caller = match authenticate_over_tls(&state.db, state.redis.as_ref(), &headers).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    // Only a caller with a key has a body read for it, up to the size rule in
-    // `mcp_size`: 256 KiB, except a `tools/call` to a bridged server.
-    let body = match crate::mcp_size::read_body(&state, &headers, body).await {
-        Ok(b) => b,
+    // The key is checked first; only a caller with one is admitted to the
+    // bridged-call capacity (`mcp_inflight`) and has a body read for it, up
+    // to the size rule in `mcp_size`: 256 KiB, except a `tools/call` to a
+    // bridged server. The ticket holds what it reserved until the answer is
+    // built.
+    let (caller, body, mut ticket) = match crate::mcp_size::keyed_read(&state, &headers, body, authenticate_over_tls(&state.db, state.redis.as_ref(), &headers), |c: &OperatorCaller| c.consumer.clone()).await {
+        Ok(read) => read,
         Err(resp) => return resp,
     };
     // A session opened under another tool catalogue is told to re-list
     // (i277f).
-    let resp = dispatch(mcp_protocol::Door::Tls, &headers, &body, &state, caller).await;
+    let resp = dispatch(mcp_protocol::Door::Tls, &headers, &body, &state, caller, &mut ticket).await;
     crate::mcp_session::with_list_changed(&headers, resp).await
 }
 
@@ -395,6 +394,7 @@ async fn dispatch(
     body: &[u8],
     state: &crate::state::AppState,
     caller: OperatorCaller,
+    ticket: &mut crate::mcp_inflight::Ticket,
 ) -> Response {
     let env: Envelope = match mcp_protocol::parse(door, headers, body) {
         Ok(e) => e,
@@ -454,6 +454,11 @@ async fn dispatch(
                     Err(e) => return env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
                 };
                 if let Some((server, tool_name)) = crate::mcp_bridge::split_name(name, &ids) {
+                    // One of this key's bridged calls in flight
+                    // (`mcp_bridge.calls_per_key`), or `bridge_busy`.
+                    if let Err(busy) = ticket.bridged_call() {
+                        return busy.response(req.id.clone());
+                    }
                     let user = Some(caller.user.as_str());
                     let argv = Value::Object(args.clone());
                     return match crate::mcp_bridge::call(state, user, &server, &tool_name, &argv, &crate::mcp_bridge::Origin { door: crate::caller_assertion::Door::Operator, consumer: None }).await {
@@ -810,5 +815,44 @@ mod tests {
         }
         assert!(scanned > 50, "scanned only {scanned} files");
         assert!(offenders.is_empty(), "a controller-secret self-call header is minted at: {offenders:?}");
+    }
+}
+
+#[cfg(test)]
+mod bridged_call_limit_tests {
+    use super::*;
+
+    /// A bridged `tools/call` at the operator door takes one of its key's
+    /// calls (`mcp_bridge.calls_per_key`) before anything runs: with the
+    /// key's one call already in flight, the next is answered `bridge_busy`
+    /// naming that limit, under its own id. On a real catalogue
+    /// (`NOO_TEST_DSN`): the door reads the registered servers to know the
+    /// call is bridged.
+    #[tokio::test]
+    async fn a_bridged_call_past_its_keys_limit_is_refused_busy_at_the_operator_door() {
+        let Some(db) = crate::repo::node_model_set_retry::test_pool().await else {
+            eprintln!("NOO_TEST_DSN unset: the operator door's per-key bridged call limit not exercised");
+            return;
+        };
+        let server = format!("rhbusyo{}", std::process::id());
+        crate::repo::mcp_approvals::register_server_for_test(&db, &server).await;
+        let state = crate::state::AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state");
+        let gate = crate::mcp_inflight::Gate::new(&crate::config::McpBridgeConfig { calls_per_key: 1, ..Default::default() });
+        let (door, most) = (256 << 10, 16 << 20);
+        let mut first = gate.admit("svc:k2", Some(100), door, most).expect("a small request");
+        first.bridged_call().expect("the key's one call");
+        let mut ticket = gate.admit("svc:k2", Some(100), door, most).expect("a small request");
+        let caller = OperatorCaller { consumer: "svc:k2".into(), user: "alice".into() };
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+        let body = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": format!("mcp_{server}_t"), "arguments": {}}}).to_string();
+        let resp = dispatch(mcp_protocol::Door::Tls, &headers, body.as_bytes(), &state, caller, &mut ticket).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        crate::repo::mcp_approvals::forget_server_for_test(&db, &server).await;
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["id"], json!(9), "{v}");
+        assert_eq!(v["error"]["code"], json!(crate::mcp_inflight::ERR_BRIDGE_BUSY), "{v}");
+        assert_eq!(v["error"]["data"]["limit"], json!("calls_per_key"), "{v}");
+        drop(first);
     }
 }

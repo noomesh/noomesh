@@ -23127,6 +23127,40 @@
           }
         }
       }
+    },
+    "/api/mcp/servers/{id}/upgrade": {
+      "post": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Create upgrade",
+        "description": "[native] POST /api/mcp/servers/{id}/upgrade \u2014 confirm (or with `reject: true`, reject) the changed tool list waiting for a server, in place.",
+        "operationId": "server_upgrade",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

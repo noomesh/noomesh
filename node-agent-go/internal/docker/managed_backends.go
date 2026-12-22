@@ -15,6 +15,8 @@ import (
 // ManagedContainer is one container as the unplace reaper and the orphan
 // report judge it: its name, its labels and when Docker created it.
 type ManagedContainer struct {
+	// ID is Docker's container id: a removal acts on it, never on a name.
+	ID     string
 	Name   string
 	Labels map[string]string
 	// Created is Docker's creation time, in whole seconds.
@@ -55,6 +57,7 @@ func (c *Client) ManagedContainers(ctx context.Context) ([]ManagedContainer, err
 			continue
 		}
 		out = append(out, ManagedContainer{
+			ID:      ctr.ID,
 			Name:    strings.TrimPrefix(ctr.Names[0], "/"),
 			Labels:  ctr.Labels,
 			Created: ctr.Created,
