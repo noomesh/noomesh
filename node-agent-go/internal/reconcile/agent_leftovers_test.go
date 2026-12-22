@@ -496,3 +496,39 @@ func TestGoodLeftoverReadCarriesTheHostGuard(t *testing.T) {
 		t.Fatal("a read about another node was good")
 	}
 }
+
+// A door left alone is judged only when an adopted lane serves its
+// backend: with no lane serving it, the door is not one a lane replaced, and
+// it is neither reported nor removed.
+func TestALoneDoorWithNoAdoptedLaneIsKeptAndNotReported(t *testing.T) {
+	r, removed := sweeper(t)
+	if got := sweepPasses(t, r, removed, leftoverDesired(), map[string]string{}, leftoverOllama()[1:], 5, 5*time.Minute); len(got) != 0 {
+		t.Fatalf("removed %+v", got)
+	}
+	if ls, _, _ := backendreap.ReportLeftovers(sweepStart); len(ls) != 0 {
+		t.Fatalf("reported %+v", ls)
+	}
+}
+
+// Only the agent's own containers are reported under a retired backend key:
+// one without the agent's ownership label, or one carrying a compose,
+// add-on or workload label, is not this agent's, and is neither reported
+// nor removed.
+func TestARetiredKeyOnAContainerTheAgentDoesNotOwnIsNotReported(t *testing.T) {
+	for name, labels := range map[string]map[string]string{
+		"no ownership label": {"noo.backend": "harness"},
+		"another owner":      {"noo.managed-by": "agent", "noo.backend": "harness"},
+		"compose service":    {"noo.managed-by": "node-agent-go", "noo.backend": "harness", "com.docker.compose.service": "harness"},
+		"add-on":             {"noo.managed-by": "node-agent-go", "noo.backend": "harness", "noo.addon": "rhaddon"},
+		"node workload":      {"noo.managed-by": "node-agent-go", "noo.backend": "harness", "noo.workload": "w"},
+	} {
+		r, removed := sweeper(t)
+		cs := []dockerpkg.ManagedContainer{{ID: "id-h", Name: "noo-harness", Created: beforeUnix, State: "running", Labels: labels}}
+		if got := sweepPasses(t, r, removed, leftoverDesired(), adoptedOllama, cs, 3, 5*time.Minute); len(got) != 0 {
+			t.Fatalf("%s: removed %+v", name, got)
+		}
+		if ls, _, _ := backendreap.ReportLeftovers(sweepStart); len(ls) != 0 {
+			t.Fatalf("%s: reported %+v", name, ls)
+		}
+	}
+}

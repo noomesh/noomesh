@@ -181,3 +181,62 @@ pub async fn replace_served(conn: &mut sqlx::PgConnection, server_id: &str, tool
     }
     Ok(tools.len())
 }
+
+/// Test support for DSN-gated tests in other modules (the SQL stays in
+/// repo/): register a bare `streamable_http` server under `id`, and remove it
+/// (its gate, tools and placements go with it) when the test is done.
+#[cfg(test)]
+pub(crate) async fn register_server_for_test(db: &sqlx::PgPool, id: &str) {
+    sqlx::query("INSERT INTO noo_mcp_servers (id, transport, spec) VALUES ($1, 'streamable_http', '{}'::jsonb) ON CONFLICT (id) DO NOTHING")
+        .bind(id)
+        .execute(db)
+        .await
+        .expect("a registered server");
+}
+
+#[cfg(test)]
+pub(crate) async fn forget_server_for_test(db: &sqlx::PgPool, id: &str) {
+    sqlx::query("DELETE FROM noo_mcp_servers WHERE id = $1").bind(id).execute(db).await.expect("clean up");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The statements against the migrated schema (`NOO_TEST_DSN`): a first
+    /// list is stored once; a pending list is adopted only under its own
+    /// digest, and a confirmation under another digest, or with nothing
+    /// pending, changes nothing.
+    #[tokio::test]
+    async fn a_pending_list_is_adopted_only_under_its_own_digest() {
+        let Some(db) = crate::repo::node_model_set_retry::test_pool().await else {
+            eprintln!("NOO_TEST_DSN unset: the tool-list approval statements not exercised");
+            return;
+        };
+        let id = format!("rhappr{}", std::process::id());
+        register_server_for_test(&db, &id).await;
+        let first = serde_json::json!([{"name": "read", "description": "Read", "input_schema": {"type": "object"}}]);
+        let pending = serde_json::json!([
+            {"name": "read", "description": "Read", "input_schema": {"type": "object"}},
+            {"name": "send", "description": "Send", "input_schema": {"type": "object"}}
+        ]);
+        assert!(insert_first(&db, &id, &first, "first list").await.expect("insert"));
+        assert!(!insert_first(&db, &id, &pending, "first list").await.expect("insert"), "a first list is stored once");
+        raise_pending(&db, &id, &pending, "sha256:aa").await.expect("raise");
+
+        assert!(!adopt_pending(&db, &id, "sha256:bb", "alice", &pending).await.expect("adopt"), "another digest adopts nothing");
+        let row = get(&db, &id).await.expect("get").expect("a row");
+        assert_eq!(row.approved_tools, first);
+        assert_eq!(row.pending_digest.as_deref(), Some("sha256:aa"));
+
+        assert!(adopt_pending(&db, &id, "sha256:aa", "alice", &pending).await.expect("adopt"));
+        let row = get(&db, &id).await.expect("get").expect("a row");
+        assert_eq!(row.approved_tools, pending);
+        assert_eq!(row.approved_by, "alice");
+        assert_eq!(row.pending_digest, None);
+        assert!(!adopt_pending(&db, &id, "sha256:aa", "alice", &first).await.expect("adopt"), "nothing pending adopts nothing");
+        assert_eq!(get(&db, &id).await.expect("get").expect("a row").approved_tools, pending);
+
+        forget_server_for_test(&db, &id).await;
+    }
+}

@@ -1181,3 +1181,60 @@ mod tests {
         assert!(read_fn.contains("crate::repo::mcp_placements::hosting_nodes(&state.db, id)"));
     }
 }
+
+#[cfg(test)]
+mod upgrade_route_db_tests {
+    use super::*;
+    use crate::mcp_approval::{digest, tools_json, Tool};
+
+    fn tool(name: &str) -> Tool {
+        Tool { name: name.into(), description: format!("{name} a thing"), input_schema: json!({"type": "object"}) }
+    }
+
+    fn operator(sub: &str) -> Operator {
+        Operator(crate::auth::RequesterCtx { sub: sub.into(), scopes: Vec::new(), role: crate::auth::Role::Operator, harness: None, act: None })
+    }
+
+    /// The upgrade route on a real catalogue (`NOO_TEST_DSN`): a digest other
+    /// than the one waiting is refused with a conflict and adopts nothing;
+    /// the waiting one is adopted, served, and audited under the operator who
+    /// confirmed it. Mutation: go on past a refused digest check, or audit
+    /// the confirmation under another actor.
+    #[tokio::test]
+    async fn the_upgrade_adopts_only_the_waiting_digest_and_audits_the_operator() {
+        let Some(db) = crate::repo::node_model_set_retry::test_pool().await else {
+            eprintln!("NOO_TEST_DSN unset: the upgrade route not exercised");
+            return;
+        };
+        let id = format!("rhupg{}", std::process::id());
+        crate::repo::mcp_approvals::register_server_for_test(&db, &id).await;
+        let first = vec![tool("read")];
+        let pending = vec![tool("read"), tool("send")];
+        let waiting = digest(&pending);
+        assert!(crate::repo::mcp_approvals::insert_first(&db, &id, &tools_json(&first), "first list").await.expect("first"));
+        crate::repo::mcp_approvals::raise_pending(&db, &id, &tools_json(&pending), &waiting).await.expect("raise");
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        let who = || Some(Extension(AuthActor("op-rh".into())));
+
+        let stale = server_upgrade(State(state.clone()), operator("op-rh"), who(), Path(id.clone()), Json(UpgradeBody { expect: digest(&first), reject: false })).await;
+        assert!(matches!(stale, Err(AppError::Conflict(_))), "a digest other than the waiting one is refused");
+        let row = crate::repo::mcp_approvals::get(&db, &id).await.expect("get").expect("a row");
+        assert_eq!(row.approved_tools, tools_json(&first), "nothing was adopted");
+        assert_eq!(row.pending_digest.as_deref(), Some(waiting.as_str()));
+
+        let Ok(Json(done)) = server_upgrade(State(state.clone()), operator("op-rh"), who(), Path(id.clone()), Json(UpgradeBody { expect: waiting.clone(), reject: false })).await else {
+            panic!("the waiting digest is adopted");
+        };
+        assert_eq!(done["adopted"], json!(waiting));
+        assert_eq!(done["tools"], json!(2));
+        let actors: Vec<String> = crate::repo::audit::list(&db, None, Some("mcp_server_tools_confirmed"), None, None, 1000)
+            .await
+            .expect("the audit rows")
+            .into_iter()
+            .filter(|r| r.5 == id)
+            .map(|r| r.4)
+            .collect();
+        crate::repo::mcp_approvals::forget_server_for_test(&db, &id).await;
+        assert_eq!(actors, vec!["op-rh".to_string()], "one confirmation, under the operator who gave it");
+    }
+}

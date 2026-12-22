@@ -174,3 +174,54 @@ func TestRemoveLeftoverTakesADoorLeftAlone(t *testing.T) {
 		t.Fatalf("names %v removed %v err %v", names, f.removed, err)
 	}
 }
+
+// A door is the agent's only by its labels AND its exact name, and never a
+// compose, add-on or workload container: each one-field change refuses it.
+func TestADoorIsTheAgentsOnlyByItsLabelsAndItsExactName(t *testing.T) {
+	if !OwnedBackendDoor(agentOllama()[1], "ollama") {
+		t.Fatal("the agent's own door was not recognised")
+	}
+	for name, mut := range map[string]func(*ManagedContainer){
+		"no ownership label": func(c *ManagedContainer) { delete(c.Labels, "noo.managed-by") },
+		"another owner":      func(c *ManagedContainer) { c.Labels["noo.managed-by"] = "agent" },
+		"no relationship":    func(c *ManagedContainer) { delete(c.Labels, "noo.sidecar-for") },
+		"another name":       func(c *ManagedContainer) { c.Name = "noo-stunnel-ollama-old" },
+		"compose service":    func(c *ManagedContainer) { c.Labels["com.docker.compose.service"] = "stunnel-ollama" },
+		"add-on":             func(c *ManagedContainer) { c.Labels["noo.addon"] = "rhaddon" },
+		"node workload":      func(c *ManagedContainer) { c.Labels["noo.workload"] = "w" },
+	} {
+		door := agentOllama()[1]
+		mut(&door)
+		if OwnedBackendDoor(door, "ollama") {
+			t.Fatalf("%s: judged the agent's door", name)
+		}
+		// Nor is it taken with the backend container, or alone.
+		if l, ok := AgentContainerFor([]ManagedContainer{agentOllama()[0], door}, "ollama"); !ok || len(l.Sidecars) != 0 {
+			t.Fatalf("%s: taken with the backend: %+v %v", name, l, ok)
+		}
+		if l, ok := AgentDoorsAlone([]ManagedContainer{door}, "ollama"); ok {
+			t.Fatalf("%s: taken as a door left alone: %+v", name, l)
+		}
+	}
+}
+
+// A door is alone only when nothing listed could be its backend container:
+// a container carrying the backend's label under another name, or one named
+// as the backend's container without the label, keeps the door from being
+// taken alone.
+func TestADoorIsAloneOnlyWhenNoContainerCouldBeItsBackend(t *testing.T) {
+	door := agentOllama()[1]
+	if _, ok := AgentDoorsAlone([]ManagedContainer{door}, "ollama"); !ok {
+		t.Fatal("a door by itself was not taken alone")
+	}
+	for name, other := range map[string]ManagedContainer{
+		"labelled, another name": {ID: "id-x", Name: "noo-ollama-old", Labels: map[string]string{"noo.backend": "ollama"}},
+		"named, no label":        {ID: "id-y", Name: ContainerNameFor("ollama"), Labels: map[string]string{}},
+	} {
+		for _, cs := range [][]ManagedContainer{{door, other}, {other, door}} {
+			if l, ok := AgentDoorsAlone(cs, "ollama"); ok {
+				t.Fatalf("%s: the door was taken alone: %+v", name, l)
+			}
+		}
+	}
+}
