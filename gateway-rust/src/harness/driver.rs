@@ -1191,6 +1191,11 @@ async fn task_loops<R: DriverRail>(ctx: &DriverCtx, rail: &mut R, req: &TaskRequ
             check.context.as_deref(),
         );
         let outcome = invoke(ctx, &*rail, ws, &prompt, Some(&req.task_id), None).await;
+        if crate::coordinator::turn_cancel::is_cancelled() {
+            // The task was stopped and this loop was cut: it is not a failed
+            // loop, and nothing of it is checkpointed.
+            bail!("the task was stopped; its loop was cut");
+        }
         loops += 1;
         let mut decided = false;
         let note = match &outcome {
@@ -1704,6 +1709,7 @@ mod tests {
             stream: false,
             token: TURN_TOKEN.into(),
             turn_id: None,
+            shown_conversation_id: None,
         };
         let e = run_turn_on(&ctx, &rail, &req, &crate::websocket::NullSink).await.unwrap_err();
         assert!(e.downcast_ref::<NeverReachedTheModel>().is_some(), "{e}");
@@ -1854,6 +1860,7 @@ mod tests {
             stream: false,
             token: TURN_TOKEN.into(),
             turn_id: None,
+            shown_conversation_id: None,
         };
         let e = run_turn_on(&ctx, &rail, &turn, &crate::websocket::NullSink).await.unwrap_err();
         assert!(e.to_string().contains("foreign CLIs never run unjailed"), "{e}");
@@ -2365,6 +2372,7 @@ mod tests {
             stream: true,
             token: TURN_TOKEN.into(),
             turn_id: None,
+            shown_conversation_id: None,
         };
         let r = run_turn_on(&ctx, &rail, &req, &crate::websocket::NullSink).await.unwrap();
         assert_eq!(r.response, "the answer is 42");
@@ -2400,6 +2408,31 @@ mod tests {
         let invoke = crate::test_src::fn_body(src, "async fn invoke<R: DriverRail>");
         let (revoke, usage) = (invoke.find("cleanup_call(\"revoking the door key\"").unwrap(), invoke.find("cleanup_call(\"reporting usage\"").unwrap());
         assert!(revoke < usage, "the revoke comes before the usage report");
+    }
+
+    /// A stopped task's loop is cut without a checkpoint: the CLI ends, its
+    /// door key is revoked and its workspace is removed.
+    #[tokio::test]
+    async fn a_stopped_task_ends_its_loop_and_writes_no_checkpoint() {
+        let root = scratch("cut");
+        let k = kind(&["sh", "-c", "sleep 300"], &[], &[]);
+        let ctx = ctx_for(&k, &root, "60");
+        let mut rail = FakeRail::new();
+        let (signal, cancel) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = signal.send(true);
+            signal.closed().await;
+        });
+        let started = std::time::Instant::now();
+        let req = task("t-cut", 5);
+        let end = crate::coordinator::turn_cancel::with_signal(cancel, run_task_on(&ctx, &mut rail, &req)).await;
+        assert!(end.unwrap_err().to_string().contains("the task was stopped"));
+        assert!(started.elapsed() < Duration::from_secs(15), "the CLI was cut: {:?}", started.elapsed());
+        let c = rail.calls.lock().unwrap();
+        assert!(c.checkpoints.is_empty(), "a cut loop is not checkpointed: {:?}", c.checkpoints);
+        assert_eq!((c.keys_minted, c.keys_revoked.len()), (1, 1), "its door key is revoked");
+        assert!(!root.join("t-cut").exists(), "its workspace is gone");
     }
 
     async fn cancel_case(stall_revoke: bool) {
@@ -2452,6 +2485,7 @@ mod tests {
             stream: false,
             token: TURN_TOKEN.into(),
             turn_id: Some("turn-cancel".into()),
+            shown_conversation_id: None,
         };
         let reg = Arc::new(TurnRegistry::default());
         let slots = Arc::new(tokio::sync::Semaphore::new(1));

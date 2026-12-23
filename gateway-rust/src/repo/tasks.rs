@@ -94,22 +94,6 @@ where
     Ok(())
 }
 
-/// Ids of `owner`'s unfinished tasks created `via` (an add-on's background work).
-pub async fn live_ids_via<'e, E>(db: E, owner: &str, via: &str) -> Result<Vec<Uuid>, sqlx::Error>
-where
-    E: sqlx::PgExecutor<'e>,
-{
-    sqlx::query_scalar(
-        "SELECT id FROM noo_tasks \
-         WHERE owner_uuid = (SELECT user_uuid FROM noo_users WHERE username = $1) AND created_via = $2 \
-         AND state IN ('open','running','checkpointed')",
-    )
-    .bind(owner)
-    .bind(via)
-    .fetch_all(db)
-    .await
-}
-
 /// Per node, the live tasks it holds (i227 fix 4): (node, running or
 /// checkpointed, open, seconds since the oldest running one's last
 /// progress, seconds the oldest open one has waited). Children count; a
@@ -159,19 +143,27 @@ where
     Ok(())
 }
 
-/// Set the state, and the node when one is given (`None` keeps it).
-pub async fn set_state<'e, E>(db: E, id: Uuid, state: &str, node: Option<&str>) -> Result<(), sqlx::Error>
+/// Move a LIVE task to `open` (queued) or `running`, and set the node when one
+/// is given (`None` keeps it). A finished or stopped task is terminal: no
+/// statement here moves it again. Returns rows affected (`0` = it was not
+/// live, or `state` is not one of the two; ending a task is [`finish`]'s and
+/// [`stop_live`]'s).
+pub async fn set_state<'e, E>(db: E, id: Uuid, state: &str, node: Option<&str>) -> Result<u64, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
-    sqlx::query("UPDATE noo_tasks SET state = $2, node = COALESCE($3, node), updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(state)
-        .bind(node)
-        .execute(db)
-        .await?;
+    let n = sqlx::query(
+        "UPDATE noo_tasks SET state = $2, node = COALESCE($3, node), updated_at = now() \
+         WHERE id = $1 AND state IN ('open','running','checkpointed') AND $2 IN ('open','running')",
+    )
+    .bind(id)
+    .bind(state)
+    .bind(node)
+    .execute(db)
+    .await?
+    .rows_affected();
     changed();
-    Ok(())
+    Ok(n)
 }
 
 /// The task's state, `None` when there is no such task.
@@ -444,6 +436,48 @@ where
     sqlx::query_scalar("SELECT perspective FROM noo_tasks WHERE id = $1").bind(id).fetch_optional(db).await
 }
 
+/// A task a sweep stopped: `(id, node, the state it was in)`.
+pub type Stopped = (Uuid, Option<String>, String);
+
+/// Stop EVERY live task an account owns, in one statement, children included
+/// and with no page limit: when it returns there is no queued task of the
+/// account left for a freed slot to take. With `via`, only those created via
+/// that add-on. Returns each one stopped, read under the row's lock.
+pub async fn stop_all_of_owner<'e, E>(db: E, owner: &str, via: Option<&str>) -> Result<Vec<Stopped>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let rows = sqlx::query_as::<_, Stopped>(
+        "WITH live AS ( \
+             SELECT t.id, t.node, t.state FROM noo_tasks t JOIN noo_users u ON u.user_uuid = t.owner_uuid \
+             WHERE u.username = $1 AND ($2::text IS NULL OR t.created_via = $2) \
+             AND t.state IN ('open','running','checkpointed') ORDER BY t.id FOR UPDATE OF t) \
+         UPDATE noo_tasks n SET state = 'stopped', updated_at = now() FROM live \
+         WHERE n.id = live.id RETURNING n.id, live.node, live.state",
+    )
+    .bind(owner)
+    .bind(via)
+    .fetch_all(db)
+    .await?;
+    changed();
+    Ok(rows)
+}
+
+/// Say that a stopped task's loop was cut. Only a task that is
+/// `stopped` is written, and once: the same note again changes no row.
+/// Returns the rows changed.
+pub async fn note_cut<'e, E>(db: E, id: Uuid, note: &str) -> Result<u64, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    Ok(sqlx::query("UPDATE noo_tasks SET last_note = $2, updated_at = now() WHERE id = $1 AND state = 'stopped' AND last_note IS DISTINCT FROM $2")
+        .bind(id)
+        .bind(note)
+        .execute(db)
+        .await?
+        .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     /// Asking must not park the task mid-turn: only the boundary sets
@@ -460,9 +494,115 @@ mod tests {
     #[test]
     fn a_state_change_wakes_the_task_waits() {
         let code = crate::test_src::own_code(include_str!("tasks.rs"));
-        for marker in ["pub async fn set_state<", "pub async fn finish<", "pub async fn stop_live<", "pub async fn start_loop<", "pub async fn checkpoint<"] {
+        for marker in ["pub async fn set_state<", "pub async fn finish<", "pub async fn stop_live<", "pub async fn stop_all_of_owner<", "pub async fn start_loop<", "pub async fn checkpoint<"] {
             assert!(crate::test_src::fn_body(&code, marker).contains("changed();"), "{marker} wakes the waits");
         }
         assert!(crate::test_src::fn_body(&code, "fn changed(").contains("task_changed().notify_waiters()"));
+    }
+
+    async fn row_in(db: &sqlx::PgPool, state: &str) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        let row = super::NewTaskRow {
+            id, objective: "check the transitions", owner: None, conversation_id: uuid::Uuid::new_v4(), thread_id: "thr_t", channel: "task",
+            model: None, loop_budget: 3, parent_id: None, role: None, budget_default: false, token_budget: None, created_via: None, perspective: None,
+        };
+        super::insert(db, &row).await.expect("insert");
+        match state {
+            "open" => {}
+            "running" => assert_eq!(super::set_state(db, id, "running", None).await.unwrap(), 1),
+            "checkpointed" => {
+                assert_eq!(super::set_state(db, id, "running", None).await.unwrap(), 1);
+                super::checkpoint(db, id, 1, None).await.unwrap();
+            }
+            "done" => assert_eq!(super::finish(db, id, true, "r").await.unwrap(), 1),
+            "failed" => assert_eq!(super::finish(db, id, false, "e").await.unwrap(), 1),
+            "stopped" => assert_eq!(super::stop_live(db, id).await.unwrap(), 1),
+            other => panic!("no such state {other}"),
+        }
+        assert_eq!(super::state_of(db, id).await.unwrap().as_deref(), Some(state));
+        id
+    }
+
+    /// The transition table, against the real schema (skipped without
+    /// `NOO_BROKER_TEST_DSN`): every move from every state, allowed or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tasks_state_moves_only_along_allowed_transitions() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("task_transitions").await else { return };
+        for from in ["open", "running", "checkpointed", "done", "failed", "stopped"] {
+            let live = super::LIVE_STATES.contains(&from);
+            for to in ["open", "running"] {
+                let id = row_in(&db, from).await;
+                assert_eq!(super::set_state(&db, id, to, Some("node_a")).await.unwrap(), u64::from(live), "{from} -> {to}");
+                assert_eq!(super::state_of(&db, id).await.unwrap().as_deref(), Some(if live { to } else { from }), "{from} -> {to}");
+            }
+            for to in ["checkpointed", "done", "failed", "stopped"] {
+                let id = row_in(&db, from).await;
+                assert_eq!(super::set_state(&db, id, to, None).await.unwrap(), 0, "set_state never writes {to}");
+            }
+            let id = row_in(&db, from).await;
+            super::checkpoint(&db, id, 2, Some("n")).await.unwrap();
+            assert_eq!(super::state_of(&db, id).await.unwrap().as_deref(), Some(if from == "running" { "checkpointed" } else { from }), "{from}: checkpoint");
+            let id = row_in(&db, from).await;
+            assert_eq!(super::start_loop(&db, id).await.unwrap(), u64::from(from == "checkpointed"), "{from}: a loop starts");
+            let id = row_in(&db, from).await;
+            assert_eq!(super::park(&db, id, "exhausted", "n").await.unwrap(), u64::from(live), "{from}: parked");
+            for ok in [true, false] {
+                let id = row_in(&db, from).await;
+                assert_eq!(super::finish(&db, id, ok, "t").await.unwrap(), u64::from(live), "{from}: finish {ok}");
+            }
+            let id = row_in(&db, from).await;
+            assert_eq!(super::stop_live(&db, id).await.unwrap(), u64::from(live), "{from}: stop");
+        }
+    }
+
+    /// One call stops every live task of the account, and says what each was
+    /// doing; an ended task and another account's are left as they are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_live_task_of_an_account_is_stopped_at_once() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("task_stop_all").await else { return };
+        for u in ["st-alice", "st-bob"] {
+            crate::repo::perspectives::fixtures::add_user(&db, u, "user").await;
+        }
+        let owned = |owner: &'static str| {
+            let db = db.clone();
+            async move {
+                let new = crate::tasks::NewTask { owner: Some(owner), objective: "o", ..Default::default() };
+                let t = crate::tasks::create_task(&db, new).await.expect("create");
+                uuid::Uuid::parse_str(&t.id).unwrap()
+            }
+        };
+        let (queued, running, between, done, bobs) =
+            (owned("st-alice").await, owned("st-alice").await, owned("st-alice").await, owned("st-alice").await, owned("st-bob").await);
+        super::set_state(&db, queued, "open", Some("node_a")).await.unwrap();
+        super::set_state(&db, running, "running", Some("node_a")).await.unwrap();
+        super::set_state(&db, between, "running", Some("node_b")).await.unwrap();
+        super::checkpoint(&db, between, 1, None).await.unwrap();
+        super::finish(&db, done, true, "r").await.unwrap();
+        let mut got = super::stop_all_of_owner(&db, "st-alice", None).await.unwrap();
+        got.sort_by(|a, b| a.2.cmp(&b.2));
+        let node = |n: &str| Some(n.to_string());
+        assert_eq!(got, vec![
+            (between, node("node_b"), "checkpointed".to_string()),
+            (queued, node("node_a"), "open".to_string()),
+            (running, node("node_a"), "running".to_string()),
+        ]);
+        for (id, want) in [(queued, "stopped"), (running, "stopped"), (between, "stopped"), (done, "done"), (bobs, "open")] {
+            assert_eq!(super::state_of(&db, id).await.unwrap().as_deref(), Some(want));
+        }
+        assert!(super::stop_all_of_owner(&db, "st-alice", None).await.unwrap().is_empty(), "once");
+    }
+
+    /// A cut is noted once, and only on a stopped task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_is_noted_once_on_a_stopped_task() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("task_note_cut").await else { return };
+        let live = row_in(&db, "running").await;
+        assert_eq!(super::note_cut(&db, live, "cut").await.unwrap(), 0);
+        let stopped = row_in(&db, "stopped").await;
+        assert_eq!(super::note_cut(&db, stopped, "cut").await.unwrap(), 1);
+        assert_eq!(super::note_cut(&db, stopped, "cut").await.unwrap(), 0, "the same report again");
     }
 }

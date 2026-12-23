@@ -1086,6 +1086,21 @@ mod tests {
         assert!(e.starts_with("the node agent's skill answer has no exit_code"), "{e}");
     }
 
+    /// When nobody can say whose the conversation is, the caller gets the 503
+    /// and no role runs. Needs no database: this one never answers.
+    #[tokio::test]
+    async fn an_agent_run_is_a_503_when_the_conversation_store_does_not_answer() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::ops::tests::dead_pool();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db).await.expect("state"));
+        let body = json!({"prompt": "hello", "conversation_id": "3f2a9c10-1111-4222-8333-444455556666"});
+        let answer = agent_run(State(state), Some(Extension(crate::auth::AuthActor("alice".into()))), None, None, Json(body)).await;
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(answer.into_body(), 64 * 1024).await.expect("body");
+        let said: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(said["code"], "conversation_store_unavailable", "{said}");
+    }
+
     fn jwt(sub: &str, role: Role, harness: Option<&str>) -> Option<Extension<RequesterCtx>> {
         Some(Extension(RequesterCtx {
             sub: sub.into(),
@@ -1674,6 +1689,9 @@ mod tests {
 /// POST /api/agent/run — run one task under a role (or auto-classify).
 async fn agent_run(
     State(state): State<Arc<AppState>>,
+    actor: Option<Extension<crate::auth::AuthActor>>,
+    cluster: Option<Extension<ClusterNode>>,
+    consumer: Option<Extension<crate::service_keys::Consumer>>,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
     let prompt = body
@@ -1687,13 +1705,26 @@ async fn agent_run(
     let cid = body
         .get("conversation_id")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("agent-run-{}", &uuid_hex()[..12]));
+    // The caller's own conversation, whatever id it presented.
+    let caller = crate::conversation_owner::TurnCaller::of(
+        actor.as_ref().map(|Extension(a)| a),
+        cluster.as_ref().map(|Extension(c)| c),
+        consumer.as_ref().map(|Extension(c)| c),
+    );
+    let conversation = match crate::conversation_owner::turn_conversation(&state, &caller, Some(&cid)).await {
+        Ok(c) => c,
+        Err(e) => return crate::conversation_owner::unavailable(&e),
+    };
 
-    match crate::agent_roles::run_agent(&state, prompt, role, &cid).await {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(e)).into_response(),
-    }
+    let (status, mut answer) = match conversation.scope(crate::agent_roles::run_agent(&state, prompt, role, &conversation.stored)).await {
+        Ok(v) => (StatusCode::OK, v),
+        Err(e) => (StatusCode::BAD_REQUEST, e),
+    };
+    conversation.show(&mut answer);
+    (status, Json(answer)).into_response()
 }
 
 /// POST /api/agents/collaborate — run one task through several roles.

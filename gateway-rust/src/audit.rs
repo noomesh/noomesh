@@ -233,6 +233,7 @@ pub(crate) enum AuditKind {
     TaskCreated,
     TaskResubmitted,
     TaskStopped,
+    TasksRevoked,
     TeamSpaceLink,
     TeamSpaceUnlink,
     TokenAllowanceRemoved,
@@ -248,6 +249,7 @@ pub(crate) enum AuditKind {
     UserProposalFailed,
     UserProposalFiled,
     UserSetDisabled,
+    UserSetDisabledSweep,
     UserSetOrg,
     UserSetPassword,
     UserSetRole,
@@ -376,6 +378,7 @@ impl AuditKind {
             Self::TaskCreated => "task_created",
             Self::TaskResubmitted => "task_resubmitted",
             Self::TaskStopped => "task_stopped",
+            Self::TasksRevoked => "tasks_revoked",
             Self::TeamSpaceLink => "team_space_link",
             Self::TeamSpaceUnlink => "team_space_unlink",
             Self::TokenAllowanceRemoved => "token_allowance_removed",
@@ -391,6 +394,7 @@ impl AuditKind {
             Self::UserProposalFailed => "user_proposal_failed",
             Self::UserProposalFiled => "user_proposal_filed",
             Self::UserSetDisabled => "user_set_disabled",
+            Self::UserSetDisabledSweep => "user_set_disabled_sweep",
             Self::UserSetOrg => "user_set_org",
             Self::UserSetPassword => "user_set_password",
             Self::UserSetRole => "user_set_role",
@@ -522,6 +526,7 @@ impl AuditKind {
             Self::TaskCreated => Severity::Info,
             Self::TaskResubmitted => Severity::Info,
             Self::TaskStopped => Severity::Info,
+            Self::TasksRevoked => Severity::Info,
             Self::TeamSpaceLink => Severity::Info,
             Self::TeamSpaceUnlink => Severity::Info,
             Self::TokenAllowanceRemoved => Severity::Info,
@@ -537,6 +542,7 @@ impl AuditKind {
             Self::UserProposalFailed => Severity::Warning,
             Self::UserProposalFiled => Severity::Info,
             Self::UserSetDisabled => Severity::Info,
+            Self::UserSetDisabledSweep => Severity::Info,
             Self::UserSetOrg => Severity::Info,
             Self::UserSetPassword => Severity::Info,
             Self::UserSetRole => Severity::Info,
@@ -664,6 +670,7 @@ impl AuditKind {
             "task_created" => Self::TaskCreated,
             "task_resubmitted" => Self::TaskResubmitted,
             "task_stopped" => Self::TaskStopped,
+            "tasks_revoked" => Self::TasksRevoked,
             "team_space_link" => Self::TeamSpaceLink,
             "team_space_unlink" => Self::TeamSpaceUnlink,
             "token_allowance_removed" => Self::TokenAllowanceRemoved,
@@ -679,6 +686,7 @@ impl AuditKind {
             "user_proposal_failed" => Self::UserProposalFailed,
             "user_proposal_filed" => Self::UserProposalFiled,
             "user_set_disabled" => Self::UserSetDisabled,
+            "user_set_disabled_sweep" => Self::UserSetDisabledSweep,
             "user_set_org" => Self::UserSetOrg,
             "user_set_password" => Self::UserSetPassword,
             "user_set_role" => Self::UserSetRole,
@@ -807,6 +815,7 @@ impl AuditKind {
             Self::TaskCreated,
             Self::TaskResubmitted,
             Self::TaskStopped,
+            Self::TasksRevoked,
             Self::TeamSpaceLink,
             Self::TeamSpaceUnlink,
             Self::TokenAllowanceRemoved,
@@ -822,6 +831,7 @@ impl AuditKind {
             Self::UserProposalFailed,
             Self::UserProposalFiled,
             Self::UserSetDisabled,
+            Self::UserSetDisabledSweep,
             Self::UserSetOrg,
             Self::UserSetPassword,
             Self::UserSetRole,
@@ -841,6 +851,22 @@ pub(crate) struct AuditEvent {
     outcome: Outcome,
     details: Value,
     severity: Option<Severity>,
+}
+
+/// The `actor` of what a service key did at an MCP door:
+/// `key:<consumer>:<account>`. No account, operator certificate or node
+/// actor begins with `key:`; an account holds no `:`, so the last one ends the
+/// consumer.
+pub(crate) fn key_actor(consumer: &str, account: &str) -> String {
+    format!("key:{consumer}:{account}")
+}
+
+/// The `actor` of a token exchange (`identity_token_issue`): the provisioning
+/// key itself, `key-exchange:<consumer>`. The subject the token is for is the
+/// row's resource, so the actor names no account and reads apart from
+/// [`key_actor`]'s.
+pub(crate) fn exchange_actor(consumer: &str) -> String {
+    format!("key-exchange:{consumer}")
 }
 
 impl AuditEvent {
@@ -1333,6 +1359,7 @@ mod tests {
         "task_created",
         "task_resubmitted",
         "task_stopped",
+        "tasks_revoked",
         "team_space_link",
         "team_space_unlink",
         "token_allowance_removed",
@@ -1348,12 +1375,23 @@ mod tests {
         "user_proposal_failed",
         "user_proposal_filed",
         "user_set_disabled",
+        "user_set_disabled_sweep",
         "user_set_org",
         "user_set_password",
         "user_set_role",
         "user_set_scopes",
         "walks_admin_view",
     ];
+
+    /// A call through a door and a token exchange by the same key read apart.
+    #[test]
+    fn a_keys_two_actors_read_apart() {
+        assert_eq!(key_actor("ci-bot", "alice"), "key:ci-bot:alice");
+        assert_eq!(exchange_actor("ci-bot"), "key-exchange:ci-bot");
+        assert_ne!(exchange_actor("ci-bot:alice"), key_actor("ci-bot", "alice"));
+        let exchange = crate::test_src::own_code(include_str!("routes/identity.rs"));
+        assert!(exchange.contains("AuditEvent::new(AuditKind::IdentityTokenIssue, &crate::audit::exchange_actor(&consumer.name), subject)"));
+    }
 
     #[test]
     fn every_kind_round_trips_through_its_wire_string() {
@@ -1377,7 +1415,7 @@ mod tests {
         let mut want: Vec<String> = PINNED.iter().map(|s| s.to_string()).collect();
         want.sort();
         assert_eq!(got, want, "a kind was renamed, added or dropped: edit PINNED on purpose");
-        assert_eq!(PINNED.len(), 135);
+        assert_eq!(PINNED.len(), 137);
     }
 
     #[test]

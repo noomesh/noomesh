@@ -145,7 +145,7 @@ pub const USAGE: &[(&[&str], &str, &str)] = &[
     (&["security", "posture", "apply-profile"], "<profile> [--include-bridges]", "Apply a posture profile (needs an operator cert); leaves rollout bridges; restart to apply"),
     (&["security", "service-key", "issue"], "<consumer> [--scopes <scope>]... [--note <text>] [--rpm <n>] [--user <username>]", "Issue a service key, shown once; scopes default to chat,embeddings,rerank,classify,mcp"),
     (&["security", "service-key", "list"], "[--all] [--callers]", "List service keys (hashes only); --all adds revoked ones, --callers retired add-on callers"),
-    (&["security", "service-key", "revoke"], "<consumer> [--disable-account] [-y|--yes]", "Revoke a consumer's keys, for good (-y); --disable-account also kills issued tokens"),
+    (&["security", "service-key", "revoke"], "(<consumer> | --id <id>) [--disable-account] [-y|--yes]", "Revoke a consumer's keys, or one by id, for good; --disable-account also ends its tokens"),
     (&["security", "service-key", "rotate"], "<consumer> [--scopes <scope>]... [--note <text>]", "Rotate a consumer's key; scopes and rpm kept, old key live until `retire`"),
     (&["security", "service-key", "retire"], "<consumer>", "Finish a rotation: deactivate the superseded key, once the new one has been used"),
     (&["security", "service-key", "provision"], "<name> [--scopes <s>]... [--wait <secs>] [-y|--yes]", "Show the declared grant and confirm, then mint, store, recreate and PROVE the key"),

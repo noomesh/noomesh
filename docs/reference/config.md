@@ -336,6 +336,64 @@ The reply a bridged server may return (16 MiB) is a constant in this release; a
 longer one is refused with `reply_too_large`. `noo cluster verify` shows the
 limits on its `MCP file store` row.
 
+### `node_timing` — node agent timings, delivered to every node (gateway)
+
+Set these once, on the controller. Every node agent reads them from the
+controller with its desired state; nothing is edited on a node, and a node's
+own file or environment cannot set them.
+
+```bash
+noo config set node_timing '{"leftover_grace_secs": 120, "reconcile_every_secs": 30}'
+noo config set node_timing '{"leftover_grace_secs": null}'    # back to the default
+noo cluster show <node>                                       # the values in force on that node
+```
+
+| Key | Default | Range | What it is |
+|---|---|---|---|
+| `leftover_grace_secs` | `600` | 120 to 86400 | how long a backend container the agent made stays replaced by the node's adopted runtime before the agent removes it. A removal also always needs three consecutive reconcile passes, so at the default tick a value under 600 still takes about 10 minutes. Shorter frees the container's GPU reservation sooner; longer leaves more time to go back. See [Removing a backend container an adopted runtime replaced](../security/node-agent.md#removing-a-backend-container-an-adopted-runtime-replaced) |
+| `reconcile_every_secs` | `300` | 30 to 300 | how often a node runs a reconcile pass when no event asks for one. Shorter catches a lost event sooner, at the cost of more Docker and controller reads on every node. The default is also the longest |
+
+- **When it applies.** `noo config set` asks every node for a pass at once, so
+  a reachable node has the change within seconds; any other has it at its next
+  pass, at most one tick later. No gateway restart and no agent restart. An
+  edit made in the file by hand is read when the gateway starts
+  (`noo stack restart gateway`). Writing the values already in force asks no
+  node for a pass.
+- **A shorter value acts on what a node has already seen.** The grace counts
+  from when the agent first saw the leftover, not from the change, so lowering
+  it can remove an eligible leftover on the next pass. So can a return from a
+  longer grace to the default: `null`, a value out of range in the file, or a
+  controller that predates the key. A shorter `reconcile_every_secs` also
+  shortens the time between the two consecutive reads after which a container
+  is removed on an [unplace record](../security/node-agent.md#removing-a-backend-after-an-unplace).
+- **A value outside its range**, or not a whole number, is refused when
+  written, naming the key (`node_timing.leftover_grace_secs out of range: 60
+  (allowed 120 to 86400 whole seconds)`). One already in the file is named in
+  the gateway log at start (`node_timing_refused`), the gateway starts, and
+  nodes get that setting's default. The node checks the ranges again: a value
+  it refuses changes nothing there and is logged once
+  (`reconcile.node_timing_refused`).
+- **A key that is not one of the two**, a misspelled one included, is refused
+  when written, naming it and the two there are
+  (`node_timing.leftover_grace_sec is not a setting (the settings are
+  leftover_grace_secs and reconcile_every_secs)`). One already in the file is
+  named in the same log line at start and not delivered; write it as `null` to
+  take it out.
+- **See it applied.** `noo cluster show <node>` has a `node timing` line with
+  the values in force on the node, and names a delivered value the node has not
+  applied. It reads `reconcile at least every N s`: a node whose
+  [`NOO_OLLAMA_VERIFY_EVERY_S`](env.md) is under twice that runs a pass every
+  half of it, which is sooner. In `--json`, `node_timing` is what the node reports and
+  `desired.node_timing` what the controller delivers.
+- **Releases can mix.** An agent that predates the section ignores it and keeps
+  600 and 300; a controller that predates it sends nothing, and its nodes run
+  on the same defaults. An agent that has just started runs on the defaults
+  until its first read of the desired state, and no pass acts before that read.
+
+Writing the section needs only write scope: it tunes timing and is not a
+security gate. Only the two keys above are ever delivered, whatever else the
+file's section holds.
+
 ### `cluster` — backends and placement (gateway + workers)
 
 | Key | Default | Purpose |

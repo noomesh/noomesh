@@ -8,7 +8,9 @@
 //! cannot change who can do what, but both are still the keys an operator
 //! most needs to know about, and nothing else lists them by that measure.
 //! `service keys` checks presence and `service-key grants` checks scopes;
-//! this row checks what a key is bound to.
+//! this row checks what a key is bound to, and whether its consumer name is
+//! one the gateway reserves for itself or is outside the form a name is issued
+//! in (`reserved_prefix` in the listing).
 //!
 //! Inputs are what `noo security service-key list --json` and `noo security
 //! user list --json` print (`GET /api/security/service-keys`, `GET
@@ -28,6 +30,8 @@ pub(crate) const ROW: &str = "service key bindings";
 /// Finding codes (registered on the row in rows.rs).
 pub(crate) const BOUND_TO_ADMIN: &str = "bound_to_admin";
 pub(crate) const IDENTITY_SCOPE: &str = "identity_scope";
+pub(crate) const RESERVED_NAME: &str = "reserved_name";
+pub(crate) const INVALID_NAME: &str = "invalid_name";
 
 /// The gateway's word for the identity-exchange provisioning scope
 /// (`auth::IDENTITY_SCOPE`).
@@ -35,7 +39,8 @@ const IDENTITY: &str = "identity";
 
 /// A node harness's door key (`service_keys::DOOR_KEY_CONSUMER_PREFIX`):
 /// bound to the person whose turn it serves, and expiring with that turn.
-/// Short-lived by construction, so not a standing credential.
+/// Short-lived by construction, so not a standing credential. A key the
+/// gateway marks (`reserved_prefix`) is not one of those, whatever its name.
 const HARNESS_PREFIX: &str = "harness:";
 
 /// One CLI read: exit code, parsed stdout, stderr (or stdout) text.
@@ -65,7 +70,7 @@ fn bound_to(k: &Value) -> Option<&str> {
 fn standing(keys: &[Value]) -> Vec<&Value> {
     keys.iter()
         .filter(|k| k["active"].as_bool() == Some(true))
-        .filter(|k| !k["consumer"].as_str().unwrap_or("").starts_with(HARNESS_PREFIX))
+        .filter(|k| k["reserved_prefix"].is_string() || !k["consumer"].as_str().unwrap_or("").starts_with(HARNESS_PREFIX))
         .collect()
 }
 
@@ -89,12 +94,26 @@ pub(crate) fn findings(keys: &[Value], users: &[Value]) -> Vec<(&'static str, Ve
             push_once(&mut identity, consumer);
         }
     }
+    // Every active key, a `harness:` name included: the gateway marks only a
+    // row the prefix's owner did not mint.
+    let (mut reserved, mut invalid) = (Vec::new(), Vec::new());
+    for k in keys.iter().filter(|k| k["active"].as_bool() == Some(true)) {
+        let Some(mark) = k["reserved_prefix"].as_str() else { continue };
+        let named = if mark == crate::commands::MALFORMED_NAME { &mut invalid } else { &mut reserved };
+        push_once(named, k["consumer"].as_str().unwrap_or("?"));
+    }
     let mut out = Vec::new();
     if !admin.is_empty() {
         out.push((BOUND_TO_ADMIN, admin));
     }
     if !identity.is_empty() {
         out.push((IDENTITY_SCOPE, identity));
+    }
+    if !reserved.is_empty() {
+        out.push((RESERVED_NAME, reserved));
+    }
+    if !invalid.is_empty() {
+        out.push((INVALID_NAME, invalid));
     }
     out
 }
@@ -143,24 +162,44 @@ pub(crate) fn row(keys: Read<'_>, users: Read<'_>) -> Check {
         return ok(ROW, "no key is bound to an admin account; no identity key");
     }
     let mut parts = Vec::new();
+    let mut names_parts = Vec::new();
     let mut fixes = Vec::new();
     for (code, names) in &found {
+        // What `revoke` takes for the first one: its name, or its id.
+        let revoke = listed
+            .iter()
+            .find(|k| k["active"].as_bool() == Some(true) && k["consumer"].as_str().unwrap_or("?") == names[0])
+            .map_or_else(|| crate::commands::consumer_word(&names[0]), crate::commands::revoke_arg);
+        // As typed and as shown: a name can hold what a terminal does not show.
+        let names: Vec<String> = names.iter().map(|n| crate::commands::consumer_word(n)).collect();
         let first = &names[0];
         if *code == BOUND_TO_ADMIN {
             parts.push(format!("bound to an admin account: {}", names.join(", ")));
             fixes.push(format!(
                 "sign in as an admin first (`noo auth login <admin>`), then re-issue {first} bound to an account with only the access it needs, \
                  under a new consumer name: `noo security user create <name> --scope <scope>` (if needed), \
-                 `noo security service-key issue <new-consumer> --user <name> --scopes <scope>`, then `noo security service-key revoke {first}`"
+                 `noo security service-key issue <new-consumer> --user <name> --scopes <scope>`, then `noo security service-key revoke {revoke}`"
+            ));
+        } else if *code == RESERVED_NAME || *code == INVALID_NAME {
+            let what = if *code == RESERVED_NAME { "a reserved consumer name" } else { "a consumer name outside the form" };
+            names_parts.push(format!("{what} (the key still works): {}", names.join(", ")));
+            fixes.push(format!(
+                "re-issue {first} under another consumer name: `noo security service-key issue <new-consumer> --scopes <scope>` \
+                 (with the same --user, if it has one), then `noo security service-key revoke {revoke}`"
             ));
         } else {
             parts.push(format!("carries the identity scope (mints agent tokens): {}", names.join(", ")));
             fixes.push(format!(
-                "keep {first} only if you use the identity add-on; otherwise revoke it (as an admin): `noo security service-key revoke {first}`"
+                "keep {first} only if you use the identity add-on; otherwise revoke it (as an admin): `noo security service-key revoke {revoke}`"
             ));
         }
     }
-    warn(ROW, format!("{} — standing credentials wider than a service needs", parts.join("; ")), Some(fixes.join("; ")))
+    let mut said = Vec::new();
+    if !parts.is_empty() {
+        said.push(format!("{} — standing credentials wider than a service needs", parts.join("; ")));
+    }
+    said.extend(names_parts);
+    warn(ROW, said.join("; "), Some(fixes.join("; ")))
 }
 
 #[cfg(test)]
@@ -234,6 +273,62 @@ mod tests {
         assert_eq!(codes(&keys), vec![IDENTITY_SCOPE]);
         let r = c.remedy.unwrap();
         assert!(r.contains("only if you use the identity add-on") && r.contains("`noo security service-key revoke agents`"), "{r}");
+    }
+
+    #[test]
+    fn a_reserved_consumer_name_warns_and_is_re_issued() {
+        let mut legacy = key("operator:laptop", &["mcp"], true, Some("reader"));
+        legacy["reserved_prefix"] = json!("operator:");
+        let mut standing_harness = key("harness:x", &["chat"], true, None);
+        standing_harness["reserved_prefix"] = json!("harness:");
+        let mut revoked = key("node:x", &["chat"], false, None);
+        revoked["reserved_prefix"] = json!("node:");
+        let mut keys = fresh();
+        keys.extend([legacy, standing_harness, revoked]);
+        assert_eq!(codes(&keys), vec![RESERVED_NAME]);
+        let c = run(&keys);
+        assert_eq!(c.verdict, Verdict::Warn, "{}", c.detail);
+        assert_eq!(c.detail, "a reserved consumer name (the key still works): operator:laptop, harness:x");
+        let r = c.remedy.unwrap();
+        assert!(r.contains("`noo security service-key issue <new-consumer>") && r.contains("`noo security service-key revoke operator:laptop`"), "{r}");
+    }
+
+    #[test]
+    fn a_name_outside_the_form_warns_with_the_name_as_typed() {
+        let mut odd = key("ci-bot ", &["chat"], true, None);
+        odd["reserved_prefix"] = json!("malformed");
+        let keys = vec![odd];
+        assert_eq!(codes(&keys), vec![INVALID_NAME]);
+        let c = run(&keys);
+        assert_eq!(c.verdict, Verdict::Warn, "{}", c.detail);
+        assert_eq!(c.detail, "a consumer name outside the form (the key still works): $'ci-bot '");
+        assert!(c.remedy.unwrap().contains("`noo security service-key revoke $'ci-bot '`"));
+    }
+
+    /// A name that is not a plain word is revoked by the key's id.
+    #[test]
+    fn a_name_addressed_by_id_is_revoked_by_its_id() {
+        for (name, shown) in [("self", "self"), ("ci\u{200b}bot", "$'ci\\u200bbot'")] {
+            let mut odd = key(name, &["chat"], true, None);
+            odd["reserved_prefix"] = json!("malformed");
+            odd["id"] = json!("3f2a9c10-0000-4000-8000-000000000001");
+            let c = run(&[odd]);
+            assert_eq!(c.detail, format!("a consumer name outside the form (the key still works): {shown}"));
+            let r = c.remedy.unwrap();
+            assert!(r.contains("`noo security service-key revoke --id 3f2a9c10-0000-4000-8000-000000000001`"), "{r}");
+        }
+    }
+
+    /// The gateway marks a `harness:` key no harness minted: it is a standing
+    /// key, counted by every measure.
+    #[test]
+    fn a_marked_harness_name_is_a_standing_key() {
+        let mut legacy = key("harness:x", &["chat"], true, Some("owner"));
+        legacy["reserved_prefix"] = json!("harness:");
+        assert_eq!(codes(&[legacy.clone()]), vec![BOUND_TO_ADMIN, RESERVED_NAME]);
+        let k = json!({"keys": [legacy]});
+        assert!(row((0, &k, NO_ERR), (1, &Value::Null, "boom")).detail.contains("cannot be checked"), "the accounts are needed");
+        assert!(codes(&[key("harness:node_a:0123abcd", &["mcp"], true, Some("owner"))]).is_empty(), "a harness's own key");
     }
 
     #[test]

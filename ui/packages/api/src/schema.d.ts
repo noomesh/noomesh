@@ -10102,7 +10102,7 @@ export interface paths {
         put?: never;
         /**
          * Create stop
-         * @description [native] Revoke background work: stop every unfinished task the caller owns that was created `via` an add-on. The owner, or that add-on's own delegated token, stops the caller's; an operator may name another person with `user`.
+         * @description [native] Revoke background work: stop every unfinished task the caller owns that was created `via` an add-on, and cut each loop in flight on a node's harness. All are stopped before any is cut. `sweep` says what the cuts did: `state` (`done`, `pending` when they outlast the wait, `failed`) and, when `done`, `loops_cut` (confirmed) and `cuts_unconfirmed`. The owner, or that add-on's own delegated token, stops the caller's; an operator may name another person with `user`.
          */
         post: operations["tasks_stop_via"];
         delete?: never;
@@ -11717,6 +11717,26 @@ export interface paths {
          * @description [native] POST /api/mcp/servers/{id}/upgrade — confirm (or with `reject: true`, reject) the changed tool list waiting for a server, in place.
          */
         post: operations["server_upgrade"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/security/service-key-ids/{id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke one service key by id
+         * @description [native] Revoke the one key with this row id (`id` in the key list), whatever its name. It is how a key whose stored name no path carries (`self`, `.`, `..`) is removed.
+         */
+        post: operations["service_key_revoke_by_id"];
         delete?: never;
         options?: never;
         head?: never;
@@ -28325,6 +28345,52 @@ export interface operations {
                         [key: string]: unknown;
                     };
                 };
+            };
+        };
+    };
+    service_key_revoke_by_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The key's `id` in the key list. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Not a key id. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The key is bound to an account the caller may not manage. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No active key with this id. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

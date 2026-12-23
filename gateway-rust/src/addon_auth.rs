@@ -46,8 +46,8 @@
 //!
 //! The add-on's DB role cannot read `noo_service_keys` — `034_evolve_role`
 //! grants ownership of five tables and nothing else. Mesh revision
-//! `077_addon_caller_verify_view` adds a view over the add-on-caller rows
-//! alone, so an add-on verifies offline against the shared Postgres without
+//! `077_addon_caller_verify_view`, with 131, defines a view over the gateway's
+//! own caller row alone, so an add-on verifies offline against the shared Postgres without
 //! gaining sight of any other consumer's key. An add-on gets SELECT on it by
 //! declaring `verify_callers` in its signed `system.json`
 //! (`system_provision::sync_caller_verifier`). The contract is written up in
@@ -133,20 +133,20 @@ fn failed(step: &str, e: &sqlx::Error) {
 /// one, which the `active = false` clause rules out on its own.
 pub const RETIRED_KEEP_DAYS: i32 = 7;
 
-/// Revoked rows only, add-on CALLER rows only. The prefix is the same
-/// `starts_with(consumer, 'addon-caller:')` the `noo_addon_caller_keys` view
-/// (077) matches, so the prune and the view agree on what a caller row is.
+/// Revoked rows only, the gateway's own CALLER rows only ([`CALLER_CONSUMER`],
+/// `$2`): the one name the `noo_addon_caller_keys` view (131) matches, so the
+/// prune and the view agree on what a caller row is.
 /// Every other consumer's revoked row is the audit trail of a key a human
 /// issued, and stays forever.
 const PRUNE_RETIRED_SQL: &str = "DELETE FROM noo_service_keys \
      WHERE active = false \
-       AND starts_with(consumer, 'addon-caller:') \
+       AND consumer = $2 \
        AND created_at < now() - make_interval(days => $1)";
 
 /// Delete retired add-on caller rows older than [`RETIRED_KEEP_DAYS`];
 /// returns how many went.
 pub(crate) async fn prune_retired(db: &PgPool) -> Result<u64, sqlx::Error> {
-    Ok(sqlx::query(PRUNE_RETIRED_SQL).bind(RETIRED_KEEP_DAYS).execute(db).await?.rows_affected())
+    Ok(sqlx::query(PRUNE_RETIRED_SQL).bind(RETIRED_KEEP_DAYS).bind(CALLER_CONSUMER).execute(db).await?.rows_affected())
 }
 
 fn mint() -> String {
@@ -169,9 +169,10 @@ pub async fn init(db: &PgPool) {
     // Deactivate first, insert second, in one statement each. A crash between
     // them leaves NO active caller row, which fails closed; the reverse order
     // would leave two valid tokens, one of which no process holds.
-    if let Err(e) = sqlx::query(
-        "UPDATE noo_service_keys SET active = false WHERE consumer = $1 AND active = true",
-    )
+    if let Err(e) = sqlx::query(concat!(
+        "UPDATE noo_service_keys SET active = false WHERE ",
+        crate::repo::service_keys::key_rows_in_order!("consumer = $1 AND active = true")
+    ))
     .bind(CALLER_CONSUMER)
     .execute(db)
     .await
@@ -305,7 +306,7 @@ mod tests {
             ("live", CALLER_CONSUMER, true, 30, true),
             ("old-retired", CALLER_CONSUMER, false, 30, false),
             ("just-past", CALLER_CONSUMER, false, RETIRED_KEEP_DAYS + 1, false),
-            ("other-caller-old", "addon-caller:other", false, 10, false),
+            ("other-caller-old", "addon-caller:other", false, 10, true),
             ("recent-retired", CALLER_CONSUMER, false, 2, true),
             ("human-revoked", "svc:worker", false, 30, true),
             ("not-a-prefix", "x-addon-caller:gateway", false, 30, true),
@@ -336,7 +337,7 @@ mod tests {
         let _ = sqlx::raw_sql("DROP DATABASE IF EXISTS addon_caller_prune_test (FORCE)").execute(&admin).await;
 
         assert_eq!(left, want, "the prune took the wrong rows");
-        assert_eq!(pruned, 3, "rows_affected is the count the gateway logs");
+        assert_eq!(pruned, 2, "rows_affected is the count the gateway logs");
     }
 
     #[test]

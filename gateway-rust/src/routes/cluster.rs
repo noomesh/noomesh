@@ -632,6 +632,9 @@ enum BeatShape {
     /// An object of at most this many keys, each a non-empty string of at
     /// most 512 bytes mapped to a bool.
     BoolMap(usize),
+    /// An object of at least one and at most this many keys, each mapped to a
+    /// whole number, zero or more.
+    WholeNumbers(usize),
 }
 
 /// The A4 keys. Placement (i300 H3) reads only what this stores: a key left
@@ -692,13 +695,18 @@ const I300_BEAT_KEYS: &[(&str, BeatShape)] = &[
     // acknowledges (deletes) the tombstone it acted on (`ack_reaped`).
     ("reaped_backends", BeatShape::Objects(64)),
     // A backend container the agent made that an adopted lane replaced, or
-    // whose backend it no longer runs: `{backend, container, sidecars?,
-    // created, seen_since, reason, removes_at?}` (node-agent-go
-    // reconcile/agent_leftovers.go). Read by the `leftover backends` row.
+    // whose backend it no longer runs: `{backend, container, container_id?,
+    // sidecars?, created, seen_since, reason, removes_at?, grace_secs?}`
+    // (node-agent-go reconcile/agent_leftovers.go). Read by the `leftover
+    // backends` row. Entries are carried as sent, whatever keys they hold.
     ("leftover_backends", BeatShape::Objects(16)),
     // What the agent's leftover sweep or `noo cluster stop-backend` removed
     // in the last 24 h: `{backend, containers, reason, at, by}`.
     ("removed_leftovers", BeatShape::Objects(64)),
+    // The timing settings in force on the node, in seconds, under the names
+    // desired-config delivers them by (node_timing.rs). `noo cluster show`
+    // reads it beside what is delivered.
+    ("node_timing", BeatShape::WholeNumbers(16)),
 ];
 
 /// Advertised in desired-config's `gateway_features`: this controller reads
@@ -724,6 +732,9 @@ fn beat_shape_ok(v: &Value, shape: BeatShape) -> bool {
         BeatShape::BoolMap(max) => v
             .as_object()
             .is_some_and(|o| o.len() <= max && o.iter().all(|(k, b)| !k.is_empty() && k.len() <= 512 && b.is_boolean())),
+        BeatShape::WholeNumbers(max) => v
+            .as_object()
+            .is_some_and(|o| !o.is_empty() && o.len() <= max && o.iter().all(|(k, n)| k.len() <= 64 && n.is_u64())),
     }
 }
 
@@ -5268,6 +5279,10 @@ async fn desired_config_get(
         // daemon runs now, the decided one, why, and the model's ceiling.
         "chat_context_detail": chat_context_detail,
     });
+    // The node timing settings of noomesh.yaml (node_timing.rs), every one of
+    // them on every answer: the agent applies them in the pass that fetched
+    // them. An agent that predates the key ignores it.
+    body[crate::node_timing::SECTION] = crate::node_timing::delivered(&*state.config_yaml.read().await);
     // i802, for the node agent: {"<model>": decided tokens}, the num_ctx its
     // own Ollama calls send. Omitted when nothing is decided.
     if let Some(map) = chat_contexts {
@@ -6562,6 +6577,20 @@ pub(super) fn nudge_reconcile(state: Arc<AppState>, node_id: String) {
             Err(e) => tracing::info!(node = %node_id, error = %e, "reconcile_nudge_failed"),
         }
     });
+}
+
+/// Ask every enrolled node to reconcile now: a setting each of them reads from
+/// desired-config changed. The same fire-and-forget nudge; a node it does not
+/// reach has the change at its next pass.
+pub(super) async fn nudge_every_node(state: &Arc<AppState>) {
+    match crate::repo::cluster::all_nodes(&state.db).await {
+        Ok(nodes) => {
+            for (node_id, _, _) in nodes {
+                nudge_reconcile(state.clone(), node_id);
+            }
+        }
+        Err(e) => tracing::info!(error = %e, "reconcile_nudge_skipped: the enrolled nodes could not be read"),
+    }
 }
 
 /// The TEI engine was removed in 0.6.30 (i1182a). A NEW running placement of
@@ -11506,6 +11535,7 @@ mod i300_beat_tests {
             "leftover_backends": [{"backend": "ollama", "container": "noo-ollama", "sidecars": ["noo-stunnel-ollama"], "created": "2026-11-25T10:00:00Z",
                 "seen_since": "2026-12-01T10:00:00Z", "reason": "adopted", "removes_at": "2026-12-01T10:10:00Z"}],
             "removed_leftovers": [{"backend": "ollama", "containers": ["noo-ollama", "noo-stunnel-ollama"], "reason": "adopted", "at": "2026-12-01T10:10:00Z", "by": "sweep"}],
+            "node_timing": {"leftover_grace_secs": 600, "reconcile_every_secs": 300},
         })
     }
 
@@ -11585,10 +11615,11 @@ mod i300_beat_tests {
             "model_sets": [1, 2],
             "node_workloads": {"addon": "rhaddon"},
             "addon_workloads_approvals": too_many,
+            "node_timing": {"leftover_grace_secs": "600"},
         });
         carry_i300(&mut data, &full_beat());
         carry_i300(&mut data, &bad);
-        for key in ["gpu_compute_cap", "os", "nvidia_runtime", "data_root_free_gb", "model_sets_free_bytes", "image_store_free_bytes", "held_images", "addon_workloads_policy", "model_sets", "node_workloads", "addon_workloads_approvals"] {
+        for key in ["gpu_compute_cap", "os", "nvidia_runtime", "data_root_free_gb", "model_sets_free_bytes", "image_store_free_bytes", "held_images", "addon_workloads_policy", "model_sets", "node_workloads", "addon_workloads_approvals", "node_timing"] {
             assert!(data.get(key).is_none(), "{key}: a misshapen value is unknown, never kept: {data}");
         }
         // An empty list is a fact (no sets, no workloads), not unknown.
@@ -13228,6 +13259,10 @@ mod unplace_tombstone_tests {
             "removed_leftovers": [{"backend": "ollama", "containers": ["noo-ollama"], "by": "sweep"}]}));
         assert_eq!(data["leftover_backends"][0]["container"], "noo-ollama");
         assert_eq!(data["removed_leftovers"][0]["by"], "sweep");
+        // An agent that also sends the container id and its grace: carried as sent.
+        let entry = json!({"backend": "ollama", "container": "noo-ollama", "container_id": "0123abcd", "reason": "adopted", "grace_secs": 120});
+        carry_i300(&mut data, &json!({"leftover_backends": [entry.clone()]}));
+        assert_eq!(data["leftover_backends"], json!([entry]));
         assert_eq!(agent_stop_body("ollama", true), json!({"backend": "ollama", "leftover": true}));
         assert_eq!(agent_stop_body("ollama", false), json!({"backend": "ollama"}));
         let core = crate::test_src::fn_body(&own, "pub(crate) async fn stop_backend_core(");

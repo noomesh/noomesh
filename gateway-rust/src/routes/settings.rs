@@ -780,9 +780,12 @@ async fn config_update_section(
             "config_update_refused");
         return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
     }
-    // A value outside its documented range is refused by name, before it is
-    // written, so the file never holds one the gateway would have to clamp.
-    if let Some(reason) = crate::config::mcp_bridge_write_refused(&section, &body) {
+    // A value outside its documented range, or a `node_timing` key that is not
+    // a setting, is refused by name before it is written, so the file never
+    // holds one the gateway would have to clamp or ignore.
+    let out_of_range = crate::config::mcp_bridge_write_refused(&section, &body)
+        .or_else(|| crate::node_timing::write_refused(&section, &body));
+    if let Some(reason) = out_of_range {
         crate::audit::record(
             &state.db,
             AuditEvent::new(AuditKind::ConfigUpdateRefused, &actor_name(&actor), &format!("config:{section}"))
@@ -797,6 +800,7 @@ async fn config_update_section(
     // the startup cache silently reverted out-of-band edits (WP-C hazard 1).
     let requested = section.clone();
     let overlay = body.clone();
+    let timing_before = crate::node_timing::delivered(&*state.config_yaml.read().await);
     let config = match mutate_config(&state, move |doc| {
         // A renamed section's either spelling writes the one the yaml holds.
         let sec = effective_config_section(doc, &requested);
@@ -812,6 +816,11 @@ async fn config_update_section(
         Ok(doc) => doc,
         Err((status, body)) => return (status, body).into_response(),
     };
+    // Nodes read these with their desired state: a change is delivered now,
+    // not at each node's next tick. The same values again ask for nothing.
+    if crate::node_timing::delivered(&config) != timing_before {
+        super::cluster::nudge_every_node(&state).await;
+    }
 
     // Audit the config change (H-L1). Record the changed keys, not values —
     // config sections can hold sensitive data.
@@ -878,18 +887,30 @@ async fn settings_update(
     if !creds.is_empty() {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(credential_write_refusal(&creds))).into_response();
     }
-    if let Some(reason) = body.get("mcp_bridge").and_then(|sec| crate::config::mcp_bridge_write_refused("mcp_bridge", sec)) {
+    let out_of_range = body
+        .get("mcp_bridge")
+        .and_then(|sec| crate::config::mcp_bridge_write_refused("mcp_bridge", sec))
+        .or_else(|| {
+            body.get(crate::node_timing::SECTION)
+                .and_then(|sec| crate::node_timing::write_refused(crate::node_timing::SECTION, sec))
+        });
+    if let Some(reason) = out_of_range {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": reason }))).into_response();
     }
     // Deep-merge into the FRESH on-disk document under the config lock.
     let overlay = body.clone();
-    if let Err((status, err_body)) = mutate_config(&state, move |doc| {
+    let timing_before = crate::node_timing::delivered(&*state.config_yaml.read().await);
+    let config = match mutate_config(&state, move |doc| {
         deep_merge(doc, &overlay);
         Ok(())
     })
     .await
     {
-        return (status, err_body).into_response();
+        Ok(doc) => doc,
+        Err((status, err_body)) => return (status, err_body).into_response(),
+    };
+    if crate::node_timing::delivered(&config) != timing_before {
+        super::cluster::nudge_every_node(&state).await;
     }
 
     crate::audit::record(
@@ -3338,5 +3359,44 @@ mod credential_plane_tests {
             let mutate = body.find("mutate_config(").unwrap();
             assert!(refuse < mutate, "{sig}: must refuse before mutate_config");
         }
+    }
+}
+
+#[cfg(test)]
+mod node_timing_write_tests {
+    use super::*;
+
+    /// Both config write routes, called as the router calls them: a misspelled
+    /// key answers 422 with the key and the settings there are, and the live
+    /// document is as it was. No database: a refusal comes before anything is
+    /// written, and the section route's audit row is held for later. Not an
+    /// async test, so the audit queue's test lock is not held over an await.
+    #[test]
+    fn both_write_routes_answer_422_for_a_misspelled_key_and_store_nothing() {
+        let _g = crate::audit_spool::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(async {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let db = sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(200))
+                .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+                .expect("lazy pool");
+            let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db).await.expect("state"));
+            let why = "node_timing.leftover_grace_sec is not a setting (the settings are leftover_grace_secs and reconcile_every_secs)";
+            let held = json!({"node_timing": {"reconcile_every_secs": 60}});
+            *state.config_yaml.write().await = held.clone();
+            let stray = json!({"leftover_grace_sec": 120});
+            let whole = json!({"node_timing": stray.clone()});
+            let section = config_update_section(State(state.clone()), Path("node_timing".into()), None, None, None, Json(stray)).await;
+            let whole = settings_update(State(state.clone()), None, Json(whole)).await;
+            for (route, resp) in [("section", section.into_response()), ("whole config", whole.into_response())] {
+                assert_eq!(resp.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{route}");
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.expect("the body reads");
+                let answer: Value = serde_json::from_slice(&bytes).expect("json");
+                assert_eq!(answer, json!({"error": why}), "{route}");
+            }
+            assert_eq!(*state.config_yaml.read().await, held);
+        });
+        crate::audit_spool::reset_for_test();
     }
 }

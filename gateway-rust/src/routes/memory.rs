@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use crate::auth::{account_of, holds_control_scope, scoped_user, ClusterNode, RequesterCtx, CONVERSATION_STATS_SCOPE};
 use crate::auth::AuthActor;
 
+use crate::repo::conversations;
 use crate::state::AppState;
 use super::{AppError, AppResult};
 use super::delegation::delegate_post;
@@ -507,7 +508,7 @@ pub(crate) async fn cleanup(
     let max_age_days = body.max_age_days.unwrap_or(90);
     let interval = format!("{max_age_days} days");
 
-    let rows = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+    let rows = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
         "WITH old_convos AS ( \
             SELECT id FROM noo_conversations \
             WHERE started_at < NOW() - INTERVAL '{interval}' \
@@ -518,10 +519,11 @@ pub(crate) async fn cleanup(
          ) \
          DELETE FROM noo_conversations \
          WHERE id IN (SELECT id FROM old_convos) \
-         RETURNING 1"
+         RETURNING id::text"
     )))
     .fetch_all(&state.db)
     .await?;
+    crate::conversation_owner::forget(&state, &rows).await;
 
     // Audit the data deletion (H-L1): who deleted, how much, retention window.
     let who = actor
@@ -1006,7 +1008,7 @@ async fn conv_feedback_export_dpo(
                 f.value, \
                 e.content \
          FROM noo_feedback f \
-         JOIN noo_entries e ON f.entry_id = e.id \
+         JOIN noo_entries e ON f.entry_id = e.id AND e.conversation_id = f.conversation_id \
          JOIN noo_conversations c ON f.conversation_id = c.id \
          WHERE f.feedback_type = 'rating' \
            AND jsonb_typeof(f.value) = 'number' \
@@ -1104,43 +1106,17 @@ async fn conv_detail(
     cluster: Option<Extension<ClusterNode>>,
     Path(conversation_id): Path<String>,
 ) -> AppResult {
-    // Scope comes from the ROW here: the id says nothing about who owns it,
-    // so fetch first and compare.
+    // The scope is part of the lookup: someone else's conversation is the
+    // same 404 as a missing one, so ids cannot be enumerated by status code.
     let scope = memory_scope(
         requester.as_ref().map(|Extension(r)| r),
         cluster.as_ref().map(|Extension(c)| c),
         None,
     )
     .map_err(AppError::Forbidden)?;
-    // Fetch conversation row
-    let conv_row = sqlx::query_as::<_, (
-        String, Option<String>, Option<String>, Option<String>, Option<String>,
-        Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>,
-        i32, i32, i32, i32, i32, Option<serde_json::Value>,
-    )>(
-        "SELECT id::text, user_id, session_id, backend, model, \
-                started_at, ended_at, \
-                total_messages, total_tool_calls, \
-                total_tokens_in, total_tokens_out, total_latency_ms, \
-                metadata \
-         FROM noo_conversations \
-         WHERE id = $1::uuid"
-    )
-    .bind(&conversation_id)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let conv = match conv_row {
-        Some(r) => r,
-        None => return Err(AppError::NotFound("Conversation not found".into())),
+    let Some(conv) = conversations::detail(&state.db, &conversation_id, scope.as_deref()).await? else {
+        return Err(AppError::NotFound("Conversation not found".into()));
     };
-    // A scoped caller sees only their own conversations. Same 404 as a
-    // missing row, so ids cannot be enumerated by response code.
-    if let Some(ref want) = scope {
-        if conv.1.as_deref() != Some(want.as_str()) {
-            return Err(AppError::NotFound("Conversation not found".into()));
-        }
-    }
 
     // Fetch entries
     let entries = sqlx::query_as::<_, (
@@ -1201,34 +1177,22 @@ async fn conv_feedback(
     Path(conversation_id): Path<String>,
     Json(body): Json<FeedbackBody>,
 ) -> AppResult {
-    // Owner check. `/api/conversations` is on
-    // CHAT_QUERY_PREFIXES, so a User-tier token may POST here — and the id
-    // came straight off the path, so any user could rate ANY conversation.
-    // That is not only a cross-tenant write: rated turns are what
-    // `conv_feedback_export_dpo` above turns into training pairs, so it was
-    // a path to poisoning the preference data.
-    //
-    // Same row-fetch-then-compare shape as `conv_detail`, including the 404
-    // (not 403) so conversation ids cannot be enumerated by status code.
+    // A turn is rated only by its conversation's owner (Operator and above:
+    // any), and an entry only in the conversation it belongs to: rated turns
+    // are what the DPO export turns into training pairs. Same lookup and same
+    // 404 as `conv_detail`.
     let scope = memory_scope(
         requester.as_ref().map(|Extension(r)| r),
         cluster.as_ref().map(|Extension(c)| c),
         None,
     )
     .map_err(AppError::Forbidden)?;
-    let owner: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT user_id FROM noo_conversations WHERE id = $1::uuid")
-            .bind(&conversation_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((owner,)) = owner else {
-        // Also closes the dangling-feedback case: the row used to be
-        // inserted against a conversation that need not exist.
+    if !conversations::exists_for(&state.db, &conversation_id, scope.as_deref()).await? {
         return Err(AppError::NotFound("Conversation not found".into()));
-    };
-    if let Some(ref want) = scope {
-        if owner.as_deref() != Some(want.as_str()) {
-            return Err(AppError::NotFound("Conversation not found".into()));
+    }
+    if let Some(ref eid) = body.entry_id {
+        if !conversations::has_entry(&state.db, &conversation_id, eid).await? {
+            return Err(AppError::NotFound("Entry not found".into()));
         }
     }
     let feedback_id = uuid::Uuid::new_v4().to_string();
@@ -1631,5 +1595,102 @@ mod publication_scope_tests {
         assert_eq!(memory_scope(Some(&forged), None, None).unwrap(), None);
         forged.act = Some(crate::auth::Actor { sub: "key:other".into(), iss_user: None, task: None, feature: None });
         assert_eq!(memory_scope(Some(&forged), None, None).unwrap(), None);
+    }
+}
+
+/// The conversation routes answer for their owner only, against a real
+/// catalogue (`NOO_BROKER_TEST_DSN`).
+#[cfg(test)]
+mod conversation_owner_tests {
+    use super::*;
+    use crate::auth::Role;
+    use crate::repo::conversations::fixtures;
+    use crate::routes::conversation_import::tests::{cleanup, database, user};
+    use uuid::Uuid;
+
+    fn who(sub: &str, role: Role) -> Option<Extension<RequesterCtx>> {
+        Some(Extension(RequesterCtx { sub: sub.into(), scopes: vec!["read".into(), "write".into()], role, harness: None, act: None }))
+    }
+
+    /// `(status, message)` of a refusal.
+    fn refusal(r: AppResult) -> String {
+        match r {
+            Err(AppError::NotFound(m)) => m,
+            Err(e) => panic!("expected a 404, got {e:?}"),
+            Ok(Json(v)) => panic!("expected a 404, got {v}"),
+        }
+    }
+
+    fn rate(entry: Uuid, value: i64) -> Json<FeedbackBody> {
+        Json(FeedbackBody { feedback_type: "rating".into(), value: json!(value), entry_id: Some(entry.to_string()) })
+    }
+
+    #[tokio::test]
+    async fn another_accounts_conversation_is_not_found_and_ones_own_is() {
+        let Some(db) = database().await else { return };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        let (alice, bob) = (user(&db).await, user(&db).await);
+        let (hers, his, missing) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for (id, owner) in [(hers, &alice), (his, &bob)] {
+            for (role, text) in [("user", "question"), ("assistant", "good"), ("assistant", "poor")] {
+                crate::session::save_message(&db, &id.to_string(), role, &format!("{owner} {text}"), None, Some(owner)).await.unwrap();
+            }
+        }
+        let get = |id: Uuid, r| conv_detail(State(state.clone()), r, None, Path(id.to_string()));
+
+        // Load.
+        let absent = refusal(get(missing, who(&alice, Role::User)).await);
+        assert_eq!(refusal(get(his, who(&alice, Role::User)).await), absent);
+        let Json(own) = get(hers, who(&alice, Role::User)).await.expect("her own");
+        assert_eq!(own["entries"].as_array().map(Vec::len), Some(3));
+        let Json(read) = get(his, who(&alice, Role::Operator)).await.expect("Operator and above read any account's");
+        assert_eq!(read["user_id"], json!(bob));
+
+        // Rate.
+        let entry = |id: Uuid, text: String| { let db = db.clone(); async move { fixtures::entry_id(&db, id, &text).await } };
+        let (good, poor) = (entry(hers, format!("{alice} good")).await, entry(hers, format!("{alice} poor")).await);
+        let (his_good, his_poor) = (entry(his, format!("{bob} good")).await, entry(his, format!("{bob} poor")).await);
+        let post = |id: Uuid, r, b| conv_feedback(State(state.clone()), r, None, Path(id.to_string()), b);
+        assert_eq!(refusal(post(his, who(&alice, Role::User), rate(his_good, 5)).await), absent);
+        assert_eq!(refusal(post(missing, who(&alice, Role::User), rate(his_good, 5)).await), absent);
+        let no_entry = refusal(post(hers, who(&alice, Role::User), rate(Uuid::new_v4(), 5)).await);
+        assert_eq!(refusal(post(hers, who(&alice, Role::User), rate(his_good, 5)).await), no_entry);
+        for (e, v) in [(good, 5), (poor, 1)] {
+            let Json(r) = post(hers, who(&alice, Role::User), rate(e, v)).await.expect("her own turns");
+            assert_eq!(r["status"], "recorded");
+        }
+        for (e, v) in [(his_good, 5), (his_poor, 1)] {
+            let Json(r) = post(his, who(&bob, Role::User), rate(e, v)).await.expect("his own turns");
+            assert_eq!(r["status"], "recorded");
+        }
+
+        // Export.
+        let Json(out) = conv_feedback_export_dpo(
+            State(state.clone()),
+            who(&alice, Role::User),
+            None,
+            Query(DpoExportParams { user_id: None, min_rating: None }),
+        )
+        .await
+        .expect("export");
+        let data = out["data"].to_string();
+        assert!(data.contains(&format!("{alice} good")) && !data.contains(&bob), "{data}");
+
+        // A rating filed under her conversation for an entry of his exports
+        // nothing of his.
+        fixtures::add_rating(&db, hers, his_good, 5).await;
+        let Json(out) = conv_feedback_export_dpo(
+            State(state.clone()),
+            who(&alice, Role::User),
+            None,
+            Query(DpoExportParams { user_id: None, min_rating: None }),
+        )
+        .await
+        .expect("export");
+        let data = out["data"].to_string();
+        assert!(data.contains(&format!("{alice} good")) && !data.contains(&bob), "{data}");
+
+        cleanup(&db, &[&alice, &bob]).await;
     }
 }

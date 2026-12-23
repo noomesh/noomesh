@@ -72,6 +72,8 @@ mod harness;
 mod harness_main;
 mod tasks;
 #[cfg(test)]
+mod test_bus;
+#[cfg(test)]
 mod test_src;
 #[cfg(test)]
 mod timer_ratchet;
@@ -88,6 +90,7 @@ mod config;
 mod coordinator;
 mod config_mount;
 mod conn_timeouts;
+mod conversation_owner;
 mod dependency_watchdog;
 mod bundle_etag;
 mod fd_watch;
@@ -236,6 +239,7 @@ mod chat_affinity;
 mod chat_context;
 mod context_cut;
 mod node_tier;
+mod node_timing;
 mod operator_alert;
 mod posture;
 mod preflight;
@@ -260,6 +264,7 @@ mod usage;
 mod wire_time;
 mod node_restart;
 mod request_trace;
+mod reserved_consumers;
 mod verify;
 mod websocket;
 mod worker_client;
@@ -508,6 +513,11 @@ async fn main() -> Result<()> {
             tracing::error!("{msg}");
             eprintln!("noo-gateway: {msg}");
             std::process::exit(2);
+        }
+        // A node timing outside its limits, or a key that is not a setting, is
+        // refused by name, not a reason to stay down: it is not delivered.
+        for why in crate::node_timing::load_refusals(&yaml) {
+            tracing::error!("node_timing_refused: {why}; not delivered (nodes get the default of a setting that is refused)");
         }
     }
 

@@ -169,19 +169,11 @@ pub fn candidates(g: &crate::Globals, group: &str, verb: &str) -> Vec<String> {
         // (`svc:worker`). Offering them is what stops a bare `worker` being
         // typed and minted as a second consumer beside the real one.
         ("security", "service-key rotate" | "service-key revoke" | "service-key retire" | "service-key set-quota" | "service-key set-context-overflow") => {
-            let mut v: Vec<String> = crate::http::get_json_try(g, "/api/security/service-keys", true, 3)
+            crate::http::get_json_try(g, "/api/security/service-keys", true, 3)
                 .ok()
                 .and_then(|b| b["keys"].as_array().cloned())
-                .map(|a| {
-                    a.iter()
-                        .filter(|k| k["active"].as_bool().unwrap_or(false))
-                        .filter_map(|k| k["consumer"].as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            v.sort_unstable();
-            v.dedup();
-            v
+                .map(|a| live_consumers(&a, verb == "service-key rotate"))
+                .unwrap_or_default()
         }
         ("channels", "test") => crate::http::get_json_try(g, "/api/channels/status", true, 3)
             .ok()
@@ -206,6 +198,25 @@ pub fn candidates(g: &crate::Globals, group: &str, verb: &str) -> Vec<String> {
     }
 }
 
+/// The consumers of the active keys, sorted, each once; with `rotating`, only
+/// those whose name `rotate` takes (the gateway's `rotatable`; absent from an
+/// older gateway, where every name is offered). Only plain shell words: the
+/// shells expand a candidate list, so a name that needs quoting is typed from
+/// the key list, which prints it quoted.
+fn live_consumers(keys: &[serde_json::Value], rotating: bool) -> Vec<String> {
+    let mut v: Vec<String> = keys
+        .iter()
+        .filter(|k| k["active"].as_bool().unwrap_or(false))
+        .filter(|k| !rotating || k["rotatable"].as_bool() != Some(false))
+        .filter_map(|k| k["consumer"].as_str())
+        .filter(|c| crate::commands::consumer_word(c) == *c && !crate::commands::by_id_only(c))
+        .map(str::to_string)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Every `NOO_SVC_KEY_*` in the registry, as the short name `provision`
 /// takes: `NOO_SVC_KEY_TRELLION_INTEL` → `trellion-intel`.
 pub(crate) fn provisionable_consumers() -> Vec<String> {
@@ -220,6 +231,23 @@ pub(crate) fn provisionable_consumers() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotate_is_offered_only_the_names_it_takes() {
+        let keys = [
+            serde_json::json!({"consumer": "svc:worker", "active": true, "rotatable": true}),
+            serde_json::json!({"consumer": "svc:worker", "active": true, "rotatable": true}),
+            serde_json::json!({"consumer": "operator:laptop", "active": true, "rotatable": false}),
+            serde_json::json!({"consumer": "ci-bot", "active": true}),
+            serde_json::json!({"consumer": "old", "active": false, "rotatable": true}),
+            serde_json::json!({"consumer": "ci bot", "active": true, "rotatable": true}),
+            serde_json::json!({"consumer": "$(x)", "active": true, "rotatable": true}),
+            serde_json::json!({"consumer": "ci\u{200b}bot", "active": true, "rotatable": false}),
+            serde_json::json!({"consumer": "self", "active": true, "rotatable": false}),
+        ];
+        assert_eq!(live_consumers(&keys, true), ["ci-bot", "svc:worker"]);
+        assert_eq!(live_consumers(&keys, false), ["ci-bot", "operator:laptop", "svc:worker"]);
+    }
 
     /// The names come from the registry, not a list kept beside it; evolve
     /// arrived there on 2026-09-24 and appears here with no edit.

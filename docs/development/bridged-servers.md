@@ -81,6 +81,23 @@ A registration may not set the header `X-Noo-Caller-Assertion` itself, in any
 mode, and the node agent removes any copy of it before it sets its own. The
 node-local secret headers (`--header K=$NAME`) keep working unchanged alongside.
 
+**Redirects.** A bridged call follows a redirect only within the registered
+server's origin (the same scheme, host and port), and only a 307 or 308, which
+keep the method and the body. Register the server under the address it finally
+answers on: a proxy that answers `/mcp` with a 301 to `/mcp/` needs `/mcp/`, and
+a server that moves `http` to `https` needs the `https` address. Any other
+redirect fails the call:
+
+| Error | What the server answered |
+|---|---|
+| `redirect_to_other_origin` | a redirect to another scheme, host or port |
+| `redirect_drops_request` | a 301, 302 or 303 within its origin, after which the call would not be sent |
+| `too_many_redirects` | 10 redirects in a row |
+| `redirect_unreadable` | a redirect to something that is not a URL |
+
+The tool error does not name the other address. The operator reads its scheme,
+host and port in the hosting node's agent log (`noo cluster logs <node> agent`).
+
 ## Content a tool returns
 
 What the gateway hands the caller of a bridged tool, block by block:
@@ -178,6 +195,12 @@ the server changes; the server's audience, the identity it is sent and the
 node's sandbox bound what it may reach.
 
 ## For agents
+
+**Make a repeated call harmless where you can.** The gateway sends a call to a
+second node only when it did not start on the first (see
+[A server placed on several nodes](#a-server-placed-on-several-nodes)), but a
+caller may call again after an error that says the tool may have run. Take an
+id for the work from the caller, and answer a repeat with the first result.
 
 **Verify on every `tools/call`**, in this order. `initialize`,
 `notifications/*` and `tools/list` carry no assertion by design and must not
@@ -293,6 +316,54 @@ with the tool taking its address; a tool that returns a large result returns it
 as a file (see [Files a bridged tool returns](../channels/mcp-your-client.md#files-a-bridged-tool-returns)).
 `noo cluster verify` shows the effective limits in one line on its
 `MCP file store` row.
+
+## How long a call may run
+
+| What | Limit |
+|---|---|
+| A tool call, from the node agent to the server | the `timeout_secs` of the call request the node agent receives, up to 600 seconds (a larger value counts as 600); 120 seconds when it names none |
+| Connecting to an HTTP server, and its answers to `initialize` and `tools/list` | 10 seconds each. Not adjustable in this release |
+
+The gateway's doors and chat name no `timeout_secs`, so a call made through
+them has 120 seconds. The limit covers the whole reply, also one sent as an
+event stream: a progress frame does not extend it. A call that reaches it is a
+tool error that names the server, the tool and the limit (`deadline exceeded:
+MCP server "srv_a" did not answer tool "render" within 2m0s (the tool may still
+be running)`). The gateway waits 10 seconds longer than that for the node, so
+this error is the one that arrives. A tool that needs longer returns an id at
+once and offers a second tool that reads the result.
+
+## A server placed on several nodes
+
+A call goes to the first hosting node, in node-id order. Another node is asked
+only when the call certainly did not start on the one before, so a tool that
+changes something is not run twice by the gateway:
+
+| What happened on a node | Another node is tried |
+|---|---|
+| No connection to the node, or no way to reach it | yes |
+| The node says the server is not placed or not running there, its handshake failed (a redirect that was not followed included), or nothing listens at its address | yes |
+| The node refused the request before running it (its size, its authorization, too many calls at once) | yes |
+| The call reached its deadline, or the node did not answer in time | no |
+| The connection to the node was lost once the request was on its way | no |
+| The server answered the tool call with a redirect that was not followed, or that led to no connection | no |
+| The server answered with an error of its own (an HTTP error status, a JSON-RPC error) | no |
+| The reply was too large, or could not be read | no |
+
+Where no other node is tried because the call failed part-way, the caller gets
+that node's error as a tool error ending `'render' may have run there, so the
+call was not sent to another node`. Check whether the tool did its work before
+calling it again. The error does not repeat the URL of the node or of the server.
+The gateway does not read a tool's `readOnlyHint` or
+`idempotentHint`: every tool is treated as one that must not run twice.
+
+The node agent says which case it is in the `started` field of its error
+answer: `false` when the call was never handed to the server, `true` when it
+may have run. When an HTTP server refuses a call that names a session (404, or
+400), the call counts as one that may have run and is not sent again; the next
+call starts a new session. For an agent that does not send the field, the gateway decides
+from the status and the error text, and treats what it cannot place as a call
+that may have run.
 
 ## Calls in flight
 

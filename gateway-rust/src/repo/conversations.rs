@@ -58,6 +58,108 @@ where
     .await
 }
 
+/// Take a conversation id for `owner` (`None`: no user). `Some(true)`: the row
+/// was created now; `Some(false)`: it was there and is this owner's; `None`:
+/// it is not theirs, and it is left untouched. Both statements always run.
+pub async fn claim(db: &sqlx::PgPool, id: Uuid, owner: Option<&str>) -> Result<Option<bool>, sqlx::Error> {
+    let created = sqlx::query(
+        "INSERT INTO noo_conversations (id, total_messages, metadata, user_id, org_id, started_at) \
+         VALUES ($1, 0, '{}'::jsonb, $2, \
+                 COALESCE((SELECT org_id FROM noo_users WHERE username = $2), 'default'), now()) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(owner)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1;
+    let theirs: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM noo_conversations WHERE id = $1 AND user_id IS NOT DISTINCT FROM $2::text)",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_one(db)
+    .await?;
+    Ok(theirs.then_some(created))
+}
+
+/// Whether `scope` may read this conversation: it exists and is theirs
+/// (`None`: any account's, the Operator view).
+pub async fn exists_for<'e, E>(db: E, id: &str, scope: Option<&str>) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM noo_conversations \
+         WHERE id = $1::uuid AND ($2::text IS NULL OR user_id = $2))",
+    )
+    .bind(id)
+    .bind(scope)
+    .fetch_one(db)
+    .await
+}
+
+/// Whether the entry belongs to the conversation.
+pub async fn has_entry<'e, E>(db: E, id: &str, entry_id: &str) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM noo_entries WHERE id = $2::uuid AND conversation_id = $1::uuid)")
+        .bind(id)
+        .bind(entry_id)
+        .fetch_one(db)
+        .await
+}
+
+/// The ids of an account's conversations.
+pub async fn ids_of<'e, E>(db: E, account: &str) -> Result<Vec<String>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar("SELECT id::text FROM noo_conversations WHERE user_id = $1").bind(account).fetch_all(db).await
+}
+
+/// `(id, user_id, session_id, backend, model, started_at, ended_at,
+/// total_messages, total_tool_calls, total_tokens_in, total_tokens_out,
+/// total_latency_ms, metadata)`.
+pub type Detail = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    Option<Value>,
+);
+
+/// One conversation for `scope` (`None`: any account's, the Operator view).
+/// Someone else's answers `None`, as a missing one does.
+pub async fn detail<'e, E>(db: E, id: &str, scope: Option<&str>) -> Result<Option<Detail>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_as(
+        "SELECT id::text, user_id, session_id, backend, model, \
+                started_at, ended_at, \
+                total_messages, total_tool_calls, \
+                total_tokens_in, total_tokens_out, total_latency_ms, \
+                metadata \
+         FROM noo_conversations \
+         WHERE id = $1::uuid AND ($2::text IS NULL OR user_id = $2)",
+    )
+    .bind(id)
+    .bind(scope)
+    .fetch_optional(db)
+    .await
+}
+
 /// A message to insert.
 pub struct NewEntry<'a> {
     pub id: Uuid,
@@ -265,6 +367,8 @@ pub mod fixtures {
     /// Remove a test account and everything it wrote.
     pub async fn remove_user(db: &PgPool, name: &str) {
         for statement in [
+            "DELETE FROM noo_feedback WHERE conversation_id IN (SELECT id FROM noo_conversations WHERE user_id = $1)",
+            "DELETE FROM noo_tool_executions WHERE conversation_id IN (SELECT id FROM noo_conversations WHERE user_id = $1)",
             "DELETE FROM noo_entries WHERE conversation_id IN (SELECT id FROM noo_conversations WHERE user_id = $1)",
             "DELETE FROM noo_conversations WHERE user_id = $1",
             "DELETE FROM noo_conversation_sources WHERE user_id = $1",
@@ -305,6 +409,33 @@ pub mod fixtures {
         sqlx::query_as("SELECT type, content, metadata FROM noo_entries WHERE conversation_id = $1 ORDER BY created_at, id")
             .bind(conversation_id)
             .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    /// Give a conversation to another account.
+    pub async fn set_owner(db: &PgPool, id: Uuid, owner: &str) {
+        sqlx::query("UPDATE noo_conversations SET user_id = $2 WHERE id = $1").bind(id).bind(owner).execute(db).await.unwrap();
+    }
+
+    /// A rating stored directly, whatever conversation the entry is in.
+    pub async fn add_rating(db: &PgPool, conversation_id: Uuid, entry_id: Uuid, value: i64) {
+        sqlx::query("INSERT INTO noo_feedback (id, conversation_id, entry_id, feedback_type, value) VALUES ($1, $2, $3, 'rating', $4)")
+            .bind(Uuid::new_v4())
+            .bind(conversation_id)
+            .bind(entry_id)
+            .bind(Value::from(value))
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    /// The first entry id of a conversation with this content.
+    pub async fn entry_id(db: &PgPool, conversation_id: Uuid, content: &str) -> Uuid {
+        sqlx::query_scalar("SELECT id FROM noo_entries WHERE conversation_id = $1 AND content = $2")
+            .bind(conversation_id)
+            .bind(content)
+            .fetch_one(db)
             .await
             .unwrap()
     }

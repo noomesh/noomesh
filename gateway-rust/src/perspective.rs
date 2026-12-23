@@ -1052,7 +1052,8 @@ mod tests {
     }
 
     /// Guard (b): every caller of a live-role read (`repo::users::role_of`,
-    /// `coordinator::role_of`) is classified, by file and count. A new
+    /// `coordinator::role_of`, `auth::account_standing`,
+    /// `auth::account_standing_now`) is classified, by file and count. A new
     /// caller fails here until someone decides whether it reads the
     /// caller's role (refuse or clamp under a perspective) or another
     /// account's (unchanged).
@@ -1068,7 +1069,12 @@ mod tests {
         // The snapshot rule: min(live role, the perspective the task or the
         // turn was submitted under), live or not.
         ("task_events.rs", 1, "clamped: the task's snapshot"),
-        ("tasks.rs", 1, "clamped: the task's snapshot"),
+        // `admit` reads the owner's role for `start`, which clamps it before
+        // the mint; `recheck_owner` asks only whether the account is active.
+        ("tasks.rs", 2, "clamped: the task's snapshot"),
+        // `live_account_role` and the cached read, each over the next one
+        // down: the reads themselves, not a use of the role.
+        ("auth.rs", 2, "unchanged: the account reads themselves"),
         ("coordinator/dispatch.rs", 1, "clamped: the turn's snapshot"),
         // A certificate's kind from its path, not an account's role.
         ("cert_expiry.rs", 1, "unrelated: certificate kind"),
@@ -1091,13 +1097,14 @@ mod tests {
         let mut files = Vec::new();
         rs_files(&root, &mut files);
         assert!(files.len() > 50, "the scan found {} files; the walk is broken", files.len());
-        let needle = concat!("role", "_of(");
+        let needles = [concat!("role", "_of("), concat!("account", "_standing("), concat!("account", "_standing_now(")];
         let mut found: Vec<(String, usize)> = Vec::new();
         for f in files {
             let rel = f.strip_prefix(&root).expect("under src").to_string_lossy().replace('\\', "/");
             let own = crate::test_src::own_code(&std::fs::read_to_string(&f).expect("read source"));
-            let calls = own
-                .match_indices(needle)
+            let calls = needles
+                .iter()
+                .flat_map(|needle| own.match_indices(*needle))
                 .filter(|(i, _)| {
                     let before = &own[..*i];
                     let prev = before.chars().next_back();
@@ -1297,8 +1304,11 @@ mod tests {
         let own = crate::test_src::own_code(include_str!("tasks.rs"));
         let body = crate::test_src::fn_body(&own, "async fn task_principal(");
         assert!(body.contains(".map(|p| p.narrowed(snapshot))"), "the task principal must take the task's snapshot");
+        let start = crate::test_src::fn_body(&own, "pub async fn start(");
+        assert_eq!(start.matches("task_principal(&state.db, owner, snapshot.clone()).await").count(), 2, "every principal takes the snapshot");
+        assert!(start.contains("run_in_process(state.clone(), req, snapshot, principal)"));
         let runner = crate::test_src::fn_body(&own, "fn run_in_process(");
-        assert!(runner.contains("task_principal(&st.db, &req.user, snapshot.clone()).await"));
+        assert!(runner.contains("crate::perspective::scope(snapshot, crate::bus_principal::with_principal(p,"));
     }
 
     /// The perspective routes take a plain person-session token only.

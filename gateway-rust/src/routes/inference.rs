@@ -571,6 +571,17 @@ async fn native_inference_inner(
         "api",
     );
 
+    // The caller's own conversation, whatever id it presented.
+    let caller = crate::conversation_owner::TurnCaller::of(
+        actor.as_ref().map(|Extension(a)| a),
+        cluster.as_ref().map(|Extension(c)| c),
+        consumer.as_ref().map(|Extension(c)| c),
+    );
+    let conversation = match crate::conversation_owner::turn_conversation(&state, &caller, Some(&conversation_id)).await {
+        Ok(t) => t,
+        Err(e) => return crate::conversation_owner::unavailable(&e),
+    };
+
     // No answer cache for a coordinator turn (see ws_coordinator.rs): the
     // turn always runs, under the caller's perspective and roles.
 
@@ -584,16 +595,16 @@ async fn native_inference_inner(
     // dispatched to a node harness).
     let cap = std::time::Duration::from_secs(state.config.coordinator.api_turn_secs.max(1));
     let budget = coordinator::route_budget::RouteBudget::new(cap);
-    let turn = coordinator::route_budget::scope(budget.clone(), coordinator::run_with_thinking(
+    let turn = conversation.scope(coordinator::route_budget::scope(budget.clone(), coordinator::run_with_thinking(
         &state,
         &req.prompt,
-        &conversation_id,
+        &conversation.stored,
         &req.channel,
         max_iterations,
         req.model.as_deref(),
         effective_uid.as_deref(),
         false,
-    ));
+    )));
     let outcome = match tokio::time::timeout(cap + std::time::Duration::from_secs(30), turn).await {
         Ok(o) => o,
         Err(_) => {
@@ -650,6 +661,7 @@ async fn native_inference_inner(
             if let Some(r) = recall {
                 answer["data"]["recall"] = r;
             }
+            conversation.show(&mut answer);
             (StatusCode::OK, Json(answer)).into_response()
         }
         Err(e) => {
@@ -1449,7 +1461,8 @@ fn chat_turn_identity(actor_sub: Option<&str>, _raw_body: &Value) -> Result<Stri
     actor_sub
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        // The account, not the connection: what the turn saves is the person's.
+        .map(|s| crate::auth::account_of(s).to_string())
         .ok_or("this route runs a signed-in person's chat turn; sign in (`noo auth login`) and send it again")
 }
 
@@ -1529,19 +1542,24 @@ async fn coordinator_chat_stream(
     // the spawned task by `scoped_chat_turn`.
     let principal = crate::bus_principal::current();
     let view = crate::perspective::current();
-    let conversation_id = req.conversation_id.filter(|s| !s.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let caller = crate::conversation_owner::TurnCaller::account(&uid);
+    let conversation = match crate::conversation_owner::turn_conversation(&state, &caller, req.conversation_id.as_deref()).await {
+        Ok(c) => c,
+        Err(e) => return crate::conversation_owner::unavailable(&e),
+    };
+    let conversation_id = conversation.shown.clone();
     tracing::info!(conversation_id = %conversation_id, user = %uid, prompt_len = req.prompt.len(), model = ?req.model, "coordinator_chat_stream_start");
 
     let (writer, rx) = crate::websocket::WsWriter::detached();
     let max_iter = state.config.coordinator.max_iterations;
     let conv = conversation_id.clone();
     let task = tokio::spawn(async move {
-        let w = writer;
+        let w = writer.showing(&conversation);
         let run = scoped_chat_turn(
             principal,
             view,
             w.clone(),
-            coordinator::run_streaming(&w, &state, &req.prompt, &conv, max_iter, req.model.as_deref(), Some(&uid), req.enable_thinking),
+            conversation.scope(coordinator::run_streaming(&w, &state, &req.prompt, &conversation.stored, max_iter, req.model.as_deref(), Some(&uid), req.enable_thinking)),
         );
         let ka = w.clone();
         let outcome = crate::websocket::run_turn_with_keepalive(run, std::future::pending::<()>(), crate::websocket::TURN_KEEPALIVE, || {
@@ -2388,6 +2406,7 @@ mod chat_stream_tests {
     fn identity_is_the_jwt_subject_and_a_body_user_id_is_ignored() {
         let body = json!({"prompt": "hi", "user_id": "bob"});
         assert_eq!(chat_turn_identity(Some("alice"), &body).unwrap(), "alice");
+        assert_eq!(chat_turn_identity(Some("alice/laptop"), &body).unwrap(), "alice", "a connection's turn is the account's");
         assert!(chat_turn_identity(None, &body).is_err(), "a body user_id never stands in for a signed-in subject");
         assert!(chat_turn_identity(Some("  "), &body).is_err());
     }

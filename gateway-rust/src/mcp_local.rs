@@ -264,9 +264,9 @@ pub(crate) struct OperatorCaller {
 }
 
 impl OperatorCaller {
-    /// Audit/log label: `<consumer>:<admin>`.
+    /// Audit/log label: `key:<consumer>:<admin>`.
     fn actor(&self) -> String {
-        format!("{}:{}", self.consumer, self.user)
+        crate::audit::key_actor(&self.consumer, &self.user)
     }
 }
 
@@ -667,8 +667,14 @@ mod tests {
     fn operator_caller_actor_labels() {
         assert_eq!(
             OperatorCaller { consumer: "alice-laptop".into(), user: "alice".into() }.actor(),
-            "alice-laptop:alice"
+            "key:alice-laptop:alice"
         );
+        // Never the actor of an operator certificate, whatever the key is called.
+        let cert = crate::operator_auth::Admission::Operator { account: "alice".into(), thumbprint: "t".into() }.audit_actor();
+        assert_ne!(OperatorCaller { consumer: "operator".into(), user: "alice".into() }.actor(), cert);
+        // Both doors write it through the one function.
+        let user_door = crate::test_src::own_code(include_str!("mcp_external.rs"));
+        assert!(user_door.contains("AuditEvent::new(AuditKind::McpToolCall, &crate::audit::key_actor(&caller.consumer, &caller.user), name)"));
     }
 
     /// A pool that is never reachable: `service_keys::resolve` fails its

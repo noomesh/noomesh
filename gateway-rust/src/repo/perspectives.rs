@@ -205,6 +205,13 @@ pub mod fixtures {
             .expect("set role");
     }
 
+    /// Store a role this build cannot read, past the column's check (a scratch
+    /// database only: the check is dropped).
+    pub async fn set_unreadable_role(db: &PgPool, name: &str) {
+        sqlx::query("ALTER TABLE noo_users DROP CONSTRAINT IF EXISTS noo_users_role_check").execute(db).await.expect("drop the check");
+        set_role(db, name, "not-a-role").await;
+    }
+
     pub async fn is_live(db: &PgPool, id: &str) -> bool {
         sqlx::query_scalar("SELECT ended_at IS NULL FROM noo_perspectives WHERE id = $1::uuid")
             .bind(id)

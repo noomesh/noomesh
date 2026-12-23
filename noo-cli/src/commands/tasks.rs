@@ -4,8 +4,9 @@
 //! `noo tasks …` — an objective the agent loops on until done.
 //!
 //! `create` starts a task as you, on the harness of the node holding its
-//! model or on the controller; `list`/`show` read; `stop` ends one at its
-//! next checkpoint (`stop --via addon:<name>` revokes an add-on's background
+//! model or on the controller; `list`/`show` read; `stop` ends one now
+//! (a loop in flight on a node is cut; one in process ends at its next
+//! checkpoint; `stop --via addon:<name>` revokes an add-on's background
 //! work). A task may carry a token budget (`--token-budget`):
 //! when it runs out the task parks between loops, and `resubmit` gives it
 //! more; a task that asked you a question waits for `answer`. Progress and the result live in the task's
@@ -85,7 +86,7 @@ pub fn tasks_create(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     ui::guide(&[
         (&format!("noo tasks show {id}"), "state, loops, last note, result"),
         (&format!("noo agents thread {}", t["thread_id"].as_str().unwrap_or("?")), "its notes and result as they arrive"),
-        (&format!("noo tasks stop {id}"), "stop it (a loop in flight finishes first)"),
+        (&format!("noo tasks stop {id}"), "stop it (a loop in flight on a node is cut)"),
     ]);
     Ok(0)
 }
@@ -304,18 +305,48 @@ pub fn tasks_stop(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     Ok(0)
 }
 
-/// What a stop did, from the gateway's answer (i227 fix 3): a task with a
-/// loop in flight (`was` running) is stopped and that loop ends at its next
-/// checkpoint; any other live task is stopped now. A gateway older than
-/// 0.6.13 sends no `was`, and the old wording stands. Pure.
+/// What a stop did, from the gateway's answer (i227): a task on
+/// a node's harness (`cut` true: the harness confirmed it) is stopped and the
+/// loop it was running is cut now; a cut that was sent and not confirmed yet
+/// (`cut_state` `unconfirmed`) says that; a task with a loop in flight in process (`was` running, no cut)
+/// ends that loop at its next checkpoint; any other live task is stopped
+/// now. A gateway older than 0.6.13 sends no `was`, and the old wording
+/// stands; one older than 0.6.40 sends no `cut`. Pure.
 pub(crate) fn stop_outcome(id: &str, resp: &serde_json::Value) -> (bool, String) {
     if resp["stopped"].as_bool() != Some(true) {
         return (false, format!("task {id} was not running"));
+    }
+    if resp["cut"].as_bool() == Some(true) {
+        return (true, format!("task {id} is stopped; the loop it was running is cut now (nothing after its last checkpoint is kept)"));
+    }
+    if resp["cut_state"].as_str() == Some("unconfirmed") {
+        return (true, format!("task {id} is stopped; its node was told to cut the loop it was running and has not confirmed it yet (at the latest it ends at its next checkpoint)"));
     }
     match resp["was"].as_str() {
         Some("running") => (true, format!("task {id} is stopped; the loop it is running ends at its next checkpoint")),
         Some(was) => (true, format!("task {id} stopped now (it was {was}, with no loop in flight)")),
         None => (true, format!("task {id} will stop at its next checkpoint")),
+    }
+}
+
+/// What a revoke did, from the gateway's `sweep`: loops a harness confirmed
+/// cut are counted as cut, and any other loop in flight ends at its next
+/// checkpoint. A gateway older than 0.6.40 sends no `sweep` and cuts nothing.
+/// Pure.
+fn stop_via_outcome(count: usize, via: &str, owner: &str, sweep: &serde_json::Value) -> String {
+    let tasks = format!("{count} task(s) from {via} for {owner}");
+    match sweep["state"].as_str() {
+        None => format!("{tasks} will stop at their next checkpoint"),
+        Some("done") => {
+            let n = |k: &str| sweep[k].as_u64().unwrap_or(0);
+            let mut line = format!("{tasks} stopped; {} running loop(s) cut now", n("loops_cut"));
+            if n("cuts_unconfirmed") > 0 {
+                line.push_str(&format!(", {} not confirmed yet", n("cuts_unconfirmed")));
+            }
+            line.push_str("; any other loop in flight ends at its next checkpoint");
+            line
+        }
+        Some(_) => format!("{tasks} stopped; the cuts of their running loops are not confirmed yet (at the latest each ends at its next checkpoint)"),
     }
 }
 
@@ -330,8 +361,8 @@ pub(crate) fn parse_stop_via_with(a: &mut Args) -> Result<(String, Option<String
 }
 
 /// `noo tasks stop --via addon:<name> [--user <u>]`: revoke an add-on's
-/// background work. Stops your unfinished tasks that add-on started; an
-/// operator names another person with `--user`.
+/// background work. Stops your unfinished tasks that add-on started and cuts
+/// their loops in flight; an operator names another person with `--user`.
 fn tasks_stop_via(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let (via, user) = parse_stop_via_with(&mut Args::new(args))?;
     let mut body = serde_json::json!({ "via": via });
@@ -348,7 +379,7 @@ fn tasks_stop_via(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     if ids.is_empty() {
         println!("{}", ui::status_line(Glyph::Warn, &format!("no unfinished tasks from {via} for {owner}")));
     } else {
-        ui::done(&format!("{} task(s) from {via} for {owner} will stop at their next checkpoint", ids.len()));
+        ui::done(&stop_via_outcome(ids.len(), &via, owner, &resp["sweep"]));
         for id in &ids {
             println!("  {}", ui::muted(id));
         }
@@ -478,8 +509,23 @@ mod tools_line_tests {
 
 #[cfg(test)]
 mod stop_outcome_tests {
-    use super::stop_outcome;
+    use super::{stop_outcome, stop_via_outcome};
     use serde_json::json;
+
+    #[test]
+    fn a_revoke_says_cut_only_for_confirmed_cuts() {
+        let r = |sweep: serde_json::Value| stop_via_outcome(3, "addon:rhaddon", "you", &sweep);
+        assert_eq!(
+            r(json!({"state": "done", "loops_cut": 1, "cuts_unconfirmed": 0})),
+            "3 task(s) from addon:rhaddon for you stopped; 1 running loop(s) cut now; any other loop in flight ends at its next checkpoint"
+        );
+        assert!(r(json!({"state": "done", "loops_cut": 0, "cuts_unconfirmed": 2})).contains("0 running loop(s) cut now, 2 not confirmed yet;"));
+        for state in ["pending", "failed"] {
+            let line = r(json!({"state": state}));
+            assert!(line.contains("not confirmed yet") && !line.contains("cut now"), "{line}");
+        }
+        assert_eq!(r(serde_json::Value::Null), "3 task(s) from addon:rhaddon for you will stop at their next checkpoint", "an older gateway");
+    }
 
     /// i227 fix 3: say what the stop did, not "at its next checkpoint" for
     /// every task.
@@ -487,6 +533,20 @@ mod stop_outcome_tests {
     fn a_stop_says_whether_a_loop_was_in_flight() {
         let r = |v: serde_json::Value| stop_outcome("t1", &v);
         assert_eq!(r(json!({"stopped": true, "was": "running"})), (true, "task t1 is stopped; the loop it is running ends at its next checkpoint".into()));
+        assert_eq!(r(json!({"stopped": true, "was": "running", "cut": false})), (true, "task t1 is stopped; the loop it is running ends at its next checkpoint".into()), "in process: no cut");
+        // On a node's harness the loop in flight is cut, and the line says so
+        assert_eq!(
+            r(json!({"stopped": true, "was": "running", "cut": true})),
+            (true, "task t1 is stopped; the loop it was running is cut now (nothing after its last checkpoint is kept)".into())
+        );
+        // Sent and not confirmed is neither "cut now" nor "in process".
+        assert_eq!(
+            r(json!({"stopped": true, "was": "running", "cut": false, "cut_state": "unconfirmed"})),
+            (true, "task t1 is stopped; its node was told to cut the loop it was running and has not confirmed it yet (at the latest it ends at its next checkpoint)".into())
+        );
+        for held_by_no_harness in ["not_held", "not_sent"] {
+            assert!(r(json!({"stopped": true, "was": "running", "cut": false, "cut_state": held_by_no_harness})).1.ends_with("ends at its next checkpoint"));
+        }
         assert_eq!(r(json!({"stopped": true, "was": "open"})), (true, "task t1 stopped now (it was open, with no loop in flight)".into()));
         assert_eq!(r(json!({"stopped": true})), (true, "task t1 will stop at its next checkpoint".into()), "an older gateway");
         assert_eq!(r(json!({"stopped": false, "was": "done"})), (false, "task t1 was not running".into()));

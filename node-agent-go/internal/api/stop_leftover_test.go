@@ -144,3 +144,20 @@ func TestStopBackendLeftoverFlagWithNoAdoptedLaneRemovesNothing(t *testing.T) {
 		t.Fatalf("answered 200 with no adopted lane: %s", w.Body.String())
 	}
 }
+
+// What the operator's stop removed is off the reported leftover list at once.
+func TestStopBackendTakesTheLeftoverOffTheReportedList(t *testing.T) {
+	s, _, _ := leftoverServer(t, agentMadeOllama())
+	backendreap.SetLeftovers([]backendreap.Leftover{
+		{Backend: "ollama", Container: "noo-ollama", ContainerID: "id-ollama", Sidecars: []string{"noo-stunnel-ollama"}, Reason: "adopted"},
+		{Backend: "harness", Container: "noo-harness", ContainerID: "id-h", Reason: "retired"},
+	})
+	w := httptest.NewRecorder()
+	s.handleStopBackend(w, stopBody(`{"backend":"ollama","leftover":true}`, "node-a"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if ls, _, _ := backendreap.ReportLeftovers(time.Now()); len(ls) != 1 || ls[0].Container != "noo-harness" {
+		t.Fatalf("listed %+v, want the other leftover alone", ls)
+	}
+}

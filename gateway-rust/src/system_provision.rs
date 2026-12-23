@@ -533,8 +533,8 @@ async fn ensure_extensions(db: &PgPool, system: &str, spec: &SystemConfig) -> Re
 // ── the caller-verify grant: declared, never named ──────────────────────
 //
 // An add-on that checks the bearer the gateway presents (`addon_auth`,
-// consumers `addon-caller:*`) reads the `noo_addon_caller_keys` view
-// (mesh revision 077). 077 granted it to a hard-coded role list, which core
+// consumer `addon-caller:gateway`) reads the `noo_addon_caller_keys` view
+// (mesh revisions 077 and 131). 077 granted it to a hard-coded role list, which core
 // cannot extend without naming an add-on. Now the add-on DECLARES it in its
 // signed `system.json` (`verify_callers: true`) and the broker grants it to
 // that add-on's runtime role.
@@ -1525,32 +1525,39 @@ mod tests {
 
     /// Create scratch database `name` with `noo_service_keys` in `schema`
     /// (`mesh` = the cluster layout, `public` = the legacy one) and apply 077
-    /// the way the migration runner does, `schema` first on the path, so the
+    /// and 131 the way the migration runner does, `schema` first on the path, so the
     /// view lands beside the table.
     async fn caller_scratch_db(admin: &PgPool, name: &str, schema: &str) -> PgPool {
+        caller_scratch_db_with(admin, name, schema, "").await
+    }
+
+    /// [`caller_scratch_db`] with `between` run after 077 and before 131, on
+    /// the same search path.
+    async fn caller_scratch_db_with(admin: &PgPool, name: &str, schema: &str, between: &str) -> PgPool {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(admin).await.expect("create scratch db");
         let db = sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
             .connect(&scratch_dsn(name))
             .await
             .expect("connect scratch");
-        let rev = crate::mesh_migrate::MIGRATIONS
-            .iter()
-            .find(|m| m.revision == "077_addon_caller_verify_view")
-            .expect("revision 077 is in the chain");
+        let sql_of = |revision: &str| {
+            crate::mesh_migrate::MIGRATIONS.iter().find(|m| m.revision == revision).expect("the revision is in the chain").sql
+        };
         // One connection: the search_path is session state.
         let mut conn = db.acquire().await.expect("acquire");
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}, public; \
              CREATE TABLE noo_service_keys (consumer text NOT NULL, key_hash text NOT NULL UNIQUE, \
              active boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now()); \
-             INSERT INTO noo_service_keys (consumer, key_hash) VALUES ('addon-caller:gateway', 'h-caller'), ('svc:worker', 'h-other'); \
-             {}; RESET search_path",
-            rev.sql
+             INSERT INTO noo_service_keys (consumer, key_hash) VALUES ('addon-caller:gateway', 'h-caller'), \
+             ('addon-caller:other', 'h-third'), ('svc:worker', 'h-other'); \
+             {}; {between}; {}; RESET search_path",
+            sql_of("077_addon_caller_verify_view"),
+            sql_of(crate::mesh_migrate::ADDON_CALLER_VIEW_REVISION)
         )))
         .execute(&mut *conn)
         .await
-        .expect("seed noo_service_keys and apply 077");
+        .expect("seed noo_service_keys and apply 077 and 131");
         drop(conn);
         db
     }
@@ -1559,6 +1566,7 @@ mod tests {
         let _ = sqlx::raw_sql("DROP DATABASE IF EXISTS caller_grant_test (FORCE)").execute(admin).await;
         let _ = sqlx::raw_sql("DROP DATABASE IF EXISTS caller_path_mesh (FORCE)").execute(admin).await;
         let _ = sqlx::raw_sql("DROP DATABASE IF EXISTS caller_path_legacy (FORCE)").execute(admin).await;
+        let _ = sqlx::raw_sql("DROP DATABASE IF EXISTS caller_view_grants (FORCE)").execute(admin).await;
         for role in [
             "brokertest_role_rhaddon",
             "brokertest_ddl_rhaddon",
@@ -1578,7 +1586,7 @@ mod tests {
     async fn reads_caller_view(db: &PgPool, role: &str) -> bool {
         let (by_catalogue, got) = crate::repo::caller_verifiers::probe_read(db, "public", role).await;
         if let Ok(rows) = &got {
-            assert_eq!(rows.len(), 1, "the view must show caller rows only: {rows:?}");
+            assert_eq!(rows.len(), 1, "the view must show the gateway's own row only: {rows:?}");
             assert_eq!(rows[0], "addon-caller:gateway");
         }
         assert_eq!(by_catalogue, got.is_ok(), "{role}: catalogue and SELECT disagree ({got:?})");
@@ -1643,6 +1651,29 @@ mod tests {
         for v in ["BROKERTEST_PW_rhaddon", "BROKERTEST_DDLPW_rhaddon", "BROKERTEST_PW_rhaddonplain", "BROKERTEST_DDLPW_rhaddonplain"] {
             std::env::remove_var(v);
         }
+    }
+
+    /// A grant made on the view 077 created reads the view 131 defines, on
+    /// both layouts, and there is one view.
+    #[tokio::test]
+    async fn a_grant_on_the_caller_view_is_kept_by_the_redefinition() {
+        let Some(dsn) = dsn() else { return };
+        let admin = pool(&dsn).await;
+        let role = "brokertest_direct_rhaddon";
+        for schema in ["mesh", "public"] {
+            caller_cleanup(&admin).await;
+            let grant = format!(
+                "CREATE ROLE {role} NOLOGIN; GRANT USAGE ON SCHEMA {schema} TO {role}; \
+                 GRANT SELECT ON {schema}.noo_addon_caller_keys TO {role}"
+            );
+            let db = caller_scratch_db_with(&admin, "caller_view_grants", schema, &grant).await;
+            let (by_catalogue, got) = crate::repo::caller_verifiers::probe_read(&db, schema, role).await;
+            assert!(by_catalogue, "{schema}: the grant is on the view");
+            assert_eq!(got.expect("the role reads the view"), ["addon-caller:gateway"], "{schema}");
+            assert_eq!(crate::repo::caller_verifiers::probe_view_schemas(&db).await, [schema], "one view, where 077 put it");
+            db.close().await;
+        }
+        caller_cleanup(&admin).await;
     }
 
     /// Log in AS `role` (a real login, not SET ROLE: role settings apply at

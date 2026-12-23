@@ -1,5 +1,35 @@
 # Contract changes
 
+## 2026-12-23
+
+`POST /api/tasks/stop` cuts the loops in flight of the tasks it stopped and
+answers with `sweep`: `state` (`done`, `pending` or `failed`) and, when `done`,
+`loops_cut` and `cuts_unconfirmed`. Additive.
+
+## 2026-12-22
+
+`GET /api/security/service-keys` gains `reserved_prefix` on each key: the
+reserved prefix its consumer name begins with, or null (null too for a key the
+prefix's owner minted). `POST /api/security/service-keys` and
+`/{consumer}/rotate` answer `400 {"code": "consumer_name_reserved"}` for a
+consumer name that begins with a reserved prefix. Additive.
+
+`POST /api/security/users/{username}/disable`, `POST /api/users/disable` (when it
+disables), `POST /api/security/service-keys/{consumer}/revoke-and-disable` and an
+approved `disable` proposal answer with `sweep`: `state` (`done`, `pending` or
+`failed`) and, when `done`, `complete`, `failed`, `tasks_stopped`, `loops_cut`,
+`cuts_unconfirmed` and `door_keys_revoked`. Additive.
+
+`reserved_prefix` is `malformed` for a stored name outside the form a name is
+issued in, and each key gains `rotatable`: whether `/{consumer}/rotate` takes
+its name. `POST /api/security/service-keys` and `/{consumer}/rotate` answer
+`400 {"code": "consumer_name_invalid"}` for a name outside that form. Each key
+also carries its `id`, and `POST /api/security/service-key-ids/{id}/revoke`
+revokes that one key. `/{consumer}/rotate` answers `409` when the current key
+changed during the call, and every key write answers `409` when the database
+ended it in favour of a concurrent one; nothing is written. Issuing under a name with active keys takes authority
+over every account they are bound to (`403` otherwise).
+
 ## 2026-12-21
 
 Added `POST /api/mcp/servers/{id}/upgrade` (operator only): confirm, or with

@@ -219,6 +219,7 @@ var heartbeatSections = []payloadSection{
 	secOllamaVerify,
 	secGGUFUnverified,
 	secNodeLocal,
+	secNodeTiming,
 	secBackendCaps,
 	secLlamacppOffload,
 	secNodeFacts,
@@ -316,6 +317,14 @@ var (
 		// it refused, so a declaration is seen to survive a roll.
 		if nl := r.nodeLocalReport(); nl != nil {
 			p["node_local"] = nl
+		}
+	}}
+
+	secNodeTiming = payloadSection{name: "nodeTiming", add: func(r *Reporter, p map[string]any) {
+		// The timing settings in force here, so the operator sees that what
+		// the controller delivers was applied (`noo cluster show`).
+		if nt := r.nodeTimingReport(); nt != nil {
+			p["node_timing"] = nt
 		}
 	}}
 

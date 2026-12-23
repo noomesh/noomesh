@@ -190,6 +190,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/security/service-keys/{consumer}/retire", post(service_key_retire))
         .route("/api/security/service-keys/{consumer}/quota", post(service_key_set_quota))
         .route("/api/security/service-keys/{consumer}/context-overflow", post(service_key_set_context_overflow))
+        // One key by its row id, for a stored name no path or command line
+        // carries (`self`, `.`, `..`, a leading `-`).
+        .route("/api/security/service-key-ids/{id}/revoke", post(service_key_revoke_by_id))
         // ── Mesh-UI contract surface (openapi.json) — native ports of the
         //    Python worker.api.users.* / worker.api.kb.* NATS handlers.
         //    Explicit routes here shadow the /api/{*path} Python catch-all.
@@ -382,6 +385,95 @@ async fn user_set_password(
     Ok(Json(json!({ "status": "ok", "username": username })))
 }
 
+/// What a disable did beyond the account itself, for the sweep's audit row
+/// and the answer. `complete` is false when a step could not be done, and `failed`
+/// names it; the account is disabled either way.
+fn disable_sweep_view(tasks: &anyhow::Result<crate::tasks::AccountStop>, door_keys: &Result<u64, sqlx::Error>) -> Value {
+    let mut failed: Vec<&str> = Vec::new();
+    if tasks.is_err() {
+        failed.push("stop_tasks");
+    }
+    if door_keys.is_err() {
+        failed.push("revoke_door_keys");
+    }
+    let n = tasks.as_ref().ok();
+    json!({
+        "complete": failed.is_empty(),
+        "failed": failed,
+        "tasks_stopped": n.map(|t| t.stopped),
+        "loops_cut": n.map(|t| t.cut),
+        "cuts_unconfirmed": n.map(|t| t.unconfirmed),
+        "door_keys_revoked": door_keys.as_ref().ok(),
+    })
+}
+
+/// How long a route waits for its sweep: a disabling route, once the
+/// account's sessions have ended; a revoke, once its tasks are stopped. A
+/// harness gets 3 s to answer a cut, so one round of unanswered cuts
+/// ([`crate::tasks::CUTS_AT_ONCE`]) still fits.
+pub(super) const SWEEP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The sweep's own audit row, about the same `resource` as the disable's row
+/// (`after` is that row's event). An incomplete sweep is a warning.
+fn disable_sweep_event(by: &str, resource: &str, mut details: Value, view: &Value) -> AuditEvent {
+    details["sweep"] = view.clone();
+    let ev = AuditEvent::new(AuditKind::UserSetDisabledSweep, by, resource).details(details);
+    if view["complete"].as_bool() == Some(true) {
+        ev
+    } else {
+        ev.outcome(crate::audit::Outcome::custom("incomplete")).severity(crate::audit::Severity::Warning)
+    }
+}
+
+/// What a route that stops tasks answers about its sweep (a disable, or a
+/// revoke of an add-on's work). Counts only from a sweep that has ended; one
+/// still running is `pending`, and its audit rows say what it did.
+pub(super) fn sweep_answer(ended: Result<Result<Value, tokio::task::JoinError>, tokio::time::error::Elapsed>) -> Value {
+    match ended {
+        Ok(Ok(mut view)) => {
+            view["state"] = json!("done");
+            view
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "a sweep that stops tasks did not finish");
+            json!({ "state": "failed" })
+        }
+        Err(_) => json!({ "state": "pending" }),
+    }
+}
+
+/// Everything that follows a COMMITTED disable whose own audit row (`after`,
+/// about `resource`) the route has written: the account's sessions end
+/// (refresh chain, open sockets, the not-before floor that kills the access
+/// JWT, the service-key cache), its tasks stop with each loop in flight on a
+/// harness cut, its harness door keys are revoked, and a second audit row says
+/// what that did. It runs in a task of its own, so once begun it finishes even
+/// when the caller hangs up. Returns after the sessions have ended, with what
+/// is known of the rest ([`sweep_answer`]).
+async fn after_disable(state: &Arc<AppState>, username: &str, after: AuditKind, by: &str, resource: &str) -> Value {
+    // The request's origin, read here: the task below is outside it.
+    let details = crate::audit_context::with_origin(json!({ "after": after.as_str(), "user_id": username }));
+    let (state, username, by, resource) = (state.clone(), username.to_string(), by.to_string(), resource.to_string());
+    let (ended, sessions_ended) = tokio::sync::oneshot::channel::<()>();
+    let sweep = tokio::spawn(async move {
+        crate::session_floor::end_account_sessions(&state, &username, crate::session_floor::Reason::AccountChange).await;
+        let _ = ended.send(());
+        let tasks = crate::tasks::stop_account_tasks(&state, &username).await;
+        if let Err(e) = &tasks {
+            tracing::error!(user = %username, error = %format!("{e:#}"), "a disabled account's tasks were not stopped here; each is refused at its next start or checkpoint");
+        }
+        let door_keys = crate::repo::service_keys::revoke_door_keys_of(&state.db, &username).await;
+        if let Err(e) = &door_keys {
+            tracing::error!(user = %username, error = %e, "a disabled account's harness door keys were not revoked; each expires with its turn");
+        }
+        let view = disable_sweep_view(&tasks, &door_keys);
+        crate::audit::record(&state.db, disable_sweep_event(&by, &resource, details, &view)).await;
+        view
+    });
+    let _ = sessions_ended.await;
+    sweep_answer(tokio::time::timeout(SWEEP_WAIT, sweep).await)
+}
+
 /// POST /api/security/users/{username}/disable
 ///
 /// Workflow-gated — see `security_users_mutation_guard`.
@@ -406,17 +498,15 @@ async fn user_disable(
     if result == 0 {
         return Err(AppError::NotFound(format!("user '{username}' not found")));
     }
-    // Disable ends the account's sessions NOW: refresh chain, open sockets,
-    // the not-before floor that kills the access JWT, the service-key cache.
-    crate::session_floor::end_account_sessions(&state, &username, crate::session_floor::Reason::AccountChange).await;
-    tracing::info!(user = %username, by = %by, "user_disabled");
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())
             .details(json!({ "disabled": true })),
     )
     .await;
-    Ok(Json(json!({ "status": "ok", "username": username, "disabled": true })))
+    let sweep = after_disable(&state, &username, AuditKind::UserSetDisabled, &by, username.trim()).await;
+    tracing::info!(user = %username, by = %by, "user_disabled");
+    Ok(Json(json!({ "status": "ok", "username": username, "disabled": true, "sweep": sweep })))
 }
 
 #[derive(Deserialize)]
@@ -1202,6 +1292,7 @@ async fn user_erase(
     require_may_manage(&state.db, &ctx, &username).await?;
     let Json(body) = body.unwrap_or(Json(EraseBody { dry_run: true, keep_account: false }));
 
+    let conversations = if body.dry_run { Vec::new() } else { crate::repo::conversations::ids_of(&state.db, &username).await? };
     let out = match erase_account(&state.db, &username, body.dry_run, body.keep_account).await {
         Ok(v) => v,
         Err(e @ AppError::RetryLater { .. }) => {
@@ -1219,6 +1310,7 @@ async fn user_erase(
         }
         Err(e) => return Err(e),
     };
+    crate::conversation_owner::forget(&state, &conversations).await;
     if !body.dry_run {
         let by = actor(&actor_ext);
         crate::audit::record(
@@ -2296,7 +2388,7 @@ async fn proposal_decide(
             tx.commit().await?;
             // An approved `scopes` change or `disable` ends the account's
             // sessions exactly as the direct routes do.
-            if action == "scopes" || (action == "disable" && result["disabled"].as_bool() == Some(true)) {
+            if action == "scopes" {
                 crate::session_floor::end_account_sessions(&state, &username, crate::session_floor::Reason::AccountChange).await;
             }
             tracing::info!(id, action = %action, user = %username, by = %by, "proposal_approved");
@@ -2311,6 +2403,11 @@ async fn proposal_decide(
                     .details(json!({ "proposal_id": id, "action": action, "result": result })),
             )
             .await;
+            let sweep = if action == "disable" && result["disabled"].as_bool() == Some(true) {
+                Some(after_disable(&state, &username, AuditKind::UserProposalApproved, &by, &subject).await)
+            } else {
+                None
+            };
             let mut resp = json!({
                 "status": "approved",
                 "id": id,
@@ -2320,6 +2417,9 @@ async fn proposal_decide(
             });
             if let Some(pw) = generated_password {
                 resp["generated_password"] = json!(pw);
+            }
+            if let Some(sweep) = sweep {
+                resp["sweep"] = sweep;
             }
             Ok(Json(resp))
         }
@@ -2351,55 +2451,41 @@ async fn service_keys_list(
     State(state): State<Arc<AppState>>,
     _op: Operator,
 ) -> AppResult {
-    let rows = sqlx::query_as::<_, (
-        String,
-        Value,
-        bool,
-        Option<jiff_sqlx::Timestamp>,
-        Option<jiff_sqlx::Timestamp>,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<jiff_sqlx::Timestamp>,
-        String,
-    )>(
-        // superseded_at: an unfinished rotation is a state an operator has to
-        // be able to SEE. Two live keys for one consumer is correct during a
-        // rotation and wrong if it is still true next week.
-        "SELECT consumer, scopes, active, created_at, last_used_at, note, rpm_limit, user_id, \
-                superseded_at, context_overflow \
-         FROM noo_service_keys ORDER BY created_at",
-    )
-    .fetch_all(&state.db)
-    .await?;
+    let rows = crate::repo::service_keys::list_all(&state.db).await?;
 
-    let keys: Vec<Value> = rows
-        .into_iter()
-        .map(|(consumer, scopes, active, created, last_used, note, rpm, user_id, superseded, overflow)| {
-            // A key carrying a retired scope authenticates nothing now
-            // (`service_keys::resolve`); say so on the row so the listing can
-            // tell the operator to revoke it rather than leave it looking live.
-            let scope_words: Vec<String> = scopes
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
-            let retired = crate::service_keys::retired_scopes_in(&scope_words);
-            json!({
-                "consumer": consumer,
-                "scopes": scopes,
-                "retired_scopes": retired,
-                "active": active,
-                "created_at": created.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
-                "last_used_at": last_used.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
-                "note": note,
-                "rpm_limit": rpm,
-                "user_id": user_id,
-                "superseded_at": superseded.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
-                "context_overflow": overflow,
-            })
-        })
-        .collect();
+    let keys: Vec<Value> = rows.into_iter().map(listed_key).collect();
     Ok(Json(json!({ "keys": keys, "count": keys.len() })))
+}
+
+/// One key as the listing prints it.
+fn listed_key(row: crate::repo::service_keys::ListedKey) -> Value {
+    let (consumer, scopes, active, created, last_used, note, rpm, user_id, superseded, overflow, expires, id) = row;
+    // A key carrying a retired scope authenticates nothing now
+    // (`service_keys::resolve`); say so on the row so the listing can
+    // tell the operator to revoke it rather than leave it looking live.
+    let scope_words = crate::repo::service_keys::scope_words(&scopes);
+    let retired = crate::service_keys::retired_scopes_in(&scope_words);
+    // Null unless the name is reserved and the prefix's owner did not mint
+    // this row, or the name is outside the form (`malformed`); the listing
+    // asks for such a key to be re-issued.
+    let reserved = crate::reserved_consumers::marked(&consumer, user_id.as_deref(), &scope_words, expires.is_some());
+    json!({
+        "id": id,
+        "consumer": consumer,
+        "scopes": scopes,
+        "retired_scopes": retired,
+        "reserved_prefix": reserved,
+        // Whether `rotate` takes this name.
+        "rotatable": crate::reserved_consumers::refuse(&consumer).is_ok(),
+        "active": active,
+        "created_at": created.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
+        "last_used_at": last_used.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
+        "note": note,
+        "rpm_limit": rpm,
+        "user_id": user_id,
+        "superseded_at": superseded.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
+        "context_overflow": overflow,
+    })
 }
 
 /// GET /api/security/service-keys/scopes — every word a key may be issued
@@ -2588,7 +2674,7 @@ fn sha256_hex(raw: &str) -> String {
 }
 
 async fn insert_key(
-    db: &sqlx::PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     consumer: &str,
     scopes: &[String],
     note: &Option<String>,
@@ -2609,7 +2695,8 @@ async fn insert_key(
     .bind(user_id)
     .execute(db)
     .await?;
-    // The new key answers at once, not up to one cache TTL later.
+    // The new key answers at once, not up to one cache TTL later. A caller
+    // that inserts in a transaction does this again once it has committed.
     crate::service_keys::invalidate_cache();
     Ok(raw)
 }
@@ -2644,7 +2731,7 @@ async fn service_key_issue(
     if body.consumer.trim().is_empty() {
         return Err(AppError::BadRequest("consumer is required".into()));
     }
-    refuse_self_namespace(&body.consumer)?;
+    crate::reserved_consumers::refuse(&body.consumer)?;
     validate_key_scopes(&body.scopes)?;
     validate_key_user(&state.db, &body.user_id).await?;
     // a user-bound key is a bearer form of that account — the MCP door
@@ -2654,6 +2741,9 @@ async fn service_key_issue(
     if let Some(u) = body.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         require_may_manage(&state.db, &ctx, u).await?;
     }
+    // The new key joins the keys already active under the name, so the caller
+    // must be able to manage every account those are bound to as well.
+    require_may_manage_key_consumer(&state.db, &ctx, &body.consumer).await?;
     validate_operator_key_binding(&state.db, &body.scopes, &body.user_id).await?;
     validate_identity_key_binding(&body.scopes, &body.user_id)?;
     let raw = insert_key(
@@ -2748,7 +2838,7 @@ const SELF_KEY_NAME_RULE: &str = "a key name is 1-32 characters: a lowercase let
      first, then lowercase letters, digits, '.', '_' or '-'";
 
 /// `[a-z0-9][a-z0-9._-]{0,31}`.
-fn valid_self_key_name(n: &str) -> bool {
+pub(crate) fn valid_self_key_name(n: &str) -> bool {
     let b = n.as_bytes();
     !b.is_empty()
         && b.len() <= SELF_KEY_NAME_MAX
@@ -2765,22 +2855,6 @@ fn checked_self_key_name(name: &Option<String>) -> Result<Option<&str>, AppError
         Some(n) if valid_self_key_name(n) => Ok(Some(n)),
         Some(_) => Err(AppError::BadRequest(format!("invalid key name: {SELF_KEY_NAME_RULE}"))),
     }
-}
-
-/// The consumer namespace self-service owns. An operator-issued key may not
-/// live in it: a consumer named `self:alice` would read as Alice's own key in
-/// the listing, and a self-service rotate or revoke of that name would act on
-/// a row the account never made.
-fn refuse_self_namespace(consumer: &str) -> Result<(), AppError> {
-    let c = consumer.trim_start();
-    if c.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("self:")) {
-        return Err(AppError::BadRequest(
-            "consumer names starting with 'self:' belong to self-service keys \
-             (`noo security service-key self`); choose another consumer name"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -3026,18 +3100,29 @@ async fn service_key_self_revoke(
 /// The two statements a rotation-with-overlap is made of, named so a test can
 /// run the REAL sql rather than a copy of it that can drift.
 ///
+/// Both act on the rows bound to no account or to one of the accounts passed,
+/// the ones [`require_may_manage_key_consumer`] checked.
+///
 /// Supersede STAMPS and leaves the row active. The moment this becomes
 /// `SET active = false` the rotation is an outage again, and no assertion
 /// about a pure function can see that — which is why these are tested
 /// against a database.
-pub(crate) const SUPERSEDE_PREVIOUS_SQL: &str =
-    "UPDATE noo_service_keys SET superseded_at = COALESCE(superseded_at, NOW()) \
-     WHERE consumer = $1 AND active = true AND key_hash <> $2";
+pub(crate) const SUPERSEDE_PREVIOUS_SQL: &str = concat!("UPDATE noo_service_keys SET superseded_at = COALESCE(superseded_at, NOW()) WHERE ",
+    crate::repo::service_keys::key_rows_in_order!("consumer = $1 AND active = true AND key_hash <> $2 AND (user_id IS NULL OR user_id = ANY($3))"));
 
 /// Retire deactivates only rows that were superseded — never the current one.
-pub(crate) const RETIRE_SUPERSEDED_SQL: &str =
-    "UPDATE noo_service_keys SET active = false \
-     WHERE consumer = $1 AND active = true AND superseded_at IS NOT NULL";
+pub(crate) const RETIRE_SUPERSEDED_SQL: &str = concat!("UPDATE noo_service_keys SET active = false WHERE ",
+    crate::repo::service_keys::key_rows_in_order!("consumer = $1 AND active = true AND superseded_at IS NOT NULL AND (user_id IS NULL OR user_id = ANY($2))"));
+
+/// The error of a key write. One the database ended because it and a
+/// concurrent change waited for each other wrote nothing: `409`, call again.
+fn key_write_error(e: sqlx::Error) -> AppError {
+    let ended = e.as_database_error().and_then(|d| d.code()).is_some_and(|c| matches!(&*c, "40P01" | "40001"));
+    if ended {
+        return AppError::Conflict("another change to the same keys ran at the same time; nothing was changed. Try again".into());
+    }
+    e.into()
+}
 
 /// Has the consumer actually presented its NEW key?
 ///
@@ -3085,7 +3170,7 @@ async fn service_key_retire(
     ctx: Option<Extension<RequesterCtx>>,
 ) -> AppResult {
     crate::person_gate::require_person(&state.db, ctx.as_deref(), "retiring a service key").await?;
-    require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
+    let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
 
     // The current key is the active one that is NOT superseded.
     let current: Option<(Option<jiff_sqlx::Timestamp>, jiff_sqlx::Timestamp)> =
@@ -3133,8 +3218,10 @@ async fn service_key_retire(
 
     let retired = sqlx::query(RETIRE_SUPERSEDED_SQL)
     .bind(&consumer)
+    .bind(&checked)
     .execute(&state.db)
-    .await?
+    .await
+    .map_err(key_write_error)?
     .rows_affected();
     crate::service_keys::invalidate_cache();
 
@@ -3157,13 +3244,16 @@ async fn service_key_revoke(
     crate::person_gate::require_person(&state.db, ctx.as_deref(), "revoking a service key").await?;
     // revoking an Admin's bound key is a denial of service against that
     // account's MCP/inference access.
-    require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
-    let result = sqlx::query(
-        "UPDATE noo_service_keys SET active = false WHERE consumer = $1 AND active = true",
-    )
+    let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
+    let result = sqlx::query(concat!(
+        "UPDATE noo_service_keys SET active = false WHERE ",
+        crate::repo::service_keys::key_rows_in_order!("consumer = $1 AND active = true AND (user_id IS NULL OR user_id = ANY($2))")
+    ))
     .bind(&consumer)
+    .bind(&checked)
     .execute(&state.db)
-    .await?;
+    .await
+    .map_err(key_write_error)?;
     // A revoked key stops answering NOW, not up to one cache TTL later.
     crate::service_keys::invalidate_cache();
     tracing::info!(consumer = %consumer, n = result.rows_affected(), by = %actor(&actor_ext), "service_keys_revoked");
@@ -3178,6 +3268,39 @@ async fn service_key_revoke(
         "consumer": consumer,
         "revoked": result.rows_affected(),
     })))
+}
+
+/// POST /api/security/service-key-ids/{id}/revoke — revoke the one key with
+/// this row id (`id` in the key list), whatever its name. It is how a stored
+/// name no path carries (`self`, `.`, `..`) is removed.
+async fn service_key_revoke_by_id(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    actor_ext: Option<Extension<AuthActor>>,
+    ctx: Option<Extension<RequesterCtx>>,
+) -> AppResult {
+    crate::person_gate::require_person(&state.db, ctx.as_deref(), "revoking a service key").await?;
+    let Ok(id) = id.parse::<uuid::Uuid>() else {
+        return Err(AppError::BadRequest("not a key id: the key list shows each key's `id`".into()));
+    };
+    let none = || AppError::NotFound(format!("no active key with id '{id}'"));
+    let (consumer, user) = crate::repo::service_keys::active_by_id(&state.db, id).await?.ok_or_else(none)?;
+    if let Some(u) = &user {
+        require_may_manage(&state.db, &ctx, u).await?;
+    }
+    // The row still bound as it was checked.
+    let revoked = crate::repo::service_keys::revoke_by_id(&state.db, id, user.as_deref()).await.map_err(key_write_error)?;
+    if revoked == 0 {
+        return Err(none());
+    }
+    tracing::info!(consumer = %consumer, key_id = %id, by = %actor(&actor_ext), "service_key_revoked_by_id");
+    crate::audit::record(
+        &state.db,
+        AuditEvent::new(AuditKind::ServiceKeyRevoke, &actor(&actor_ext), &consumer)
+            .details(json!({ "revoked": revoked, "key_id": id })),
+    )
+    .await;
+    Ok(Json(json!({ "status": "ok", "id": id, "consumer": consumer, "revoked": revoked })))
 }
 
 #[derive(Deserialize)]
@@ -3214,7 +3337,6 @@ async fn service_key_revoke_and_disable(
     ctx: Option<Extension<RequesterCtx>>,
 ) -> AppResult {
     crate::person_gate::require_person(&state.db, ctx.as_deref(), "revoking a service key and disabling its account").await?;
-    let consumer = consumer.trim().to_string();
     let bound: Option<(Option<String>,)> = sqlx::query_as(
         "SELECT user_id FROM noo_service_keys \
          WHERE consumer = $1 AND active = true ORDER BY created_at DESC LIMIT 1",
@@ -3222,28 +3344,41 @@ async fn service_key_revoke_and_disable(
     .bind(&consumer)
     .fetch_optional(&state.db)
     .await?;
-    let Some((Some(username),)) = bound else {
-        return Err(AppError::BadRequest(format!(
+    let unbound = || {
+        AppError::BadRequest(format!(
             "no active key for '{consumer}' is bound to an account, so there is nothing to \
              disable — use /revoke to kill the key alone"
-        )));
+        ))
+    };
+    let Some((Some(username),)) = bound else {
+        return Err(unbound());
     };
 
-    // Same two clamps the standalone verbs take. Both, because this does
-    // both: managing the account AND not stranding the install without an
-    // admin.
+    // The clamps the standalone verbs take, because this does both: every
+    // account the keys are bound to, the very account disabled below, and not
+    // stranding the install without an admin.
+    let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
     require_may_manage(&state.db, &ctx, &username).await?;
     require_not_last_admin(&state.db, &username, "disable").await?;
 
     let mut tx = state.db.begin().await?;
-    let revoked = sqlx::query(
-        "UPDATE noo_service_keys SET active = false WHERE consumer = $1 AND active = true",
-    )
+    let accounts: Vec<Option<String>> = sqlx::query_scalar(concat!(
+        "UPDATE noo_service_keys SET active = false WHERE ",
+        crate::repo::service_keys::key_rows_in_order!("consumer = $1 AND active = true AND (user_id IS NULL OR user_id = ANY($2))"),
+        " RETURNING user_id::text"
+    ))
     .bind(&consumer)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    let disabled = crate::repo::users::set_disabled(&mut *tx, &username, true).await?;
+    .bind(&checked)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(key_write_error)?;
+    // The account is disabled only together with a key of its own.
+    if !accounts.iter().flatten().any(|u| *u == username) {
+        tx.rollback().await?;
+        return Err(unbound());
+    }
+    let revoked = accounts.len();
+    let disabled = crate::repo::users::set_disabled(&mut *tx, &username, true).await.map_err(key_write_error)?;
     if disabled == 0 {
         // The key names an account that is not there. Rolling back is the
         // only honest outcome: committing would revoke the key and report
@@ -3257,24 +3392,25 @@ async fn service_key_revoke_and_disable(
     // Committed: the revoked key stops answering now (invalidated after the
     // commit, so a concurrent resolve cannot re-cache the old row).
     crate::service_keys::invalidate_cache();
-    crate::session_floor::end_account_sessions(&state, &username, crate::session_floor::Reason::AccountChange).await;
-
-    tracing::warn!(
-        consumer = %consumer, user = %username, revoked,
-        by = %actor(&actor_ext), "service_key_revoked_and_account_disabled"
-    );
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::ServiceKeyRevokeAndDisable, &actor(&actor_ext), &consumer)
             .details(json!({ "revoked": revoked, "user_id": username })),
     )
     .await;
+    let sweep = after_disable(&state, &username, AuditKind::ServiceKeyRevokeAndDisable, &actor(&actor_ext), &consumer).await;
+
+    tracing::warn!(
+        consumer = %consumer, user = %username, revoked,
+        by = %actor(&actor_ext), "service_key_revoked_and_account_disabled"
+    );
     Ok(Json(json!({
         "status": "ok",
         "consumer": consumer,
         "revoked": revoked,
         "user_id": username,
         "account_disabled": true,
+        "sweep": sweep,
         // The one thing the caller must not assume away. Stated in the
         // response so a UI can render it without having to know the rule.
         "note": "outstanding tokens cannot be recalled, but the disabled account makes them \
@@ -3293,32 +3429,42 @@ async fn service_key_rotate(
     Json(body): Json<RotateBody>,
 ) -> AppResult {
     crate::person_gate::require_person(&state.db, ctx.as_deref(), "rotating a service key").await?;
+    let own = crate::repo::service_keys::unmarked(&state.db, &consumer).await?;
+    crate::reserved_consumers::refuse_rotate(&consumer, own)?;
     validate_key_scopes(&body.scopes)?;
     // rotation mints a NEW bearer credential for whoever the key is
     // bound to, so it is an issue by another name.
-    require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
+    let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
     // Carry BOTH the quota and the user binding across a rotation. Dropping
     // user_id here would silently turn a rotated user key into an unbound
     // machine key — i.e. quietly promote that user to operator tier on the
     // MCP door, which is the opposite of what rotating a credential should do.
-    let prev: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT rpm_limit, user_id FROM noo_service_keys \
-         WHERE consumer = $1 AND active = true ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(&consumer)
-    .fetch_optional(&state.db)
-    .await?;
-    let (prev_rpm, prev_user) = match prev {
-        Some((r, u)) => (r, u),
-        None => (None, None),
-    };
+    let prev = crate::repo::service_keys::newest_active(&state.db, &consumer).await?;
+    let prev_user = prev.as_ref().and_then(|(_, user)| user.clone());
+    if let Some(u) = &prev_user {
+        require_may_manage(&state.db, &ctx, u).await?;
+    }
     validate_key_user(&state.db, &prev_user).await?;
     // A rotation may widen scopes; widening INTO mcp:operator gets the same
     // admin-binding rule as a fresh issue.
     validate_operator_key_binding(&state.db, &body.scopes, &prev_user).await?;
 
+    // One transaction from here: the name's keys are held, the current one is
+    // read again, and the replacement is bound to the account checked above or
+    // not minted.
+    let mut tx = state.db.begin().await?;
+    crate::repo::service_keys::lock_active(&mut *tx, &consumer).await.map_err(key_write_error)?;
+    let held = crate::repo::service_keys::newest_active_held(&mut *tx, &consumer).await.map_err(key_write_error)?;
+    if held.as_ref().map(|(_, user)| user) != prev.as_ref().map(|(_, user)| user) {
+        tx.rollback().await?;
+        return Err(AppError::Conflict(format!(
+            "the current key of '{consumer}' changed while it was being rotated; nothing was changed. \
+             Read the key list, then rotate again"
+        )));
+    }
+    let prev_rpm = held.and_then(|(rpm, _)| rpm);
     let raw = insert_key(
-        &state.db,
+        &mut *tx,
         &consumer,
         &body.scopes,
         &body.note,
@@ -3338,9 +3484,13 @@ async fn service_key_rotate(
     let superseded = sqlx::query(SUPERSEDE_PREVIOUS_SQL)
     .bind(&consumer)
     .bind(sha256_hex(&raw))
-    .execute(&state.db)
-    .await?
+    .bind(&checked)
+    .execute(&mut *tx)
+    .await
+    .map_err(key_write_error)?
     .rows_affected();
+    tx.commit().await?;
+    // Committed: the new key answers now.
     crate::service_keys::invalidate_cache();
     tracing::info!(
         consumer = %consumer,
@@ -3382,15 +3532,18 @@ async fn service_key_set_quota(
     crate::person_gate::require_person(&state.db, ctx.as_deref(), "setting a service key's quota").await?;
     // throttling an Admin's key to 1 rpm is the same denial of service
     // as revoking it, one step slower.
-    require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
+    let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
     let val: Option<i64> = (body.rpm > 0).then_some(body.rpm);
-    let result = sqlx::query(
-        "UPDATE noo_service_keys SET rpm_limit = $2 WHERE consumer = $1 AND active = true",
-    )
+    let result = sqlx::query(concat!(
+        "UPDATE noo_service_keys SET rpm_limit = $2 WHERE ",
+        crate::repo::service_keys::key_rows_in_order!("consumer = $1 AND active = true AND (user_id IS NULL OR user_id = ANY($3))")
+    ))
     .bind(&consumer)
     .bind(val)
+    .bind(&checked)
     .execute(&state.db)
-    .await?;
+    .await
+    .map_err(key_write_error)?;
     // The cached Consumer carries rpm_limit: the new quota applies now.
     crate::service_keys::invalidate_cache();
     if result.rows_affected() == 0 {
@@ -3435,14 +3588,14 @@ async fn service_key_set_context_overflow(
     Json(body): Json<ContextOverflowBody>,
 ) -> AppResult {
     crate::person_gate::require_person(&state.db, ctx.as_deref(), "setting a key's context-overflow mode").await?;
-    require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
+    let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;
     let Some(mode) = crate::service_keys::ContextOverflow::parse(&body.mode) else {
         return Err(AppError::BadRequest(format!(
             "mode must be 'flag' or 'refuse', not '{}'",
             body.mode
         )));
     };
-    let updated = crate::repo::service_key_overflow::set(&state.db, &consumer, mode.as_str()).await?;
+    let updated = crate::repo::service_key_overflow::set(&state.db, &consumer, mode.as_str(), &checked).await.map_err(key_write_error)?;
     // The raw proxy reads the mode through a short cache: the new mode
     // applies now.
     crate::service_keys::invalidate_cache();
@@ -3608,7 +3761,8 @@ fn is_operator(r: &RequesterCtx) -> bool {
 // user_set_password, user_disable / api_users_disable, user_erase,
 // user_set_scopes, user_set_role, user_grant_roles, user_revoke_roles,
 // user_set_org, user_link_create, service_key_issue / _rotate / _revoke /
-// _set_quota / _set_context_overflow (on the bound user), and proposal_decide.
+// _revoke_by_id / _revoke_and_disable / _retire / _set_quota /
+// _set_context_overflow (on every bound user), and proposal_decide.
 
 /// The effective tier of an existing account.
 ///
@@ -3661,8 +3815,13 @@ async fn require_may_manage(
 }
 
 /// `require_may_manage` for the consumer-addressed service-key routes
-/// (revoke / rotate / quota), where the target ACCOUNT is not in the request
-/// at all — it is whatever the active key for that consumer is bound to.
+/// (revoke / rotate / retire / quota / context-overflow), where the target
+/// ACCOUNT is not in the request at all: it is whatever the consumer's active
+/// keys are bound to. Those routes act on every active key of the exact stored
+/// name, so this checks every account behind them, by the same name, and
+/// returns the accounts it checked: the action takes them and touches no key
+/// bound to any other. A caller manages the accounts strictly below their
+/// tier, plus their own ([`crate::auth::may_manage`]).
 ///
 /// An unbound (machine) key has no account behind it, so there is nothing to
 /// clamp: those stay plain Operator-gated, as before.
@@ -3670,18 +3829,12 @@ async fn require_may_manage_key_consumer(
     db: &sqlx::PgPool,
     ctx: &Option<Extension<RequesterCtx>>,
     consumer: &str,
-) -> Result<(), AppError> {
-    let bound: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT user_id FROM noo_service_keys \
-         WHERE consumer = $1 AND active = true ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(consumer.trim())
-    .fetch_optional(db)
-    .await?;
-    let Some((Some(u),)) = bound else {
-        return Ok(());
-    };
-    require_may_manage(db, ctx, &u).await
+) -> Result<Vec<String>, AppError> {
+    let accounts = crate::repo::service_keys::bound_accounts(db, consumer).await?;
+    for account in &accounts {
+        require_may_manage(db, ctx, account).await?;
+    }
+    Ok(accounts)
 }
 
 /// Refuse creating/approving an account at or above the caller's own tier.
@@ -3999,7 +4152,7 @@ async fn api_users_disable(
     if disabled == Some(true) {
         require_not_last_admin(&state.db, &username, "disable").await?;
     }
-    let outcome = exec_user_set_disabled(&state.db, &username, disabled, &by)
+    let mut outcome = exec_user_set_disabled(&state.db, &username, disabled, &by)
         .await
         .map_err(AppError::BadRequest)?;
     crate::audit::record(
@@ -4009,7 +4162,7 @@ async fn api_users_disable(
     )
     .await;
     if outcome["disabled"].as_bool() == Some(true) {
-        crate::session_floor::end_account_sessions(&state, username.trim(), crate::session_floor::Reason::AccountChange).await;
+        outcome["sweep"] = after_disable(&state, username.trim(), AuditKind::UserSetDisabled, &by, username.trim()).await;
     }
     tracing::info!(user = %username.trim(), by = %by, "user_set_disabled (mesh-ui surface)");
     Ok(Json(outcome))
@@ -5221,6 +5374,7 @@ pub(crate) mod tests {
                  consumer text NOT NULL, \
                  key_hash text NOT NULL UNIQUE, \
                  scopes jsonb NOT NULL DEFAULT '[]'::jsonb, \
+                 user_id text, \
                  active boolean NOT NULL DEFAULT true, \
                  created_at timestamptz NOT NULL DEFAULT NOW(), \
                  last_used_at timestamptz, \
@@ -5241,6 +5395,7 @@ pub(crate) mod tests {
         sqlx::query(super::SUPERSEDE_PREVIOUS_SQL)
             .bind("svc")
             .bind("new-hash")
+            .bind(Vec::<String>::new())
             .execute(&db)
             .await
             .expect("supersede");
@@ -5266,6 +5421,7 @@ pub(crate) mod tests {
         // Retire: the superseded one goes, the current one does not.
         sqlx::query(super::RETIRE_SUPERSEDED_SQL)
             .bind("svc")
+            .bind(Vec::<String>::new())
             .execute(&db)
             .await
             .expect("retire");
@@ -5349,17 +5505,6 @@ pub(crate) mod tests {
         assert_eq!(super::self_key_name("alice", "self:alice:laptop").as_deref(), Some("laptop"));
         assert_eq!(super::self_key_name("alice", "self:alicex:laptop"), None);
         assert_eq!(super::self_key_name("alice", "self:alice.b"), None);
-    }
-
-    /// An operator-issued key may not take a `self:` consumer.
-    #[test]
-    fn an_operator_key_cannot_take_a_self_consumer() {
-        for bad in ["self:alice", "self:alice:laptop", "self:", " self:alice", "SELF:alice"] {
-            assert!(super::refuse_self_namespace(bad).is_err(), "{bad:?} must be refused");
-        }
-        for ok in ["svc", "self", "selfish:x", "myself:x", "noo-trading", ""] {
-            assert!(super::refuse_self_namespace(ok).is_ok(), "{ok:?} must be allowed");
-        }
     }
 
     /// A delegated token cannot mint a standing key, named or not: the check
@@ -5951,7 +6096,10 @@ pub(crate) mod tests {
     #[test]
     fn every_account_naming_mutation_reaches_the_clamp() {
         let src = include_str!("users.rs");
-        // (handler, the clamp call that must appear in its body)
+        // (handler, the clamp call that must appear in its body). A call
+        // spelled out to its `?` is a statement of its own whose refusal ends
+        // the handler; the keys a name holds and the account acted on are read
+        // apart, so both checks are named.
         let required: &[(&str, &[&str])] = &[
             ("async fn user_create(", &["require_may_grant("]),
             ("async fn user_set_password(", &["require_may_manage("]),
@@ -5964,9 +6112,12 @@ pub(crate) mod tests {
             ("async fn channel_link_delete(", &["require_may_manage("]),
             ("async fn user_grant_roles(", &["require_may_manage("]),
             ("async fn user_revoke_roles(", &["require_may_manage("]),
-            ("async fn service_key_issue(", &["require_may_manage("]),
-            ("async fn service_key_rotate(", &["require_may_manage_key_consumer("]),
+            ("async fn service_key_issue(", &["require_may_manage(", "require_may_manage_key_consumer("]),
+            ("async fn service_key_rotate(", &["let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;", "\n        require_may_manage(&state.db, &ctx, u).await?;"]),
             ("async fn service_key_revoke(", &["require_may_manage_key_consumer("]),
+            ("async fn service_key_retire(", &["require_may_manage_key_consumer("]),
+            ("async fn service_key_revoke_by_id(", &["require_may_manage("]),
+            ("async fn service_key_revoke_and_disable(", &["let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;", "\n    require_may_manage(&state.db, &ctx, &username).await?;", "\n    require_not_last_admin(&state.db, &username, \"disable\").await?;"]),
             ("async fn service_key_set_quota(", &["require_may_manage_key_consumer("]),
             ("async fn service_key_set_context_overflow(", &["crate::person_gate::require_person(", "require_may_manage_key_consumer("]),
             ("async fn proposal_decide(", &["require_may_grant_value(", "require_may_manage("]),
@@ -5975,7 +6126,7 @@ pub(crate) mod tests {
         // The parse itself must find something — a renamed handler that
         // silently matched nothing would make this test pass while checking
         // nothing at all.
-        assert_eq!(required.len(), 18, "keep the list and the count in step");
+        assert_eq!(required.len(), 21, "keep the list and the count in step");
         for (sig, calls) in required {
             let start = src
                 .find(sig)
@@ -6234,12 +6385,105 @@ mod session_end_tests {
         ] {
             let body = handler(src, sig);
             let w = body.find(write).unwrap_or_else(|| panic!("{sig}: write marker {write:?} missing"));
+            // `after_disable` ends them first (see `a_disable_is_swept_...`).
             let e = body
                 .find("session_floor::end_account_sessions(")
+                .or_else(|| body.find("after_disable(&state, "))
                 .unwrap_or_else(|| panic!("{sig} does not end the account's sessions"));
             assert!(e > w, "{sig}: sessions must end AFTER the change is written");
-            assert!(body.contains("Reason::AccountChange"), "{sig}");
+            assert!(body.contains("Reason::AccountChange") || body.contains("after_disable(&state, "), "{sig}");
         }
+    }
+
+    /// Every route that DISABLES an account writes its own audit row in the
+    /// handler, after the change and before the sweep that runs in a task of
+    /// its own, and hands what is known of the sweep to its caller.
+    #[test]
+    fn every_disabling_route_audits_the_disable_itself_then_sweeps_and_reports() {
+        let own = crate::test_src::own_code(include_str!("users.rs"));
+        for (sig, write, row, answer) in [
+            ("async fn user_disable(", "set_disabled(&state.db", "AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())", "\"sweep\": sweep"),
+            ("async fn api_users_disable(", "exec_user_set_disabled(", "AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())", "outcome[\"sweep\"] = after_disable("),
+            ("async fn service_key_revoke_and_disable(", "tx.commit().await?", "AuditEvent::new(AuditKind::ServiceKeyRevokeAndDisable, &actor(&actor_ext), &consumer)", "\"sweep\": sweep"),
+            ("async fn proposal_decide(", "finalise(&mut tx, id, &by, \"approved\", &result).await?;", "AuditEvent::new(AuditKind::UserProposalApproved, &by, &subject)", "resp[\"sweep\"] = sweep"),
+        ] {
+            let body = crate::test_src::fn_body(&own, sig);
+            let w = body.find(write).unwrap_or_else(|| panic!("{sig}: write marker {write:?} missing"));
+            let sweep = body.find("after_disable(&state, ").unwrap_or_else(|| panic!("{sig} does not sweep the disabled account"));
+            let r = body.find(row).unwrap_or_else(|| panic!("{sig} does not write its own audit row"));
+            assert!(w < r && r < sweep, "{sig}: the disable, then its audit row, then the sweep");
+            assert!(body[w..r].contains("crate::audit::record("), "{sig}: the row is recorded");
+            assert!(!body[..sweep].contains("spawn("), "{sig}: written by the handler, not by a task it starts");
+            assert!(body[r..sweep].contains(".await;"), "{sig}: the row is awaited before the sweep starts");
+            assert!(body.contains(answer), "{sig}: its answer says what the sweep did");
+        }
+    }
+
+    /// The sweep runs in a task of its own (a caller that hangs up does not
+    /// end it), and its own audit row is written last, with what it did.
+    #[test]
+    fn a_disable_is_swept_in_its_own_task_and_audited_with_the_result() {
+        let own = crate::test_src::own_code(include_str!("users.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn after_disable(");
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("after_disable lost {s}"));
+        let order = [
+            at("audit_context::with_origin(json!({ \"after\": after.as_str()"),
+            at("tokio::spawn(async move"),
+            at("session_floor::end_account_sessions("),
+            at("tasks::stop_account_tasks("),
+            at("revoke_door_keys_of("),
+            at("audit::record(&state.db, disable_sweep_event(&by, &resource, details, &view))"),
+            at("sessions_ended.await"),
+            at("timeout(SWEEP_WAIT, sweep)"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+
+    #[test]
+    fn a_sweeps_audit_row_is_its_own_event_about_the_same_target() {
+        let details = serde_json::json!({"after": "user_set_disabled", "user_id": "alice"});
+        let row = |view: serde_json::Value| super::disable_sweep_event("bob", "alice", details.clone(), &view);
+        let ok = row(serde_json::json!({"complete": true, "failed": [], "tasks_stopped": 2}));
+        assert_eq!(ok.resolved_severity(), crate::audit::Severity::Info);
+        let text = format!("{ok:?}");
+        for part in ["UserSetDisabledSweep", "\"bob\"", "\"alice\"", "user_set_disabled", "tasks_stopped"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let part_done = row(serde_json::json!({"complete": false, "failed": ["stop_tasks"]}));
+        assert_eq!(part_done.resolved_severity(), crate::audit::Severity::Warning);
+        let text = format!("{part_done:?}");
+        assert!(text.contains("incomplete") && text.contains("stop_tasks"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_has_counts_only_from_a_sweep_that_ended() {
+        use std::time::Duration;
+        let view = serde_json::json!({"complete": true, "failed": [], "tasks_stopped": 4});
+        let job = tokio::spawn(async move { view });
+        let v = super::sweep_answer(tokio::time::timeout(Duration::from_secs(5), job).await);
+        assert_eq!(v, serde_json::json!({"state": "done", "complete": true, "failed": [], "tasks_stopped": 4}));
+        let job = tokio::spawn(std::future::pending::<serde_json::Value>());
+        let stop = job.abort_handle();
+        let v = super::sweep_answer(tokio::time::timeout(Duration::from_millis(20), job).await);
+        assert_eq!(v, serde_json::json!({"state": "pending"}));
+        assert!(!stop.is_finished(), "it goes on without its caller");
+        stop.abort();
+        let job = tokio::spawn(std::future::pending::<serde_json::Value>());
+        job.abort();
+        let v = super::sweep_answer(tokio::time::timeout(Duration::from_secs(5), job).await);
+        assert_eq!(v, serde_json::json!({"state": "failed"}));
+    }
+
+    #[test]
+    fn a_sweep_that_could_not_complete_says_so() {
+        let done = crate::tasks::AccountStop { stopped: 4, cut: 2, unconfirmed: 1 };
+        let v = super::disable_sweep_view(&Ok(done), &Ok(1));
+        assert_eq!(v, serde_json::json!({"complete": true, "failed": [], "tasks_stopped": 4, "loops_cut": 2, "cuts_unconfirmed": 1, "door_keys_revoked": 1}));
+        let v = super::disable_sweep_view(&Err(anyhow::anyhow!("no database")), &Ok(0));
+        assert_eq!((&v["complete"], &v["failed"], &v["tasks_stopped"]), (&serde_json::json!(false), &serde_json::json!(["stop_tasks"]), &serde_json::Value::Null));
+        assert!(!v.to_string().contains("no database"), "the cause is the log's: {v}");
+        let v = super::disable_sweep_view(&Ok(done), &Err(sqlx::Error::PoolTimedOut));
+        assert_eq!((&v["complete"], &v["failed"], &v["tasks_stopped"]), (&serde_json::json!(false), &serde_json::json!(["revoke_door_keys"]), &serde_json::json!(4)));
     }
 
     #[test]
@@ -6400,5 +6644,397 @@ mod operator_status_route_tests {
             let sig = &f[..f.find('{').expect("a body")];
             assert!(sig.contains("_op: OperatorOrInternal"), "{marker} takes the operator extractor: {sig}");
         }
+    }
+}
+
+/// A service key's name is one form everywhere: listed, checked and acted on
+/// as stored.
+#[cfg(test)]
+mod key_name_tests {
+    use super::*;
+    use crate::auth::Role;
+
+    #[test]
+    fn a_listed_key_carries_its_mark_and_whether_it_rotates() {
+        let row = |consumer: &str, scopes: Value, user: Option<&str>| {
+            listed_key((consumer.into(), scopes, true, None, None, None, None, user.map(str::to_string), None, "flag".into(), None, uuid::Uuid::nil()))
+        };
+        let of = |v: &Value| (v["reserved_prefix"].clone(), v["rotatable"].clone());
+        assert_eq!(of(&row("operator:laptop", json!(["mcp"]), Some("alice"))), (json!("operator:"), json!(false)));
+        assert_eq!(of(&row("ci-bot ", json!(["chat"]), None)), (json!("malformed"), json!(false)));
+        assert_eq!(of(&row("self:alice", json!(["mcp"]), Some("alice"))), (Value::Null, json!(false)));
+        assert_eq!(of(&row("svc:worker", json!(["chat"]), None)), (Value::Null, json!(true)));
+        assert_eq!(row("ci-bot ", json!([]), None)["consumer"], "ci-bot ", "listed as stored");
+        assert_eq!(row("self", json!(["chat"]), None)["id"], json!(uuid::Uuid::nil()), "each key carries its id");
+        assert_eq!(of(&row("self", json!(["chat"]), None)), (json!("malformed"), json!(false)));
+    }
+
+    /// The check and every action read the name exactly as the path gives it.
+    #[test]
+    fn no_key_route_rewrites_the_name() {
+        let own = crate::test_src::own_code(include_str!("users.rs"));
+        for f in ["rotate", "revoke", "revoke_and_disable", "retire", "set_quota", "set_context_overflow"] {
+            let body = crate::test_src::fn_body(&own, &format!("async fn service_key_{f}("));
+            assert!(body.contains("require_may_manage_key_consumer(&state.db, &ctx, &consumer)"), "{f}");
+            assert!(!body.contains("consumer.trim()") && !body.contains("let consumer"), "{f} uses the name as given");
+        }
+        assert!(!crate::test_src::fn_body(&own, "async fn require_may_manage_key_consumer(").contains("trim"));
+    }
+
+    /// The check and the action agree on the row, and a stored name outside
+    /// the form stays manageable by exactly that name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_check_and_the_action_name_the_same_key() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("key_name_form").await else { return };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        let op = crate::ops::tests::account(&db, "op", Role::Operator).await;
+        let root = crate::ops::tests::account(&db, "root", Role::Admin).await;
+        crate::repo::users::set_role(&db, "root", Role::Admin).await.expect("root is an admin");
+        crate::repo::users::set_role(&db, "op", Role::Operator).await.expect("op is an operator");
+        let scopes = vec!["chat".to_string()];
+        for (consumer, user) in [("ci-bot", "op"), ("ci-bot ", "root"), (" ci-bot", "op")] {
+            insert_key(&db, consumer, &scopes, &None, None, &Some(user.to_string())).await.expect("store");
+        }
+        let as_ = |c: &RequesterCtx| Some(Extension(c.clone()));
+        let quota = |c: &RequesterCtx, name: &str, rpm: i64| {
+            service_key_set_quota(State(state.clone()), Path(name.to_string()), None, as_(c), Json(QuotaBody { rpm }))
+        };
+
+        assert!(matches!(quota(&op, "ci-bot ", 5).await, Err(AppError::Forbidden(_))), "root's key, by its own name");
+        assert_eq!(quota(&op, "ci-bot", 5).await.expect("op's key").0["updated_keys"], 1);
+        assert_eq!(quota(&op, " ci-bot", 6).await.expect("op's other key").0["updated_keys"], 1);
+        assert_eq!(quota(&root, "ci-bot ", 7).await.expect("an admin").0["updated_keys"], 1);
+
+        // The listing names each as stored, with its own quota and mark.
+        let listed = service_keys_list(State(state.clone()), Operator(op.clone())).await.expect("list").0;
+        let mut got: Vec<(String, i64, Value)> = listed["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .map(|k| (k["consumer"].as_str().unwrap().to_string(), k["rpm_limit"].as_i64().unwrap(), k["reserved_prefix"].clone()))
+            .collect();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        let bad = json!("malformed");
+        assert_eq!(got, [(" ci-bot".to_string(), 6, bad.clone()), ("ci-bot".to_string(), 5, Value::Null), ("ci-bot ".to_string(), 7, bad)]);
+
+        let revoke = |c: &RequesterCtx, name: &str| service_key_revoke(State(state.clone()), Path(name.to_string()), None, as_(c));
+        assert!(matches!(revoke(&op, "ci-bot ").await, Err(AppError::Forbidden(_))));
+        assert_eq!(revoke(&op, " ci-bot").await.expect("by its stored name").0["revoked"], 1);
+        assert_eq!(revoke(&root, "ci-bot ").await.expect("by its stored name").0["revoked"], 1);
+
+        // A name outside the form is re-issued under another one.
+        let rotate = service_key_rotate(State(state.clone()), Path("ci-bot ".to_string()), None, as_(&root), Json(RotateBody { scopes, note: None })).await;
+        assert!(matches!(rotate, Err(AppError::BadRequestCode { code: "consumer_name_invalid", .. })), "{rotate:?}");
+    }
+
+    /// The gateway with an operator `op` and an admin `root`; `None` without a
+    /// test database.
+    async fn rig(name: &str) -> Option<(Arc<AppState>, sqlx::PgPool, RequesterCtx, RequesterCtx)> {
+        let db = crate::ops::tests::scratch(name).await?;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        let op = crate::ops::tests::account(&db, "op", Role::Operator).await;
+        let root = crate::ops::tests::account(&db, "root", Role::Admin).await;
+        // A second admin: no refusal here is the last-admin guard's.
+        crate::ops::tests::account(&db, "root2", Role::Admin).await;
+        for (user, role) in [("op", Role::Operator), ("root", Role::Admin), ("root2", Role::Admin)] {
+            crate::repo::users::set_role(&db, user, role).await.expect("role");
+        }
+        Some((state, db, op, root))
+    }
+
+    /// Store a key of `consumer` bound to `user`, newer than every other.
+    async fn store(db: &sqlx::PgPool, consumer: &str, user: Option<&str>) {
+        insert_key(db, consumer, &["chat".to_string()], &None, None, &user.map(str::to_string)).await.expect("store");
+    }
+
+    /// `(consumer, account, active, rpm, overflow, superseded)`.
+    type Row = (String, Option<String>, bool, Option<i64>, String, bool);
+
+    /// Every stored key.
+    async fn rows(db: &sqlx::PgPool) -> Vec<Row> {
+        crate::repo::service_keys::list_all(db)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|(consumer, _, active, _, _, _, rpm, user, superseded, overflow, _, _)| (consumer, user, active, rpm, overflow, superseded.is_some()))
+            .collect()
+    }
+
+    async fn disabled(db: &sqlx::PgPool, user: &str) -> Option<bool> {
+        crate::repo::users::disabled_flag(db, user).await.expect("read")
+    }
+
+    const VERBS: [&str; 6] = ["quota", "revoke", "rotate", "retire", "context-overflow", "revoke-and-disable"];
+
+    /// The consumer-addressed route `verb`, as `by`.
+    async fn act(state: Arc<AppState>, by: RequesterCtx, verb: &'static str, consumer: String) -> AppResult {
+        let (st, name, ctx) = (State(state), Path(consumer), Some(Extension(by)));
+        match verb {
+            "quota" => service_key_set_quota(st, name, None, ctx, Json(QuotaBody { rpm: 5 })).await,
+            "revoke" => service_key_revoke(st, name, None, ctx).await,
+            "rotate" => service_key_rotate(st, name, None, ctx, Json(RotateBody { scopes: vec!["chat".into()], note: None })).await,
+            "retire" => service_key_retire(st, name, None, ctx).await,
+            "context-overflow" => service_key_set_context_overflow(st, name, None, ctx, Json(ContextOverflowBody { mode: "refuse".into() })).await,
+            "revoke-and-disable" => service_key_revoke_and_disable(st, name, None, ctx).await,
+            other => panic!("no such verb: {other}"),
+        }
+    }
+
+    /// A name's keys may be bound to more than one account: the caller must be
+    /// able to manage every one of them, whichever key is the newest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_account_behind_a_name_is_checked() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, _root)) = rig("key_every_account").await else { return };
+        store(&db, "older-admin", Some("root")).await;
+        store(&db, "older-admin", Some("op")).await;
+        store(&db, "newer-admin", Some("op")).await;
+        store(&db, "newer-admin", Some("root")).await;
+        let before = rows(&db).await;
+        for consumer in ["older-admin", "newer-admin"] {
+            for verb in VERBS {
+                let got = act(state.clone(), op.clone(), verb, consumer.to_string()).await;
+                assert!(matches!(got, Err(AppError::Forbidden(_))), "{verb} {consumer}: {got:?}");
+            }
+        }
+        assert_eq!(rows(&db).await, before, "a refused call changes no key");
+        assert_eq!((disabled(&db, "op").await, disabled(&db, "root").await), (Some(false), Some(false)));
+    }
+
+    /// A key issued under a name joins the keys active under it, so the caller
+    /// must be able to manage the accounts of those too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn issuing_under_a_name_takes_authority_over_its_accounts() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, root)) = rig("key_issue_accounts").await else { return };
+        store(&db, "ci-bot", Some("root")).await;
+        let issue = |by: &RequesterCtx, consumer: &str| {
+            let body = IssueKeyBody { consumer: consumer.into(), scopes: vec!["chat".into()], note: None, rpm: None, user_id: Some("op".into()) };
+            service_key_issue(State(state.clone()), None, Some(Extension(by.clone())), Json(body))
+        };
+        let got = issue(&op, "ci-bot").await;
+        assert!(matches!(got, Err(AppError::Forbidden(_))), "{got:?}");
+        assert_eq!(rows(&db).await.len(), 1, "nothing was minted");
+        assert_eq!(issue(&op, "op-bot").await.expect("a name of their own").0["user_id"], "op");
+        assert_eq!(issue(&root, "ci-bot").await.expect("an admin").0["user_id"], "op");
+
+        for name in ["ci-bot ", "ci\u{200b}bot", "self", "-bot", ".", ".."] {
+            let got = issue(&root, name).await;
+            assert!(matches!(got, Err(AppError::BadRequestCode { code: "consumer_name_invalid", .. })), "{name:?}: {got:?}");
+        }
+    }
+
+    /// The account disabled is one the caller may manage, and only together
+    /// with an active key of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoke_and_disable_acts_on_the_account_it_checked() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, root)) = rig("key_revoke_disable").await else { return };
+        store(&db, "root-bot", Some("root")).await;
+        let got = act(state.clone(), op.clone(), "revoke-and-disable", "root-bot".into()).await;
+        assert!(matches!(got, Err(AppError::Forbidden(_))), "{got:?}");
+
+        // With no active key to revoke, the answer is that of a name with
+        // none, and the account stays enabled.
+        crate::ops::tests::account(&db, "alice", Role::User).await;
+        store(&db, "alice-bot", Some("alice")).await;
+        let held = crate::repo::service_keys::tests::hold_revoked(&db, "alice-bot").await;
+        let got = while_held(&db, held, act(state.clone(), op.clone(), "revoke-and-disable", "alice-bot".into())).await;
+        assert!(matches!(&got, Err(AppError::BadRequest(m)) if m.contains("no active key for 'alice-bot'")), "{got:?}");
+        let none = act(state.clone(), op.clone(), "revoke-and-disable", "no-such-bot".into()).await;
+        assert!(matches!(&none, Err(AppError::BadRequest(m)) if m.contains("no active key for 'no-such-bot'")), "{none:?}");
+        assert_eq!(disabled(&db, "alice").await, Some(false));
+
+        store(&db, "alice-bot", Some("alice")).await;
+        let done = act(state.clone(), root.clone(), "revoke-and-disable", "alice-bot".into()).await.expect("an admin").0;
+        assert_eq!((done["user_id"].clone(), done["revoked"].clone()), (json!("alice"), json!(1)));
+        assert_eq!((disabled(&db, "alice").await, disabled(&db, "root").await), (Some(true), Some(false)));
+    }
+
+    /// Run `call` while `held` holds the row it needs, then commit `held`.
+    async fn while_held<F>(db: &sqlx::PgPool, held: sqlx::Transaction<'static, sqlx::Postgres>, call: F) -> AppResult
+    where
+        F: std::future::Future<Output = AppResult> + Send + 'static,
+    {
+        let task = tokio::spawn(call);
+        until_a_call_waits(db).await;
+        held.commit().await.expect("commit");
+        task.await.expect("the call")
+    }
+
+    async fn until_a_call_waits(db: &sqlx::PgPool) {
+        for _ in 0..400 {
+            if crate::repo::service_keys::tests::a_call_waits(db).await {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the call must reach its write while the row is held");
+    }
+
+    /// Every action takes a name's keys in id order: while it waits for the
+    /// first it holds none of the others, though they were stored before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_action_takes_a_names_keys_in_one_order() {
+        use crate::repo::service_keys::tests::{hold_key, is_free, put_superseded};
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, _root)) = rig("key_one_order").await else { return };
+        crate::ops::tests::account(&db, "alice", Role::User).await;
+        for (n, verb) in (1u128..).zip(VERBS) {
+            let consumer = format!("{verb}-bot");
+            let (first, second) = (uuid::Uuid::from_u128(n * 2), uuid::Uuid::from_u128(n * 2 + 1));
+            put_superseded(&db, second, &consumer, "alice").await;
+            put_superseded(&db, first, &consumer, "alice").await;
+            store(&db, &consumer, Some("alice")).await;
+            let held = hold_key(&db, first).await;
+            let call = tokio::spawn(act(state.clone(), op.clone(), verb, consumer));
+            until_a_call_waits(&db).await;
+            assert!(is_free(&db, second).await, "{verb} waits for the first key before it takes the second");
+            held.commit().await.expect("commit");
+            let done = call.await.expect("the call");
+            assert!(done.is_ok(), "{verb}: {done:?}");
+        }
+    }
+
+    /// The replacement and the supersede are one step: when the second does
+    /// not happen there is no new key, and the answer is `409`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rotation_that_does_not_finish_leaves_the_keys_as_they_were() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, _root)) = rig("key_rotate_whole").await else { return };
+        store(&db, "ci-bot", Some("op")).await;
+        let before = rows(&db).await;
+        // Ends the supersede only once the replacement is stored beside the key.
+        crate::repo::service_keys::tests::end_supersedes(&db).await;
+        let got = act(state.clone(), op.clone(), "rotate", "ci-bot".into()).await;
+        assert!(matches!(&got, Err(AppError::Conflict(m)) if m.contains("nothing was changed")), "{got:?}");
+        assert_eq!(rows(&db).await, before);
+    }
+
+    /// A key is revoked by its id only while bound to the account checked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoke_by_id_acts_on_the_key_bound_as_checked() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, _root)) = rig("key_id_bound").await else { return };
+        store(&db, "ci-bot", Some("op")).await;
+        let id = crate::repo::service_keys::list_all(&db).await.expect("list")[0].11.to_string();
+        let held = crate::repo::service_keys::tests::hold_rebound(&db, "ci-bot", "root").await;
+        let call = service_key_revoke_by_id(State(state.clone()), Path(id), None, Some(Extension(op.clone())));
+        let got = while_held(&db, held, call).await;
+        assert!(matches!(got, Err(AppError::NotFound(_))), "{got:?}");
+        let after: Vec<_> = rows(&db).await.into_iter().map(|r| (r.1, r.2)).collect();
+        assert_eq!(after, [(Some("root".to_string()), true)], "the key is as it was");
+    }
+
+    /// Each action writes only to keys bound as they were checked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_action_touches_only_keys_bound_as_checked() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, _root)) = rig("key_bound_as_checked").await else { return };
+        for verb in VERBS {
+            let consumer = format!("{verb}-bot");
+            store(&db, &consumer, Some("op")).await;
+            if verb == "retire" {
+                let rotated = act(state.clone(), op.clone(), "rotate", consumer.clone()).await.expect("a rotation to finish").0;
+                assert_eq!(rotated["user_id"], "op", "both keys are bound to op");
+            }
+            // Bound to `root` when the call writes.
+            let held = crate::repo::service_keys::tests::hold_rebound(&db, &consumer, "root").await;
+            let got = while_held(&db, held, act(state.clone(), op.clone(), verb, consumer.clone())).await;
+            match verb {
+                "quota" | "context-overflow" => assert!(matches!(got, Err(AppError::NotFound(_))), "{verb}: {got:?}"),
+                "rotate" => assert!(matches!(got, Err(AppError::Conflict(_))), "{verb}: {got:?}"),
+                "revoke-and-disable" => assert!(matches!(got, Err(AppError::BadRequest(_))), "{verb}: {got:?}"),
+                "revoke" => assert_eq!(got.expect("none to revoke").0["revoked"], 0),
+                _ => assert_eq!(got.expect("none to retire").0["retired"], 0),
+            }
+            let after: Vec<_> = rows(&db).await.into_iter().filter(|r| r.0 == consumer).collect();
+            assert_eq!(after.len(), if verb == "retire" { 2 } else { 1 }, "{verb}: no key was minted");
+            for (_, user, active, rpm, overflow, _) in &after {
+                assert_eq!((user.as_deref(), *active, *rpm, overflow.as_str()), (Some("root"), true, None, "flag"), "{verb}");
+            }
+        }
+        assert_eq!((disabled(&db, "op").await, disabled(&db, "root").await), (Some(false), Some(false)));
+    }
+
+    /// Two keys of one name bound to alice, the older by id; the older is
+    /// bound to `root` while `verb`, called by `op`, waits to write.
+    async fn older_key_rebound(state: &Arc<AppState>, db: &sqlx::PgPool, op: &RequesterCtx, verb: &'static str) -> AppResult {
+        crate::ops::tests::account(db, "alice", Role::User).await;
+        store(db, "alice-bot", Some("alice")).await;
+        let older = crate::repo::service_keys::list_all(db).await.expect("list")[0].11;
+        store(db, "alice-bot", Some("alice")).await;
+        let held = crate::repo::service_keys::tests::hold_key_rebound(db, older, "root").await;
+        while_held(db, held, act(state.clone(), op.clone(), verb, "alice-bot".into())).await
+    }
+
+    /// `(account, active, superseded)` of every key, oldest first.
+    async fn bindings(db: &sqlx::PgPool) -> Vec<(Option<String>, bool, bool)> {
+        rows(db).await.into_iter().map(|r| (r.1, r.2, r.5)).collect()
+    }
+
+    /// The account's own key is revoked and the account disabled; a key of the
+    /// same name bound to another account by then stays active.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoke_and_disable_leaves_a_key_bound_to_another_account() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, _root)) = rig("key_disable_older").await else { return };
+        let done = older_key_rebound(&state, &db, &op, "revoke-and-disable").await.expect("alice's own key").0;
+        assert_eq!((done["user_id"].clone(), done["revoked"].clone()), (json!("alice"), json!(1)));
+        let who = |u: &str| Some(u.to_string());
+        assert_eq!(bindings(&db).await, [(who("root"), true, false), (who("alice"), false, false)]);
+        assert_eq!((disabled(&db, "alice").await, disabled(&db, "root").await), (Some(true), Some(false)));
+    }
+
+    /// A rotation supersedes the keys of the accounts it checked; one bound to
+    /// another account by then is not stamped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rotation_does_not_supersede_a_key_bound_to_another_account() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, _root)) = rig("key_rotate_older").await else { return };
+        let done = older_key_rebound(&state, &db, &op, "rotate").await.expect("alice's current key").0;
+        assert_eq!(done["user_id"], "alice");
+        let who = |u: &str| Some(u.to_string());
+        assert_eq!(bindings(&db).await, [(who("root"), true, false), (who("alice"), true, true), (who("alice"), true, false)]);
+    }
+
+    /// A key whose stored name no path carries is revoked by its id, alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_is_revoked_by_its_id_and_no_other_key_is() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, root)) = rig("key_by_id").await else { return };
+        for (consumer, user) in [("self", None), ("self", Some("root")), ("..", None), ("-bot", None), ("self:op", Some("op"))] {
+            store(&db, consumer, user).await;
+        }
+        let listed = service_keys_list(State(state.clone()), Operator(op.clone())).await.expect("list").0;
+        let id = |consumer: &str, user: Value| -> String {
+            let keys = listed["keys"].as_array().expect("keys");
+            let k = keys.iter().find(|k| k["consumer"] == consumer && k["user_id"] == user).expect("listed");
+            k["id"].as_str().expect("id").to_string()
+        };
+        let revoke = |by: &RequesterCtx, id: String| service_key_revoke_by_id(State(state.clone()), Path(id), None, Some(Extension(by.clone())));
+
+        let got = revoke(&op, id("self", json!("root"))).await;
+        assert!(matches!(got, Err(AppError::Forbidden(_))), "{got:?}");
+        let done = revoke(&op, id("self", Value::Null)).await.expect("a machine key").0;
+        assert_eq!((done["consumer"].clone(), done["revoked"].clone()), (json!("self"), json!(1)));
+        let live = |rows: Vec<Row>| -> Vec<(String, Option<String>)> {
+            let mut v: Vec<_> = rows.into_iter().filter(|r| r.2).map(|r| (r.0, r.1)).collect();
+            v.sort();
+            v
+        };
+        let key = |c: &str, u: Option<&str>| (c.to_string(), u.map(str::to_string));
+        assert_eq!(live(rows(&db).await), [key("-bot", None), key("..", None), key("self", Some("root")), key("self:op", Some("op"))]);
+
+        let again = revoke(&op, id("self", Value::Null)).await;
+        assert!(matches!(again, Err(AppError::NotFound(_))), "{again:?}");
+        assert!(matches!(revoke(&op, "self".into()).await, Err(AppError::BadRequest(_))), "an id, not a name");
+        for (by, id) in [(&root, id("self", json!("root"))), (&op, id("..", Value::Null)), (&op, id("-bot", Value::Null))] {
+            assert_eq!(revoke(by, id).await.expect("by its id").0["revoked"], 1);
+        }
+        assert_eq!(live(rows(&db).await), [key("self:op", Some("op"))]);
     }
 }

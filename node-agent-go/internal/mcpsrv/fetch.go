@@ -58,7 +58,10 @@ func (c *httpClient) Fetch(ctx context.Context, rawURI string) (*http.Response, 
 }
 
 // SameOrigin reports whether target is on the origin of base: scheme, host
-// and effective port equal, and no userinfo in target.
+// and effective port equal, and no userinfo in target. Host names are equal
+// when they differ at most in the case of ASCII letters: other letters that
+// share a case mapping can be different DNS names. An IPv6 zone is compared
+// exactly, as interface names are.
 func SameOrigin(base, target string) bool {
 	b, err := url.Parse(base)
 	if err != nil {
@@ -71,10 +74,27 @@ func SameOrigin(base, target string) bool {
 	if t.User != nil || t.Opaque != "" || b.Hostname() == "" {
 		return false
 	}
-	if !strings.EqualFold(b.Scheme, t.Scheme) || !strings.EqualFold(b.Hostname(), t.Hostname()) {
+	if lowerASCII(b.Scheme) != lowerASCII(t.Scheme) || !sameHost(b.Hostname(), t.Hostname()) {
 		return false
 	}
 	return effectivePort(b) == effectivePort(t)
+}
+
+func sameHost(a, b string) bool {
+	an, az, _ := strings.Cut(a, "%")
+	bn, bz, _ := strings.Cut(b, "%")
+	return lowerASCII(an) == lowerASCII(bn) && az == bz
+}
+
+// lowerASCII lowers A to Z and keeps every other byte.
+func lowerASCII(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 func effectivePort(u *url.URL) string {

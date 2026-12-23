@@ -8,12 +8,16 @@
 
 use sqlx::PgPool;
 
-/// Set the mode on every ACTIVE key of `consumer` and drop the cached
-/// modes; the number of keys set.
-pub async fn set(db: &PgPool, consumer: &str, mode: &str) -> Result<u64, sqlx::Error> {
-    let r = sqlx::query("UPDATE noo_service_keys SET context_overflow = $2 WHERE consumer = $1 AND active = true")
+/// Set the mode on every ACTIVE key of `consumer` bound to no account or to
+/// one of `accounts`, and drop the cached modes; the number of keys set.
+pub async fn set(db: &PgPool, consumer: &str, mode: &str, accounts: &[String]) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(concat!(
+        "UPDATE noo_service_keys SET context_overflow = $2 WHERE ",
+        super::service_keys::key_rows_in_order!("consumer = $1 AND active = true AND (user_id IS NULL OR user_id = ANY($3))")
+    ))
         .bind(consumer)
         .bind(mode)
+        .bind(accounts)
         .execute(db)
         .await?;
     // The mode is read through a short cache: the new one applies now.
