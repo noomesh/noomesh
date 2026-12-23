@@ -56,6 +56,10 @@ pub struct Consumer {
     /// `noo_service_keys.id`: the key's own stable identity, which a re-created
     /// key of the same `name` does not share. `None` for internal callers.
     pub key_id: Option<uuid::Uuid>,
+    /// The key is bound to an account and that account is disabled. `user` is
+    /// `None` then, as for a key bound to nobody; this field tells the two
+    /// apart. The auth layer refuses such a key ([`disabled_account_refusal`]).
+    pub account_disabled: bool,
 }
 
 impl Consumer {
@@ -77,12 +81,41 @@ impl Consumer {
             user_scopes: Vec::new(),
             user_role: None,
             key_id: None,
+            account_disabled: false,
         }
     }
 
     pub fn has_scope(&self, scope: &str) -> bool {
         self.scopes.iter().any(|s| s == scope)
     }
+}
+
+/// Whether a key row names an account that is disabled. `bound` is the row's
+/// own `user_id`; `live` is the enabled account the snapshot query joined to
+/// it. The foreign key keeps `user_id` naming an existing account, so a bound
+/// row with no enabled account means the account is disabled.
+fn bound_account_disabled(bound: Option<&str>, live: Option<&str>) -> bool {
+    bound.is_some() && live.is_none()
+}
+
+/// The refusal for a key bound to a disabled account, or `None` when the key
+/// may go on (bound to an enabled account, or to nobody). A 403 in the
+/// scope-refusal shape: the key is a real one, its account may not be used.
+pub(crate) fn disabled_account_refusal(consumer: &Consumer) -> Option<axum::response::Response> {
+    use axum::response::IntoResponse;
+    if !consumer.account_disabled {
+        return None;
+    }
+    tracing::warn!(consumer = %consumer.name, "service key refused: it is bound to a disabled account");
+    Some(
+        (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": {"message": "this key is bound to a disabled account, so it is refused", "type": "forbidden"}
+            })),
+        )
+            .into_response(),
+    )
 }
 
 struct KeyInfo {
@@ -98,6 +131,7 @@ struct KeyInfo {
     user_scopes: Vec<String>,
     user_role: Option<crate::auth::Role>,
     key_id: uuid::Uuid,
+    account_disabled: bool,
 }
 
 impl KeyInfo {
@@ -110,6 +144,7 @@ impl KeyInfo {
             user_scopes: self.user_scopes.clone(),
             user_role: self.user_role,
             key_id: Some(self.key_id),
+            account_disabled: self.account_disabled,
         }
     }
 }
@@ -274,12 +309,13 @@ async fn resolve_in(slot: &RwLock<Option<Cache>>, db: &PgPool, token: &str) -> R
     // LEFT JOIN, not a second query: a key whose bound account is missing or
     // disabled must resolve with user = None, never silently keep acting as
     // that user. `u.disabled = false` lives in the JOIN condition so a
-    // disabled account yields NULL rather than dropping the key entirely —
-    // the key still authenticates as a machine key and is visibly unbound,
-    // instead of vanishing and reading as "revoked".
+    // disabled account yields NULL rather than dropping the key entirely:
+    // `k.user_id` beside it says the key is bound, so the auth layer can
+    // refuse it by name (`disabled_account_refusal`) instead of the key
+    // vanishing and reading as "revoked".
     #[allow(clippy::type_complexity)]
-    let rows = sqlx::query_as::<_, (String, String, Value, Option<i64>, Option<String>, Option<Value>, Option<String>, Option<jiff_sqlx::Timestamp>, uuid::Uuid)>(
-        "SELECT k.key_hash, k.consumer, k.scopes, k.rpm_limit, u.username, u.scopes, u.role, k.expires_at, k.id \
+    let rows = sqlx::query_as::<_, (String, String, Value, Option<i64>, Option<String>, Option<Value>, Option<String>, Option<jiff_sqlx::Timestamp>, uuid::Uuid, Option<String>)>(
+        "SELECT k.key_hash, k.consumer, k.scopes, k.rpm_limit, u.username, u.scopes, u.role, k.expires_at, k.id, k.user_id \
          FROM noo_service_keys k \
          LEFT JOIN noo_users u ON u.username = k.user_id AND u.disabled = false \
          WHERE k.active = true AND (k.expires_at IS NULL OR k.expires_at > now())",
@@ -308,7 +344,8 @@ async fn resolve_in(slot: &RwLock<Option<Cache>>, db: &PgPool, token: &str) -> R
     };
 
     let mut map = HashMap::new();
-    for (key_hash, consumer, scopes_json, rpm_limit, user, user_scopes_json, user_role_str, expires_at, key_id) in rows {
+    for (key_hash, consumer, scopes_json, rpm_limit, user, user_scopes_json, user_role_str, expires_at, key_id, bound) in rows {
+        let account_disabled = bound_account_disabled(bound.as_deref(), user.as_deref());
         let scopes = scopes_json
             .as_array()
             .map(|a| {
@@ -339,7 +376,7 @@ async fn resolve_in(slot: &RwLock<Option<Cache>>, db: &PgPool, token: &str) -> R
         };
         map.insert(
             key_hash,
-            KeyInfo { expires_at: expires_at.map(jiff_sqlx::Timestamp::to_jiff), consumer, scopes, rpm_limit, user, user_scopes, user_role, key_id },
+            KeyInfo { expires_at: expires_at.map(jiff_sqlx::Timestamp::to_jiff), consumer, scopes, rpm_limit, user, user_scopes, user_role, key_id, account_disabled },
         );
     }
 
@@ -688,6 +725,7 @@ mod retired_scope_tests {
             user_scopes: Vec::new(),
             user_role: None,
             key_id: None,
+            account_disabled: false,
         }
     }
 
@@ -711,6 +749,76 @@ mod retired_scope_tests {
     }
 }
 
+/// A key bound to a disabled account is refused; a key bound to an enabled
+/// account, or to nobody, goes on.
+#[cfg(test)]
+mod disabled_account_tests {
+    use super::*;
+
+    fn snapshot_key(user: Option<&str>, account_disabled: bool) -> Consumer {
+        KeyInfo {
+            expires_at: None,
+            consumer: "svc:rhaddon".into(),
+            scopes: vec!["chat".into()],
+            rpm_limit: None,
+            user: user.map(str::to_string),
+            user_scopes: Vec::new(),
+            user_role: None,
+            key_id: uuid::Uuid::nil(),
+            account_disabled,
+        }
+        .consumer()
+    }
+
+    #[test]
+    fn a_bound_row_with_no_enabled_account_is_a_disabled_account() {
+        assert!(bound_account_disabled(Some("alice"), None));
+    }
+
+    #[test]
+    fn a_bound_row_with_its_enabled_account_is_not() {
+        assert!(!bound_account_disabled(Some("alice"), Some("alice")));
+    }
+
+    #[test]
+    fn a_row_bound_to_nobody_is_not() {
+        assert!(!bound_account_disabled(None, None));
+    }
+
+    /// The flag travels from the snapshot row to the refusal, which has the
+    /// status and body shape of a scope refusal.
+    #[tokio::test]
+    async fn a_key_of_a_disabled_account_is_refused_with_403() {
+        let r = disabled_account_refusal(&snapshot_key(None, true)).expect("refused");
+        assert_eq!(r.status(), axum::http::StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(r.into_body(), 64 * 1024).await.expect("body");
+        let v: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["error"]["type"], "forbidden");
+        assert_eq!(v["error"]["message"], "this key is bound to a disabled account, so it is refused");
+    }
+
+    #[test]
+    fn a_key_of_an_enabled_account_goes_on() {
+        assert!(disabled_account_refusal(&snapshot_key(Some("alice"), false)).is_none());
+    }
+
+    #[test]
+    fn a_key_bound_to_nobody_goes_on() {
+        assert!(disabled_account_refusal(&snapshot_key(None, false)).is_none());
+    }
+
+    /// The snapshot query reads the binding itself, in the one statement that
+    /// loads the keys: no second lookup per call.
+    #[test]
+    fn the_snapshot_query_reads_the_binding() {
+        let own = crate::test_src::own_code(include_str!("service_keys.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn resolve_in(");
+        assert!(body.contains("k.id, k.user_id"), "the binding is not selected");
+        assert!(body.contains("bound_account_disabled(bound.as_deref(), user.as_deref())"), "the binding is not judged");
+        assert_eq!(body.matches(".fetch_all(").count(), 1, "one query loads the snapshot");
+    }
+}
+
 #[cfg(test)]
 mod door_quota_tests {
     use super::*;
@@ -724,6 +832,7 @@ mod door_quota_tests {
             user_scopes: vec![],
             user_role: Some(crate::auth::Role::User),
             key_id: None,
+            account_disabled: false,
         }
     }
 
@@ -779,6 +888,7 @@ mod key_store_unavailable_tests {
                 user_scopes: Vec::new(),
                 user_role: None,
                 key_id: uuid::Uuid::nil(),
+                account_disabled: false,
             },
         );
         let loaded = Instant::now().checked_sub(age).expect("an instant that far back");
@@ -827,8 +937,9 @@ mod key_store_unavailable_tests {
 
 #[cfg(test)]
 mod invalidation_guard {
-    /// Every write that changes which keys resolve (issue, revoke, rotate,
-    /// retire, quota, context overflow, the add-on caller key) drops the resolved-key snapshot
+    /// Every write that changes which keys resolve, or how (issue, revoke,
+    /// rotate, retire, quota, context overflow, the add-on caller key, an
+    /// account disabled or enabled again) drops the resolved-key snapshot
     /// AFTER it is written, so the change answers now and not up to one TTL
     /// later: a revoked key must not keep working for 5 s (rc.1 rehearsal,
     /// A-mcppub.door; the TTL comment always said so, nothing did it).
@@ -845,6 +956,8 @@ mod invalidation_guard {
         ("routes/users.rs", "async fn service_key_rotate(", "tx.commit().await?"),
         ("routes/users.rs", "async fn service_key_set_quota(", "UPDATE noo_service_keys SET rpm_limit"),
         ("routes/users.rs", "async fn service_key_set_context_overflow(", "crate::repo::service_key_overflow::set("),
+        ("routes/users.rs", "async fn api_users_disable(", "exec_user_set_disabled("),
+        ("routes/users.rs", "async fn proposal_decide(", "\"approved\", &result).await?;\n            tx.commit().await?;"),
         ("repo/service_key_overflow.rs", "pub async fn set(", "UPDATE noo_service_keys SET context_overflow"),
         ("addon_auth.rs", "pub async fn init(", "INSERT INTO noo_service_keys"),
         ("service_keys.rs", "pub async fn mint_door_key(", "INSERT INTO noo_service_keys"),

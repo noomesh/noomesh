@@ -1901,6 +1901,7 @@ mod admit_order_tests {
             user_scopes: vec![],
             user_role: user.map(|_| crate::auth::Role::User),
             key_id: None,
+            account_disabled: false,
         }
     }
 

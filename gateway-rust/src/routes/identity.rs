@@ -997,6 +997,7 @@ mod tests {
             user_scopes: vec![],
             user_role: None,
             key_id: None,
+            account_disabled: false,
         };
         let (uid, _actor) =
             crate::routes::inference::bind_identity(None, None, Some(&machine), Some("alice"), "v1");

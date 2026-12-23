@@ -66,7 +66,10 @@ const SERVICE_KEY_SCOPES: &[&str] = &[
 /// listing reads both directly (`auth::control_scope_rows`).
 const SCOPE_OPENS: &[(&str, &[&str])] = &[
     ("chat", &["POST /v1/chat/completions", "POST /api/external/chat/completions",
-               "POST /api/external/inference (chat)"]),
+               "POST /api/external/inference (chat)", "POST /api/inference (add-on token)",
+               "POST /api/inference/chat (add-on token)", "POST /api/inference/stream (add-on token)",
+               "POST /api/jobs/submit (add-on token)", "POST /api/tasks (add-on token)",
+               "POST /api/ws-ticket for /ws/coordinator (add-on token)"]),
     ("embeddings", &["POST /api/external/embeddings", "POST /api/external/inference (embeddings)"]),
     ("rerank", &["POST /api/external/rerank", "POST /api/external/inference (rerank)"]),
     ("classify", &["POST /api/external/classify", "POST /api/external/inference (classify)"]),
@@ -2391,6 +2394,11 @@ async fn proposal_decide(
             if action == "scopes" {
                 crate::session_floor::end_account_sessions(&state, &username, crate::session_floor::Reason::AccountChange).await;
             }
+            // Disabled or enabled again: the account's keys answer by its new
+            // standing at once.
+            if action == "disable" {
+                crate::service_keys::invalidate_cache();
+            }
             tracing::info!(id, action = %action, user = %username, by = %by, "proposal_approved");
             // `result` only — never `generated_password`. An approved `create`
             // mints a password and returns it once; putting it in the audit
@@ -4155,6 +4163,8 @@ async fn api_users_disable(
     let mut outcome = exec_user_set_disabled(&state.db, &username, disabled, &by)
         .await
         .map_err(AppError::BadRequest)?;
+    // Either way the account's keys answer by its new standing at once.
+    crate::service_keys::invalidate_cache();
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())
@@ -6650,9 +6660,66 @@ mod operator_status_route_tests {
 /// A service key's name is one form everywhere: listed, checked and acted on
 /// as stored.
 #[cfg(test)]
-mod key_name_tests {
+pub(super) mod key_name_tests {
     use super::*;
     use crate::auth::Role;
+
+    /// Store a key of `consumer` holding `scopes`, bound to `user`; the raw key.
+    pub(in crate::routes) async fn stored_key(db: &sqlx::PgPool, consumer: &str, scopes: &[&str], user: Option<&str>) -> String {
+        let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+        insert_key(db, consumer, &scopes, &None, None, &user.map(str::to_string)).await.expect("store")
+    }
+
+    /// `raw` as the auth layer resolves it.
+    async fn resolved(db: &sqlx::PgPool, raw: &str) -> crate::service_keys::Consumer {
+        crate::service_keys::resolve(db, raw).await.expect("key store readable").expect("an active key")
+    }
+
+    /// A key resolves with the standing of its account: only the one bound to
+    /// a disabled account is marked, and refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_resolves_with_the_standing_of_its_account() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((_state, db, _op, _root)) = rig("key_standing").await else { return };
+        for user in ["alice", "bob"] {
+            crate::ops::tests::account(&db, user, Role::User).await;
+        }
+        let enabled = stored_key(&db, "alice-bot", &["chat"], Some("alice")).await;
+        let disabled = stored_key(&db, "bob-bot", &["chat"], Some("bob")).await;
+        let machine = stored_key(&db, "ci-bot", &["chat"], None).await;
+        assert_eq!(crate::repo::users::set_disabled(&db, "bob", true).await.expect("disable"), 1);
+        crate::service_keys::invalidate_cache();
+        for (raw, user, off) in [(&enabled, Some("alice"), false), (&disabled, None, true), (&machine, None, false)] {
+            let c = resolved(&db, raw).await;
+            assert_eq!((c.user.as_deref(), c.account_disabled), (user, off), "{}", c.name);
+            let refused = crate::service_keys::disabled_account_refusal(&c).map(|r| r.status());
+            assert_eq!(refused, off.then_some(axum::http::StatusCode::FORBIDDEN), "{}", c.name);
+        }
+    }
+
+    /// Enabling an account again, directly or by an approved proposal, takes
+    /// effect on its keys at once, as disabling it does. Each step reads the
+    /// key first, so a held snapshot would answer the old standing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_accounts_keys_follow_its_standing_at_once() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, _op, root)) = rig("key_reenable").await else { return };
+        crate::ops::tests::account(&db, "alice", Role::User).await;
+        let raw = stored_key(&db, "alice-bot", &["chat"], Some("alice")).await;
+        let by = || Some(Extension(root.clone()));
+        let set = |disabled: bool| api_users_disable(State(state.clone()), by(), Json(json!({"username": "alice", "disabled": disabled})));
+        assert!(!resolved(&db, &raw).await.account_disabled);
+        for disabled in [true, false, true] {
+            let _ = set(disabled).await.expect("an admin");
+            assert_eq!(resolved(&db, &raw).await.account_disabled, disabled);
+        }
+        let body = json!({"action": "disable", "payload": {"username": "alice", "disabled": false}});
+        let filed = api_users_propose(State(state.clone()), by(), Json(body)).await.expect("filed").0;
+        let id = filed["proposal_id"].as_i64().expect("an id");
+        let decision = Json(DecideBody { approve: true, reason: None });
+        let _ = proposal_decide(State(state.clone()), Path(id), by(), None, decision).await.expect("approved");
+        assert!(!resolved(&db, &raw).await.account_disabled, "enabled by the proposal");
+    }
 
     #[test]
     fn a_listed_key_carries_its_mark_and_whether_it_rotates() {

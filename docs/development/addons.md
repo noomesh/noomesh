@@ -863,21 +863,25 @@ never a key taken from its environment.
 
 3. **Call with the token**: `Authorization: Bearer <token>` on every gateway
    request, until shortly before `expires_in` runs out. Then exchange again with
-   the key; never cache the token past its expiry.
+   the key; never cache the token past its expiry. An inference route requires
+   the scope for its kind: declare `chat` to call `/api/inference*`, submit an
+   inference job or create a task, and `embeddings`, `rerank` or `classify` for
+   those kinds. A call without it is `403` `service key lacks '<scope>' scope`.
 
 **When the key is revoked or rotated** (`noo security service-key revoke`,
-`rotate`, or the add-on disabled), the gateway refuses the **exchange at once**:
-`401`. A token minted before that keeps working until it expires (at most
-`expires_in`), and then the next exchange fails. So treat a `401` from the
-exchange as final: stop calling, log it, and report unhealthy. Do not retry it
+`rotate`, or the add-on disabled), or its account is disabled, the gateway
+refuses the **exchange at once**: `401`, or `403` for a disabled account. A
+token minted before that keeps working until it expires (at most `expires_in`),
+and then the next exchange fails. So treat either answer from the exchange as
+final: stop calling, log it, and report unhealthy. Do not retry it
 in a loop.
 
 | Exchange answer | Meaning | What to do |
 |---|---|---|
 | `200` | a token | use it until `expires_in` |
-| `401` | the key is unknown, revoked or rotated | stop; the operator re-enables or rotates (`noo addons enable <name>`) |
+| `401` | the key is unknown, revoked or rotated, or lacks the `addon` scope | stop; the operator re-enables or rotates (`noo addons enable <name>` mints it with `addon`) |
 | `403` `addon_key_has_no_scopes` | the key carries only `addon` | declare the `scopes:` you need in `x-noo-addon` and re-enable |
-| `403` (scope) | the key lacks the `addon` scope | re-enable: `noo addons enable` mints it with `addon` |
+| `403` (disabled account) | the key is bound to an account that is disabled | stop; the operator enables the account or issues another key |
 | `503` | the gateway cannot mint (no JWT secret) or cannot read its key store | retry after the `Retry-After` it sends |
 
 A minimal client (Python, standard library only):

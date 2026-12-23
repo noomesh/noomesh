@@ -65,7 +65,12 @@ the gateway refuses JWTs rather than accepting the well-known default. The
    (`POST /api/security/operator-token`), and nothing else.
 4. **A service key**, on `/v1/*` and
    `/api/external/*` only, with an optional per-minute quota
-   (`429` + `Retry-After` when exceeded).
+   (`429` + `Retry-After` when exceeded). An inference route requires the scope
+   for its kind (`chat`, `embeddings`, `rerank`, `classify`), else `403`. The
+   token an add-on gets for its key carries the key's scopes, and needs `chat`
+   on the account routes that run a chat turn too: `/api/inference*`,
+   `POST /api/jobs/submit`, `POST /api/tasks` and a `/ws/coordinator` ticket. A
+   key bound to a disabled account is refused `403`.
 
 Public, no credential: `/auth/*`, `/api/auth/*`, `/assets/*`,
 `/.well-known/*`, `/`, `/dashboard`, `/kiosk`, `/kiosk.html`,
@@ -176,8 +181,10 @@ a token without it counts from the start of its `iat` second. The floor is read 
 (the highest wins), so a Redis outage or a restart does not forget one; if
 neither store can be read the gateway applies the floors it holds in memory
 (never fewer), logs a warning, and does not refuse every request.
-`noo security admin-password reset` raises the same row from the host. Keys not
-bound to the account are not touched by `disable`.
+`noo security admin-password reset` raises the same row from the host. A service
+key bound to a disabled account is refused `403` on every door until the account
+is enabled again. A token already exchanged from the key stays valid until it
+expires (up to 10 minutes). Keys not bound to the account are not touched by `disable`.
 
 A disable also stops every live task of the account, cuts the loops running on
 a node's harness and revokes the account's harness door keys. The disable's own
@@ -559,7 +566,7 @@ Give reasoning models room: a 16-token budget can go entirely to reasoning, and
 | `stream` | bool | if true the response is a hint to use `/api/inference/stream` |
 | `user_id` | string | ignored when a JWT identifies the caller — the token's subject wins |
 | `node` | string | pin to one node id (bypasses model routing; what `noo inference run --node` uses) |
-| `context` | bool | default `true`. `false` is a raw model call: no coordinator, no memory/document context, no conversation row — `prompt` is the only message, sent through the same resolver and usage accounting as `/v1/chat/completions` (a one-line prompt costs tens of prompt tokens instead of thousands). Honours `model`, `max_tokens`, `temperature`; the response has the same shape with `conversation_id: null`. A user-door JWT opens it; no `chat` consumer scope needed |
+| `context` | bool | default `true`. `false` is a raw model call: no coordinator, no memory/document context, no conversation row — `prompt` is the only message, sent through the same resolver and usage accounting as `/v1/chat/completions` (a one-line prompt costs tens of prompt tokens instead of thousands). Honours `model`, `max_tokens`, `temperature`; the response has the same shape with `conversation_id: null`. A person's session opens it; an exchanged add-on token needs its key's `chat` scope |
 | `max_tokens`, `temperature` | number | sampling controls, honoured when `context` is `false` |
 
 This route answers once, when the turn ends: nothing is sent while it works.

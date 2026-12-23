@@ -636,6 +636,7 @@ mod tests {
             user_scopes: Vec::new(),
             user_role: role,
             key_id: None,
+            account_disabled: false,
         }
     }
 
