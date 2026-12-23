@@ -179,6 +179,15 @@ noo security service-key retire reranker-bot             # once the new key has 
 noo security service-key revoke reranker-bot
 ```
 
+Some consumer-name prefixes belong to the gateway: `operator:`, `self:`,
+`harness:`, `addon-caller:`, `mcp-external:`, `service-key:`, `key:`,
+`addon:`, `node:`, `worker:`, `kiosk:`, `peer:`, `heartbeat:` and
+`internal:`. `issue` and `rotate` refuse them with `400
+consumer_name_reserved`. A stored key that already has such a name keeps
+working; `list` shows it as `reserved name` and `noo cluster verify
+--controller` warns on `service key bindings`. Issue its client a key under
+another name, then revoke the old one. `svc:<service>` is not reserved.
+
 ### An over-long prompt: flag or refuse
 
 When a consumer's prompt on `/v1/chat/completions` or

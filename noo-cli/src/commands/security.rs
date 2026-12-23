@@ -2211,6 +2211,21 @@ pub(crate) fn retired_scope_keys(keys: &[&Value]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The consumers of active keys whose name carries a reserved prefix (the
+/// gateway's `reserved_prefix`), each once: `(consumer, prefix)`. The keys
+/// work; the operator re-issues them. Never changed automatically.
+pub(crate) fn reserved_name_keys(keys: &[&Value]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for k in keys.iter().filter(|k| k["active"].as_bool().unwrap_or(false)) {
+        let Some(prefix) = k["reserved_prefix"].as_str() else { continue };
+        let row = (cell(&k["consumer"]), prefix.to_string());
+        if !out.contains(&row) {
+            out.push(row);
+        }
+    }
+    out
+}
+
 /// `noo security service-key list [--all] [--callers]` — GET
 /// /api/security/service-keys (never shows raw keys — the gateway stores only
 /// hashes). Active keys by default; `--all` adds the revoked ones a human
@@ -2275,6 +2290,9 @@ pub fn security_service_key_list(g: &Globals, args: &[String]) -> Result<i32, Un
                 } else if k["retired_scopes"].as_array().is_some_and(|a| !a.is_empty()) {
                     // Refused on every route; still a row until revoked.
                     ui::warn("retired scope")
+                } else if k["reserved_prefix"].is_string() {
+                    // Works; its name belongs to the gateway. Re-issue it.
+                    ui::warn("reserved name")
                 } else if k["superseded_at"].is_string() {
                     ui::warn("superseded")
                 } else {
@@ -2342,6 +2360,24 @@ pub fn security_service_key_list(g: &Globals, args: &[String]) -> Result<i32, Un
         let refs: Vec<(&str, &str)> = lines.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         ui::guide(&refs);
     }
+    let reserved = reserved_name_keys(&keys);
+    if !reserved.is_empty() {
+        println!(
+            "{}",
+            ui::warn(&format!(
+                "{} consumer(s) carry a reserved name; the keys still work. Issue each a key under another name, then revoke the old one:",
+                reserved.len()
+            ))
+        );
+        let lines: Vec<(String, String)> = reserved
+            .iter()
+            .map(|(c, p)| (format!("noo security service-key revoke {c}"), format!("reserved prefix {p}: once its client uses the new key")))
+            .collect();
+        let refs: Vec<(&str, &str)> = std::iter::once(("noo security service-key issue <new-consumer>", "the replacement, with the same --scopes and --user"))
+            .chain(lines.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+            .collect();
+        ui::guide(&refs);
+    }
     Ok(0)
 }
 
@@ -2364,6 +2400,20 @@ mod service_key_list_tests {
             vec![("kiosk-hall".to_string(), "kiosk".to_string())],
             "only an ACTIVE key with a retired scope needs revoking"
         );
+    }
+
+    #[test]
+    fn an_active_key_with_a_reserved_name_is_named_once() {
+        let keys = [
+            serde_json::json!({"consumer": "operator:laptop", "active": true, "reserved_prefix": "operator:"}),
+            serde_json::json!({"consumer": "operator:laptop", "active": true, "reserved_prefix": "operator:"}),
+            serde_json::json!({"consumer": "node:x", "active": false, "reserved_prefix": "node:"}),
+            serde_json::json!({"consumer": "self:alice", "active": true, "reserved_prefix": null}),
+            // A gateway that does not send the field: nothing to say.
+            serde_json::json!({"consumer": "ci-bot", "active": true}),
+        ];
+        let refs: Vec<&serde_json::Value> = keys.iter().collect();
+        assert_eq!(super::reserved_name_keys(&refs), vec![("operator:laptop".to_string(), "operator:".to_string())]);
     }
 
     #[test]

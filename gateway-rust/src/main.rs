@@ -260,6 +260,7 @@ mod usage;
 mod wire_time;
 mod node_restart;
 mod request_trace;
+mod reserved_consumers;
 mod verify;
 mod websocket;
 mod worker_client;

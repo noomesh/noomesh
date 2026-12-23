@@ -1,5 +1,13 @@
 # Contract changes
 
+## 2026-12-22
+
+`GET /api/security/service-keys` gains `reserved_prefix` on each key: the
+reserved prefix its consumer name begins with, or null (null too for a key the
+prefix's owner minted). `POST /api/security/service-keys` and
+`/{consumer}/rotate` answer `400 {"code": "consumer_name_reserved"}` for a
+consumer name that begins with a reserved prefix. Additive.
+
 ## 2026-12-21
 
 Added `POST /api/mcp/servers/{id}/upgrade` (operator only): confirm, or with

@@ -2351,31 +2351,11 @@ async fn service_keys_list(
     State(state): State<Arc<AppState>>,
     _op: Operator,
 ) -> AppResult {
-    let rows = sqlx::query_as::<_, (
-        String,
-        Value,
-        bool,
-        Option<jiff_sqlx::Timestamp>,
-        Option<jiff_sqlx::Timestamp>,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<jiff_sqlx::Timestamp>,
-        String,
-    )>(
-        // superseded_at: an unfinished rotation is a state an operator has to
-        // be able to SEE. Two live keys for one consumer is correct during a
-        // rotation and wrong if it is still true next week.
-        "SELECT consumer, scopes, active, created_at, last_used_at, note, rpm_limit, user_id, \
-                superseded_at, context_overflow \
-         FROM noo_service_keys ORDER BY created_at",
-    )
-    .fetch_all(&state.db)
-    .await?;
+    let rows = crate::repo::service_keys::list_all(&state.db).await?;
 
     let keys: Vec<Value> = rows
         .into_iter()
-        .map(|(consumer, scopes, active, created, last_used, note, rpm, user_id, superseded, overflow)| {
+        .map(|(consumer, scopes, active, created, last_used, note, rpm, user_id, superseded, overflow, expires)| {
             // A key carrying a retired scope authenticates nothing now
             // (`service_keys::resolve`); say so on the row so the listing can
             // tell the operator to revoke it rather than leave it looking live.
@@ -2384,10 +2364,14 @@ async fn service_keys_list(
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
             let retired = crate::service_keys::retired_scopes_in(&scope_words);
+            // Null unless the name is reserved and the prefix's owner did
+            // not mint this row; the listing asks for such a key to be re-issued.
+            let reserved = crate::reserved_consumers::marked(&consumer, user_id.as_deref(), !scope_words.is_empty(), expires.is_some());
             json!({
                 "consumer": consumer,
                 "scopes": scopes,
                 "retired_scopes": retired,
+                "reserved_prefix": reserved,
                 "active": active,
                 "created_at": created.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
                 "last_used_at": last_used.map(|t| crate::wire_time::rfc3339_z(t.to_jiff())),
@@ -2644,7 +2628,7 @@ async fn service_key_issue(
     if body.consumer.trim().is_empty() {
         return Err(AppError::BadRequest("consumer is required".into()));
     }
-    refuse_self_namespace(&body.consumer)?;
+    crate::reserved_consumers::refuse(&body.consumer)?;
     validate_key_scopes(&body.scopes)?;
     validate_key_user(&state.db, &body.user_id).await?;
     // a user-bound key is a bearer form of that account — the MCP door
@@ -2765,22 +2749,6 @@ fn checked_self_key_name(name: &Option<String>) -> Result<Option<&str>, AppError
         Some(n) if valid_self_key_name(n) => Ok(Some(n)),
         Some(_) => Err(AppError::BadRequest(format!("invalid key name: {SELF_KEY_NAME_RULE}"))),
     }
-}
-
-/// The consumer namespace self-service owns. An operator-issued key may not
-/// live in it: a consumer named `self:alice` would read as Alice's own key in
-/// the listing, and a self-service rotate or revoke of that name would act on
-/// a row the account never made.
-fn refuse_self_namespace(consumer: &str) -> Result<(), AppError> {
-    let c = consumer.trim_start();
-    if c.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("self:")) {
-        return Err(AppError::BadRequest(
-            "consumer names starting with 'self:' belong to self-service keys \
-             (`noo security service-key self`); choose another consumer name"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -3293,6 +3261,7 @@ async fn service_key_rotate(
     Json(body): Json<RotateBody>,
 ) -> AppResult {
     crate::person_gate::require_person(&state.db, ctx.as_deref(), "rotating a service key").await?;
+    crate::reserved_consumers::refuse(&consumer)?;
     validate_key_scopes(&body.scopes)?;
     // rotation mints a NEW bearer credential for whoever the key is
     // bound to, so it is an issue by another name.
@@ -5349,17 +5318,6 @@ pub(crate) mod tests {
         assert_eq!(super::self_key_name("alice", "self:alice:laptop").as_deref(), Some("laptop"));
         assert_eq!(super::self_key_name("alice", "self:alicex:laptop"), None);
         assert_eq!(super::self_key_name("alice", "self:alice.b"), None);
-    }
-
-    /// An operator-issued key may not take a `self:` consumer.
-    #[test]
-    fn an_operator_key_cannot_take_a_self_consumer() {
-        for bad in ["self:alice", "self:alice:laptop", "self:", " self:alice", "SELF:alice"] {
-            assert!(super::refuse_self_namespace(bad).is_err(), "{bad:?} must be refused");
-        }
-        for ok in ["svc", "self", "selfish:x", "myself:x", "noo-trading", ""] {
-            assert!(super::refuse_self_namespace(ok).is_ok(), "{ok:?} must be allowed");
-        }
     }
 
     /// A delegated token cannot mint a standing key, named or not: the check

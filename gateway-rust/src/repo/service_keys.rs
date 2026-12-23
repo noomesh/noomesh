@@ -61,6 +61,37 @@ pub(crate) const DEACTIVATE_ALL_SQL: &str = concat!("UPDATE noo_service_keys SET
 /// rpm_limit)`.
 pub type KeyRow = (String, Option<jiff_sqlx::Timestamp>, Option<jiff_sqlx::Timestamp>, Option<String>, Option<i64>);
 
+/// One key of the whole listing, any state: `(consumer, scopes, active,
+/// created_at, last_used_at, note, rpm_limit, user_id, superseded_at,
+/// context_overflow, expires_at)`. Never the hash.
+pub type ListedKey = (
+    String,
+    serde_json::Value,
+    bool,
+    Option<jiff_sqlx::Timestamp>,
+    Option<jiff_sqlx::Timestamp>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<jiff_sqlx::Timestamp>,
+    String,
+    Option<jiff_sqlx::Timestamp>,
+);
+
+/// Every key, oldest first. `superseded_at` is there because an unfinished
+/// rotation is a state an operator has to be able to SEE: two live keys for
+/// one consumer is correct during a rotation and wrong if it is still true
+/// next week.
+pub async fn list_all(db: &PgPool) -> Result<Vec<ListedKey>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT consumer, scopes, active, created_at, last_used_at, note, rpm_limit, user_id, \
+                superseded_at, context_overflow, expires_at \
+         FROM noo_service_keys ORDER BY created_at",
+    )
+    .fetch_all(db)
+    .await
+}
+
 /// What [`issue_self`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SelfIssue {
@@ -193,7 +224,9 @@ mod tests {
                  active boolean NOT NULL DEFAULT true, \
                  created_at timestamptz NOT NULL DEFAULT NOW(), \
                  last_used_at timestamptz, \
-                 superseded_at timestamptz )",
+                 superseded_at timestamptz, \
+                 expires_at timestamptz, \
+                 context_overflow text NOT NULL DEFAULT 'flag' )",
         )
         .execute(&db)
         .await
@@ -262,6 +295,36 @@ mod tests {
         assert_eq!(named_prefix("alice"), "self:alice:");
         assert_eq!(consumer_of("alice", None), "self:alice");
         assert_eq!(consumer_of("alice", Some("laptop")), "self:alice:laptop");
+    }
+
+    /// A stored key with a reserved name is still listed, active, and carries
+    /// the mark; a key its owner minted, and an ordinary one, do not.
+    #[tokio::test]
+    async fn a_stored_reserved_name_is_listed_active_with_its_mark() {
+        let Some((admin, db)) = scratch("service_key_list_mark_test").await else { return };
+        put_key(&db, "operator:laptop", Some("alice"), true).await;
+        put_key(&db, "ci-bot", Some("alice"), true).await;
+        issue(&db, "alice", Some("laptop")).await;
+        let mut got: Vec<(String, bool, Option<&'static str>)> = list_all(&db)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|(consumer, scopes, active, _, _, _, _, user, _, _, expires)| {
+                let has_scopes = scopes.as_array().is_some_and(|a| !a.is_empty());
+                let mark = crate::reserved_consumers::marked(&consumer, user.as_deref(), has_scopes, expires.is_some());
+                (consumer, active, mark)
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("ci-bot".to_string(), true, None),
+                ("operator:laptop".to_string(), true, Some("operator:")),
+                ("self:alice:laptop".to_string(), true, None),
+            ]
+        );
+        drop_scratch(admin, db, "service_key_list_mark_test").await;
     }
 
     #[tokio::test]
