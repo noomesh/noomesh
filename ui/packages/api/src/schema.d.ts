@@ -26062,6 +26062,13 @@ export interface operations {
                     };
                 };
             };
+            /** @description The password was wrong too often or the account is locked (Retry-After set). */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     tempo: {

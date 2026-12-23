@@ -253,11 +253,15 @@ async fn users_list(
     _op: OperatorOrInternal,
 ) -> AppResult {
     let rows = crate::repo::users::list_with_lock(&state.db).await?;
+    let flagged = crate::repo::addon_access::flagged_accounts(&state.db).await?;
 
     let users: Vec<Value> = rows
         .into_iter()
         .map(|(username, disabled, scopes, created, last_login, failed, locked_until, role)| {
             json!({
+                // The stored flag, for `noo cluster verify`; it counts only
+                // on an enabled admin (`repo::addon_access::super_admins`).
+                "super_admin": flagged.contains(&username),
                 "username": username,
                 "disabled": disabled,
                 "scopes": scopes,
@@ -497,10 +501,13 @@ async fn user_disable(
             "cannot disable your own account".into(),
         ));
     }
-    let result = crate::repo::users::set_disabled(&state.db, &username, true).await?;
+    let mut tx = state.db.begin().await?;
+    require_not_last_super_admin(&mut tx, &username, "disable").await?;
+    let result = crate::repo::users::set_disabled(&mut *tx, &username, true).await?;
     if result == 0 {
         return Err(AppError::NotFound(format!("user '{username}' not found")));
     }
+    tx.commit().await?;
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())
@@ -540,12 +547,18 @@ async fn user_set_scopes(
     require_may_manage(&state.db, &ctx, &username).await?;
     // Dropping `admin` here demotes the account (repo::users::set_scopes
     // re-derives `role`), so the last-admin guard applies to this path too.
-    if crate::auth::Role::from_scopes(&body.scopes) < crate::auth::Role::Admin {
+    let demotes = crate::auth::Role::from_scopes(&body.scopes) < crate::auth::Role::Admin;
+    if demotes {
         require_not_last_admin(&state.db, &username, "demote").await?;
     }
-    let outcome = exec_user_set_scopes(&state.db, &username, Some(body.scopes), &by)
+    let mut tx = state.db.begin().await?;
+    if demotes {
+        require_not_last_super_admin(&mut tx, &username, "demote").await?;
+    }
+    let outcome = exec_user_set_scopes(&mut tx, &username, Some(body.scopes), &by)
         .await
         .map_err(AppError::BadRequest)?;
+    tx.commit().await?;
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::UserSetScopes, &by, username.trim())
@@ -604,10 +617,15 @@ async fn user_set_role(
     if role < crate::auth::Role::Admin {
         require_not_last_admin(&state.db, &username, "demote").await?;
     }
-    let updated = crate::repo::users::set_role(&state.db, &username, role).await?;
+    let mut tx = state.db.begin().await?;
+    if role < crate::auth::Role::Admin {
+        require_not_last_super_admin(&mut tx, &username, "demote").await?;
+    }
+    let updated = crate::repo::users::set_role(&mut *tx, &username, role).await?;
     if updated == 0 {
         return Err(AppError::NotFound(format!("user '{username}' not found")));
     }
+    tx.commit().await?;
     // Audited with the username and the new role, NOTHING else.
     crate::audit::record(
         &state.db,
@@ -1403,6 +1421,9 @@ pub(crate) async fn erase_account(
     // failure rolls the whole erasure back (nothing half-deleted, unsnapshotted).
     let run_id = uuid::Uuid::new_v4();
     let mut tx = db.begin().await?;
+    if !keep_account {
+        require_not_last_super_admin(&mut tx, &username, "erase").await?;
+    }
     let owner: Option<uuid::Uuid> = crate::repo::users::uuid_by_username(&mut *tx, &username).await?;
     // The account's running batches: their tasks are stopped after the commit
     // (a rolled-back erase leaves them running).
@@ -2240,6 +2261,9 @@ async fn proposal_decide(
             if payload.get("disabled").and_then(Value::as_bool) == Some(true) {
                 require_not_last_admin(&state.db, &username, "disable").await?;
             }
+            if let Some(verb) = proposal_takes_an_admin(&action, &payload) {
+                require_not_last_super_admin(&mut tx, &username, verb).await?;
+            }
         }
     }
 
@@ -2322,13 +2346,19 @@ async fn proposal_decide(
             }
             "disable" => {
                 let disabled = payload["disabled"].as_bool().unwrap_or(true);
+                let before = crate::repo::addon_access::super_admins(&mut *tx).await.map_err(|e| e.to_string())?;
                 let r = crate::repo::users::set_disabled(&mut *tx, &username, disabled)
                     .await
                     .map_err(|e| e.to_string())?;
                 if r == 0 {
                     return Err(format!("user '{username}' not found"));
                 }
-                Ok(json!({ "disabled": disabled }))
+                let after = crate::repo::addon_access::super_admins(&mut *tx).await.map_err(|e| e.to_string())?;
+                let mut done = json!({ "disabled": disabled });
+                if let (false, Some(note)) = (disabled, who_counts_now(&before, &after)) {
+                    done["note"] = json!(note);
+                }
+                Ok(done)
             }
             "grant_roles" => {
                 let roles: Vec<String> = payload["roles"]
@@ -3370,6 +3400,7 @@ async fn service_key_revoke_and_disable(
     require_not_last_admin(&state.db, &username, "disable").await?;
 
     let mut tx = state.db.begin().await?;
+    require_not_last_super_admin(&mut tx, &username, "disable").await?;
     let accounts: Vec<Option<String>> = sqlx::query_scalar(concat!(
         "UPDATE noo_service_keys SET active = false WHERE ",
         crate::repo::service_keys::key_rows_in_order!("consumer = $1 AND active = true AND (user_id IS NULL OR user_id = ANY($2))"),
@@ -3763,7 +3794,8 @@ fn is_operator(r: &RequesterCtx) -> bool {
 // that names another account. The rule itself is `auth::may_manage`; what
 // lives here is the DB lookup that resolves the TARGET's effective tier, so
 // there is exactly one place that decides what "Operator" and "Admin" mean
-// relative to each other.
+// relative to each other. A super admin is one step further: managed only by a
+// super admin (`require_super_admin_for`).
 //
 // Applied at: user_create (via `may_grant_tier` on the requested scopes),
 // user_set_password, user_disable / api_users_disable, user_erase,
@@ -3819,7 +3851,26 @@ async fn require_may_manage(
         return Ok(());
     };
     crate::auth::may_manage(caller.role, &caller.sub, tier, target.trim())
-        .map_err(AppError::Forbidden)
+        .map_err(AppError::Forbidden)?;
+    require_super_admin_for(db, caller.role, &caller.sub, target.trim()).await
+}
+
+/// Refuse a caller who is not a super admin when `target` carries the flag
+/// ([`crate::auth::may_manage_super_admin`]). Read live, so a caller whose
+/// flag was removed a moment ago is refused now.
+pub(super) async fn require_super_admin_for(
+    db: &sqlx::PgPool,
+    caller_role: crate::auth::Role,
+    caller_sub: &str,
+    target: &str,
+) -> Result<(), AppError> {
+    if !crate::repo::addon_access::is_flagged(db, target).await? {
+        return Ok(());
+    }
+    let super_admins = crate::repo::addon_access::super_admins(db).await?;
+    let caller_is_super =
+        crate::addon_access::acts_as_super_admin(caller_role, crate::auth::account_of(caller_sub), &super_admins);
+    crate::auth::may_manage_super_admin(caller_is_super, caller_sub, true, target).map_err(AppError::Forbidden)
 }
 
 /// `require_may_manage` for the consumer-addressed service-key routes
@@ -3924,6 +3975,53 @@ async fn require_not_last_admin(
         )));
     }
     Ok(())
+}
+
+/// The last-super-admin guard, beside [`require_not_last_admin`] on every path
+/// that disables, erases or demotes an account. It runs in the transaction
+/// that writes and holds the super-admin set until that ends, so two removals
+/// at once leave one. Like the last-admin guard it is not a privilege check:
+/// it holds for every caller.
+///
+/// Call it before the transaction locks any account or key row, so no two
+/// paths wait for each other. `proposal_decide` already holds its proposal's
+/// row by then; no other path that takes this lock touches a proposal.
+async fn require_not_last_super_admin(
+    tx: &mut sqlx::PgConnection,
+    username: &str,
+    verb: &str,
+) -> Result<(), AppError> {
+    crate::repo::addon_access::lock_super_admins(&mut *tx).await?;
+    let super_admins = crate::repo::addon_access::super_admins(&mut *tx).await?;
+    crate::addon_access::last_super_admin_stays(username.trim(), &super_admins, verb).map_err(AppError::Forbidden)
+}
+
+/// Enabling a flagged account while nobody else was named ends the time when
+/// every enabled admin counted. The sentence for the answer when `after` lacks
+/// an account `before` had, else `None`.
+fn who_counts_now(before: &[String], after: &[String]) -> Option<String> {
+    let stopped: Vec<&str> = before.iter().filter(|b| !after.contains(b)).map(String::as_str).collect();
+    (!stopped.is_empty()).then(|| {
+        format!(
+            "a named super admin is enabled, so only named ones count now: {}. No longer counted: {} \
+             (`noo security user super-admin <user> on --reason <text>` names one)",
+            after.join(", "),
+            stopped.join(", ")
+        )
+    })
+}
+
+/// Does approving this proposal take an admin away, and how? The verb of the
+/// refusal, or `None`. A payload that does not say is read as one that does.
+fn proposal_takes_an_admin(action: &str, payload: &Value) -> Option<&'static str> {
+    match action {
+        "disable" if payload["disabled"].as_bool() != Some(false) => Some("disable"),
+        "scopes" => {
+            let scopes = body_str_list(payload, "scopes").unwrap_or_default();
+            (crate::auth::Role::from_scopes(&scopes) < crate::auth::Role::Admin).then_some("demote")
+        }
+        _ => None,
+    }
 }
 
 /// Mirrors `_users_admin_error(body, internal_ok=False)` for mutations:
@@ -4041,7 +4139,7 @@ fn scope_mutation_guard(
 
 /// [ported from workers/users.py::_users_set_scopes 2026-07-18]
 async fn exec_user_set_scopes(
-    db: &sqlx::PgPool,
+    db: &mut sqlx::PgConnection,
     username: &str,
     scopes_in: Option<Vec<String>>,
     requester_sub: &str,
@@ -4069,7 +4167,7 @@ async fn exec_user_set_scopes(
 
 /// [ported from workers/users.py::_users_set_disabled 2026-07-18]
 async fn exec_user_set_disabled(
-    db: &sqlx::PgPool,
+    db: &mut sqlx::PgConnection,
     username: &str,
     disabled: Option<bool>,
     requester_sub: &str,
@@ -4160,11 +4258,22 @@ async fn api_users_disable(
     if disabled == Some(true) {
         require_not_last_admin(&state.db, &username, "disable").await?;
     }
-    let mut outcome = exec_user_set_disabled(&state.db, &username, disabled, &by)
+    let mut tx = state.db.begin().await?;
+    if disabled == Some(true) {
+        require_not_last_super_admin(&mut tx, &username, "disable").await?;
+    }
+    let before = crate::repo::addon_access::super_admins(&mut *tx).await?;
+    let mut outcome = exec_user_set_disabled(&mut tx, &username, disabled, &by)
         .await
         .map_err(AppError::BadRequest)?;
-    // Either way the account's keys answer by its new standing at once.
+    let after = crate::repo::addon_access::super_admins(&mut *tx).await?;
+    tx.commit().await?;
+    // Either way the account's keys answer by its new standing at once (after
+    // the commit, so no reader caches the old one again).
     crate::service_keys::invalidate_cache();
+    if let (Some(false), Some(note)) = (disabled, who_counts_now(&before, &after)) {
+        outcome["note"] = json!(note);
+    }
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())
@@ -6153,6 +6262,251 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// Every path that disables, demotes or erases an account asks whether it
+    /// is the last super admin, in the transaction that writes and before the
+    /// write.
+    #[test]
+    fn every_removal_keeps_the_last_super_admin() {
+        let own = crate::test_src::own_code(include_str!("users.rs"));
+        for (sig, guard, write) in [
+            ("async fn user_disable(", "require_not_last_super_admin(&mut tx, &username, \"disable\").await?;", "set_disabled(&mut *tx"),
+            ("async fn api_users_disable(", "if disabled == Some(true) {\n        require_not_last_super_admin(&mut tx, &username, \"disable\").await?;", "exec_user_set_disabled(&mut tx"),
+            ("async fn user_set_scopes(", "if demotes {\n        require_not_last_super_admin(&mut tx, &username, \"demote\").await?;", "exec_user_set_scopes(&mut tx"),
+            ("async fn user_set_role(", "if role < crate::auth::Role::Admin {\n        require_not_last_super_admin(&mut tx, &username, \"demote\").await?;", "users::set_role(&mut *tx"),
+            ("pub(crate) async fn erase_account(", "if !keep_account {\n        require_not_last_super_admin(&mut tx, &username, \"erase\").await?;", "t.delete_sql()"),
+            ("async fn service_key_revoke_and_disable(", "require_not_last_super_admin(&mut tx, &username, \"disable\").await?;", "UPDATE noo_service_keys SET active = false"),
+            ("async fn proposal_decide(", "require_not_last_super_admin(&mut tx, &username, verb).await?;", "let exec: Result<Value, String>"),
+        ] {
+            let body = crate::test_src::fn_body(&own, sig);
+            let at = body.find(guard).unwrap_or_else(|| panic!("{sig} does not ask {guard}"));
+            let w = body.find(write).unwrap_or_else(|| panic!("{sig}: the write {write:?} moved"));
+            assert!(at < w, "{sig}: asked before the write");
+            assert!(body[w..].contains("tx.commit().await?;"), "{sig}: the write is committed");
+        }
+    }
+
+    #[test]
+    fn a_proposal_takes_an_admin_when_it_disables_or_drops_the_admin_scope() {
+        assert_eq!(proposal_takes_an_admin("disable", &json!({"disabled": true})), Some("disable"));
+        assert_eq!(proposal_takes_an_admin("disable", &json!({})), Some("disable"), "executed as a disable");
+        assert_eq!(proposal_takes_an_admin("disable", &json!({"disabled": false})), None);
+        assert_eq!(proposal_takes_an_admin("scopes", &json!({"scopes": ["read", "write"]})), Some("demote"));
+        assert_eq!(proposal_takes_an_admin("scopes", &json!({"scopes": ["read", "admin"]})), None);
+        for other in ["create", "grant_roles"] {
+            assert_eq!(proposal_takes_an_admin(other, &json!({"scopes": ["read"], "roles": []})), None, "{other}");
+        }
+    }
+}
+
+/// Who manages a super admin, and that the last one stays, against the real
+/// schema (migrated scratch database); skips without a DSN.
+#[cfg(test)]
+mod super_admin_guard_tests {
+    use super::{
+        api_users_disable, api_users_propose, erase_account, insert_key, proposal_decide, require_may_manage, require_not_last_super_admin,
+        service_key_revoke, users_list, who_counts_now, AppError, AppState, Arc, DecideBody, Extension, Json,
+        OperatorOrInternal, Path, RequesterCtx, State,
+    };
+    use crate::auth::Role;
+    use crate::repo::addon_access::{flag_implicit_super_admins, set_super_admin, super_admins};
+    use serde_json::json;
+    use sqlx::PgPool;
+
+    async fn gateway(db: &PgPool) -> Arc<AppState> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"))
+    }
+
+    /// File a proposal to disable or enable `alice`; its id.
+    async fn propose(state: &Arc<AppState>, by: &Option<Extension<RequesterCtx>>, disabled: bool) -> i64 {
+        let body = json!({"action": "disable", "payload": {"username": "alice", "disabled": disabled}});
+        let filed = api_users_propose(State(state.clone()), by.clone(), Json(body)).await.expect("filed").0;
+        filed["proposal_id"].as_i64().expect("an id")
+    }
+
+    fn approve() -> Json<DecideBody> {
+        Json(DecideBody { approve: true, reason: None })
+    }
+
+    fn managed_only(e: &AppError) -> bool {
+        matches!(e, AppError::Forbidden(m) if m.contains("only by a super admin"))
+    }
+
+    /// The rule through three handlers: the account list says who is flagged,
+    /// a key bound to a super admin and a proposal about one are a super
+    /// admin's to act on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_handlers_refuse_an_admin_acting_on_a_super_admin() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_handlers").await else { return };
+        admin(&db, "alice", true).await;
+        admin(&db, "bob", false).await;
+        admin(&db, "carol", true).await;
+        let state = gateway(&db).await;
+        let (bob, carol) = (signed_in("bob", Role::Admin), signed_in("carol", Role::Admin));
+
+        let listed = users_list(State(state.clone()), OperatorOrInternal(None)).await.expect("list").0;
+        let flags: Vec<(&str, bool)> = listed["users"].as_array().unwrap().iter()
+            .map(|u| (u["username"].as_str().unwrap(), u["super_admin"].as_bool().expect("a bool"))).collect();
+        for want in [("alice", true), ("bob", false), ("carol", true)] {
+            assert!(flags.contains(&want), "{want:?} in {flags:?}");
+        }
+
+        insert_key(&db, "alice-bot", &["chat".to_string()], &None, None, &Some("alice".to_string())).await.expect("store");
+        let revoke = |ctx| service_key_revoke(State(state.clone()), Path("alice-bot".to_string()), None, ctx);
+        let e = revoke(bob.clone()).await.unwrap_err();
+        assert!(managed_only(&e), "{e}");
+        assert_eq!(revoke(carol.clone()).await.expect("a super admin").0["revoked"], 1, "the refusal left the key active");
+
+        let id = propose(&state, &carol, true).await;
+        let decide = |ctx| proposal_decide(State(state.clone()), Path(id), ctx, None, approve());
+        let e = decide(bob).await.unwrap_err();
+        assert!(managed_only(&e), "{e}");
+        assert_eq!(crate::repo::users::disabled_flag(&db, "alice").await.unwrap(), Some(false));
+        assert_eq!(decide(carol).await.expect("a super admin").0["status"], "approved");
+        assert_eq!(crate::repo::users::disabled_flag(&db, "alice").await.unwrap(), Some(true));
+    }
+
+    #[test]
+    fn who_counts_now_speaks_only_when_somebody_stopped_counting() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(who_counts_now(&l(&["bob"]), &l(&["alice", "bob"])), None);
+        let note = who_counts_now(&l(&["bob", "dan"]), &l(&["alice"])).expect("a note");
+        assert!(note.contains("count now: alice.") && note.contains("No longer counted: bob, dan"), "{note}");
+    }
+
+    /// With the one flagged account disabled every enabled admin counts;
+    /// enabling it again says who counts from then on, on both paths.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enabling_a_flagged_account_says_who_counts_now() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_enable").await else { return };
+        admin(&db, "alice", true).await;
+        admin(&db, "bob", false).await;
+        let state = gateway(&db).await;
+        let bob = signed_in("bob", Role::Admin);
+
+        crate::repo::users::set_disabled(&db, "alice", true).await.unwrap();
+        let got = api_users_disable(State(state.clone()), bob.clone(), Json(json!({"username": "alice", "disabled": false}))).await.expect("enable").0;
+        assert!(got["note"].as_str().is_some_and(|n| n.contains("No longer counted: bob")), "{got}");
+
+        crate::repo::users::set_disabled(&db, "alice", true).await.unwrap();
+        let id = propose(&state, &bob, false).await;
+        let got = proposal_decide(State(state.clone()), Path(id), bob, None, approve()).await.expect("enable").0;
+        assert!(got["result"]["note"].as_str().is_some_and(|n| n.contains("No longer counted: bob")), "{got}");
+    }
+
+    async fn admin(db: &PgPool, name: &str, flagged: bool) {
+        crate::repo::users::create(db, name, "x", &json!(["read", "write", "admin"]), None).await.unwrap();
+        set_super_admin(db, name, flagged).await.unwrap();
+    }
+
+    fn signed_in(name: &str, role: Role) -> Option<Extension<RequesterCtx>> {
+        Some(Extension(RequesterCtx {
+            sub: name.into(),
+            scopes: role.legacy_scopes().iter().map(|s| s.to_string()).collect(),
+            role,
+            harness: None,
+            act: None,
+        }))
+    }
+
+    /// The guard on its own, in a transaction that writes nothing.
+    async fn may_go(db: &PgPool, name: &str) -> Result<(), AppError> {
+        let mut tx = db.begin().await.unwrap();
+        require_not_last_super_admin(&mut tx, name, "disable").await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admin_cannot_manage_a_super_admin_and_a_super_admin_can() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_manage").await else { return };
+        admin(&db, "alice", true).await;
+        admin(&db, "bob", false).await;
+        admin(&db, "carol", true).await;
+        let bob = signed_in("bob", Role::Admin);
+        let e = require_may_manage(&db, &bob, "alice").await.unwrap_err();
+        assert!(matches!(&e, AppError::Forbidden(m) if m.contains("only by a super admin")), "{e}");
+        assert!(require_may_manage(&db, &signed_in("carol", Role::Admin), "alice").await.is_ok());
+        assert!(require_may_manage(&db, &signed_in("carol/laptop", Role::Admin), "alice").await.is_ok(), "a connection is its account");
+        assert!(require_may_manage(&db, &signed_in("bob/laptop", Role::Admin), "alice").await.is_err());
+        assert!(require_may_manage(&db, &signed_in("alice", Role::Admin), "alice").await.is_ok(), "her own account");
+        assert!(require_may_manage(&db, &signed_in("alice", Role::Admin), "bob").await.is_ok());
+        assert!(require_may_manage(&db, &bob, "bob").await.is_ok());
+
+        // Disabled, or no longer an admin: the flag still says whose it is.
+        crate::repo::users::set_disabled(&db, "alice", true).await.unwrap();
+        assert!(require_may_manage(&db, &bob, "alice").await.is_err(), "a disabled super admin");
+        crate::repo::users::set_disabled(&db, "alice", false).await.unwrap();
+        crate::repo::users::set_role(&db, "alice", Role::User).await.unwrap();
+        assert!(require_may_manage(&db, &bob, "alice").await.is_err(), "a flag on a user-role account");
+        assert!(require_may_manage(&db, &signed_in("olive", Role::Operator), "alice").await.is_err());
+    }
+
+    /// Nobody named: every enabled admin counts as one, manages the others,
+    /// and the last of them stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_nobody_named_every_enabled_admin_counts() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_unnamed").await else { return };
+        admin(&db, "alice", false).await;
+        admin(&db, "bob", false).await;
+        assert_eq!(super_admins(&db).await.unwrap(), ["alice", "bob"]);
+        assert!(require_may_manage(&db, &signed_in("bob", Role::Admin), "alice").await.is_ok());
+        assert!(may_go(&db, "alice").await.is_ok());
+        // A flag that counts nowhere (its account is not an admin) names nobody.
+        admin(&db, "carol", true).await;
+        crate::repo::users::set_role(&db, "carol", Role::User).await.unwrap();
+        assert_eq!(super_admins(&db).await.unwrap(), ["alice", "bob"]);
+        // The first naming writes the implicit set down first.
+        assert_eq!(flag_implicit_super_admins(&db).await.unwrap(), 2);
+        assert_eq!(flag_implicit_super_admins(&db).await.unwrap(), 0);
+        crate::repo::users::set_disabled(&db, "bob", true).await.unwrap();
+        assert!(may_go(&db, "alice").await.is_err(), "alice is the last one");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_last_super_admin_cannot_be_removed_while_other_admins_exist() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_last").await else { return };
+        crate::ops::tests::stub_erase_stores(&db).await;
+        admin(&db, "alice", true).await;
+        admin(&db, "bob", false).await;
+        let e = may_go(&db, "alice").await.unwrap_err();
+        assert!(matches!(&e, AppError::Forbidden(m) if m.contains("last super admin")), "{e}");
+        assert!(may_go(&db, "bob").await.is_ok());
+        let e = erase_account(&db, "alice", false, false).await.unwrap_err();
+        assert!(matches!(&e, AppError::Forbidden(m) if m.contains("refusing to erase 'alice': it is the last super admin")), "{e}");
+        assert!(crate::repo::users::exists(&db, "alice").await.unwrap(), "nothing was erased");
+        // With two, one may go.
+        set_super_admin(&db, "bob", true).await.unwrap();
+        erase_account(&db, "alice", false, false).await.expect("one of two may go");
+        assert_eq!(super_admins(&db).await.unwrap(), ["bob"]);
+    }
+
+    /// Two removals at once leave one: each reads the set under the lock, in
+    /// the transaction that writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_removals_at_once_leave_one() {
+        async fn remove(db: PgPool, name: &'static str) -> bool {
+            let mut tx = db.begin().await.unwrap();
+            if require_not_last_super_admin(&mut tx, name, "disable").await.is_err() {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            crate::repo::users::set_disabled(&mut *tx, name, true).await.unwrap();
+            tx.commit().await.unwrap();
+            true
+        }
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_race").await else { return };
+        admin(&db, "alice", true).await;
+        admin(&db, "bob", true).await;
+        let (a, b) = tokio::join!(remove(db.clone(), "alice"), remove(db.clone(), "bob"));
+        assert!(a != b, "one removal passes and one is refused: {a} {b}");
+        assert_eq!(super_admins(&db).await.unwrap().len(), 1);
+    }
 }
 
 /// the per-user stores a right-to-be-forgotten erase used to
@@ -6386,7 +6740,7 @@ mod session_end_tests {
         let src = include_str!("users.rs");
         for (sig, write) in [
             ("async fn user_set_password(", "users::set_password("),
-            ("async fn user_disable(", "set_disabled(&state.db"),
+            ("async fn user_disable(", "set_disabled(&mut *tx"),
             ("async fn user_set_scopes(", "exec_user_set_scopes("),
             ("async fn user_set_role(", "users::set_role("),
             ("async fn api_users_disable(", "exec_user_set_disabled("),
@@ -6412,7 +6766,7 @@ mod session_end_tests {
     fn every_disabling_route_audits_the_disable_itself_then_sweeps_and_reports() {
         let own = crate::test_src::own_code(include_str!("users.rs"));
         for (sig, write, row, answer) in [
-            ("async fn user_disable(", "set_disabled(&state.db", "AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())", "\"sweep\": sweep"),
+            ("async fn user_disable(", "tx.commit().await?", "AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())", "\"sweep\": sweep"),
             ("async fn api_users_disable(", "exec_user_set_disabled(", "AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())", "outcome[\"sweep\"] = after_disable("),
             ("async fn service_key_revoke_and_disable(", "tx.commit().await?", "AuditEvent::new(AuditKind::ServiceKeyRevokeAndDisable, &actor(&actor_ext), &consumer)", "\"sweep\": sweep"),
             ("async fn proposal_decide(", "finalise(&mut tx, id, &by, \"approved\", &result).await?;", "AuditEvent::new(AuditKind::UserProposalApproved, &by, &subject)", "resp[\"sweep\"] = sweep"),

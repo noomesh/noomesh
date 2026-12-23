@@ -119,8 +119,8 @@ pub(crate) fn findings(keys: &[Value], users: &[Value]) -> Vec<(&'static str, Ve
 }
 
 /// Why a read failed, in words. A refused credential names the one that
-/// reads the list.
-fn why_unread(what: &str, (code, _, text): Read<'_>) -> (String, Option<String>) {
+/// reads the list; `shows` is the command that prints the list.
+pub(super) fn why_unread(what: &str, shows: &str, (code, _, text): Read<'_>) -> (String, Option<String>) {
     let err: Value = serde_json::from_str(text.trim()).unwrap_or(Value::Null);
     let refused = err["code"].as_str() == Some("auth_failed") || text.contains("403") || text.contains("401");
     if refused {
@@ -136,11 +136,11 @@ fn why_unread(what: &str, (code, _, text): Read<'_>) -> (String, Option<String>)
         (true, 0) => "the answer carried no list".to_string(),
         (true, _) => format!("exit {code}, no output"),
     };
-    (format!("{what} was not read ({reason})"), Some("`noo security service-key list` shows the gateway's answer".into()))
+    (format!("{what} was not read ({reason})"), Some(format!("`{shows}` shows the gateway's answer")))
 }
 
-fn cannot_check(what: &str, read: Read<'_>) -> Check {
-    let (why, remedy) = why_unread(what, read);
+fn cannot_check(what: &str, shows: &str, read: Read<'_>) -> Check {
+    let (why, remedy) = why_unread(what, shows, read);
     warn(ROW, format!("cannot be checked: {why}"), remedy)
 }
 
@@ -148,13 +148,13 @@ fn cannot_check(what: &str, read: Read<'_>) -> Check {
 /// --json`; the users are needed only when an active key is bound.
 pub(crate) fn row(keys: Read<'_>, users: Read<'_>) -> Check {
     let listed = if keys.0 == 0 { keys.1["keys"].as_array() } else { None };
-    let Some(listed) = listed else { return cannot_check("the service-key list", keys) };
+    let Some(listed) = listed else { return cannot_check("the service-key list", "noo security service-key list", keys) };
     let any_bound = standing(listed).iter().any(|k| bound_to(k).is_some());
     let empty = Vec::new();
     let accounts = if users.0 == 0 { users.1["users"].as_array() } else { None };
     let accounts = match accounts {
         Some(a) => a,
-        None if any_bound => return cannot_check("the account list", users),
+        None if any_bound => return cannot_check("the account list", "noo security user list", users),
         None => &empty,
     };
     let found = findings(listed, accounts);

@@ -415,7 +415,8 @@ pub(crate) fn parse_super_admin_with(a: &mut Args) -> Result<(String, bool, Stri
 /// 2.2): a super admin names or removes another, through the gateway, with a
 /// confirmation, a reason and their OWN password re-entered. The gateway
 /// refuses an agent or door token, a wrong password, and clearing the last
-/// super admin. Recovery is `noo security admin-password reset`.
+/// super admin; wrong passwords count toward your login's lockout. Recovery
+/// is `noo security admin-password reset`, which names its account one.
 pub fn security_user_super_admin(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     use std::io::BufRead as _;
     let (username, on, reason, password_stdin, yes) = parse_super_admin_with(&mut Args::new(args))?;
@@ -655,6 +656,29 @@ pub(crate) fn parse_admin_password_reset_with(a: &mut Args) -> Result<(bool, boo
     Ok((stdout_flag, yes))
 }
 
+/// The reset's question, after the account. The last part is for an install
+/// where nobody is named: there every enabled admin counts until this names one.
+const RESET_CONSEQUENCES: &str = "(the current one stops working; the account is re-enabled and unlocked, or recreated as admin if it is missing, \
+and is made a super admin; if no account is named a super admin yet, the other admins stop counting as super admins until one names them)";
+
+/// What the reset did to the super admins, in one line. `has_flag` is whether
+/// the database has the flag (`None`: it could not be asked). Pure.
+fn super_admin_after_reset(username: &str, has_flag: Option<bool>) -> String {
+    match has_flag {
+        Some(true) => format!(
+            "'{username}' is now a super admin; an admin nobody has named is not one \
+             (`noo security user super-admin <user> on --reason <text>` names another)"
+        ),
+        Some(false) => format!(
+            "the super-admin flag of '{username}' was not set: this database does not have the flag yet. \
+             The gateway version that adds it names every enabled admin when it first starts"
+        ),
+        None => format!(
+            "could not read back whether '{username}' is a super admin; `noo security user list --json` shows its `super_admin`"
+        ),
+    }
+}
+
 /// `noo security admin-password reset [--stdout] [--yes]` — on the
 /// controller host.
 ///
@@ -673,7 +697,8 @@ pub(crate) fn parse_admin_password_reset_with(a: &mut Args) -> Result<(bool, boo
 /// (`crate::host_access`, `docker exec <postgres> psql`): root or the
 /// operator account there, never the network. It works with the gateway
 /// down, on a locked or disabled account, and with no admin row at all —
-/// the row is recreated with the admin tier.
+/// the row is recreated with the admin tier. The account is a super admin
+/// afterwards, so an install whose super admins cannot sign in gets one back.
 ///
 /// Order is the safety property. Where the new password may be printed is
 /// decided FIRST, by the same rule `secrets reveal` uses: a reset whose
@@ -702,7 +727,7 @@ pub fn security_admin_password_reset(g: &Globals, args: &[String]) -> Result<i32
         .unwrap_or_else(|| "admin".to_string());
     crate::commands::confirm_destructive(g, yes,
         &format!("RESET the password for '{username}'"),
-        "(the current one stops working; the account is re-enabled and unlocked, or recreated as admin if it is missing)");
+        RESET_CONSEQUENCES);
 
     // 2. Change the login, on the host — no gateway, no login, no secret.
     let password = crate::onboard::util::token_urlsafe(16);
@@ -726,6 +751,7 @@ pub fn security_admin_password_reset(g: &Globals, args: &[String]) -> Result<i32
     println!();
     println!("{}", ui::muted("shown once — store it now; run this again to replace it"));
     println!("{}", ui::muted(&format!("every open session of '{username}' ends: refresh tokens are revoked and the gateway refuses older access tokens within a few seconds")));
+    println!("{}", ui::muted(&super_admin_after_reset(&username, db.has_super_admin_flag())));
     if let Err(e) = stored {
         ui::warned(&format!("the stored NOO_ADMIN_PASSWORD copy was not updated ({e}); the login above is what works"));
     }
@@ -841,6 +867,9 @@ pub fn security_user_enable(g: &Globals, args: &[String]) -> Result<i32, Unhandl
         println!("{body}");
     } else {
         ui::done(&format!("user '{username}' enabled"));
+        if let Some(note) = body["note"].as_str() {
+            println!("{}", ui::note(note));
+        }
         ui::guide(&[("noo security user list", "shows the account as active")]);
     }
     Ok(0)
@@ -3759,6 +3788,34 @@ mod admin_password_reset_tests {
         let change = b.find("host_access::reset_admin(").unwrap();
         let login = b.find("login_and_store(").expect("logs in with the new password afterwards");
         assert!(change < login, "the login follows the reset");
+    }
+
+    /// The reset names its account a super admin, and says so: before, with
+    /// what it does to the other admins, and after, when it did.
+    #[test]
+    fn the_reset_says_the_account_is_a_super_admin() {
+        let line = super::super_admin_after_reset("alice", Some(true));
+        assert!(line.contains("'alice' is now a super admin") && line.contains("noo security user super-admin <user> on --reason <text>"), "{line}");
+        let b = body();
+        let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("lost {s}"));
+        assert!(at("RESET_CONSEQUENCES") < at("host_access::reset_admin("), "said before the change");
+        assert!(at("host_access::reset_admin(") < at("super_admin_after_reset(&username, db.has_super_admin_flag())"), "and after it");
+        let q = super::RESET_CONSEQUENCES;
+        assert!(q.contains("is made a super admin"), "{q}");
+        assert!(q.contains("if no account is named a super admin yet, the other admins stop counting"), "{q}");
+    }
+
+    /// Without the flag in the database, or with no answer, the line does not
+    /// claim it was set.
+    #[test]
+    fn the_reset_does_not_claim_a_flag_it_did_not_set() {
+        let absent = super::super_admin_after_reset("alice", Some(false));
+        assert!(absent.contains("was not set") && absent.contains("does not have the flag yet"), "{absent}");
+        let unknown = super::super_admin_after_reset("alice", None);
+        assert!(unknown.contains("could not read back"), "{unknown}");
+        for line in [absent, unknown] {
+            assert!(!line.contains("is now a super admin"), "{line}");
+        }
     }
 
     /// A --ci install must point at a command that works. It pointed at

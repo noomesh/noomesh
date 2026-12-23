@@ -444,7 +444,7 @@ fn a_lost_admin_password_is_recovered_on_the_host_without_a_login_or_the_secret(
     let argv = std::fs::read_to_string(b.root.join("docker-argv.log")).expect("the host path ran docker");
     assert!(argv.contains("exec -i noo-postgres-rehearsal psql"), "{argv}");
     let sql = std::fs::read_to_string(b.root.join("docker-stdin.sql")).unwrap();
-    for needle in ["INSERT INTO noo_users", "'alice'", "ON CONFLICT (username) DO UPDATE", "disabled = false", "locked_until = NULL", "role = 'admin'", "$2b$"] {
+    for needle in ["INSERT INTO noo_users", "'alice'", "ON CONFLICT (username) DO UPDATE", "disabled = false", "locked_until = NULL", "role = 'admin'", "SET super_admin = true WHERE username = 'alice'", "$2b$"] {
         assert!(sql.contains(needle), "the reset SQL lacks {needle}: {sql}");
     }
     // The new password is shown once, and the CLI logged in with it.

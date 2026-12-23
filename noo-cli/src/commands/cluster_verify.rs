@@ -48,6 +48,7 @@ mod hf_hub;
 mod network_mount;
 mod key_bindings;
 mod mcp_tool_lists;
+mod super_admins;
 pub(crate) mod rows;
 
 /// One invariant, judged.
@@ -10939,6 +10940,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         );
         // i1096: the keys that act as an admin, or mint agent tokens.
         checks.push(key_bindings::row((kc, &keys, &ke), (uc, &users, &ue)));
+        checks.push(super_admins::row((uc, &users, &ue)));
         checks.push(system_credentials_check(crate::commands::systems::store_missing_credentials()));
         checks.extend(gguf_vouch::model_store_readable_row());
         // Is there a recent backup, and is it anywhere but this machine? 2026-10-24:

@@ -190,6 +190,32 @@ pub struct Change {
     pub reason: Option<String>,
 }
 
+/// Is the caller a super admin? `super_admins` is the list
+/// `repo::addon_access::super_admins` reads: it counts every enabled admin
+/// while none is named. An empty list (no admin row at all, the env bootstrap
+/// admin) lets an admin act as one, so the install can never be left with
+/// nobody able to change admin settings. Below admin the answer is no.
+pub fn acts_as_super_admin(role: Role, account: &str, super_admins: &[String]) -> bool {
+    role >= Role::Admin && (super_admins.is_empty() || super_admins.iter().any(|s| s == account))
+}
+
+/// Is `account` the only super admin there is?
+pub fn is_last_super_admin(account: &str, super_admins: &[String]) -> bool {
+    super_admins.len() == 1 && super_admins[0] == account
+}
+
+/// The last super admin stays: `Err` is the refusal for a change (`verb`) that
+/// would take the only one away.
+pub fn last_super_admin_stays(account: &str, super_admins: &[String], verb: &str) -> Result<(), String> {
+    if is_last_super_admin(account, super_admins) {
+        return Err(format!(
+            "refusing to {verb} '{account}': it is the last super admin. Name another one first \
+             (`noo security user super-admin <user> on --reason <text>`)."
+        ));
+    }
+    Ok(())
+}
+
 /// May this change be made? `Err` is the sentence the admin sees.
 pub fn check_change(subject: &Subject, value: SetTo, change: &Change) -> Result<(), String> {
     if change.covers_admin && !change.by_super_admin {
@@ -471,6 +497,33 @@ mod tests {
         }
         for bad in ["user", "role:root", "group:x", "user:", "user:a b", "team:<x>"] {
             assert!(Subject::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn with_no_super_admin_an_admin_acts_as_one() {
+        assert!(acts_as_super_admin(Role::Admin, "ana", &[]));
+        assert!(acts_as_super_admin(Role::Admin, "ana", &["ana".to_string()]));
+        assert!(!acts_as_super_admin(Role::Admin, "bo", &["ana".to_string()]));
+    }
+
+    #[test]
+    fn below_admin_nobody_acts_as_a_super_admin() {
+        for role in [Role::User, Role::Operator] {
+            assert!(!acts_as_super_admin(role, "ana", &[]), "{role:?} on an install with no admin row");
+            assert!(!acts_as_super_admin(role, "ana", &["ana".to_string()]), "{role:?} in the list");
+        }
+    }
+
+    #[test]
+    fn the_last_super_admin_stays_and_one_of_two_may_go() {
+        let one = ["alice".to_string()];
+        let two = ["alice".to_string(), "bob".to_string()];
+        for verb in ["disable", "demote", "erase"] {
+            let e = last_super_admin_stays("alice", &one, verb).unwrap_err();
+            assert!(e.contains(&format!("refusing to {verb} 'alice'")) && e.contains("last super admin"), "{e}");
+            assert!(last_super_admin_stays("alice", &two, verb).is_ok(), "one of two may go");
+            assert!(last_super_admin_stays("carol", &one, verb).is_ok(), "carol is not one");
         }
     }
 

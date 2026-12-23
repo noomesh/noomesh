@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | `POST /api/security/operator-certs/register` | the operator leaf being registered + the Admin login of the account it names | records the leaf's thumbprint in `noo_operator_certs` |
 //! | `POST /api/security/operator-token` | a registered operator leaf + the Admin login of its account | mints an Admin token BOUND to that leaf (`cnf`, 5 min) |
-//! | `POST /api/security/operator-certs/revoke` | the posture-write rule (operator leaf + bound token; nothing else) | marks rows revoked |
+//! | `POST /api/security/operator-certs/revoke` | the posture-write rule (operator leaf + bound token; nothing else); a super admin's: only a super admin | marks rows revoked |
 //!
 //! and [`posture_admission`], which the posture write routes call.
 
@@ -122,10 +122,7 @@ async fn register(State(state): State<Arc<AppState>>, facts: CallerFacts) -> App
     // ON CONFLICT DO NOTHING: a thumbprint registered to ANOTHER account is
     // impossible (the CN is in the hashed DER), and one registered to this
     // account is already what we want.
-    sqlx::query("INSERT INTO noo_operator_certs (thumbprint, operator) VALUES ($1, $2) ON CONFLICT (thumbprint) DO NOTHING")
-        .bind(&tp)
-        .bind(&who.sub)
-        .execute(&state.db)
+    crate::repo::operator_certs::register(&state.db, &tp, &who.sub)
         .await
         .map_err(|e| AppError::Internal(format!("cannot register the operator certificate: {e}")))?;
     crate::audit::record(
@@ -184,13 +181,26 @@ struct RevokeBody {
 
 /// `POST /api/security/operator-certs/revoke` — revoke by thumbprint, or
 /// every certificate of an account (optionally all but one: `keep`).
-/// Admitted exactly as a posture write is: revocation is posture.
+/// Admitted exactly as a posture write is: revocation is posture. A super
+/// admin's certificates are revoked by a super admin, or by their owner.
 async fn revoke(State(state): State<Arc<AppState>>, facts: CallerFacts, Json(body): Json<RevokeBody>) -> AppResult {
     let admission = posture_admission(&state, &facts, "/api/security/operator-certs/revoke").await?;
     let by = admission.audit_actor();
     let tp = body.thumbprint.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let op = body.operator.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let keep = body.keep.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    // Whose certificates these are: the row's account for a thumbprint, else
+    // the account named. The UPDATE below picks its rows in the same order.
+    let target = match (tp, op) {
+        (Some(tp), _) => crate::repo::operator_certs::owner(&state.db, tp)
+            .await
+            .map_err(|e| AppError::Internal(format!("cannot read the operator certificate registry: {e}")))?,
+        (None, op) => op.map(str::to_string),
+    };
+    if let (Some(target), Some(who)) = (&target, &facts.requester) {
+        let (caller, owner) = (crate::auth::account_of(&who.sub), crate::auth::account_of(target));
+        super::users::require_super_admin_for(&state.db, who.role, caller, owner).await?;
+    }
     let rows = match (tp, op) {
         (Some(tp), _) => sqlx::query(
             "UPDATE noo_operator_certs SET revoked_at = now(), revoked_by = $2 \
@@ -286,5 +296,44 @@ mod tests {
                 assert!(e.contains("noo upgrade --all"), "{actor}: {e}");
             }
         }
+    }
+
+    /// Who revokes whose, by account and by thumbprint, through the handler.
+    /// Real schema; skips without a DSN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_super_admins_certificates_are_revoked_by_a_super_admin_or_their_owner() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_certs").await else { return };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        for (name, flagged) in [("alice", true), ("bob", false), ("carol", true)] {
+            crate::repo::users::create(&db, name, "x", &json!(["read", "write", "admin"]), None).await.expect("create");
+            crate::repo::addon_access::set_super_admin(&db, name, flagged).await.expect("flag");
+        }
+        for (tp, op) in [("tp-alice", "alice"), ("tp-alice-2", "alice"), ("tp-alice-3", "alice"), ("tp-bob", "bob"), ("tp-bob-2", "bob"), ("tp-carol", "carol")] {
+            crate::repo::operator_certs::register(&db, tp, op).await.expect("register");
+        }
+        let call = |who: &str, thumbprint: Option<&str>, operator: Option<&str>, keep: Option<&str>| {
+            let tp = format!("tp-{who}");
+            let facts = CallerFacts {
+                requester: Some(requester(who, Role::Admin)),
+                bound: Some(tp.clone()),
+                thumbprint: Some(tp),
+                operator: Some(who.to_string()),
+                cluster: None,
+            };
+            let own = |s: Option<&str>| s.map(str::to_string);
+            revoke(State(state.clone()), facts, Json(RevokeBody { thumbprint: own(thumbprint), operator: own(operator), keep: own(keep) }))
+        };
+        let refused = |got: AppResult| matches!(got, Err(AppError::Forbidden(m)) if m.contains("only by a super admin"));
+
+        assert!(refused(call("bob", None, Some("alice"), None).await), "by account");
+        assert!(refused(call("bob", Some("tp-alice-2"), None, None).await), "by thumbprint");
+        assert!(refused(call("bob", Some("tp-alice-2"), Some("bob"), None).await), "the thumbprint decides, not the name beside it");
+        assert_eq!(call("bob", None, Some("bob"), Some("tp-bob")).await.expect("bob's own").0["revoked"], 1);
+        assert_eq!(call("alice", Some("tp-alice-3"), None, None).await.expect("alice's own").0["revoked"], 1);
+        assert_eq!(call("carol", Some("tp-alice-2"), None, None).await.expect("a super admin").0["revoked"], 1);
+        assert_eq!(call("carol", None, Some("alice"), None).await.expect("a super admin").0["revoked"], 1, "the one left");
+        assert_eq!(call("carol", Some("tp-nobody"), None, None).await.expect("nobody's").0["revoked"], 0);
     }
 }

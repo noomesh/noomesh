@@ -1887,6 +1887,23 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "super_admins",
+        name: "super admins",
+        scope: Scope::Controller,
+        verdicts: &[Verdict::Warn],
+        meaning: "How many super admins the install has: enabled admins that carry the flag. A super admin is managed only by a super admin, and the last one stays. OK with a single enabled admin, who is the super admin, and before the first admin has signed in. Warns when several admins exist and none is named (every one counts until one is) or only one is, when an account that is not an admin or is disabled carries the flag, when no admin is enabled, and when the accounts cannot be read.",
+        clears: "`noo security user super-admin <user> on|off --reason <text>`, signed in as a super admin; an unread list clears when an admin's sign-in (`noo auth login <admin>`) reads it.",
+        findings: &[
+            Finding { code: "none_named", clears: "`noo security user super-admin <admin> on --reason <text>` for the accounts that should be one; the first naming flags every enabled admin, so then `off` for the others.", needs_human: true },
+            Finding { code: "only_one", clears: "Name a second person's admin account: `noo security user super-admin <admin> on --reason <text>`.", needs_human: true },
+            Finding { code: "not_an_admin", clears: "`noo security user super-admin <user> off --reason <text>`, or make the account an admin again.", needs_human: true },
+            Finding { code: "disabled", clears: "`noo security user enable <user>`, or `noo security user super-admin <user> off --reason <text>`.", needs_human: true },
+            Finding { code: "no_admin", clears: "On the controller: `noo security admin-password reset`.", needs_human: true },
+        ],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "system_credentials",
         name: "system credentials",
         scope: Scope::Controller,

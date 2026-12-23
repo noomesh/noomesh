@@ -18,7 +18,8 @@
 //! - `PUT  /api/security/users/{username}/super-admin`: `{on, reason,
 //!   password}`. A super admin only, re-entering their own password; never an
 //!   agent or door token; never leaves the install without a super admin.
-//!   Audited (`super_admin_set`).
+//!   A wrong password counts toward the account's login lockout. Audited
+//!   (`super_admin_set`).
 //!
 //! Enforcement on the add-on's own routes is not here: it is the one check
 //! `addon_access::decide` feeds (f99 PR 3).
@@ -96,14 +97,6 @@ async fn facts_of(state: &AppState, account: &str, super_admins: &[String]) -> R
         teams,
         super_admin: super_admins.iter().any(|s| s == account),
     })
-}
-
-/// Is the caller a super admin? `super_admins` already counts every enabled
-/// admin while no account is flagged; an empty list (no admin row at all, the
-/// env bootstrap admin) lets an admin act as one, so the install can never be
-/// left with nobody able to change admin settings.
-fn acts_as_super_admin(account: &str, super_admins: &[String]) -> bool {
-    super_admins.is_empty() || super_admins.iter().any(|s| s == account)
 }
 
 async fn access_get(
@@ -246,7 +239,7 @@ async fn access_set(
     let change = Change {
         covers_admin,
         has_unscoped_write: has_unscoped_write(&m, feature),
-        by_super_admin: acts_as_super_admin(&by, &super_admins),
+        by_super_admin: addon_access::acts_as_super_admin(Role::Admin, &by, &super_admins),
         reason: reason.map(str::to_string),
     };
     addon_access::check_change(&subject, value, &change).map_err(AppError::Forbidden)?;
@@ -331,6 +324,17 @@ struct SuperAdminBody {
     password: String,
 }
 
+/// Refuse a caller who is not a super admin, naming those who are.
+fn require_super_admin(by: &str, super_admins: &[String]) -> Result<(), AppError> {
+    if addon_access::acts_as_super_admin(Role::Admin, by, super_admins) {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "only a super admin names super admins (the super admins: {})",
+        super_admins.join(", ")
+    )))
+}
+
 async fn super_admin_set(
     State(state): State<Arc<AppState>>,
     admin: crate::authz::Admin,
@@ -346,32 +350,26 @@ async fn super_admin_set(
     }
     let by = account_of(&r.sub).to_string();
     let super_admins = crate::repo::addon_access::super_admins(&state.db).await.map_err(db_err)?;
-    if !acts_as_super_admin(&by, &super_admins) {
-        return Err(AppError::Forbidden(format!(
-            "only a super admin names super admins (the super admins: {})",
-            super_admins.join(", ")
-        )));
-    }
+    require_super_admin(&by, &super_admins)?;
     if body.reason.trim().is_empty() {
         return Err(AppError::BadRequest("a reason is required".into()));
     }
-    // Fresh proof: the caller's own password, checked against the stored hash.
-    let hash = crate::repo::users::login_row(&state.db, &by)
-        .await
-        .map_err(db_err)?
-        .map(|row| row.1);
-    let proved = hash.is_some_and(|h| bcrypt::verify(&body.password, &h).unwrap_or(false));
-    if !proved {
-        return Err(AppError::Forbidden("re-enter your own password to change super admins".into()));
-    }
+    // Fresh proof: the caller's own password, counted and locked like a login.
+    super::core::require_own_password(&state, &by, &body.password, "re-enter your own password to change super admins").await?;
     let target = username.trim();
-    let role = crate::repo::users::enabled_role(&state.db, target).await.map_err(db_err)?;
+    // One change of the set at a time: who is a super admin is read again
+    // under the lock, in the transaction that writes.
+    let mut tx = state.db.begin().await.map_err(db_err)?;
+    crate::repo::addon_access::lock_super_admins(&mut *tx).await.map_err(db_err)?;
+    let super_admins = crate::repo::addon_access::super_admins(&mut *tx).await.map_err(db_err)?;
+    require_super_admin(&by, &super_admins)?;
+    let role = crate::repo::users::enabled_role(&mut *tx, target).await.map_err(db_err)?;
     if body.on && role.as_deref() != Some("admin") {
         return Err(AppError::BadRequest(format!(
             "{target} is not an enabled admin: make the account an admin first"
         )));
     }
-    if !body.on && super_admins.len() == 1 && super_admins[0] == target {
+    if !body.on && addon_access::is_last_super_admin(target, &super_admins) {
         return Err(AppError::Conflict(format!(
             "{target} is the last super admin; name another one first"
         )));
@@ -379,11 +377,12 @@ async fn super_admin_set(
     let was = super_admins.iter().any(|s| s == target);
     // The first explicit change on an install with no flag yet keeps the
     // admins who were super admins implicitly.
-    crate::repo::addon_access::flag_implicit_super_admins(&state.db).await.map_err(db_err)?;
-    let n = crate::repo::addon_access::set_super_admin(&state.db, target, body.on).await.map_err(db_err)?;
+    crate::repo::addon_access::flag_implicit_super_admins(&mut *tx).await.map_err(db_err)?;
+    let n = crate::repo::addon_access::set_super_admin(&mut *tx, target, body.on).await.map_err(db_err)?;
     if n == 0 {
         return Err(AppError::NotFound(format!("no account {target:?}")));
     }
+    tx.commit().await.map_err(db_err)?;
     reload_now(&state).await;
     crate::audit::record(
         &state.db,
@@ -455,24 +454,26 @@ mod tests {
         assert!(!has_unscoped_write(&m, "mine"), "an owner_scoped write and a read do not count");
     }
 
-    /// A fresh install (admin created after migration 104) and an upgraded
-    /// one (admins flagged by it) must name the same super admins: with no
-    /// flag set, every enabled admin is one, and the first explicit change
-    /// writes that set down before it applies.
+    /// With no enabled admin flagged, every enabled admin is a super admin,
+    /// and the first explicit change writes that set down before it applies.
+    /// The flag counts only on an enabled admin.
     #[test]
-    fn a_fresh_install_counts_its_admins_as_super_admins_until_one_is_named() {
+    fn admins_count_as_super_admins_until_one_is_named() {
         let repo = include_str!("../repo/addon_access.rs");
         let read = repo.split("pub async fn super_admins").nth(1).unwrap().split("pub async fn").next().unwrap();
-        assert!(read.contains("super_admin OR (role = 'admin' AND NOT EXISTS"), "{read}");
+        assert!(read.contains("WHERE role = 'admin' AND NOT COALESCE(disabled, false)"), "{read}");
+        assert!(read.contains("super_admin OR NOT EXISTS"), "{read}");
+        assert!(read.contains("f.super_admin AND f.role = 'admin' AND NOT COALESCE(f.disabled, false)"), "{read}");
         let flag = repo.split("pub async fn flag_implicit_super_admins").nth(1).unwrap().split("pub async fn").next().unwrap();
         assert!(flag.contains("SET super_admin = true") && flag.contains("NOT EXISTS"), "a no-op once any is flagged");
+        assert!(flag.contains("f.super_admin AND f.role = 'admin' AND NOT COALESCE(f.disabled, false)"), "{flag}");
     }
 
     #[test]
-    fn with_no_super_admin_an_admin_acts_as_one() {
-        assert!(acts_as_super_admin("ana", &[]));
-        assert!(acts_as_super_admin("ana", &["ana".to_string()]));
-        assert!(!acts_as_super_admin("bo", &["ana".to_string()]));
+    fn only_a_super_admin_names_super_admins() {
+        assert!(require_super_admin("ana", &["ana".to_string()]).is_ok());
+        let e = require_super_admin("bo", &["ana".to_string()]).unwrap_err();
+        assert!(matches!(&e, AppError::Forbidden(m) if m.contains("the super admins: ana")), "{e}");
     }
 
     /// The super-admin route proves the caller fresh and refuses tokens that
@@ -483,9 +484,16 @@ mod tests {
         let own = crate::test_src::own_code(src);
         let body = crate::test_src::fn_body(&own, "async fn super_admin_set(");
         let write = body.find("set_super_admin(").expect("the write");
-        for guard in ["r.act.is_some() || r.harness.is_some()", "acts_as_super_admin(&by", "bcrypt::verify(", "is the last super admin", "flag_implicit_super_admins("] {
+        let own_password = "require_own_password(&state, &by, &body.password, \"re-enter your own password to change super admins\").await?;";
+        for guard in ["r.act.is_some() || r.harness.is_some()", "require_super_admin(&by, &super_admins)?;", own_password, "is_last_super_admin(target, &super_admins)", "flag_implicit_super_admins("] {
             let at = body.find(guard).unwrap_or_else(|| panic!("{guard}"));
             assert!(at < write, "{guard} runs before the write");
+        }
+        // The set is read again under the lock, and written in that transaction.
+        let lock = body.find("lock_super_admins(&mut *tx)").expect("takes the lock");
+        assert!(body.find(own_password).unwrap() < lock, "no lock is held while a password is checked");
+        for held in ["repo::addon_access::super_admins(&mut *tx)", "require_super_admin(&by, &super_admins)?;", "is_last_super_admin(", "set_super_admin(&mut *tx", "tx.commit()"] {
+            assert!(body[lock + 1..].contains(held), "{held} runs under the lock");
         }
     }
 }
