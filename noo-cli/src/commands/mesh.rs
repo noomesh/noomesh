@@ -1241,22 +1241,58 @@ pub fn mesh_rebuild(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     Ok(run_script(g, "noomesh-rebuild.sh", &script_args, Some("rebuild")))
 }
 
-fn spool_dir() -> PathBuf {
+pub(crate) fn spool_dir() -> PathBuf {
     repo_root().join(".noo-host-spool")
 }
 
-/// Write a `stack-rebuild` spool command (same schema as
-/// `noomesh/gateway/host_spool.py::write_command`) for the spool executor.
-fn queue_background_rebuild(g: &Globals, args: &[String]) -> i32 {
-    // A rebuild nobody picks up is worse than an error. The executor is
-    // noo-hostd in controller mode (a user unit). The bash host watcher
-    // this once checked for is retired and no longer shipped.
-    let hostd_up = Command::new("systemctl")
+/// Does the spool executor run here: noo-hostd in controller mode (a user
+/// unit)? Asked before a command is written, because one nobody picks up is
+/// worse than an error.
+pub(crate) fn hostd_up() -> bool {
+    Command::new("systemctl")
         .args(["--user", "is-active", "--quiet", "noo-hostd"])
         .status()
         .map(|s| s.success())
-        .unwrap_or(false);
-    if !hostd_up {
+        .unwrap_or(false)
+}
+
+/// Write one spool command for noo-hostd (same schema as
+/// `noomesh/gateway/host_spool.py::write_command`), for the whole stack.
+/// Returns its name: the command is `<name>.cmd.json`, the answer comes in
+/// `<name>.result.json`.
+pub(crate) fn write_spool_command(op: &str, args: &[String], requested_by: &str) -> std::io::Result<String> {
+    let payload = serde_json::json!({
+        "op": op,
+        "service": "stack",
+        "health_check": false,
+        "rollback": null,
+        "args": args,
+        "requested_by": requested_by,
+        "ts": utc_now_iso(),
+    });
+    // <unix_nanos>-<8 hex>: unique + lexically ordered, same as Python.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = format!("{nanos}-{}", random_hex8());
+    let dir = spool_dir();
+    std::fs::create_dir_all(&dir)?;
+    // Temp file in the SAME dir, then atomic rename — the watcher must
+    // never observe a half-written command.
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(payload.to_string().as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, dir.join(format!("{name}.cmd.json"))).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(name)
+}
+
+/// Queue a `stack-rebuild` for noo-hostd.
+fn queue_background_rebuild(g: &Globals, args: &[String]) -> i32 {
+    if !hostd_up() {
         fail(
             g.json,
             ExitCode::Generic,
@@ -1266,46 +1302,16 @@ fn queue_background_rebuild(g: &Globals, args: &[String]) -> i32 {
         );
     }
 
-    let payload = serde_json::json!({
-        "op": "stack-rebuild",
-        "service": "stack",
-        "health_check": false,
-        "rollback": null,
-        "args": args,
-        "requested_by": "cli:mesh_rebuild",
-        "ts": utc_now_iso(),
-    });
-
-    // <unix_nanos>-<8 hex>: unique + lexically ordered, same as Python.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let name = format!("{nanos}-{}", random_hex8());
-    let dir = spool_dir();
-    let final_name = format!("{name}.cmd.json");
-
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(&dir)?;
-        // Temp file in the SAME dir, then atomic rename — the watcher must
-        // never observe a half-written command.
-        let tmp = dir.join(format!(".{name}.tmp"));
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(payload.to_string().as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, dir.join(&final_name)).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
-    };
-    if let Err(e) = write() {
-        fail(
+    let final_name = match write_spool_command("stack-rebuild", args, "cli:mesh_rebuild") {
+        Ok(name) => format!("{name}.cmd.json"),
+        Err(e) => fail(
             g.json,
             ExitCode::Generic,
             "error",
             &format!("Could not write the spool command: {e}"),
             None,
-        );
-    }
+        ),
+    };
 
     if g.json {
         print_json(&serde_json::json!({

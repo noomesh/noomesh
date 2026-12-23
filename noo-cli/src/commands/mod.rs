@@ -62,6 +62,7 @@ pub mod config;
 pub mod launch_render;
 pub mod bind_sources;
 pub mod grafana_door;
+pub mod gpu_recover;
 pub mod graph;
 pub mod walks;
 pub mod harrier_store;
