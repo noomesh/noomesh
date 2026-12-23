@@ -101,6 +101,45 @@ tokio::task_local! {
     /// named `noo_agent_message` and `noo_task_done`, so every task drew
     /// the CLI guide and the cluster guidance whatever its objective).
     static SELECTION_TEXT: String;
+    /// Where a node harness keeps what its task's current loop has used.
+    static LOOP_USED: UsedCell;
+}
+
+/// What a task's loop has used in the model calls that have FINISHED. A call
+/// still in flight has reported no count, so it is not in here.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LoopUsed {
+    pub model: String,
+    pub backend: String,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+}
+
+/// The current loop's [`LoopUsed`], readable after the loop is cut.
+pub type UsedCell = std::sync::Arc<std::sync::Mutex<Option<LoopUsed>>>;
+
+/// Run `fut` (a task's loops) with `cell` keeping the current loop's usage.
+pub async fn with_loop_used<F: std::future::Future>(cell: UsedCell, fut: F) -> F::Output {
+    LOOP_USED.scope(cell, fut).await
+}
+
+fn set_loop_used(used: Option<LoopUsed>) {
+    let _ = LOOP_USED.try_with(|cell| {
+        if let Ok(mut c) = cell.lock() {
+            *c = used;
+        }
+    });
+}
+
+/// The loop's usage so far, after a model call. Nothing outside
+/// [`with_loop_used`].
+pub(crate) fn note_loop_used(model: &str, backend: &str, prompt_tokens: u32, completion_tokens: u32) {
+    set_loop_used(Some(LoopUsed { model: model.to_string(), backend: backend.to_string(), prompt_tokens, completion_tokens }));
+}
+
+/// The loop ended by itself: its usage is its result's.
+pub(crate) fn clear_loop_used() {
+    set_loop_used(None);
 }
 
 /// Run `fut` (a whole coordinator turn) with `text` as the words that
@@ -149,4 +188,45 @@ pub async fn run_cloud(
         "conversation_id": conversation_id,
         "engine": "rust-cloud",
     }))
+}
+
+#[cfg(test)]
+mod loop_used_tests {
+    use super::*;
+
+    /// A cut loop leaves what its finished calls used; a loop that ended by
+    /// itself leaves nothing, so it is charged once.
+    #[tokio::test]
+    async fn a_cut_loop_leaves_its_usage_and_an_ended_one_none() {
+        note_loop_used("m", "vllm", 1, 1); // outside a task's loop: nothing
+        let cell = UsedCell::default();
+        let job = tokio::spawn(with_loop_used(cell.clone(), async {
+            note_loop_used("m", "vllm", 500, 20);
+            note_loop_used("m", "vllm", 900, 40);
+            std::future::pending::<()>().await;
+        }));
+        while cell.lock().unwrap().as_ref().is_none_or(|u| u.prompt_tokens < 900) {
+            tokio::task::yield_now().await;
+        }
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        let want = LoopUsed { model: "m".into(), backend: "vllm".into(), prompt_tokens: 900, completion_tokens: 40 };
+        assert_eq!(*cell.lock().unwrap(), Some(want));
+        with_loop_used(cell.clone(), async { clear_loop_used() }).await;
+        assert_eq!(*cell.lock().unwrap(), None);
+    }
+
+    /// The loop a task runs notes its usage after each model call, and the
+    /// runner clears it before it charges the loop's result.
+    #[test]
+    fn the_loop_notes_each_call_and_the_runner_clears_before_it_charges() {
+        let own = crate::test_src::own_code(include_str!("agent_loop.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn run_inner_bound<");
+        let judged = body.rfind("judge_call(rt, &mut usage").expect("counts a call");
+        let noted = body.find("super::note_loop_used(&backend.model, &backend.backend_type, usage.prompt_tokens, usage.completion_tokens);").expect("notes it");
+        assert!(judged < noted && noted < body.find("session.messages.push(assistant_msg);").expect("the call's message"));
+        let own = crate::test_src::own_code(include_str!("../tasks.rs"));
+        let runner = crate::test_src::fn_body(&own, "pub async fn run_task_loops<");
+        assert!(runner.find("clear_loop_used()").expect("clears") < runner.find("rt.loop_usage(").expect("charges"));
+    }
 }

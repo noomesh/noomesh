@@ -191,7 +191,8 @@ impl<'a> InProcessRuntime<'a> {
 
 impl TaskRuntime for InProcessRuntime<'_> {
     async fn checkpoint(&mut self, task_id: &str, loops: u32, note: Option<&str>, exhausted: bool) -> Result<String> {
-        crate::tasks::checkpoint(self.state, task_id, loops, note, exhausted).await
+        let after = crate::tasks::checkpoint(self.state, task_id, loops, note, exhausted).await?;
+        crate::tasks::recheck_owner(&self.state.db, task_id, after).await
     }
 
     async fn budget_check(&mut self, task_id: &str) -> Result<crate::task_budget::BudgetCheck> {

@@ -4285,6 +4285,7 @@ async fn run_inner_bound<R: HarnessRuntime>(
         };
 
         usage.total_latency_ms += iter_start.elapsed().as_millis() as u64;
+        super::note_loop_used(&backend.model, &backend.backend_type, usage.prompt_tokens, usage.completion_tokens);
         session.messages.push(assistant_msg);
 
         if tool_calls.is_empty() {

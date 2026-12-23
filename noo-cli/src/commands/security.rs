@@ -764,6 +764,46 @@ pub fn security_user_set_org(g: &Globals, args: &[String]) -> Result<i32, Unhand
     Ok(0)
 }
 
+/// What a disable did to the account's running work, from the gateway's
+/// `sweep`: one line when tasks were stopped, and a warning for each part
+/// that is not confirmed or could not be done. A sweep that had not ended when
+/// the gateway answered has no counts, and the line says where they will be.
+/// Empty from a gateway that sends none. `true` = a warning. Pure.
+fn sweep_lines(sweep: &Value) -> Vec<(bool, String)> {
+    match sweep["state"].as_str() {
+        Some("pending") => {
+            return vec![(true, "the account's tasks and harness door keys are still being stopped; the result is in the audit log as `user_set_disabled_sweep`".to_string())];
+        }
+        Some("failed") => {
+            return vec![(true, "the account is disabled, but stopping its tasks and harness door keys did not finish (see the gateway log)".to_string())];
+        }
+        _ => {}
+    }
+    let n = |k: &str| sweep[k].as_u64().unwrap_or(0);
+    let mut out = Vec::new();
+    if n("tasks_stopped") > 0 {
+        out.push((false, format!("{} task(s) stopped, {} running loop(s) cut", n("tasks_stopped"), n("loops_cut"))));
+    }
+    if n("cuts_unconfirmed") > 0 {
+        out.push((true, format!("{} cut(s) not confirmed by the node yet; at the latest those loops end at their next checkpoint", n("cuts_unconfirmed"))));
+    }
+    if sweep["complete"].as_bool() == Some(false) {
+        let failed: Vec<&str> = sweep["failed"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        out.push((true, format!("the account is disabled, but this could not be completed: {} (see the gateway log)", failed.join(", "))));
+    }
+    out
+}
+
+fn print_sweep(sweep: &Value) {
+    for (warning, line) in sweep_lines(sweep) {
+        if warning {
+            ui::warned(&line);
+        } else {
+            ui::done(&line);
+        }
+    }
+}
+
 /// `noo security user disable USERNAME [--yes/-y]` —
 /// POST /api/security/users/{u}/disable. Locks the account out at once;
 /// `user enable` undoes it. Confirms like every destructive verb.
@@ -781,6 +821,7 @@ pub fn security_user_disable(g: &Globals, args: &[String]) -> Result<i32, Unhand
         println!("{body}");
     } else {
         ui::done(&format!("user '{username}' disabled"));
+        print_sweep(&body["sweep"]);
         ui::guide(&[
             ("noo security user list", "shows the account as disabled"),
             (&format!("noo security user enable {username}"), "re-enables the account"),
@@ -3215,6 +3256,7 @@ pub fn security_service_key_revoke(g: &Globals, args: &[String]) -> Result<i32, 
         match body["user_id"].as_str() {
             Some(user) => {
                 ui::done(&format!("revoked {n} key(s) for '{consumer}' and disabled '{user}'"));
+                print_sweep(&body["sweep"]);
                 println!("{}", ui::note(
                     "tokens already issued stop working within ~10s — the account is \
                      re-checked on every request made with a delegated token",
@@ -4013,6 +4055,29 @@ mod parse_pin_tests {
         assert!(issued_client_hints(&[])[0].contains("/api/external"));
         for l in both.iter().chain(m.iter()).chain(op.iter()) {
             assert!(!l.contains("/mcp\""), "{l}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    #[test]
+    fn a_disable_says_what_it_stopped_and_what_it_could_not() {
+        assert!(sweep_lines(&Value::Null).is_empty(), "a gateway that sends none");
+        assert!(sweep_lines(&json!({"complete": true, "failed": [], "tasks_stopped": 0, "loops_cut": 0, "cuts_unconfirmed": 0})).is_empty());
+        let l = sweep_lines(&json!({"complete": true, "failed": [], "tasks_stopped": 3, "loops_cut": 1, "cuts_unconfirmed": 1}));
+        assert_eq!(l[0], (false, "3 task(s) stopped, 1 running loop(s) cut".to_string()));
+        assert!(l[1].0 && l[1].1.starts_with("1 cut(s) not confirmed"));
+        let l = sweep_lines(&json!({"complete": false, "failed": ["stop_tasks"], "tasks_stopped": null}));
+        assert!(l.len() == 1 && l[0].0 && l[0].1.contains("could not be completed: stop_tasks"), "{l:?}");
+        let l = sweep_lines(&json!({"state": "done", "complete": true, "failed": [], "tasks_stopped": 1, "loops_cut": 1, "cuts_unconfirmed": 0}));
+        assert_eq!(l, vec![(false, "1 task(s) stopped, 1 running loop(s) cut".to_string())]);
+        // Not ended: a warning, and no count.
+        for (state, says) in [("pending", "`user_set_disabled_sweep`"), ("failed", "did not finish")] {
+            let l = sweep_lines(&json!({"state": state}));
+            assert!(l.len() == 1 && l[0].0 && l[0].1.contains(says) && !l[0].1.contains("(s)"), "{l:?}");
         }
     }
 }

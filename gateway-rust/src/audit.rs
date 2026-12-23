@@ -248,6 +248,7 @@ pub(crate) enum AuditKind {
     UserProposalFailed,
     UserProposalFiled,
     UserSetDisabled,
+    UserSetDisabledSweep,
     UserSetOrg,
     UserSetPassword,
     UserSetRole,
@@ -391,6 +392,7 @@ impl AuditKind {
             Self::UserProposalFailed => "user_proposal_failed",
             Self::UserProposalFiled => "user_proposal_filed",
             Self::UserSetDisabled => "user_set_disabled",
+            Self::UserSetDisabledSweep => "user_set_disabled_sweep",
             Self::UserSetOrg => "user_set_org",
             Self::UserSetPassword => "user_set_password",
             Self::UserSetRole => "user_set_role",
@@ -537,6 +539,7 @@ impl AuditKind {
             Self::UserProposalFailed => Severity::Warning,
             Self::UserProposalFiled => Severity::Info,
             Self::UserSetDisabled => Severity::Info,
+            Self::UserSetDisabledSweep => Severity::Info,
             Self::UserSetOrg => Severity::Info,
             Self::UserSetPassword => Severity::Info,
             Self::UserSetRole => Severity::Info,
@@ -679,6 +682,7 @@ impl AuditKind {
             "user_proposal_failed" => Self::UserProposalFailed,
             "user_proposal_filed" => Self::UserProposalFiled,
             "user_set_disabled" => Self::UserSetDisabled,
+            "user_set_disabled_sweep" => Self::UserSetDisabledSweep,
             "user_set_org" => Self::UserSetOrg,
             "user_set_password" => Self::UserSetPassword,
             "user_set_role" => Self::UserSetRole,
@@ -822,6 +826,7 @@ impl AuditKind {
             Self::UserProposalFailed,
             Self::UserProposalFiled,
             Self::UserSetDisabled,
+            Self::UserSetDisabledSweep,
             Self::UserSetOrg,
             Self::UserSetPassword,
             Self::UserSetRole,
@@ -1348,6 +1353,7 @@ mod tests {
         "user_proposal_failed",
         "user_proposal_filed",
         "user_set_disabled",
+        "user_set_disabled_sweep",
         "user_set_org",
         "user_set_password",
         "user_set_role",
@@ -1377,7 +1383,7 @@ mod tests {
         let mut want: Vec<String> = PINNED.iter().map(|s| s.to_string()).collect();
         want.sort();
         assert_eq!(got, want, "a kind was renamed, added or dropped: edit PINNED on purpose");
-        assert_eq!(PINNED.len(), 135);
+        assert_eq!(PINNED.len(), 136);
     }
 
     #[test]

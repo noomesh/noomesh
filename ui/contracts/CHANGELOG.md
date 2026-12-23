@@ -8,6 +8,12 @@ prefix's owner minted). `POST /api/security/service-keys` and
 `/{consumer}/rotate` answer `400 {"code": "consumer_name_reserved"}` for a
 consumer name that begins with a reserved prefix. Additive.
 
+`POST /api/security/users/{username}/disable`, `POST /api/users/disable` (when it
+disables), `POST /api/security/service-keys/{consumer}/revoke-and-disable` and an
+approved `disable` proposal answer with `sweep`: `state` (`done`, `pending` or
+`failed`) and, when `done`, `complete`, `failed`, `tasks_stopped`, `loops_cut`,
+`cuts_unconfirmed` and `door_keys_revoked`. Additive.
+
 ## 2026-12-21
 
 Added `POST /api/mcp/servers/{id}/upgrade` (operator only): confirm, or with
