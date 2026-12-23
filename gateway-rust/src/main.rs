@@ -72,6 +72,8 @@ mod harness;
 mod harness_main;
 mod tasks;
 #[cfg(test)]
+mod test_bus;
+#[cfg(test)]
 mod test_src;
 #[cfg(test)]
 mod timer_ratchet;

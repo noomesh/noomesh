@@ -1086,6 +1086,21 @@ mod tests {
         assert!(e.starts_with("the node agent's skill answer has no exit_code"), "{e}");
     }
 
+    /// When nobody can say whose the conversation is, the caller gets the 503
+    /// and no role runs. Needs no database: this one never answers.
+    #[tokio::test]
+    async fn an_agent_run_is_a_503_when_the_conversation_store_does_not_answer() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::ops::tests::dead_pool();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db).await.expect("state"));
+        let body = json!({"prompt": "hello", "conversation_id": "3f2a9c10-1111-4222-8333-444455556666"});
+        let answer = agent_run(State(state), Some(Extension(crate::auth::AuthActor("alice".into()))), None, None, Json(body)).await;
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(answer.into_body(), 64 * 1024).await.expect("body");
+        let said: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(said["code"], "conversation_store_unavailable", "{said}");
+    }
+
     fn jwt(sub: &str, role: Role, harness: Option<&str>) -> Option<Extension<RequesterCtx>> {
         Some(Extension(RequesterCtx {
             sub: sub.into(),

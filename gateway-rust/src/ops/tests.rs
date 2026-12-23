@@ -61,6 +61,15 @@ pub(crate) async fn scratch(test: &str) -> Option<PgPool> {
     Some(sqlx::postgres::PgPoolOptions::new().max_connections(8).connect_with(opts).await.expect("connect scratch"))
 }
 
+/// A pool whose database never answers: what a caller does when it cannot
+/// read, with no database needed.
+pub(crate) fn dead_pool() -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+        .expect("lazy pool")
+}
+
 pub(crate) async fn account(db: &PgPool, name: &str, role: Role) -> RequesterCtx {
     sqlx::query("INSERT INTO noo_users (username, hashed_password, scopes) VALUES ($1, 'x', '[\"read\"]') ON CONFLICT DO NOTHING")
         .bind(name)

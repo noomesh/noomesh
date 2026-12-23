@@ -1,5 +1,11 @@
 # Contract changes
 
+## 2026-12-23
+
+`POST /api/tasks/stop` cuts the loops in flight of the tasks it stopped and
+answers with `sweep`: `state` (`done`, `pending` or `failed`) and, when `done`,
+`loops_cut` and `cuts_unconfirmed`. Additive.
+
 ## 2026-12-22
 
 `GET /api/security/service-keys` gains `reserved_prefix` on each key: the

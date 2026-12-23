@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 
 use crate::coordinator::TaskRuntime;
+use crate::repo::tasks::Stopped;
 use crate::state::AppState;
 
 pub const STATES: &[&str] = &["open", "running", "checkpointed", "done", "failed", "stopped"];
@@ -482,19 +483,10 @@ pub async fn list_via(db: &sqlx::PgPool, owner: &str, via: &str, state: Option<&
 }
 
 /// Stop every unfinished task of `owner` that was created `via`: "revoke this
-/// add-on's background work". Each goes through [`stop_with`], the single stop
-/// path (it records the `revoked` event), so it is honoured at the task's next
-/// checkpoint like any stop. Returns the ids it stopped.
-pub async fn stop_via(db: &sqlx::PgPool, owner: &str, via: &str) -> Result<Vec<String>> {
-    let live: Vec<uuid::Uuid> = crate::repo::tasks::live_ids_via(db, owner, via).await?;
-    let mut stopped = Vec::new();
-    for id in live {
-        let id = id.to_string();
-        if stop_with(db, &id, "background_revoked").await? {
-            stopped.push(id);
-        }
-    }
-    Ok(stopped)
+/// add-on's background work". One statement stops them all; the caller then
+/// hands what it returns to [`cut_stopped`].
+pub async fn stop_via(db: &sqlx::PgPool, owner: &str, via: &str) -> Result<Vec<Stopped>> {
+    Ok(crate::repo::tasks::stop_all_of_owner(db, owner, Some(via)).await?)
 }
 
 /// How long an `Idempotency-Key` is remembered.
@@ -796,6 +788,12 @@ impl Cut {
             Cut::NotSent => "not_sent",
         }
     }
+
+    /// Did the harness confirm the cut? Only then may anything say the loop
+    /// was cut.
+    pub fn confirmed(self) -> bool {
+        self == Cut::Confirmed
+    }
 }
 
 /// Read a harness's reply to a stop: `{"cut": bool}`. Anything else confirms
@@ -831,7 +829,7 @@ pub async fn send_cut(state: &AppState, node: Option<&str>, was: &str, id: &str)
     answer
 }
 
-/// What stopping an account's tasks did.
+/// What stopping several of an account's tasks did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AccountStop {
     /// Tasks stopped.
@@ -843,13 +841,43 @@ pub struct AccountStop {
 }
 
 impl AccountStop {
-    fn of(cuts: &[Cut]) -> Self {
+    pub fn of(cuts: &[Cut]) -> Self {
         Self {
             stopped: cuts.len(),
-            cut: cuts.iter().filter(|c| **c == Cut::Confirmed).count(),
+            cut: cuts.iter().filter(|c| c.confirmed()).count(),
             unconfirmed: cuts.iter().filter(|c| matches!(c, Cut::Unconfirmed | Cut::NotSent)).count(),
         }
     }
+}
+
+/// How many cuts a sweep has waiting for a harness's answer at once.
+pub const CUTS_AT_ONCE: usize = 16;
+
+/// Cut the loop in flight of each task a sweep just stopped, and record why
+/// each was stopped (`reason`: a `revoked` event, then the final `state`).
+/// Every row is stopped before this is called, so a slot a cut frees finds
+/// none of them queued. At most [`CUTS_AT_ONCE`] cuts wait for an answer at a
+/// time, each for at most 3 s; the events are written beside them and take
+/// their own time. One [`Cut`] per task, in order.
+pub async fn cut_stopped(state: &AppState, tasks: &[Stopped], reason: &str) -> Vec<Cut> {
+    use futures::StreamExt as _;
+    // Built first, so the stream holds futures and not a closure over `&T`,
+    // which would not be `Send`.
+    let mut cuts = Vec::with_capacity(tasks.len());
+    for (id, node, was) in tasks {
+        cuts.push(async move { send_cut(state, node.as_deref(), was, &id.to_string()).await });
+    }
+    let events = async {
+        for (id, _, _) in tasks {
+            let id = id.to_string();
+            crate::task_events::emit_revoked(&state.db, &id, reason).await;
+            crate::task_events::emit_final_state(&state.db, &id, Some(reason)).await;
+        }
+    };
+    // In order: a caller pairs each cut with its task by position.
+    let cuts = futures::stream::iter(cuts).buffered(CUTS_AT_ONCE).collect::<Vec<Cut>>();
+    let (cuts, ()) = tokio::join!(cuts, events);
+    cuts
 }
 
 /// An account was DISABLED: stop every live task it owns, in one statement,
@@ -859,18 +887,8 @@ impl AccountStop {
 /// where it reads that it is stopped. `Err`: the tasks could not be stopped;
 /// none was (each is refused at its next start or checkpoint).
 pub async fn stop_account_tasks(state: &AppState, owner: &str) -> Result<AccountStop> {
-    let tasks = crate::repo::tasks::stop_all_of_owner(&state.db, owner).await.context("the account's tasks could not be stopped")?;
-    let cuts = futures::future::join_all(tasks.iter().map(|(id, node, was)| async move {
-        send_cut(state, node.as_deref(), was, &id.to_string()).await
-    }));
-    let events = async {
-        for (id, _, _) in &tasks {
-            let id = id.to_string();
-            crate::task_events::emit_revoked(&state.db, &id, "account_disabled").await;
-            crate::task_events::emit_final_state(&state.db, &id, Some("account_disabled")).await;
-        }
-    };
-    let (cuts, ()) = tokio::join!(cuts, events);
+    let tasks = crate::repo::tasks::stop_all_of_owner(&state.db, owner, None).await.context("the account's tasks could not be stopped")?;
+    let cuts = cut_stopped(state, &tasks, "account_disabled").await;
     let done = AccountStop::of(&cuts);
     tracing::info!(event = "account_tasks_stopped", user = owner, stopped = done.stopped, cut = done.cut, unconfirmed = done.unconfirmed, "task: a disabled account's tasks stopped");
     Ok(done)
@@ -971,9 +989,9 @@ pub async fn stop(db: &sqlx::PgPool, id: &str) -> Result<bool> {
 
 /// Stop a live task, telling an add-on why (i143 D): a `revoked {reason}`
 /// event, then the state change, then the final `state` event.
-/// `reason` is `stopped_by_owner` | `background_revoked` | `account_disabled`.
-/// Every stop path goes through here so the final `state` event always
-/// follows the revoked one.
+/// `reason` is `stopped_by_owner` | `account_disabled`. A sweep over several
+/// tasks stops their rows in one statement and records the same two events, in
+/// the same order, in [`cut_stopped`].
 pub async fn stop_with(db: &sqlx::PgPool, id: &str, reason: &str) -> Result<bool> {
     let uuid = uuid::Uuid::parse_str(id)?;
     let live: Option<String> = crate::repo::tasks::live_state_of(db, uuid).await?;
@@ -2391,6 +2409,14 @@ mod cut_tests {
     }
 
     #[test]
+    fn only_a_confirmed_cut_counts_as_cut() {
+        assert!(Cut::Confirmed.confirmed());
+        for other in [Cut::NotRunning, Cut::NotHeld, Cut::Unconfirmed, Cut::NotSent] {
+            assert!(!other.confirmed(), "{other:?}");
+        }
+    }
+
+    #[test]
     fn an_accounts_stop_counts_confirmed_and_unconfirmed_cuts() {
         let got = AccountStop::of(&[Cut::NotRunning, Cut::Confirmed, Cut::Confirmed, Cut::NotHeld, Cut::Unconfirmed, Cut::NotSent]);
         assert_eq!(got, AccountStop { stopped: 6, cut: 2, unconfirmed: 2 });
@@ -2432,10 +2458,13 @@ mod cut_tests {
     fn a_disabled_accounts_tasks_are_all_stopped_before_any_is_cut() {
         let own = crate::test_src::own_code(include_str!("tasks.rs"));
         let body = crate::test_src::fn_body(&own, "pub async fn stop_account_tasks(");
-        let stop = body.find("let tasks = crate::repo::tasks::stop_all_of_owner(&state.db, owner).await").expect("one stop for all");
-        let cut = body.find("send_cut(state, node.as_deref(), was,").expect("the loop in flight is cut");
-        assert!(stop < cut && body[stop..cut].contains("tasks.iter()"), "stop all, then cut what was stopped");
+        let stop = body.find("let tasks = crate::repo::tasks::stop_all_of_owner(&state.db, owner, None).await").expect("one stop for all");
+        let cut = body.find("cut_stopped(state, &tasks, \"account_disabled\").await").expect("the loops in flight are cut");
+        assert!(stop < cut, "stop all, then cut what was stopped");
         assert_eq!(body.matches("crate::repo::tasks::").count(), 1, "no earlier listing");
+        let body = crate::test_src::fn_body(&own, "pub async fn cut_stopped(");
+        assert!(body.contains("for (id, node, was) in tasks {") && body.contains("send_cut(state, node.as_deref(), was,"), "each is cut");
+        assert!(body.contains(".buffered(CUTS_AT_ONCE)") && !body.contains("buffer_unordered"), "a bounded number at once, in order");
         assert!(body.find("emit_revoked(").unwrap() < body.find("emit_final_state(").unwrap(), "the reason, then the final state");
     }
 
@@ -2452,14 +2481,7 @@ mod start_guard_tests {
     //! ended is not started again.
     use super::*;
     use crate::auth::Role;
-    use crate::ops::tests::{scratch, DB_LOCK};
-
-    fn dead_pool() -> sqlx::PgPool {
-        sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_millis(200))
-            .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
-            .expect("lazy pool")
-    }
+    use crate::ops::tests::{dead_pool, scratch, DB_LOCK};
 
     fn task_of(owner: Option<&str>) -> Task {
         Task {

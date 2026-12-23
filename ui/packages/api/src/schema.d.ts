@@ -10102,7 +10102,7 @@ export interface paths {
         put?: never;
         /**
          * Create stop
-         * @description [native] Revoke background work: stop every unfinished task the caller owns that was created `via` an add-on. The owner, or that add-on's own delegated token, stops the caller's; an operator may name another person with `user`.
+         * @description [native] Revoke background work: stop every unfinished task the caller owns that was created `via` an add-on, and cut each loop in flight on a node's harness. All are stopped before any is cut. `sweep` says what the cuts did: `state` (`done`, `pending` when they outlast the wait, `failed`) and, when `done`, `loops_cut` (confirmed) and `cuts_unconfirmed`. The owner, or that add-on's own delegated token, stops the caller's; an operator may name another person with `user`.
          */
         post: operations["tasks_stop_via"];
         delete?: never;

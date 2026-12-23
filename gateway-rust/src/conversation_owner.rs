@@ -438,7 +438,79 @@ mod tests {
         assert_eq!(fixtures::conversation(&db, id).await, before);
         rt.save_message(&c.stored, "user", "from a shared space", None, Some(&alice)).await.expect("no account turn is running");
         assert_eq!(fixtures::entries(&db, id).await.len(), 3);
+
+        // A tool call is stored by a task of its own. The second is no account
+        // turn's, so it is stored; it starts after the first, and its result is
+        // the last entry it writes.
+        let args = serde_json::json!({});
+        c.scope(async { rt.record_tool_call(&c.stored, "late_tool", &args, true, "out", None, 1).await }).await;
+        rt.record_tool_call(&c.stored, "control_tool", &args, true, "control result", None, 1).await;
+        let recorded = |e: &(String, String, Value)| e.0 == "tool_result" && e.1 == "control result";
+        let mut stored = fixtures::entries(&db, id).await;
+        for _ in 0..200 {
+            if stored.iter().any(recorded) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            stored = fixtures::entries(&db, id).await;
+        }
+        assert!(stored.iter().any(recorded), "{stored:?}");
+        assert!(!stored.iter().any(|e| e.1.contains("late_tool")), "{stored:?}");
         cleanup(&db, &[&alice, &bob]).await;
+    }
+
+    /// With no answer from the store there is no conversation to run a turn
+    /// in, for an account or a machine, and the answer is a 503. Needs no
+    /// database: this one never answers.
+    #[tokio::test]
+    async fn no_turn_has_a_conversation_when_the_store_does_not_answer() {
+        let state = state(&crate::ops::tests::dead_pool()).await;
+        let id = Uuid::new_v4().to_string();
+        for caller in [TurnCaller::account("alice"), TurnCaller::Machine("key:ci".into())] {
+            for presented in [id.as_str(), "cli-1"] {
+                let e = turn_conversation(&state, &caller, Some(presented)).await.expect_err("nobody can say whose it is");
+                let answer = unavailable(&e);
+                assert_eq!(answer.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                let body = axum::body::to_bytes(answer.into_body(), 64 * 1024).await.expect("body");
+                let said: Value = serde_json::from_slice(&body).expect("json");
+                assert_eq!(said["code"], "conversation_store_unavailable", "{said}");
+            }
+        }
+    }
+
+    /// The conversation derived for alice from bob's id is hers only while its
+    /// row is: once it is another account's, her turn runs in a new one.
+    #[tokio::test]
+    async fn a_derived_conversation_of_another_account_is_not_continued() {
+        let Some(db) = database().await else { return };
+        let (alice, bob) = (user(&db).await, user(&db).await);
+        let a = TurnCaller::account(&alice);
+        let id = Uuid::new_v4().to_string();
+        assert!(resolve(&db, KEY, &TurnCaller::account(&bob), &id).await.unwrap().1);
+        let (derived, _) = resolve(&db, KEY, &a, &id).await.unwrap();
+        fixtures::set_owner(&db, Uuid::parse_str(&derived).unwrap(), &bob).await;
+        let (third, _) = resolve(&db, KEY, &a, &id).await.unwrap();
+        assert!(third != derived && third != id, "{third}");
+        assert!(Uuid::parse_str(&third).is_ok());
+        cleanup(&db, &[&alice, &bob]).await;
+    }
+
+    /// A conversation created by this turn starts with no cached session; one
+    /// that was already there keeps its own.
+    #[tokio::test]
+    async fn a_new_conversation_starts_with_no_cached_session() {
+        let Some(db) = database().await else { return };
+        let state = state(&db).await;
+        let alice = user(&db).await;
+        let id = Uuid::new_v4().to_string();
+        for (cached_after, why) in [(false, "the row is new"), (true, "the row was there")] {
+            let session = crate::session::Session::new(id.clone(), "dashboard".into());
+            state.session_cache.write().await.insert(id.clone(), crate::state::CachedSession { session, last_access: std::time::Instant::now() });
+            let c = turn_conversation(&state, &TurnCaller::account(&alice), Some(&id)).await.unwrap();
+            assert_eq!(c.stored, id);
+            assert_eq!(state.session_cache.read().await.contains_key(&id), cached_after, "{why}");
+        }
+        cleanup(&db, &[&alice]).await;
     }
 
     #[tokio::test]
@@ -578,8 +650,37 @@ mod tests {
         out
     }
 
+    /// Whether the match on `turn_conversation(..)` that `asked` starts with
+    /// leaves on `Err`: a route returns the 503, the socket loop tells the
+    /// client and goes on to the next message.
+    fn leaves_when_unresolved(asked: &str) -> bool {
+        const ARM: &str = "Err(e) =>";
+        let Some(at) = asked.find(ARM) else { return false };
+        // The first `Err` arm is this match's own: no statement ends before it.
+        if asked[..at].contains(';') {
+            return false;
+        }
+        let arm = asked[at + ARM.len()..].trim_start();
+        if !arm.starts_with('{') {
+            return arm.starts_with("return crate::conversation_owner::unavailable(&e),");
+        }
+        let block = crate::test_src::fn_body(&asked[at..], ARM);
+        block.contains(".send_event(\"error\"") && block.strip_suffix('}').is_some_and(|b| b.trim_end().ends_with("continue;"))
+    }
+
+    #[test]
+    fn an_arm_that_goes_on_to_the_turn_is_told_from_one_that_leaves() {
+        let asked = |arm: &str| format!("turn_conversation(&state, &caller, None).await {{ Ok(c) => c, {arm} }}; run();");
+        assert!(leaves_when_unresolved(&asked("Err(e) => return crate::conversation_owner::unavailable(&e),")));
+        assert!(leaves_when_unresolved(&asked("Err(e) => { w.send_event(\"error\", why).await; continue; }")));
+        assert!(!leaves_when_unresolved(&asked("Err(e) => { log(&e); continue; }")), "the client is not told");
+        assert!(!leaves_when_unresolved(&asked("Err(e) => { w.send_event(\"error\", why).await; fallback() }")));
+        assert!(!leaves_when_unresolved(&asked("Err(e) => { w.send_event(\"error\", why).await; if x { continue; } fallback() }")));
+        assert!(!leaves_when_unresolved("turn_conversation(&state, &caller, None).await.unwrap_or(c); match x { Err(e) => return crate::conversation_owner::unavailable(&e), }"));
+    }
+
     /// Every caller of the coordinator either resolves the conversation first
-    /// and runs in the stored one, or is named in [`EXEMPT`] with its reason.
+    /// (and runs nothing when it cannot) and runs in the stored one, or is named in [`EXEMPT`] with its reason.
     #[test]
     fn every_caller_of_the_coordinator_resolves_or_is_exempt() {
         let call = regex::Regex::new(r"\bcoordinator::run\w*\(|\brun_agent\(").unwrap();
@@ -603,6 +704,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("{file} {f} runs a turn without resolving its conversation; resolve it, or name it in EXEMPT with the reason"));
                 let runs = body.find(m.as_str()).expect("the call");
                 assert!(asked < runs, "{file} {f}: resolve before the turn");
+                assert!(leaves_when_unresolved(&body[asked..runs]), "{file} {f}: no turn runs when its conversation is not resolved");
                 assert!(body[asked..runs].contains("conversation.scope("), "{file} {f}: the turn runs in the conversation's scope");
                 let args: String = body[runs..].chars().take(260).collect();
                 assert!(args.contains("&conversation.stored"), "{file} {f}: the turn runs in the stored conversation: {args}");
