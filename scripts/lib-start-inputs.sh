@@ -122,6 +122,9 @@ start_inputs_prepare() {
         0) COMPOSE_FILES="$COMPOSE_FILES -f $START_INPUTS_OVERRIDE" ;;
         3) echo "       Nothing was started. The key only lets the start tell which secret and config files changed." >&2
            echo "       Fix its owner/mode (chmod 600 $(start_inputs_key_file)), or remove it: the next start makes a new one and recreates every container once." >&2
+           # Said: noomesh-start.sh's EXIT trap adds no line of its own.
+           # shellcheck disable=SC2034
+           NOO_EXIT_SAID=1
            return 1 ;;
         *) START_UP_FORCE="--force-recreate"
            ui_note "could not fingerprint the services' inputs (exit $_rc), so every container is recreated" ;;
@@ -262,7 +265,11 @@ start_inputs_named_up() {
     else
         docker compose $COMPOSE_FILES $PROFILE_ARGS up -d $START_UP_FORCE "$@" || _rc=$?
     fi
-    if [ "$_rc" -ne 0 ]; then rm -f "$_b" "$_a"; return "$_rc"; fi
+    if [ "$_rc" -ne 0 ]; then
+        NOO_EXIT_SAID=1  # compose or the staged up printed the reason
+        rm -f "$_b" "$_a"
+        return "$_rc"
+    fi
     start_inputs_snapshot "$_a"
     start_inputs_report "$_b" "$_a"
     return 0

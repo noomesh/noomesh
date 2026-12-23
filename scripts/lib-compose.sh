@@ -58,6 +58,12 @@ fi
 # status. Past the deadline: send TERM then KILL (it may not die; fine), do
 # NOT wait, do not read a pipe the child holds, remove the temp dir (the child
 # may keep the unlinked files) and return 124 = "stuck". POSIX sh.
+#
+# Callers run under `set -e`, and a failing nvidia-smi is an answer, not an
+# error: every command here that may fail has its status taken with `||`. The
+# background subshell inherits -e too, and must live to write the status file
+# or a failure in 10 ms would read as "no answer" at the deadline. Under
+# `set -e` take the status as `rc=0; _noo_nvidia_smi_bounded ... || rc=$?`.
 _noo_nvidia_smi_bounded() {
     case "${1:-}" in
         ''|*[!0-9]*) echo "_noo_nvidia_smi_bounded: the first argument is the deadline in seconds" >&2; return 2 ;;
@@ -69,8 +75,9 @@ _noo_nvidia_smi_bounded() {
         nvidia-smi "$@" >"$_nsb_dir/out" 2>&1 </dev/null &
         _nsb_child=$!
         echo "$_nsb_child" >"$_nsb_dir/pid"
-        wait "$_nsb_child"
-        echo "$?" >"$_nsb_dir/rc.tmp" && mv "$_nsb_dir/rc.tmp" "$_nsb_dir/rc"
+        _nsb_rc=0
+        wait "$_nsb_child" || _nsb_rc=$?
+        echo "$_nsb_rc" >"$_nsb_dir/rc.tmp" && mv "$_nsb_dir/rc.tmp" "$_nsb_dir/rc"
     ) >/dev/null 2>&1 </dev/null &
     _nsb_sub=$!
     # Not "disown": dash has none, and a bash job-table entry is harmless.
@@ -81,17 +88,17 @@ _noo_nvidia_smi_bounded() {
     done
     if [ -f "$_nsb_dir/rc" ]; then
         _nsb_rc="$(cat "$_nsb_dir/rc")"
-        cat "$_nsb_dir/out" 2>/dev/null
-        rm -rf "$_nsb_dir"
-        wait "$_nsb_sub" 2>/dev/null
+        cat "$_nsb_dir/out" 2>/dev/null || :
+        rm -rf "$_nsb_dir" || :
+        wait "$_nsb_sub" 2>/dev/null || :
         return "$_nsb_rc"
     fi
-    _nsb_child="$(cat "$_nsb_dir/pid" 2>/dev/null)"
+    _nsb_child="$(cat "$_nsb_dir/pid" 2>/dev/null)" || _nsb_child=""
     for _nsb_sig in TERM KILL; do
-        [ -n "$_nsb_child" ] && kill "-$_nsb_sig" "$_nsb_child" 2>/dev/null
-        kill "-$_nsb_sig" "$_nsb_sub" 2>/dev/null
+        [ -z "$_nsb_child" ] || kill "-$_nsb_sig" "$_nsb_child" 2>/dev/null || :
+        kill "-$_nsb_sig" "$_nsb_sub" 2>/dev/null || :
     done
-    rm -rf "$_nsb_dir"
+    rm -rf "$_nsb_dir" || :
     return 124
 }
 
@@ -123,17 +130,17 @@ _compose_gpu_state() {
     echo "$_NOO_GPU_STATE"
 }
 
-# Fill _NOO_GPU_STATE (once) in the calling shell. No output.
+# Fill _NOO_GPU_STATE (once) in the calling shell. No output. Always returns
+# 0: a launcher under `set -e` calls it as a plain command.
 _compose_gpu_probe() {
     case "${NOO_COMPOSE_GPU:-}" in 1|0) return 0 ;; esac
     [ -n "$_NOO_GPU_STATE" ] && return 0
     if command -v nvidia-smi >/dev/null 2>&1; then
         _noo_gpu_secs=5
-        _noo_nvidia_smi_bounded "$_noo_gpu_secs" -L >/dev/null 2>&1
-        _noo_gpu_rc=$?
+        _noo_gpu_rc=0
+        _noo_nvidia_smi_bounded "$_noo_gpu_secs" -L >/dev/null 2>&1 || _noo_gpu_rc=$?
         if [ "$_noo_gpu_rc" -eq 0 ]; then
-            _noo_gpu_q="$(_noo_nvidia_smi_bounded "$_noo_gpu_secs" --query-gpu=index --format=csv,noheader 2>&1)"
-            _noo_gpu_rc=$?
+            _noo_gpu_q="$(_noo_nvidia_smi_bounded "$_noo_gpu_secs" --query-gpu=index --format=csv,noheader 2>&1)" || _noo_gpu_rc=$?
         fi
         if [ "$_noo_gpu_rc" -eq 124 ]; then
             _NOO_GPU_STATE=busy

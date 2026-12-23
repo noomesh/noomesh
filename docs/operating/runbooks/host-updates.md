@@ -196,6 +196,14 @@ from the node itself.
 
 ### If the GPU does not answer when the stack starts
 
+`noo stack start` asks `nvidia-smi` about the card first. When the driver is
+installed and cannot read its card, the launcher prints "the NVIDIA driver lost
+the GPU", leaves the GPU embed overlay out, so the embedder starts on CPU, and
+goes on with the start. Reboot the host to get the GPU back, then run
+`noo stack start`. A launcher that stops on a command that failed ends with
+one line, `ERROR: the launcher stopped (exit N) at …`, naming the script line
+and the command.
+
 A GPU fault at container start (the CDI error `error getting device handle
 for index '0': Unknown Error`, an `nvidia-container-cli` or NVML error) holds
 only the services that need the GPU. The launcher names each one ("… is
