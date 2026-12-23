@@ -796,7 +796,8 @@ sudo chgrp 65532 noomesh.yaml && sudo chmod 660 noomesh.yaml" >&2
 . "$(dirname "$0")/lib-compose.sh"
 _compose_gpu_probe   # in THIS shell, so the notice below reuses the answer
 COMPOSE_FILES="$(compose_file_args .)"
-compose_gpu_notice
+# shellcheck disable=SC2086
+compose_gpu_notice $COMPOSE_FILES ${PROFILE_ARGS:-} -- ${SERVICES[@]+"${SERVICES[@]}"}
 # Every add-on service compose renders must run exactly its verified pin,
 # whether or not this start pulls (empty render = refusal). Dist only.
 if [ -n "${DIST_TAG:-}" ]; then
@@ -974,6 +975,9 @@ require_compose_v2 || exit 1
     compose_active_services $COMPOSE_FILES $PROFILE_ARGS
     ACTIVE_SVCS="$COMPOSE_OUT"
     GPU_SCALE=""
+    # What the GPU record is judged on: the exporter stays in it when only the
+    # GPU's state keeps it out (lib-compose.sh compose_record_gpu).
+    GPU_WANTED_SVCS="$ACTIVE_SVCS"
     if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia; then
         if printf '%s\n' "$ACTIVE_SVCS" | grep -qx nvidia-exporter; then
             GPU_SCALE="--scale nvidia-exporter=0"
@@ -982,6 +986,15 @@ require_compose_v2 || exit 1
             ACTIVE_SVCS="$(printf '%s\n' "$ACTIVE_SVCS" | grep -vx nvidia-exporter)"
         fi
         echo "  (no nvidia container runtime — skipping noo-nvidia-exporter)"
+        GPU_WANTED_SVCS="$ACTIVE_SVCS"
+    elif compose_gpu_lost; then
+        # The exporter could only fail. Out of $ACTIVE_SVCS, so nothing below
+        # waits for it.
+        if printf '%s\n' "$ACTIVE_SVCS" | grep -qx nvidia-exporter; then
+            GPU_SCALE="--scale nvidia-exporter=0"
+            ACTIVE_SVCS="$(printf '%s\n' "$ACTIVE_SVCS" | grep -vx nvidia-exporter)"
+            echo "  (the GPU cannot be read — skipping noo-nvidia-exporter)"
+        fi
     fi
 
     # The containerised node-agent CANNOT WORK: an earlier change removed
@@ -1071,6 +1084,7 @@ require_compose_v2 || exit 1
     # `up`: everything else is started and the launcher exits
     # $NOO_EXIT_STACK_PARTIAL (75) after the guard below has run.
     start_inputs_full_up $BUILD_FLAG $GPU_SCALE $AGENT_SCALE $ADDON_HOLD_SCALE || _up_rc=$?
+    compose_record_gpu . all "${_up_rc:-0}" "$GPU_WANTED_SVCS" || :
     if [ "${_up_rc:-0}" -ne 0 ] && [ "${_up_rc:-0}" -ne "$NOO_EXIT_STACK_PARTIAL" ]; then exit "$_up_rc"; fi
     # Report, never reap: a container no compose file of this install declares
     # (186b). Exit status unchanged; `--remove-orphans` is not passed to any `up`.
@@ -1175,6 +1189,7 @@ else
     # The same `noo.inputs` labels as a full start, so naming a service does
     # not drop its label (and recreate it again on the next full start).
     start_inputs_named_up "${SERVICES[@]}"
+    compose_record_gpu . named 0 "${SERVICES[*]}" || :
     NOO_CREATED_GUARD_SERVICES="${SERVICES[*]}" noo_created_guard $(noo_stack_ps_ids "${SERVICES[@]}")
     [ -n "$_dropped" ] && exit "$NOO_EXIT_STACK_PARTIAL"
 fi

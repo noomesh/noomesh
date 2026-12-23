@@ -137,6 +137,10 @@ node-agent-go/bin/
 # The launcher's record of the services this stack runs (lib-compose.sh
 # compose_record_active), read by `noo cluster verify`.
 /.noo-stack-services
+# The launcher's record of the services that run without the GPU they want
+# (lib-compose.sh compose_record_gpu).
+/.noo-gpu-degraded
+/.noo-gpu-degraded.tmp.*
 /.noo-addon-routes/
 
 # Local per-developer git-hooks directory (not shared across team)

@@ -254,6 +254,10 @@ def test_a_bare_list_line_still_removes(tmp_path: Path) -> None:
 @pytest.mark.parametrize("name", ["noomesh-start.sh", "noomesh-restart.sh", "noomesh-rebuild.sh"])
 def test_the_launcher_removes_retired_before_its_whole_stack_up(name: str) -> None:
     text = (SCRIPTS / name).read_text()
+    # The body of restart_recreate_on_cpu is an `up` of the embedder and its
+    # door, not of the whole stack.
+    text, cut = re.subn(r"^restart_recreate_on_cpu\(\) \(\n.*?^\)\n", "", text, flags=re.M | re.S)
+    assert cut == (name == "noomesh-restart.sh"), name
     lines = [l for l in text.splitlines() if not l.strip().startswith("#")]
     call = next((i for i, l in enumerate(lines) if "compose_remove_retired" in l), None)
     report = next((i for i, l in enumerate(lines) if "compose_report_undeclared" in l), None)

@@ -70,6 +70,7 @@ def _restart(tmp: Path, *, exists: bool, dead: bool = False) -> tuple[subprocess
     (work / ".env").write_text(f"NOO_DATA_ROOT={tmp / 'data'}\nNOO_BIND_MODE=local\nNOO_SECRETS_BACKEND=sops\n")
     env = {
         "PATH": f"{bindir}:{os.environ['PATH']}",
+        "NOO_NVIDIA_SMI_PATHS": "",
         "HOME": str(tmp),
         "LOGF": str(tmp / "log"),
         "STATE": str(state),

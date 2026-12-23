@@ -52,7 +52,7 @@ def _env(tmp_path: Path, smi: str | None) -> dict:
             (tools / t).symlink_to(src)
     tmp = tmp_path / "tmp"
     tmp.mkdir(exist_ok=True)
-    return {"PATH": f"{bindir}:{tools}", "HOME": str(tmp_path), "TMPDIR": str(tmp)}
+    return {"PATH": f"{bindir}:{tools}", "HOME": str(tmp_path), "TMPDIR": str(tmp), "NOO_NVIDIA_SMI_PATHS": ""}
 
 
 def _run(tmp_path: Path, smi: str | None, fn: str, shell: str = "/bin/bash"):

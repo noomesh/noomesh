@@ -99,6 +99,7 @@ def _install(tmp: Path, lock: str | None) -> tuple[Path, dict[str, str]]:
         "NOO_BIND_MODE=local\nNOO_SECRETS_BACKEND=sops\n")
     env = {
         "PATH": f"{bindir}:{os.environ['PATH']}",
+        "NOO_NVIDIA_SMI_PATHS": "",
         "HOME": str(tmp),
         "LOGF": str(tmp / "log"),
         "ENVDUMP": str(tmp / "env-at-up"),

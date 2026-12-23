@@ -198,9 +198,51 @@ from the node itself.
 
 `noo stack start` asks `nvidia-smi` about the card first. When the driver is
 installed and cannot read its card, the launcher prints "the NVIDIA driver lost
-the GPU", leaves the GPU embed overlay out, so the embedder starts on CPU, and
-goes on with the start. Reboot the host to get the GPU back, then run
-`noo stack start`. A launcher that stops on a command that failed ends with
+the GPU" and goes on without it: `nvidia-exporter` is left out, and the start
+exits 0 once the rest is up. On the standalone profile the main embedder
+(`ollama-embed`) starts on CPU; it, and any chat model it serves, then answers
+more slowly. A controller profile has no `ollama-embed`, and its GPU tier
+services are not started while the card cannot be read. Reboot the host to get
+the GPU back, then run `noo stack start`: once the card answers, that start puts
+the embedder back on the GPU and brings the exporter up. Until such a start
+runs, the embedder stays on CPU.
+
+`noo stack restart` recreates an embedder made for the GPU on CPU and restarts
+the other services as they are. If the embedder cannot be recreated, the others
+are still restarted and the command names it and exits non-zero.
+
+The launcher records what it left without the GPU in `.noo-gpu-degraded` in the
+install directory, one line per service: the service, `lost` (the driver
+cannot read its card) or `held` (the GPU did not answer when the container
+started), and the unix time it was first seen. A start that brings a service up
+with nothing wrong removes its line. The file says what the launcher last saw,
+so check the container as well (`noo stack status`): a missing file does not
+prove that everything has its GPU. GPU tier services that are not started while
+the card is lost are not in it.
+
+To run the embedder without the GPU on purpose, start with `NOO_COMPOSE_GPU=0`
+in the environment (`NOO_COMPOSE_GPU=0 noo stack start`). The embedder is then
+not recorded: it is your choice, not a fault. The setting concerns the embedder
+only: `nvidia-exporter` still runs, unless the card is lost, and then it is left
+out and recorded as `lost`. The next `noo stack start` without the setting uses
+the GPU again.
+
+The embedder gets the GPU only when the launcher finds a card that answers.
+`nvidia-smi` is looked for on `PATH`, then in `/usr/lib/wsl/lib`, `/usr/bin`,
+`/usr/local/bin` and `/opt/nvidia/bin`. When it is in none of them although
+Docker has the NVIDIA runtime, the launcher says that the embedder runs on CPU;
+`NOO_COMPOSE_GPU=1 noo stack start` uses the GPU without asking, for that one
+start: the next start without it decides from the card again. To keep it, put
+`NOO_COMPOSE_GPU: 1` under `compose_env:` in `noomesh.yaml`, which
+`noo stack start`, `restart` and `rebuild` all read before they look for the
+card. If `nvidia-smi` is somewhere else, name the place in
+`NOO_NVIDIA_SMI_PATHS`, also under `compose_env:`
+([environment reference](../../reference/env.md)). A
+`docker-compose.override.yml` that gives `ollama-embed` only `runtime: nvidia`
+is not enough: the base file sets `NVIDIA_VISIBLE_DEVICES=void`, so set
+`NOO_COMPOSE_GPU` as above, or `NVIDIA_VISIBLE_DEVICES=all` in the override.
+
+A launcher that stops on a command that failed ends with
 one line, `ERROR: the launcher stopped (exit N) at …`, naming the script line
 and the command.
 
@@ -265,6 +307,12 @@ then `noo stack start` starts the held services.
   the controller, these are the pre-reboot check; report any that is not
   OK. A `boot partition` FAIL's remedy is ordered (pin a known-good entry
   first): pass it on whole.
+- **A GPU the driver has lost** does not stop a start: `ollama-embed`
+  (standalone profile) runs on CPU, `nvidia-exporter` is left out, the launcher
+  exits 0 and `.noo-gpu-degraded` in the install directory lists them as
+  `lost`. Check the container too: the file is what the last launcher run saw.
+  The reboot is the person's; after it, `noo stack start` puts the embedder
+  back on the GPU.
 - **A GPU that did not answer at start** holds only the GPU services: the
   launcher exits 75, `noo upgrade --stack` reports "stack up except
   <service>", and verify's `GPU services` row stays FAIL. A host reboot
