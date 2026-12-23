@@ -848,6 +848,22 @@ pub(crate) struct AuditEvent {
     severity: Option<Severity>,
 }
 
+/// The `actor` of what a service key did at an MCP door:
+/// `key:<consumer>:<account>`. No account, operator certificate or node
+/// actor begins with `key:`; an account holds no `:`, so the last one ends the
+/// consumer.
+pub(crate) fn key_actor(consumer: &str, account: &str) -> String {
+    format!("key:{consumer}:{account}")
+}
+
+/// The `actor` of a token exchange (`identity_token_issue`): the provisioning
+/// key itself, `key-exchange:<consumer>`. The subject the token is for is the
+/// row's resource, so the actor names no account and reads apart from
+/// [`key_actor`]'s.
+pub(crate) fn exchange_actor(consumer: &str) -> String {
+    format!("key-exchange:{consumer}")
+}
+
 impl AuditEvent {
     /// A row of `kind` by `actor` about `resource`: outcome `Ok`, no details,
     /// the kind's default severity.
@@ -1360,6 +1376,16 @@ mod tests {
         "user_set_scopes",
         "walks_admin_view",
     ];
+
+    /// A call through a door and a token exchange by the same key read apart.
+    #[test]
+    fn a_keys_two_actors_read_apart() {
+        assert_eq!(key_actor("ci-bot", "alice"), "key:ci-bot:alice");
+        assert_eq!(exchange_actor("ci-bot"), "key-exchange:ci-bot");
+        assert_ne!(exchange_actor("ci-bot:alice"), key_actor("ci-bot", "alice"));
+        let exchange = crate::test_src::own_code(include_str!("routes/identity.rs"));
+        assert!(exchange.contains("AuditEvent::new(AuditKind::IdentityTokenIssue, &crate::audit::exchange_actor(&consumer.name), subject)"));
+    }
 
     #[test]
     fn every_kind_round_trips_through_its_wire_string() {

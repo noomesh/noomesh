@@ -23161,6 +23161,49 @@
           }
         }
       }
+    },
+    "/api/security/service-key-ids/{id}/revoke": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Revoke one service key by id",
+        "description": "[native] Revoke the one key with this row id (`id` in the key list), whatever its name. It is how a key whose stored name no path carries (`self`, `.`, `..`) is removed.",
+        "operationId": "service_key_revoke_by_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The key's `id` in the key list."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a key id."
+          },
+          "403": {
+            "description": "The key is bound to an account the caller may not manage."
+          },
+          "404": {
+            "description": "No active key with this id."
+          }
+        }
+      }
     }
   },
   "components": {

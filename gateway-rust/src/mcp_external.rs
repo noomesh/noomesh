@@ -1063,7 +1063,7 @@ async fn handle_rpc(
             // handing a key to someone.
             crate::audit::record(
                 &state.db,
-                AuditEvent::new(AuditKind::McpToolCall, &format!("{}:{}", caller.consumer, caller.user), name)
+                AuditEvent::new(AuditKind::McpToolCall, &crate::audit::key_actor(&caller.consumer, &caller.user), name)
                     .details(json!({ "door": "user", "consumer": caller.consumer, "user": caller.user, "tool": name, "era": env.era.as_str(), "mailbox": mailbox })),
             )
             .await;

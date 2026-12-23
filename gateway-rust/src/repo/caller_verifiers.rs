@@ -16,7 +16,7 @@
 /// The NOLOGIN group role whose members may read [`VIEW`].
 pub const GROUP: &str = "noo_caller_verifiers";
 
-/// The view the group may read (mesh revision 077).
+/// The view the group may read (mesh revisions 077 and 131).
 pub const VIEW: &str = "noo_addon_caller_keys";
 
 /// `name` as a quoted SQL identifier, for names read back from the catalogue.
@@ -212,6 +212,12 @@ pub async fn probe_read(db: &sqlx::PgPool, schema: &str, role: &str) -> (bool, R
         .await;
     sqlx::query("RESET ROLE").execute(&mut *conn).await.expect("reset role");
     (by_catalogue, got)
+}
+
+/// The schemas that hold a view of this name.
+#[cfg(test)]
+pub async fn probe_view_schemas(db: &sqlx::PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT schemaname::text FROM pg_views WHERE viewname = $1").bind(VIEW).fetch_all(db).await.expect("pg_views")
 }
 
 /// Test cleanup: drop a cluster-global role, ignoring "does not exist".

@@ -5918,6 +5918,7 @@ mod tests {
             "/api/security/service-keys/noo-trading/revoke",
             "/api/security/service-keys/noo-trading/rotate",
             "/api/security/service-keys/noo-trading/quota",
+            "/api/security/service-key-ids/3f2a9c10-0000-4000-8000-000000000001/revoke",
             // A consumer literally named to straddle the allow-list.
             "/api/security/service-keys/self-other/revoke",
             "/api/security/service-keys/selfx",
