@@ -957,7 +957,7 @@ and nowhere else (every other route answers 403):
 | `POST /api/tasks/{id}/stop`, `/ask`, `/answer` | steer |
 | `POST /api/tasks/{id}/context` | `{text, revision}`: push context, picked up at the next loop |
 | `GET /api/tasks/{id}/events?after=<seq>` | pull events |
-| `POST /api/tasks/stop` | `{via: "addon:<name>"}`: revoke your own background work |
+| `POST /api/tasks/stop` | `{via: "addon:<name>"}`: revoke your own background work; loops in flight on a node are cut |
 
 `resubmit` (it spends the person's tokens) is not available: it needs the
 person directly. The token is refused when the account is disabled or its role

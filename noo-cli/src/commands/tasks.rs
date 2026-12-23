@@ -329,6 +329,27 @@ pub(crate) fn stop_outcome(id: &str, resp: &serde_json::Value) -> (bool, String)
     }
 }
 
+/// What a revoke did, from the gateway's `sweep`: loops a harness confirmed
+/// cut are counted as cut, and any other loop in flight ends at its next
+/// checkpoint. A gateway older than 0.6.40 sends no `sweep` and cuts nothing.
+/// Pure.
+fn stop_via_outcome(count: usize, via: &str, owner: &str, sweep: &serde_json::Value) -> String {
+    let tasks = format!("{count} task(s) from {via} for {owner}");
+    match sweep["state"].as_str() {
+        None => format!("{tasks} will stop at their next checkpoint"),
+        Some("done") => {
+            let n = |k: &str| sweep[k].as_u64().unwrap_or(0);
+            let mut line = format!("{tasks} stopped; {} running loop(s) cut now", n("loops_cut"));
+            if n("cuts_unconfirmed") > 0 {
+                line.push_str(&format!(", {} not confirmed yet", n("cuts_unconfirmed")));
+            }
+            line.push_str("; any other loop in flight ends at its next checkpoint");
+            line
+        }
+        Some(_) => format!("{tasks} stopped; the cuts of their running loops are not confirmed yet (at the latest each ends at its next checkpoint)"),
+    }
+}
+
 pub(crate) fn parse_stop_via_with(a: &mut Args) -> Result<(String, Option<String>), ArgError> {
     let via = a.value(&["--via"])?;
     let user = a.value(&["--user", "-u"])?;
@@ -340,8 +361,8 @@ pub(crate) fn parse_stop_via_with(a: &mut Args) -> Result<(String, Option<String
 }
 
 /// `noo tasks stop --via addon:<name> [--user <u>]`: revoke an add-on's
-/// background work. Stops your unfinished tasks that add-on started; an
-/// operator names another person with `--user`.
+/// background work. Stops your unfinished tasks that add-on started and cuts
+/// their loops in flight; an operator names another person with `--user`.
 fn tasks_stop_via(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let (via, user) = parse_stop_via_with(&mut Args::new(args))?;
     let mut body = serde_json::json!({ "via": via });
@@ -358,7 +379,7 @@ fn tasks_stop_via(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     if ids.is_empty() {
         println!("{}", ui::status_line(Glyph::Warn, &format!("no unfinished tasks from {via} for {owner}")));
     } else {
-        ui::done(&format!("{} task(s) from {via} for {owner} will stop at their next checkpoint", ids.len()));
+        ui::done(&stop_via_outcome(ids.len(), &via, owner, &resp["sweep"]));
         for id in &ids {
             println!("  {}", ui::muted(id));
         }
@@ -488,8 +509,23 @@ mod tools_line_tests {
 
 #[cfg(test)]
 mod stop_outcome_tests {
-    use super::stop_outcome;
+    use super::{stop_outcome, stop_via_outcome};
     use serde_json::json;
+
+    #[test]
+    fn a_revoke_says_cut_only_for_confirmed_cuts() {
+        let r = |sweep: serde_json::Value| stop_via_outcome(3, "addon:rhaddon", "you", &sweep);
+        assert_eq!(
+            r(json!({"state": "done", "loops_cut": 1, "cuts_unconfirmed": 0})),
+            "3 task(s) from addon:rhaddon for you stopped; 1 running loop(s) cut now; any other loop in flight ends at its next checkpoint"
+        );
+        assert!(r(json!({"state": "done", "loops_cut": 0, "cuts_unconfirmed": 2})).contains("0 running loop(s) cut now, 2 not confirmed yet;"));
+        for state in ["pending", "failed"] {
+            let line = r(json!({"state": state}));
+            assert!(line.contains("not confirmed yet") && !line.contains("cut now"), "{line}");
+        }
+        assert_eq!(r(serde_json::Value::Null), "3 task(s) from addon:rhaddon for you will stop at their next checkpoint", "an older gateway");
+    }
 
     /// i227 fix 3: say what the stop did, not "at its next checkpoint" for
     /// every task.

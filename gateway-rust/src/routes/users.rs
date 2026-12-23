@@ -407,10 +407,11 @@ fn disable_sweep_view(tasks: &anyhow::Result<crate::tasks::AccountStop>, door_ke
     })
 }
 
-/// How long a disabling route waits for the rest of the sweep once the
-/// account's sessions have ended. A harness gets 3 s to answer a cut, so a
-/// node that does not answer still fits.
-const SWEEP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a route waits for its sweep: a disabling route, once the
+/// account's sessions have ended; a revoke, once its tasks are stopped. A
+/// harness gets 3 s to answer a cut, so one round of unanswered cuts
+/// ([`crate::tasks::CUTS_AT_ONCE`]) still fits.
+pub(super) const SWEEP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The sweep's own audit row, about the same `resource` as the disable's row
 /// (`after` is that row's event). An incomplete sweep is a warning.
@@ -424,16 +425,17 @@ fn disable_sweep_event(by: &str, resource: &str, mut details: Value, view: &Valu
     }
 }
 
-/// What a disabling route answers about its sweep. Counts only from a sweep
-/// that has ended; one still running is `pending`, and its audit row has them.
-fn disable_sweep_answer(ended: Result<Result<Value, tokio::task::JoinError>, tokio::time::error::Elapsed>) -> Value {
+/// What a route that stops tasks answers about its sweep (a disable, or a
+/// revoke of an add-on's work). Counts only from a sweep that has ended; one
+/// still running is `pending`, and its audit rows say what it did.
+pub(super) fn sweep_answer(ended: Result<Result<Value, tokio::task::JoinError>, tokio::time::error::Elapsed>) -> Value {
     match ended {
         Ok(Ok(mut view)) => {
             view["state"] = json!("done");
             view
         }
         Ok(Err(e)) => {
-            tracing::error!(error = %e, "a disabled account's sweep did not finish");
+            tracing::error!(error = %e, "a sweep that stops tasks did not finish");
             json!({ "state": "failed" })
         }
         Err(_) => json!({ "state": "pending" }),
@@ -447,7 +449,7 @@ fn disable_sweep_answer(ended: Result<Result<Value, tokio::task::JoinError>, tok
 /// harness cut, its harness door keys are revoked, and a second audit row says
 /// what that did. It runs in a task of its own, so once begun it finishes even
 /// when the caller hangs up. Returns after the sessions have ended, with what
-/// is known of the rest ([`disable_sweep_answer`]).
+/// is known of the rest ([`sweep_answer`]).
 async fn after_disable(state: &Arc<AppState>, username: &str, after: AuditKind, by: &str, resource: &str) -> Value {
     // The request's origin, read here: the task below is outside it.
     let details = crate::audit_context::with_origin(json!({ "after": after.as_str(), "user_id": username }));
@@ -469,7 +471,7 @@ async fn after_disable(state: &Arc<AppState>, username: &str, after: AuditKind, 
         view
     });
     let _ = sessions_ended.await;
-    disable_sweep_answer(tokio::time::timeout(SWEEP_WAIT, sweep).await)
+    sweep_answer(tokio::time::timeout(SWEEP_WAIT, sweep).await)
 }
 
 /// POST /api/security/users/{username}/disable
@@ -6094,7 +6096,10 @@ pub(crate) mod tests {
     #[test]
     fn every_account_naming_mutation_reaches_the_clamp() {
         let src = include_str!("users.rs");
-        // (handler, the clamp call that must appear in its body)
+        // (handler, the clamp call that must appear in its body). A call
+        // spelled out to its `?` is a statement of its own whose refusal ends
+        // the handler; the keys a name holds and the account acted on are read
+        // apart, so both checks are named.
         let required: &[(&str, &[&str])] = &[
             ("async fn user_create(", &["require_may_grant("]),
             ("async fn user_set_password(", &["require_may_manage("]),
@@ -6108,11 +6113,11 @@ pub(crate) mod tests {
             ("async fn user_grant_roles(", &["require_may_manage("]),
             ("async fn user_revoke_roles(", &["require_may_manage("]),
             ("async fn service_key_issue(", &["require_may_manage(", "require_may_manage_key_consumer("]),
-            ("async fn service_key_rotate(", &["require_may_manage_key_consumer("]),
+            ("async fn service_key_rotate(", &["let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;", "\n        require_may_manage(&state.db, &ctx, u).await?;"]),
             ("async fn service_key_revoke(", &["require_may_manage_key_consumer("]),
             ("async fn service_key_retire(", &["require_may_manage_key_consumer("]),
             ("async fn service_key_revoke_by_id(", &["require_may_manage("]),
-            ("async fn service_key_revoke_and_disable(", &["require_may_manage_key_consumer(", "require_may_manage(&state.db, &ctx, &username)", "require_not_last_admin("]),
+            ("async fn service_key_revoke_and_disable(", &["let checked = require_may_manage_key_consumer(&state.db, &ctx, &consumer).await?;", "\n    require_may_manage(&state.db, &ctx, &username).await?;", "\n    require_not_last_admin(&state.db, &username, \"disable\").await?;"]),
             ("async fn service_key_set_quota(", &["require_may_manage_key_consumer("]),
             ("async fn service_key_set_context_overflow(", &["crate::person_gate::require_person(", "require_may_manage_key_consumer("]),
             ("async fn proposal_decide(", &["require_may_grant_value(", "require_may_manage("]),
@@ -6455,17 +6460,17 @@ mod session_end_tests {
         use std::time::Duration;
         let view = serde_json::json!({"complete": true, "failed": [], "tasks_stopped": 4});
         let job = tokio::spawn(async move { view });
-        let v = super::disable_sweep_answer(tokio::time::timeout(Duration::from_secs(5), job).await);
+        let v = super::sweep_answer(tokio::time::timeout(Duration::from_secs(5), job).await);
         assert_eq!(v, serde_json::json!({"state": "done", "complete": true, "failed": [], "tasks_stopped": 4}));
         let job = tokio::spawn(std::future::pending::<serde_json::Value>());
         let stop = job.abort_handle();
-        let v = super::disable_sweep_answer(tokio::time::timeout(Duration::from_millis(20), job).await);
+        let v = super::sweep_answer(tokio::time::timeout(Duration::from_millis(20), job).await);
         assert_eq!(v, serde_json::json!({"state": "pending"}));
         assert!(!stop.is_finished(), "it goes on without its caller");
         stop.abort();
         let job = tokio::spawn(std::future::pending::<serde_json::Value>());
         job.abort();
-        let v = super::disable_sweep_answer(tokio::time::timeout(Duration::from_secs(5), job).await);
+        let v = super::sweep_answer(tokio::time::timeout(Duration::from_secs(5), job).await);
         assert_eq!(v, serde_json::json!({"state": "failed"}));
     }
 
@@ -6953,6 +6958,47 @@ mod key_name_tests {
             }
         }
         assert_eq!((disabled(&db, "op").await, disabled(&db, "root").await), (Some(false), Some(false)));
+    }
+
+    /// Two keys of one name bound to alice, the older by id; the older is
+    /// bound to `root` while `verb`, called by `op`, waits to write.
+    async fn older_key_rebound(state: &Arc<AppState>, db: &sqlx::PgPool, op: &RequesterCtx, verb: &'static str) -> AppResult {
+        crate::ops::tests::account(db, "alice", Role::User).await;
+        store(db, "alice-bot", Some("alice")).await;
+        let older = crate::repo::service_keys::list_all(db).await.expect("list")[0].11;
+        store(db, "alice-bot", Some("alice")).await;
+        let held = crate::repo::service_keys::tests::hold_key_rebound(db, older, "root").await;
+        while_held(db, held, act(state.clone(), op.clone(), verb, "alice-bot".into())).await
+    }
+
+    /// `(account, active, superseded)` of every key, oldest first.
+    async fn bindings(db: &sqlx::PgPool) -> Vec<(Option<String>, bool, bool)> {
+        rows(db).await.into_iter().map(|r| (r.1, r.2, r.5)).collect()
+    }
+
+    /// The account's own key is revoked and the account disabled; a key of the
+    /// same name bound to another account by then stays active.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoke_and_disable_leaves_a_key_bound_to_another_account() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, _root)) = rig("key_disable_older").await else { return };
+        let done = older_key_rebound(&state, &db, &op, "revoke-and-disable").await.expect("alice's own key").0;
+        assert_eq!((done["user_id"].clone(), done["revoked"].clone()), (json!("alice"), json!(1)));
+        let who = |u: &str| Some(u.to_string());
+        assert_eq!(bindings(&db).await, [(who("root"), true, false), (who("alice"), false, false)]);
+        assert_eq!((disabled(&db, "alice").await, disabled(&db, "root").await), (Some(true), Some(false)));
+    }
+
+    /// A rotation supersedes the keys of the accounts it checked; one bound to
+    /// another account by then is not stamped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rotation_does_not_supersede_a_key_bound_to_another_account() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some((state, db, op, _root)) = rig("key_rotate_older").await else { return };
+        let done = older_key_rebound(&state, &db, &op, "rotate").await.expect("alice's current key").0;
+        assert_eq!(done["user_id"], "alice");
+        let who = |u: &str| Some(u.to_string());
+        assert_eq!(bindings(&db).await, [(who("root"), true, false), (who("alice"), true, true), (who("alice"), true, false)]);
     }
 
     /// A key whose stored name no path carries is revoked by its id, alone.

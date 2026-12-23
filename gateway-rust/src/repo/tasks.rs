@@ -94,22 +94,6 @@ where
     Ok(())
 }
 
-/// Ids of `owner`'s unfinished tasks created `via` (an add-on's background work).
-pub async fn live_ids_via<'e, E>(db: E, owner: &str, via: &str) -> Result<Vec<Uuid>, sqlx::Error>
-where
-    E: sqlx::PgExecutor<'e>,
-{
-    sqlx::query_scalar(
-        "SELECT id FROM noo_tasks \
-         WHERE owner_uuid = (SELECT user_uuid FROM noo_users WHERE username = $1) AND created_via = $2 \
-         AND state IN ('open','running','checkpointed')",
-    )
-    .bind(owner)
-    .bind(via)
-    .fetch_all(db)
-    .await
-}
-
 /// Per node, the live tasks it holds (i227 fix 4): (node, running or
 /// checkpointed, open, seconds since the oldest running one's last
 /// progress, seconds the oldest open one has waited). Children count; a
@@ -452,22 +436,27 @@ where
     sqlx::query_scalar("SELECT perspective FROM noo_tasks WHERE id = $1").bind(id).fetch_optional(db).await
 }
 
+/// A task a sweep stopped: `(id, node, the state it was in)`.
+pub type Stopped = (Uuid, Option<String>, String);
+
 /// Stop EVERY live task an account owns, in one statement, children included
 /// and with no page limit: when it returns there is no queued task of the
-/// account left for a freed slot to take. Returns each one stopped as
-/// `(id, node, the state it was in)`, read under the row's lock.
-pub async fn stop_all_of_owner<'e, E>(db: E, owner: &str) -> Result<Vec<(Uuid, Option<String>, String)>, sqlx::Error>
+/// account left for a freed slot to take. With `via`, only those created via
+/// that add-on. Returns each one stopped, read under the row's lock.
+pub async fn stop_all_of_owner<'e, E>(db: E, owner: &str, via: Option<&str>) -> Result<Vec<Stopped>, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
-    let rows = sqlx::query_as::<_, (Uuid, Option<String>, String)>(
+    let rows = sqlx::query_as::<_, Stopped>(
         "WITH live AS ( \
              SELECT t.id, t.node, t.state FROM noo_tasks t JOIN noo_users u ON u.user_uuid = t.owner_uuid \
-             WHERE u.username = $1 AND t.state IN ('open','running','checkpointed') ORDER BY t.id FOR UPDATE OF t) \
+             WHERE u.username = $1 AND ($2::text IS NULL OR t.created_via = $2) \
+             AND t.state IN ('open','running','checkpointed') ORDER BY t.id FOR UPDATE OF t) \
          UPDATE noo_tasks n SET state = 'stopped', updated_at = now() FROM live \
          WHERE n.id = live.id RETURNING n.id, live.node, live.state",
     )
     .bind(owner)
+    .bind(via)
     .fetch_all(db)
     .await?;
     changed();
@@ -591,7 +580,7 @@ mod tests {
         super::set_state(&db, between, "running", Some("node_b")).await.unwrap();
         super::checkpoint(&db, between, 1, None).await.unwrap();
         super::finish(&db, done, true, "r").await.unwrap();
-        let mut got = super::stop_all_of_owner(&db, "st-alice").await.unwrap();
+        let mut got = super::stop_all_of_owner(&db, "st-alice", None).await.unwrap();
         got.sort_by(|a, b| a.2.cmp(&b.2));
         let node = |n: &str| Some(n.to_string());
         assert_eq!(got, vec![
@@ -602,7 +591,7 @@ mod tests {
         for (id, want) in [(queued, "stopped"), (running, "stopped"), (between, "stopped"), (done, "done"), (bobs, "open")] {
             assert_eq!(super::state_of(&db, id).await.unwrap().as_deref(), Some(want));
         }
-        assert!(super::stop_all_of_owner(&db, "st-alice").await.unwrap().is_empty(), "once");
+        assert!(super::stop_all_of_owner(&db, "st-alice", None).await.unwrap().is_empty(), "once");
     }
 
     /// A cut is noted once, and only on a stopped task.

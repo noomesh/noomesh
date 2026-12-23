@@ -339,6 +339,13 @@ pub(crate) mod tests {
         tx
     }
 
+    /// The one key `id` bound to `user`, in a transaction left open.
+    pub(crate) async fn hold_key_rebound(db: &PgPool, id: uuid::Uuid, user: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = db.begin().await.expect("begin");
+        sqlx::query("UPDATE noo_service_keys SET user_id = $2 WHERE id = $1").bind(id).bind(user).execute(&mut *tx).await.expect("bind");
+        tx
+    }
+
     /// Store a key of `consumer` with this `id`, bound to `user`, superseded.
     pub(crate) async fn put_superseded(db: &PgPool, id: uuid::Uuid, consumer: &str, user: &str) {
         sqlx::query(

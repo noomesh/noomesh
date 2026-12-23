@@ -792,12 +792,7 @@ mod relay_tests {
             let (sock, _) = listener.accept().await.unwrap();
             let (rd, mut wr) = sock.into_split();
             let mut rd = BufReader::new(rd);
-            let info = json!({
-                "server_id": "test", "server_name": "test", "version": "2.10.0", "go": "go1.22",
-                "host": "127.0.0.1", "port": addr.port(), "proto": 1, "headers": true,
-                "max_payload": 1_048_576, "client_id": 1, "auth_required": false, "tls_required": false,
-            });
-            wr.write_all(format!("INFO {info}\r\n").as_bytes()).await.unwrap();
+            wr.write_all(crate::test_bus::info_line(addr.port()).as_bytes()).await.unwrap();
             let mut subs: Vec<(String, String)> = Vec::new();
             let mut line = String::new();
             loop {

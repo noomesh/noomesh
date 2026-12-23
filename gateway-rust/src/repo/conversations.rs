@@ -368,6 +368,7 @@ pub mod fixtures {
     pub async fn remove_user(db: &PgPool, name: &str) {
         for statement in [
             "DELETE FROM noo_feedback WHERE conversation_id IN (SELECT id FROM noo_conversations WHERE user_id = $1)",
+            "DELETE FROM noo_tool_executions WHERE conversation_id IN (SELECT id FROM noo_conversations WHERE user_id = $1)",
             "DELETE FROM noo_entries WHERE conversation_id IN (SELECT id FROM noo_conversations WHERE user_id = $1)",
             "DELETE FROM noo_conversations WHERE user_id = $1",
             "DELETE FROM noo_conversation_sources WHERE user_id = $1",
@@ -415,6 +416,18 @@ pub mod fixtures {
     /// Give a conversation to another account.
     pub async fn set_owner(db: &PgPool, id: Uuid, owner: &str) {
         sqlx::query("UPDATE noo_conversations SET user_id = $2 WHERE id = $1").bind(id).bind(owner).execute(db).await.unwrap();
+    }
+
+    /// A rating stored directly, whatever conversation the entry is in.
+    pub async fn add_rating(db: &PgPool, conversation_id: Uuid, entry_id: Uuid, value: i64) {
+        sqlx::query("INSERT INTO noo_feedback (id, conversation_id, entry_id, feedback_type, value) VALUES ($1, $2, $3, 'rating', $4)")
+            .bind(Uuid::new_v4())
+            .bind(conversation_id)
+            .bind(entry_id)
+            .bind(Value::from(value))
+            .execute(db)
+            .await
+            .unwrap();
     }
 
     /// The first entry id of a conversation with this content.

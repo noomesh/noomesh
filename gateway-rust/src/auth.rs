@@ -6375,6 +6375,38 @@ mod harness_rail_tests {
         assert!(!rail_token_admitted(Role::User, None), "disabled or absent");
     }
 
+    /// With no answer from the database there is no role, so no delegated or
+    /// harness token is admitted.
+    #[tokio::test]
+    async fn an_account_that_cannot_be_read_has_no_live_role() {
+        let db = crate::ops::tests::dead_pool();
+        let name = format!("lr-unread-{}", uuid::Uuid::new_v4().simple());
+        assert!(account_standing(&db, &name).await.is_err(), "the read itself fails");
+        assert_eq!(live_account_role(&db, &name).await, None);
+        assert!(!delegated_subject_enabled(&db, &name).await);
+    }
+
+    /// Against a real schema (skipped without `NOO_BROKER_TEST_DSN`). The
+    /// answer is cached by name, so each case has its own account.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_an_active_account_with_a_readable_role_has_a_live_role() {
+        use crate::repo::perspectives::fixtures::{add_user, set_unreadable_role};
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("live_account_role").await else { return };
+        for (name, role) in [("lr-active", "operator"), ("lr-disabled", "operator"), ("lr-unreadable", "user")] {
+            add_user(&db, name, role).await;
+        }
+        crate::repo::conversations::fixtures::disable_user(&db, "lr-disabled").await;
+        set_unreadable_role(&db, "lr-unreadable").await;
+        assert_eq!(live_account_role(&db, "lr-active").await, Some(Role::Operator));
+        assert!(delegated_subject_enabled(&db, "lr-active").await);
+        assert_eq!(account_standing(&db, "lr-unreadable").await.expect("read"), AccountStanding::UnreadableRole);
+        for name in ["lr-disabled", "lr-unreadable", "lr-absent"] {
+            assert_eq!(live_account_role(&db, name).await, None, "{name}");
+            assert!(!delegated_subject_enabled(&db, name).await, "{name}");
+        }
+    }
+
     /// The live-account check sits on the harness branch itself, before the
     /// turn is attached: a turn the check refuses never reaches the rail.
     #[test]

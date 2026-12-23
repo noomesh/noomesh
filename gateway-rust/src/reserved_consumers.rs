@@ -257,6 +257,10 @@ mod tests {
         assert_eq!(marked("operator:laptop", Some("alice"), &mcp(), false), Some("operator:"));
         assert_eq!(marked("self:alice", Some("bob"), &mcp(), false), Some("self:"), "another account's name");
         assert_eq!(marked("harness:node_a:3f2a9c10", Some("alice"), &mcp(), false), Some("harness:"), "a standing key");
+        let caller = crate::addon_auth::CALLER_CONSUMER;
+        assert_eq!(marked(caller, None, &[], false), None, "as the gateway mints it");
+        assert_eq!(marked(caller, Some("alice"), &[], false), Some("addon-caller:"), "with an account");
+        assert_eq!(marked(caller, None, &mcp(), false), Some("addon-caller:"), "with scopes");
     }
 
     /// A self key is its owner's when it is bound to the account its name

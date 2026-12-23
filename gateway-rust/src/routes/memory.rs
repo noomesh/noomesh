@@ -1677,6 +1677,20 @@ mod conversation_owner_tests {
         let data = out["data"].to_string();
         assert!(data.contains(&format!("{alice} good")) && !data.contains(&bob), "{data}");
 
+        // A rating filed under her conversation for an entry of his exports
+        // nothing of his.
+        fixtures::add_rating(&db, hers, his_good, 5).await;
+        let Json(out) = conv_feedback_export_dpo(
+            State(state.clone()),
+            who(&alice, Role::User),
+            None,
+            Query(DpoExportParams { user_id: None, min_rating: None }),
+        )
+        .await
+        .expect("export");
+        let data = out["data"].to_string();
+        assert!(data.contains(&format!("{alice} good")) && !data.contains(&bob), "{data}");
+
         cleanup(&db, &[&alice, &bob]).await;
     }
 }

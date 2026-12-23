@@ -233,6 +233,7 @@ pub(crate) enum AuditKind {
     TaskCreated,
     TaskResubmitted,
     TaskStopped,
+    TasksRevoked,
     TeamSpaceLink,
     TeamSpaceUnlink,
     TokenAllowanceRemoved,
@@ -377,6 +378,7 @@ impl AuditKind {
             Self::TaskCreated => "task_created",
             Self::TaskResubmitted => "task_resubmitted",
             Self::TaskStopped => "task_stopped",
+            Self::TasksRevoked => "tasks_revoked",
             Self::TeamSpaceLink => "team_space_link",
             Self::TeamSpaceUnlink => "team_space_unlink",
             Self::TokenAllowanceRemoved => "token_allowance_removed",
@@ -524,6 +526,7 @@ impl AuditKind {
             Self::TaskCreated => Severity::Info,
             Self::TaskResubmitted => Severity::Info,
             Self::TaskStopped => Severity::Info,
+            Self::TasksRevoked => Severity::Info,
             Self::TeamSpaceLink => Severity::Info,
             Self::TeamSpaceUnlink => Severity::Info,
             Self::TokenAllowanceRemoved => Severity::Info,
@@ -667,6 +670,7 @@ impl AuditKind {
             "task_created" => Self::TaskCreated,
             "task_resubmitted" => Self::TaskResubmitted,
             "task_stopped" => Self::TaskStopped,
+            "tasks_revoked" => Self::TasksRevoked,
             "team_space_link" => Self::TeamSpaceLink,
             "team_space_unlink" => Self::TeamSpaceUnlink,
             "token_allowance_removed" => Self::TokenAllowanceRemoved,
@@ -811,6 +815,7 @@ impl AuditKind {
             Self::TaskCreated,
             Self::TaskResubmitted,
             Self::TaskStopped,
+            Self::TasksRevoked,
             Self::TeamSpaceLink,
             Self::TeamSpaceUnlink,
             Self::TokenAllowanceRemoved,
@@ -1354,6 +1359,7 @@ mod tests {
         "task_created",
         "task_resubmitted",
         "task_stopped",
+        "tasks_revoked",
         "team_space_link",
         "team_space_unlink",
         "token_allowance_removed",
@@ -1409,7 +1415,7 @@ mod tests {
         let mut want: Vec<String> = PINNED.iter().map(|s| s.to_string()).collect();
         want.sort();
         assert_eq!(got, want, "a kind was renamed, added or dropped: edit PINNED on purpose");
-        assert_eq!(PINNED.len(), 136);
+        assert_eq!(PINNED.len(), 137);
     }
 
     #[test]
