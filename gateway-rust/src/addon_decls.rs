@@ -46,7 +46,7 @@
 //!
 //! `verify_callers` (optional, default `false`) says the add-on checks the
 //! bearer the gateway presents on every proxied call (`addon_auth`,
-//! `addon-caller:` consumers). The broker then grants its RUNTIME role, and
+//! the `addon-caller:gateway` key). The broker then grants its RUNTIME role, and
 //! only that role, read access to the `noo_addon_caller_keys` view, and takes
 //! it back on the reconcile after the declaration goes away or the add-on is
 //! no longer registered (`system_provision::sync_caller_verifier`). Omitted,

@@ -452,6 +452,7 @@ func (a *Agent) Run() error {
 	a.hb.SetModelSetsFreeBytes(rec.ModelSetsFreeBytes)
 	a.hb.SetOllamaVerify(rec.OllamaVerifyReport)
 	a.hb.SetNodeLocal(nodelocal.Current)
+	a.hb.SetNodeTiming(rec.NodeTimingReport)
 	if a.docker != nil {
 		a.hb.SetImageStoreFreeBytes(func() (int64, bool) { return a.docker.ImageStoreFreeBytes(a.lifeCtx()) })
 		a.hb.SetHeldImages(func() map[string]bool { return a.docker.HeldImages(a.lifeCtx()) })

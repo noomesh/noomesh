@@ -7,8 +7,8 @@
 //!                                (Idempotency-Key: a retry within 24 h returns the same task, "idempotent_replay": true)
 //!   GET  /api/tasks?state=&limit=                                 → own tasks (operators: all)
 //!   GET  /api/tasks/{id}                                          → with its budget and the owner's allowance
-//!   POST /api/tasks/{id}/stop                                     → stopped (a loop in flight ends at its checkpoint)
-//!   POST /api/tasks/stop         {via, user?}                     → stop the caller's own tasks created via `addon:<name>`
+//!   POST /api/tasks/{id}/stop                                     → stopped (on a node's harness the loop in flight is cut now; in process it ends at its checkpoint)
+//!   POST /api/tasks/stop         {via, user?}                     → stop the caller's own tasks created via `addon:<name>`, and cut their loops in flight
 //!   POST /api/tasks/{id}/resubmit {token_budget?}                 → more tokens; a parked task resumes
 //!   POST /api/tasks/{id}/ask      {question}                      → a question to the owner; parks at the boundary
 //!   POST /api/tasks/{id}/answer   {text}                          → the owner's answer; a new loop starts
@@ -39,7 +39,7 @@ use axum::{
     Extension, Json, Router,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::addon_delegation::AddonDelegation;
 use crate::auth::{RequesterCtx, Role};
@@ -319,20 +319,37 @@ async fn tasks_answer(State(state): State<Arc<AppState>>, ctx: Option<Extension<
     Ok(Json(json!({"task": after, "node": started.node, "dispatched": started.dispatched, "queued": started.queued, "why": started.why})))
 }
 
-/// Stop a task: it is `stopped` now; a loop already in flight (`was`
-/// running) ends at its next checkpoint, and its loops' tool calls stand.
-/// `was` lets the caller say which (i227 fix 3).
+/// Add what became of a stopped task's loop to an answer or an audit row:
+/// the state it `was` in, `cut` (true only when the harness confirmed it) and
+/// `cut_state`. The one place these are written.
+fn with_cut(mut into: Value, was: &str, cut: crate::tasks::Cut) -> Value {
+    into["was"] = json!(was);
+    into["cut"] = json!(cut.confirmed());
+    into["cut_state"] = json!(cut.as_str());
+    into
+}
+
+/// Stop a task: it is `stopped` now. On a node's harness the loop in flight
+/// is cut there at once (`cut` true: the harness confirmed it, frees its slot
+/// and the node's queue moves up); a task running in process ends its loop at
+/// the next checkpoint, and its loops' tool calls stand. `was`, `cut` and
+/// `cut_state` let the caller say which (i227).
 async fn tasks_stop(State(state): State<Arc<AppState>>, ctx: Option<Extension<RequesterCtx>>, adt: Option<Extension<AddonDelegation>>, Path(id): Path<String>) -> AppResult {
     let task = owned(&state, &ctx, &adt, &id).await?;
     let stopped = crate::tasks::stop(&state.db, &task.id).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    let outcome = if stopped {
+        crate::tasks::send_cut(&state, task.node.as_deref(), &task.state, &task.id).await
+    } else {
+        crate::tasks::Cut::NotRunning
+    };
     let (user, _) = person(&ctx)?;
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::TaskStopped, &user, &task.id)
             .outcome(if stopped { crate::audit::Outcome::custom("stopped") } else { crate::audit::Outcome::custom("not_running") })
-            .details(json!({"was": task.state})),
+            .details(with_cut(json!({}), &task.state, outcome)),
     ).await;
-    Ok(Json(json!({"stopped": stopped, "task_id": task.id, "was": task.state})))
+    Ok(Json(with_cut(json!({"stopped": stopped, "task_id": task.id}), &task.state, outcome)))
 }
 
 #[derive(Deserialize)]
@@ -343,7 +360,10 @@ struct StopViaReq {
 }
 
 /// Revoke background work: stop every unfinished task the caller owns that was
-/// created `via` an add-on. The owner, or that add-on's own delegated token,
+/// created `via` an add-on, and cut each loop in flight on a node's harness.
+/// All are stopped before any is cut. `sweep` says what the cuts did: `state`
+/// (`done`, `pending` when they outlast the wait, `failed`) and, when `done`,
+/// `loops_cut` (confirmed) and `cuts_unconfirmed`. The owner, or that add-on's own delegated token,
 /// stops the caller's; an operator may name another person with `user`.
 async fn tasks_stop_via(State(state): State<Arc<AppState>>, ctx: Option<Extension<RequesterCtx>>, adt: Option<Extension<AddonDelegation>>, Json(req): Json<StopViaReq>) -> AppResult {
     let (user, privileged) = person(&ctx)?;
@@ -360,16 +380,54 @@ async fn tasks_stop_via(State(state): State<Arc<AppState>>, ctx: Option<Extensio
         (None, Some(_)) => return Err(AppError::Forbidden("naming another user needs the operator role".into())),
         (None, None) => user.clone(),
     };
-    let ids = crate::tasks::stop_via(&state.db, &owner, via).await.map_err(|e| AppError::Internal(e.to_string()))?;
-    for id in &ids {
+    // The request's origin, read here: the task below is outside it.
+    let details = crate::audit_context::with_origin(json!({"via": via, "owner": owner}));
+    let (tell, stopped) = tokio::sync::oneshot::channel();
+    let sweep = tokio::spawn(revoke_via(state, user, owner.clone(), via.to_string(), details, tell));
+    let ids = stopped
+        .await
+        .map_err(|_| AppError::Internal("the revoke did not finish; the task list shows what it stopped".into()))?
+        .map_err(AppError::Internal)?;
+    let sweep = super::users::sweep_answer(tokio::time::timeout(super::users::SWEEP_WAIT, sweep).await);
+    Ok(Json(json!({"stopped": ids, "count": ids.len(), "via": via, "owner": owner, "sweep": sweep})))
+}
+
+/// The whole of a revoke, run in a task of its own: once begun it goes on when
+/// the caller hangs up or stops waiting. It stops the rows, writes one audit
+/// row naming them (`tasks_revoked`; none when nothing was stopped), and only
+/// then tells the route the ids (`tell`) and sends the cuts: the row does not
+/// wait for them, so a gateway that restarts while cuts are unanswered has
+/// already written it (best effort, like every audit row). Each task's own
+/// row, with what became of its loop, follows the cuts; a restart before then
+/// leaves it unwritten. Returns the counts for the answer.
+async fn revoke_via(state: Arc<AppState>, by: String, owner: String, via: String, details: Value, tell: tokio::sync::oneshot::Sender<Result<Vec<String>, String>>) -> Value {
+    let tasks = match crate::tasks::stop_via(&state.db, &owner, &via).await {
+        Ok(tasks) => tasks,
+        Err(e) => {
+            // The route answers with the error.
+            let _ = tell.send(Err(e.to_string()));
+            return Value::Null;
+        }
+    };
+    let ids: Vec<String> = tasks.iter().map(|(id, _, _)| id.to_string()).collect();
+    if !ids.is_empty() {
+        let mut row = details.clone();
+        row["tasks"] = json!(ids);
+        row["count"] = json!(ids.len());
+        crate::audit::record(&state.db, AuditEvent::new(AuditKind::TasksRevoked, &by, &via).details(row)).await;
+    }
+    let _ = tell.send(Ok(ids));
+    let cuts = crate::tasks::cut_stopped(&state, &tasks, "background_revoked").await;
+    for ((id, _, was), cut) in tasks.iter().zip(&cuts) {
         crate::audit::record(
             &state.db,
-            AuditEvent::new(AuditKind::TaskStopped, &user, id)
+            AuditEvent::new(AuditKind::TaskStopped, &by, &id.to_string())
                 .outcome(crate::audit::Outcome::custom("background_revoked"))
-                .details(json!({"via": via, "owner": owner})),
+                .details(with_cut(details.clone(), was, *cut)),
         ).await;
     }
-    Ok(Json(json!({"stopped": ids, "count": ids.len(), "via": via, "owner": owner})))
+    let done = crate::tasks::AccountStop::of(&cuts);
+    json!({"loops_cut": done.cut, "cuts_unconfirmed": done.unconfirmed})
 }
 
 #[derive(Deserialize)]
@@ -478,5 +536,187 @@ mod owner_tests {
     #[test]
     fn no_requester_is_refused() {
         assert!(person(&None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    //! What the stop routes send to a node, and what they say about it. The
+    //! handlers run on a bus that records what it is sent (`test_bus`) and a
+    //! real schema (skipped without `NOO_BROKER_TEST_DSN`).
+    use super::*;
+    use crate::ops::tests::{scratch, DB_LOCK};
+    use crate::repo::perspectives::fixtures::{add_user, audit_column};
+    use crate::tasks::{task_subject, Cut, Marked};
+    use crate::test_bus::TestBus;
+
+    const VIA: &str = "addon:rhaddon";
+
+    fn caller(sub: &str) -> Option<Extension<RequesterCtx>> {
+        Some(Extension(RequesterCtx { sub: sub.into(), scopes: vec!["read".into()], role: Role::User, harness: None, act: None }))
+    }
+
+    async fn state_on(db: &sqlx::PgPool, bus: &TestBus) -> Arc<AppState> {
+        let mut state = AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state");
+        state.nats = bus.client.clone();
+        Arc::new(state)
+    }
+
+    async fn queued(db: &sqlx::PgPool, owner: &str, via: Option<&str>) -> String {
+        crate::tasks::create(db, owner, "check the stop", None, None, None, via).await.expect("create").id
+    }
+
+    async fn running(db: &sqlx::PgPool, owner: &str, via: Option<&str>, node: &str) -> String {
+        let id = queued(db, owner, via).await;
+        assert_eq!(crate::tasks::mark_running(db, &id, Some(node)).await.expect("mark"), Marked::Yes);
+        id
+    }
+
+    async fn state_of(db: &sqlx::PgPool, id: &str) -> String {
+        crate::tasks::get(db, id).await.expect("read").expect("a row").state
+    }
+
+    fn revoke() -> Json<StopViaReq> {
+        Json(StopViaReq { via: VIA.into(), user: None })
+    }
+
+    #[test]
+    fn an_answer_says_cut_only_for_a_confirmed_cut() {
+        for (cut, said, name) in [
+            (Cut::Confirmed, true, "cut"),
+            (Cut::NotHeld, false, "not_held"),
+            (Cut::Unconfirmed, false, "unconfirmed"),
+            (Cut::NotSent, false, "not_sent"),
+            (Cut::NotRunning, false, "not_running"),
+        ] {
+            let got = with_cut(json!({"task_id": "t-1"}), "running", cut);
+            assert_eq!(got, json!({"task_id": "t-1", "was": "running", "cut": said, "cut_state": name}));
+        }
+    }
+
+    /// The stop is sent to the task's node, and the answer and the audit row
+    /// say what its harness said; with no answer in time, not `cut`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_is_sent_to_the_node_and_answers_what_the_harness_said() {
+        let _serial = DB_LOCK.lock().await;
+        let Some(db) = scratch("task_stop_route").await else { return };
+        for (user, reply, cut, cut_state) in [
+            ("sr-held", Some(r#"{"cut": true}"#), true, "cut"),
+            ("sr-not-held", Some(r#"{"cut": false}"#), false, "not_held"),
+            ("sr-silent", None, false, "unconfirmed"),
+        ] {
+            let mut bus = TestBus::start(reply).await;
+            let state = state_on(&db, &bus).await;
+            add_user(&db, user, "user").await;
+            let id = running(&db, user, None, "node_a").await;
+            let Json(got) = tasks_stop(State(state), caller(user), None, Path(id.clone())).await.expect("an answer");
+            assert_eq!(got, json!({"stopped": true, "task_id": id, "was": "running", "cut": cut, "cut_state": cut_state}));
+            assert_eq!(bus.request().await, (task_subject("node_a"), json!({"stop": id})));
+            assert!(bus.is_quiet(), "one stop is sent");
+            assert_eq!(state_of(&db, &id).await, "stopped");
+            let rows = audit_column(&db, "details", "task_stopped", user).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            let row: Value = serde_json::from_str(&rows[0]).expect("details");
+            assert_eq!((&row["was"], &row["cut"], &row["cut_state"]), (&json!("running"), &json!(cut), &json!(cut_state)));
+        }
+    }
+
+    /// No harness answers here, so the first stop is seen while the route
+    /// still waits: by then every task is stopped. Both cuts share one wait
+    /// (one after the other they outlast it, and the answer is `pending`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoke_stops_every_task_before_it_cuts_any() {
+        let _serial = DB_LOCK.lock().await;
+        let Some(db) = scratch("task_revoke_order").await else { return };
+        for u in ["rv-alice", "rv-bob"] {
+            add_user(&db, u, "user").await;
+        }
+        let mut bus = TestBus::start(None).await;
+        let state = state_on(&db, &bus).await;
+        let (a, b) = (running(&db, "rv-alice", Some(VIA), "node_a").await, running(&db, "rv-alice", Some(VIA), "node_b").await);
+        let direct = running(&db, "rv-alice", None, "node_a").await;
+        let others = running(&db, "rv-bob", Some(VIA), "node_a").await;
+        let call = tokio::spawn(tasks_stop_via(State(state), caller("rv-alice"), None, revoke()));
+        let first = bus.request().await;
+        for id in [&a, &b] {
+            assert_eq!(state_of(&db, id).await, "stopped", "before the first cut");
+        }
+        assert!(!call.is_finished(), "the route waits for the harness");
+        let mut sent = vec![first, bus.request().await];
+        sent.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(sent, vec![(task_subject("node_a"), json!({"stop": a})), (task_subject("node_b"), json!({"stop": b}))]);
+        let Json(got) = call.await.expect("join").expect("an answer");
+        assert_eq!(got["count"], json!(2));
+        assert_eq!(got["sweep"], json!({"state": "done", "loops_cut": 0, "cuts_unconfirmed": 2}), "nothing is called cut unconfirmed");
+        assert!(bus.is_quiet(), "no other task is sent a stop");
+        for id in [&direct, &others] {
+            assert_eq!(state_of(&db, id).await, "running", "not this add-on's work for this person");
+        }
+    }
+
+    /// The revoke's own row is there while its cut is unanswered, and a caller
+    /// that hangs up then ends neither the cut nor the task's row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoke_is_audited_before_its_cuts_answer_and_outlives_its_caller() {
+        let _serial = DB_LOCK.lock().await;
+        let Some(db) = scratch("task_revoke_audit").await else { return };
+        add_user(&db, "rv-dave", "user").await;
+        let mut bus = TestBus::start(None).await;
+        let state = state_on(&db, &bus).await;
+        let id = running(&db, "rv-dave", Some(VIA), "node_a").await;
+        let call = tokio::spawn(tasks_stop_via(State(state), caller("rv-dave"), None, revoke()));
+        assert_eq!(bus.request().await, (task_subject("node_a"), json!({"stop": id})));
+        let rows = audit_column(&db, "details", "tasks_revoked", "rv-dave").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row: Value = serde_json::from_str(&rows[0]).expect("details");
+        assert_eq!((&row["via"], &row["owner"]), (&json!(VIA), &json!("rv-dave")));
+        assert_eq!((&row["tasks"], &row["count"]), (&json!([id]), &json!(1)));
+        assert!(audit_column(&db, "details", "task_stopped", "rv-dave").await.is_empty(), "the cut is unanswered");
+        assert!(!call.is_finished());
+        call.abort();
+        let mut said = Vec::new();
+        for _ in 0..200 {
+            said = audit_column(&db, "details", "task_stopped", "rv-dave").await;
+            if !said.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(said.len(), 1, "{said:?}");
+        let row: Value = serde_json::from_str(&said[0]).expect("details");
+        assert_eq!((&row["cut"], &row["cut_state"]), (&json!(false), &json!("unconfirmed")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoke_answers_and_audits_the_cuts_a_harness_confirmed() {
+        let _serial = DB_LOCK.lock().await;
+        let Some(db) = scratch("task_revoke_cut").await else { return };
+        add_user(&db, "rv-carol", "user").await;
+        let mut bus = TestBus::start(Some(r#"{"cut": true}"#)).await;
+        let state = state_on(&db, &bus).await;
+        let (held, waiting) = (running(&db, "rv-carol", Some(VIA), "node_a").await, queued(&db, "rv-carol", Some(VIA)).await);
+        let Json(got) = tasks_stop_via(State(state.clone()), caller("rv-carol"), None, revoke()).await.expect("an answer");
+        let mut ids: Vec<&str> = got["stopped"].as_array().expect("ids").iter().filter_map(Value::as_str).collect();
+        ids.sort_unstable();
+        let mut want = vec![held.as_str(), waiting.as_str()];
+        want.sort_unstable();
+        assert_eq!(ids, want);
+        assert_eq!(got["sweep"], json!({"state": "done", "loops_cut": 1, "cuts_unconfirmed": 0}));
+        assert_eq!(bus.request().await, (task_subject("node_a"), json!({"stop": held})));
+        assert!(bus.is_quiet(), "a queued task has no loop to cut");
+        assert_eq!(audit_column(&db, "outcome", "task_stopped", "rv-carol").await, vec!["background_revoked"; 2]);
+        let mut said: Vec<(String, bool)> = audit_column(&db, "details", "task_stopped", "rv-carol")
+            .await
+            .iter()
+            .map(|d| serde_json::from_str::<Value>(d).expect("details"))
+            .map(|d| (d["cut_state"].as_str().unwrap_or_default().to_string(), d["cut"] == true))
+            .collect();
+        said.sort();
+        assert_eq!(said, vec![("cut".to_string(), true), ("not_running".to_string(), false)]);
+        // Nothing is left to stop: the same call again sends nothing.
+        let Json(again) = tasks_stop_via(State(state), caller("rv-carol"), None, revoke()).await.expect("an answer");
+        assert_eq!((&again["count"], &again["sweep"]["state"]), (&json!(0), &json!("done")));
+        assert_eq!(audit_column(&db, "outcome", "tasks_revoked", "rv-carol").await, vec!["ok"], "one row for the call that stopped tasks");
+        assert!(bus.is_quiet());
     }
 }

@@ -177,7 +177,27 @@ a token without it counts from the start of its `iat` second. The floor is read 
 neither store can be read the gateway applies the floors it holds in memory
 (never fewer), logs a warning, and does not refuse every request.
 `noo security admin-password reset` raises the same row from the host. Keys not
-bound to the account are not touched by `disable`. Passwords set through
+bound to the account are not touched by `disable`.
+
+A disable also stops every live task of the account, cuts the loops running on
+a node's harness and revokes the account's harness door keys. The disable's own
+audit row (`user_set_disabled`, `service_key_revoke_and_disable` or
+`user_proposal_approved`) is written first. This sweep then runs in a task of
+its own, which finishes even when the caller disconnects, and writes a second
+row, `user_set_disabled_sweep`, with the same resource; its details name the
+first row's event (`after`), the account (`user_id`) and the result (`sweep`):
+`tasks_stopped`, `loops_cut` (confirmed by the harness), `cuts_unconfirmed`,
+`door_keys_revoked`, and `complete`, which is `false` when a step could not be
+done (`failed` names it: `stop_tasks` or `revoke_door_keys`; the row's outcome
+is then `incomplete` and its severity `warning`).
+
+The route answers once the sessions have ended and waits up to 5 s more for the
+sweep. Its `sweep.state` is `done` (the fields above are there too), `pending`
+(still running: no counts, read the audit row) or `failed` (it stopped before
+its end; the gateway log has the cause). A first row with no second one means
+the sweep did not finish. The account is disabled in every case.
+
+Passwords set through
 `POST /api/security/users` and `PUT …/{username}/password` must be at least
 12 characters, not on the common list and not contain the username (`400`);
 existing passwords are not re-checked. Lifetimes:
@@ -532,7 +552,7 @@ Give reasoning models room: a 16-token budget can go entirely to reasoning, and
 | Field | Type | Meaning |
 |---|---|---|
 | `prompt` | string | required |
-| `conversation_id` | string | continue a session |
+| `conversation_id` | string | continue your own conversation. An id that is not yours, or not known, starts a new one of yours that the same id continues; so does the id of a conversation stored with no owner. `503 conversation_store_unavailable` when ownership cannot be read |
 | `channel` | string | `api`, `dashboard`, `telegram`, … |
 | `max_iterations` | int | cap on agentic rounds, clamped to `coordinator.max_iterations_limit` (15) |
 | `model` | string | override; `claude-*` / `gpt-*` / `gemini-*` go to a cloud provider when enabled |
@@ -723,9 +743,9 @@ capped at 200 000 characters a turn. It is not the answer, which arrives as
 | GET | `/api/cluster/nodes` | the node registry (from the `mesh_nodes` KV bucket merged with the database) |
 | GET | `/api/cluster/wait?node=&until=&backend=&wait=` | hold one call until a node is `ready` (online or busy), `serving` (ready and `backend` running) or `down` (any other status, or not listed); `wait` 0–25 s, default 0 = answer at once. Answers `met`, `waited_s`, the node's `status` (`absent` when not listed), `status_reason` and `running` backends. Readable by whoever may read `/api/cluster/nodes`; woken by a heartbeat, a registration or a node or placement change; one of the account's 8 open-wait slots. The doors' `noo_cluster_wait` |
 | POST | `/api/cluster/nodes/register`, `/api/cluster/nodes/{id}/register` | node-agent registration (hostname, ip, tier, capabilities) |
-| POST | `/api/cluster/nodes/{id}/heartbeat` | node-agent heartbeat: `load`, `cpu_load`, `cpu_cores`, `ram_gb`, `mem_used_gb`, `gpu_model`, `vram_gb` (one card), `vram_total_gb` and `gpu_vram_gb` (every card, summed and listed; omitted with `vram_gb` on a failed probe), `gpus` (each card's `index`, `uuid`, `name`, `vram_gb`; omitted when the agent has no list, and an omitted or malformed list clears the stored one), `vram_used_gb`, `running_backends`, `ip_address`; `404` tells the agent to re-register. The reply advertises `accept_encoding: ["gzip"]`, after which the agent sends `Content-Encoding: gzip` (signed as sent; decoded after auth, capped at 256 KiB like a plain body, `413` beyond) |
+| POST | `/api/cluster/nodes/{id}/heartbeat` | node-agent heartbeat: `load`, `cpu_load`, `cpu_cores`, `ram_gb`, `mem_used_gb`, `gpu_model`, `vram_gb` (one card), `vram_total_gb` and `gpu_vram_gb` (every card, summed and listed; omitted with `vram_gb` on a failed probe), `gpus` (each card's `index`, `uuid`, `name`, `vram_gb`; omitted when the agent has no list, and an omitted or malformed list clears the stored one), `node_timing` (the timing settings in force on the node, in seconds), `vram_used_gb`, `running_backends`, `ip_address`; `404` tells the agent to re-register. The reply advertises `accept_encoding: ["gzip"]`, after which the agent sends `Content-Encoding: gzip` (signed as sent; decoded after auth, capped at 256 KiB like a plain body, `413` beyond) |
 | DELETE | `/api/cluster/nodes/{id}/forget` | remove a node |
-| GET | `/api/cluster/nodes/{node_id}/desired-config` | what the node-agent reconciles against; a placement carries `gpu_devices` (GPU UUIDs) and `lane` only when set, and a node's own read leaves out a row that names cards while its latest heartbeat lists none, and a named-lane row that carries no cards |
+| GET | `/api/cluster/nodes/{node_id}/desired-config` | what the node-agent reconciles against; a placement carries `gpu_devices` (GPU UUIDs) and `lane` only when set, and a node's own read leaves out a row that names cards while its latest heartbeat lists none, and a named-lane row that carries no cards. `node_timing` carries the controller's [timing settings](config.md#node_timing--node-agent-timings-delivered-to-every-node-gateway), every one on every answer |
 | PUT | `/api/cluster/nodes/{node_id}/config` | set node config (`usage_profile`: `shared` \| `dedicated` \| null for the default) |
 | PUT, DELETE | `/api/cluster/nodes/{node_id}/placements/{backend}` | declare / remove a placement, keyed (node, backend, role): PUT takes `role` in the body (absent = `chat`), `force`, `target` (`cpu` \| `gpu`; `cpu` refused for vLLM, `gpu` refused on a node with no GPU) and `model_size_bytes` (a fit-check size hint, not stored), and `gpu` (vLLM only: a list of card indices and/or `GPU-...` UUIDs from the node's reported `gpus`, resolved to UUIDs once and stored as `gpu_devices`; absent keeps the stored cards, `[]` clears them on the default lane); `{backend}` is an engine kind (`vllm`, `vllm-secondary`, `ollama`, `llamacpp`, `airllm`, `reranker` or `harness`; any other is a 400 `engine_unknown` whose message names these) or, for `vllm`, a lane key `vllm:<lane>` (`<lane>` is 1 to 12 lowercase letters or digits, not `secondary`; a named lane must name its cards); a refused lane or card ask is a 400 `{error, code}` with `code` one of `node_reports_no_cards`, `gpu_not_on_node`, `gpu_duplicate`, `gpu_selector_invalid`, `lane_not_vllm`, `lane_needs_gpu`, `gpu_not_for_backend`, `gpu_with_cpu_target`, `gpu_count_mismatch`, `gpu_in_use`, `gpu_unpinned_multi`, `backend_key_invalid` (`force` does not pass them); the response carries `lane` and `gpu_devices` (`null` when none); a llama.cpp placement stores a derived container `memory_limit_bytes` and the response carries `memory_limit` `{bytes, why}`; a does-not-fit memory verdict is a 409 unless forced; DELETE takes `?role=<role>` (`all` for every role; refused when several roles exist and none is named) (`noo cluster place` / `unplace`) |
 | POST | `/api/cluster/nodes/{node_id}/fit` | read-only memory-fit verdict for the node's placements, optionally with one more (`{"with": {backend, model, role, env, target, model_size_bytes}}`), one budget per pool (`budgets`: gpu and cpu) (`noo cluster fit`) |
@@ -1136,7 +1156,7 @@ results and the batch ends `partial`. Resuming a batch is a later slice.
 | POST | `/api/memory/cleanup`, `/api/memory/batch-index` | prune old conversations; index unembedded entries |
 | POST, GET | `/api/memory/embed/start`, `/status`, `/stop` | the background embedding worker |
 | GET | `/api/conversations`, `/api/conversations/{conversation_id}`, `/with-preview`, `/stats/tools`, `/stats/overview`, `/feedback/stats`, `/feedback/export/dpo` | conversation reads and the DPO export |
-| POST | `/api/conversations/{conversation_id}/feedback` | rate a turn |
+| POST | `/api/conversations/{conversation_id}/feedback` | rate a turn of your own conversation; `entry_id`, when given, must be one of its entries (`404` otherwise) |
 
 ## Recall (`routes/recall.rs`)
 
@@ -1247,7 +1267,7 @@ on the gateway's own). Broadcast is refused; a thread needs a seat.
 | GET, POST | `/api/security/teams`; DELETE `…/{team}`; GET, POST `…/{team}/spaces`; POST `/api/security/channel-team-links/unlink`; GET, POST `/api/security/orgs` | teams, orgs, space links |
 | GET, POST | `/api/security/kb-rules`; GET `/api/security/role-grants` | knowledge-base access rules and grants |
 | GET, POST | `/api/security/posture`; POST `/api/security/posture/profile` | posture gates — POST needs an operator client certificate plus a certificate-bound Admin token; an app login is refused however privileged |
-| GET, POST | `/api/security/service-keys`, `…/self`; GET `…/scopes`; POST `…/self/revoke` (body `{"name"}` or `{"all": true}`), `…/{consumer}/revoke`, `/revoke-and-disable`, `/rotate`, `/retire`, `/quota` | service keys (`retire` finishes a rotation by deactivating the superseded key once the new one has been seen) |
+| GET, POST | `/api/security/service-keys`, `…/self`; GET `…/scopes`; POST `…/self/revoke` (body `{"name"}` or `{"all": true}`), `…/{consumer}/revoke`, `/revoke-and-disable`, `/rotate`, `/retire`, `/quota`; POST `/api/security/service-key-ids/{id}/revoke` | service keys (one key by the `id` the list shows, whatever its name; `retire` finishes a rotation by deactivating the superseded key once the new one has been seen) |
 | GET | `/api/security/audit-history`, `/api/security/audit/stats`, `/api/security/audit/verify`, `/api/security/violations`, `/api/security/pki/status`; POST `/api/security/pki/rotate-expiring` | audit and PKI (`audit/verify` recomputes each audit row's hash under its epoch's key, checks the hash chain for deleted or reordered rows, and names what fails; Operator+. Its `chain` section reports `checked` (false with a `note` when it could not judge), the chained and pre-chain row counts, rows removed by retention, the `head` `{seq, chain_hash}`, an `export` section comparing that head with the signed heads the gateway appends every 15 minutes to `/data/audit-archive/chain-head.jsonl` (`checked`, `note`, `last_exported`, `regression`; a database head older than an exported one is a `problems` entry and verdict `fail`, no export yet is `checked: false`), and the `first_break`) |
 | GET | `/api/security/audit/list` | read the security audit log, newest first. **Operator+** (a lower tier gets `403`). Query: `since` (RFC 3339 time or a window `30m`/`24h`/`7d`/`2w`; anything else is `400`), `event_type` and `actor` (exact), `limit` (default 100, max 500), `cursor` (the previous page's `next_cursor`; a forged one is `400`). Answers `{events, count, next_cursor}`; an event has `id`, `timestamp`, `event_type`, `severity`, `actor`, `resource`, `outcome`, `request_id`, `details` (where `source_ip` and, inside an agent turn, `conversation_id` are recorded), `chain_seq`, `entry_hash`. Listing does not verify. Each read writes an `audit_log_read` row (after the read, so it does not list itself) (`noo security audit list`) |
 | GET, POST | `/api/users`, `/disable`, `/propose`, `/proposals`; `/api/kb/grants`, `/rules`, `/teams`, `/teams/create`, `/teams/delete` | older short forms of some of the operations above |
@@ -1304,13 +1324,20 @@ It runs as the person who created it, on the harness of the node holding
 its model or on the controller, and posts notes and its result to its own
 agent-message thread.
 
+A task starts only for an account that is active. A task whose account is
+disabled is marked `stopped` instead of started, and one already looping on
+the controller stops at its next checkpoint. When the account cannot be read,
+the task is not started and its state stays as it is. `done`, `failed` and
+`stopped` are final: a task's state moves only along allowed transitions, and
+none leads out of those three.
+
 | Method | Path | Notes |
 |---|---|---|
 | POST | `/api/tasks` | `{objective, model?, loop_budget?, token_budget?}` — creates and starts a task for the caller (`noo tasks create`). `token_budget` caps the prompt + completion tokens its loops may spend; leave it out for no cap of its own. `Idempotency-Key` header: a retry within 24 h returns the same task with `idempotent_replay: true`. Optional `context`. Every task carries `created_via` (`addon:<name>` when an add-on created it through a delegated token, else null); that token sees only its own add-on's tasks for the person |
 | GET | `/api/tasks` | the caller's tasks; operators see everyone's, or one person's with `user=`; `state=`, `limit=` |
 | GET | `/api/tasks/{id}` | state (`running` while a loop is in flight, `checkpointed` between loops or parked), loops, last note, result, `token_budget`, `tokens_spent`, `remaining` (null = no cap), `budget_state` (`exhausted`, `awaiting_clarification` or null), the owner's `allowance` when one is set, and its children (sub-tasks a loop delegated with `noo_task_delegate`, or the roles a collaboration fanned out) |
-| POST | `/api/tasks/{id}/stop` | `stopped` now; `was` is the state before, and a task that `was` running finishes the loop in flight at its next checkpoint. The loops' tool calls stand |
-| POST | `/api/tasks/stop` | `{via, user?}` — stops the caller's unfinished tasks created via `addon:<name>` (revoking an add-on's background work); `user` is operator-only and not allowed with an add-on's delegated token, which may name only its own `addon:<name>` (`noo tasks stop --via`) |
+| POST | `/api/tasks/{id}/stop` | `stopped` now; `was` is the state before. A task running on a node's harness has the loop in flight cut there at once (`cut: true`: the harness confirmed it): its slot frees and the node's queued tasks move up, and its note says the loop was cut (nothing after the last checkpoint is kept). A task running in process (`cut: false`) finishes the loop in flight at its next checkpoint. `cut_state` says which: `cut`, `not_held` (no harness there holds it: it runs in process, or its loop is over), `unconfirmed` (sent, but the harness did not confirm within 3 s; at the latest the loop ends at its next checkpoint), `not_sent` (the bus did not take it) or `not_running`. The loops' tool calls stand |
+| POST | `/api/tasks/stop` | `{via, user?}` — stops the caller's unfinished tasks created via `addon:<name>` (revoking an add-on's background work); `user` is operator-only and not allowed with an add-on's delegated token, which may name only its own `addon:<name>` (`noo tasks stop --via`). All of them are stopped first, then each loop in flight on a node's harness is cut, as a stop by id cuts it; a loop running in process ends at its next checkpoint. `stopped` lists the task ids and `count` how many. `sweep` says what the cuts did: `state` is `done` with `loops_cut` (confirmed by the harness) and `cuts_unconfirmed` (not confirmed within 3 s, or not sent), `pending` when they take longer than the 5 s the call waits (they go on), or `failed`; one audit row, `tasks_revoked`, names the stopped tasks before any cut is sent, and each task's own `task_stopped` row has its `cut_state`. An account that is DISABLED has every live task stopped and cut the same way |
 | POST | `/api/tasks/{id}/context` | `{text, revision}` — context pushed into a task (`revision` >= 1, text at most 32 KiB), applied at the next loop. `200 {accepted: true, applies: "next_loop"}`; a retry of the same revision `200 {accepted: false, current_revision}`; `409` for a lower revision or a finished task; `413` when too large |
 | GET | `/api/tasks/{id}/events` | `after=<seq>`, `limit=` — `{events, earliest_seq, last_seq}` |
 | POST | `/api/tasks/{id}/resubmit` | `{token_budget?}` — owner only. A task parked `exhausted` gets the new budget and resumes from its checkpoint (`resumed: true`); `409` when it would still be out of tokens (the reason says whether the task or the allowance is spent). On a running task it only changes the cap (`resumed: false`) (`noo tasks resubmit`) |
@@ -1364,7 +1391,7 @@ checks that it belongs to the key's account. Every account the door admits
 (User and above) gets them, and an Admin is still limited to their own tasks
 (operator reach is the operator door's). Any other task, existing or not,
 answers `task not found`. Each call writes the door's usual `mcp_tool_call`
-audit row.
+audit row (actor `key:<consumer>:<account>`).
 
 | Tool | Arguments | Does |
 |---|---|---|

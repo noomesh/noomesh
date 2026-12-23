@@ -69,6 +69,18 @@ const DOOR_HARNESS_PREFIX: &str = "mcp-external:";
 /// `format!("operator:{consumer}")`); the user door mints the bare consumer.
 const OPERATOR_DOOR_CONSUMER_PREFIX: &str = "operator:";
 
+/// The consumer the USER door names in a token for the stored key `consumer`:
+/// the name itself, except that a name beginning with the operator door's
+/// prefix is written `key:<name>`. So the `operator:` prefix in a signed door
+/// claim always means the operator door, whatever a stored key is called.
+pub(crate) fn user_door_consumer(consumer: &str) -> std::borrow::Cow<'_, str> {
+    if consumer.starts_with(OPERATOR_DOOR_CONSUMER_PREFIX) {
+        format!("key:{consumer}").into()
+    } else {
+        consumer.into()
+    }
+}
+
 /// A token the operator MCP door minted for its own self-call: harness
 /// `mcp-external:operator:<c>` and actor `key:operator:<c>`, the same `<c>`.
 /// Both claims are signed by the gateway; no client sets them.
@@ -276,6 +288,21 @@ mod tests {
         assert!(!user_door_token(&ctx("alice", Role::Admin, Some("mcp-external:laptop"), Some("key:laptop"), Some("run-1"))), "a worker run");
     }
 
+    /// Which door a token came through does not depend on what the key is
+    /// called.
+    #[test]
+    fn a_user_door_token_is_one_whatever_its_key_is_called() {
+        for stored in ["laptop", "self:alice:laptop", "operator:laptop", "operator:"] {
+            let c = crate::mcp_external::caller_claims("alice", Role::Admin, &[], &user_door_consumer(stored), None, 0);
+            let r = from_claims(&c, Role::Admin);
+            assert!(user_door_token(&r), "{stored}: {c}");
+            assert!(!operator_door_token(&r), "{stored}: {c}");
+            assert!(!NODE_ENROLMENT_AGENTS.admits(&r), "{stored}");
+        }
+        assert_eq!(user_door_consumer("laptop"), "laptop", "an ordinary name is unchanged");
+        assert!(operator_door_token(&operator_door(Role::Admin)));
+    }
+
     /// The one allowance: operator door and worker-delegated tokens at
     /// Operator or above. Nothing else, at any role.
     #[test]
@@ -327,6 +354,7 @@ mod tests {
         ("users.rs", "async fn service_key_issue(", "require_person("),
         ("users.rs", "async fn service_key_rotate(", "require_person("),
         ("users.rs", "async fn service_key_revoke(", "require_person("),
+        ("users.rs", "async fn service_key_revoke_by_id(", "require_person("),
         ("users.rs", "async fn service_key_retire(", "require_person("),
         ("users.rs", "async fn service_key_revoke_and_disable(", "require_person("),
         ("users.rs", "async fn service_key_set_quota(", "require_person("),
@@ -378,7 +406,7 @@ mod tests {
 
     #[test]
     fn every_route_that_changes_who_can_do_what_calls_the_person_gate_first() {
-        assert_eq!(GATED.len(), 36, "keep the list and the count in step");
+        assert_eq!(GATED.len(), 37, "keep the list and the count in step");
         for (file, marker, call) in GATED {
             let own = crate::test_src::own_code(source(file));
             let body = crate::test_src::fn_body(&own, marker);

@@ -187,11 +187,20 @@ async fn handle_chat(
                     continue;
                 };
 
-                let conv_id = if chat_msg.conversation_id.is_empty() {
-                    uuid::Uuid::new_v4().to_string()
-                } else {
-                    chat_msg.conversation_id.clone()
+                // The account's own conversation, whatever id was presented.
+                let caller = crate::conversation_owner::TurnCaller::account(&user_id);
+                let conversation = match crate::conversation_owner::turn_conversation(&state, &caller, Some(&chat_msg.conversation_id)).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::error!(error = %e, user_id = %user_id, "turn_conversation_unresolved");
+                        let why = crate::conversation_owner::UNAVAILABLE;
+                        let _ = writer.send_event("error", json!(why)).await;
+                        let _ = writer.send_event("done", json!({"iterations": 0, "error": why})).await;
+                        continue;
+                    }
                 };
+                let conv_id = conversation.shown.clone();
+                let turn_writer = writer.showing(&conversation);
 
                 let max_iter = state.config.coordinator.max_iterations;
 
@@ -233,17 +242,17 @@ async fn handle_chat(
                 let run = crate::perspective::scope(session_view.clone(), crate::bus_principal::with_principal(
                     principal.clone(),
                     crate::routes::communication::DASHBOARD_APPROVAL_TX.scope(
-                    Some(writer.clone()),
-                    coordinator::run_streaming(
-                        &writer,
+                    Some(turn_writer.clone()),
+                    conversation.scope(coordinator::run_streaming(
+                        &turn_writer,
                         &state,
                         &chat_msg.prompt,
-                        &conv_id,
+                        &conversation.stored,
                         max_iter,
                         chat_msg.model.as_deref(),
                         uid.as_deref(),
                         chat_msg.enable_thinking,
-                    ),
+                    )),
                     ),
                 ));
                 // A logout or an admin ending the account's sessions drops the

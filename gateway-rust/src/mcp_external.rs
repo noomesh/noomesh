@@ -628,6 +628,15 @@ pub(crate) fn body_payload(
     }
 }
 
+/// The self-call token of a user-door caller. The door is named by
+/// `person_gate::user_door_consumer`; the connection label still comes from
+/// the key's own stored name.
+fn user_door_jwt(caller: &Caller, session: Option<&str>) -> Option<String> {
+    let label = session.map(str::to_string).or_else(|| crate::auth::connection_label(&caller.consumer));
+    let consumer = crate::person_gate::user_door_consumer(&caller.consumer);
+    mint_caller_jwt(&caller.user, caller.user_role, &caller.user_scopes, &consumer, label.as_deref())
+}
+
 /// Execute one tool: manifest → HTTP request against this gateway, carrying
 /// the caller's own JWT.
 async fn call_tool(
@@ -638,7 +647,7 @@ async fn call_tool(
 ) -> Result<(Value, Option<crate::door_limits::Truncation>), String> {
     let spec = tool(name).ok_or_else(|| format!("unknown tool: {name}"))?;
 
-    let token = mint_caller_jwt(&caller.user, caller.user_role, &caller.user_scopes, &caller.consumer, session).ok_or_else(|| {
+    let token = user_door_jwt(caller, session).ok_or_else(|| {
         // Fail closed. Falling back to the cluster credential here would run
         // a named user's call with operator rights at exactly the moment the
         // safer path is unavailable.
@@ -1054,7 +1063,7 @@ async fn handle_rpc(
             // handing a key to someone.
             crate::audit::record(
                 &state.db,
-                AuditEvent::new(AuditKind::McpToolCall, &format!("{}:{}", caller.consumer, caller.user), name)
+                AuditEvent::new(AuditKind::McpToolCall, &crate::audit::key_actor(&caller.consumer, &caller.user), name)
                     .details(json!({ "door": "user", "consumer": caller.consumer, "user": caller.user, "tool": name, "era": env.era.as_str(), "mailbox": mailbox })),
             )
             .await;
@@ -1536,6 +1545,26 @@ mod tests {
         let without = mint_caller_jwt("owner", Role::User, &[], "self:owner", None).unwrap();
         let c = crate::auth::verify_token(&without, "test-secret-mcp-door").unwrap();
         assert_eq!(c.sub, "owner/self-owner", "no session → per-key label, not the bare account");
+    }
+
+    /// A user-door call is signed as the user door's, and keeps the
+    /// connection its key's stored name gives it.
+    #[test]
+    fn a_user_door_call_is_signed_as_the_user_doors() {
+        let _guard = env_guard();
+        use crate::auth::Role;
+        std::env::set_var("NOO_JWT_SECRET", "test-secret-mcp-door");
+        for (stored, sub) in [("laptop", "alice/laptop"), ("operator:laptop", "alice/operator-laptop")] {
+            let caller = Caller { consumer: stored.into(), user: "alice".into(), user_scopes: Vec::new(), user_role: Role::Admin };
+            let t = user_door_jwt(&caller, None).unwrap();
+            let c = crate::auth::verify_token(&t, "test-secret-mcp-door").unwrap();
+            assert_eq!(c.sub, sub);
+            let r = crate::auth::RequesterCtx { sub: c.sub, scopes: c.scopes, role: Role::Admin, act: c.act, harness: c.harness };
+            assert!(crate::person_gate::user_door_token(&r), "{stored}: {:?}", r.harness);
+        }
+        let own = crate::test_src::own_code(include_str!("mcp_external.rs"));
+        let call = crate::test_src::fn_body(&own, "async fn call_tool(");
+        assert!(call.contains("user_door_jwt(caller, session)") && !call.contains("mint_caller_jwt("), "{call}");
     }
 
     /// 0.6.24: a stated mailbox changes only `sub`. The provenance a

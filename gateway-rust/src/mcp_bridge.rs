@@ -21,6 +21,7 @@
 
 use crate::audit::{AuditEvent, AuditKind};
 use std::str::FromStr;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -454,7 +455,8 @@ pub(crate) const SERVER_ROW_SQL: &str = "SELECT s.audience, EXISTS(SELECT 1 FROM
 
 /// Run one external tool for `user`: audience check, then the hosting node.
 /// Returns the reply's content blocks (`BridgedReply`; `.text()` for a text
-/// rendering), or the reason it did not run.
+/// rendering), or the call's error, which says so when the tool may have run.
+/// `try_nodes` decides which hosting node runs it.
 ///
 /// A server registered `forward_identity = signed` is called only with a
 /// caller assertion (`caller_assertion`) signed for it, and only on a node
@@ -525,11 +527,112 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
     if nodes.is_empty() {
         return Err(format!("'{server}' is not placed on any node"));
     }
+    // One id and one identity for the call, whichever node takes it.
+    let for_call = crate::caller_assertion::Call {
+        server,
+        tool,
+        door: origin.door,
+        who: subject.as_ref(),
+        consumer: origin.consumer,
+        jti: &meta.request_id,
+    };
+    let to_node = NodeCall { server, tool, args, signed, wait: NODE_WAIT };
+    let tried = try_nodes(
+        &to_node,
+        &nodes,
+        move |node: String| async move { crate::node_link::NodeLink::for_node(state, &node).await },
+        || crate::caller_assertion::mint(&for_call),
+    )
+    .await;
+    meta.kid = tried.kid;
+    let NodeAnswer { node, link, resp } = match tried.outcome {
+        Ok(a) => a,
+        Err(e) => {
+            record(state, server, tool, user, false, started, &meta).await;
+            return Err(e);
+        }
+    };
+    // Not retried on the next node, whatever the read below says: the call ran.
+    // The reply counts against `mcp_bridge.in_flight_mib` as it arrives (each
+    // chunk is held before it is kept) until this call returns; a reply that
+    // would pass it ends the read with `bridge_busy` saying the tool ran.
+    let mut held = crate::mcp_inflight::gate(&state.config.mcp_bridge).hold();
+    let parsed = crate::upstream_body::json_2xx_capped_with(resp, &format!("'{server}' on {node}"), crate::mcp_size::REPLY_READ_CAP, |total| held.grow_to(total).map_err(|busy| busy.message())).await;
+    // A file the server named becomes a handle in the caller's storage before
+    // the result is flattened to text.
+    let out = match parsed {
+        Ok(body) => {
+            let body = crate::mcp_files::adopt_links(&crate::mcp_files::Settings::current(state), &link, user, server, body).await;
+            let reply = reply_content(&body);
+            if let Ok(r) = &reply {
+                let (images, image_bytes) = r.image_totals();
+                tracing::debug!(blocks = r.blocks(), images, image_bytes, "mcp_bridge_reply");
+            }
+            reply
+        }
+        Err(e) => Err(e),
+    };
+    record(state, server, tool, user, out.is_ok(), started, &meta).await;
+    out
+}
+
+/// How long the node agent lets a call run when the request names no
+/// `timeout_secs`, as every call from here does (`defaultCallTimeout` in
+/// `node-agent-go/internal/api/handlers_mcp.go`).
+pub(crate) const NODE_DEADLINE: Duration = Duration::from_secs(120);
+
+/// How long the gateway waits for the node: its deadline and a margin for the
+/// request and the answer to travel, so the node's own error, which names the
+/// server, the tool and the limit, is what arrives.
+pub(crate) const NODE_WAIT: Duration = Duration::from_secs(NODE_DEADLINE.as_secs() + 10);
+
+/// One tool call, as [`try_nodes`] offers it to the hosting nodes.
+#[derive(Clone, Copy)]
+pub(crate) struct NodeCall<'a> {
+    pub(crate) server: &'a str,
+    pub(crate) tool: &'a str,
+    pub(crate) args: &'a Value,
+    /// The registration forwards a signed caller assertion.
+    pub(crate) signed: bool,
+    /// How long to wait for one node's answer.
+    pub(crate) wait: Duration,
+}
+
+/// The node that ran the call, and its 2xx answer, body not yet read.
+pub(crate) struct NodeAnswer {
+    pub(crate) node: String,
+    pub(crate) link: crate::node_link::NodeLink,
+    pub(crate) resp: reqwest::Response,
+}
+
+/// What offering a call to its nodes came to.
+pub(crate) struct Tried {
+    /// The key the last token sent was signed under, for the audit row.
+    pub(crate) kid: Option<String>,
+    /// The answer, or the call's error.
+    pub(crate) outcome: Result<NodeAnswer, String>,
+}
+
+/// Offer the call to each hosting node in turn. The next node is tried only
+/// when the call certainly did not start on this one: no link or connection to
+/// it, or an answer that says so ([`not_started`]). Anything else (a deadline,
+/// a connection lost once the request was on its way, an error from the server
+/// itself) may have run the tool, so it is the call's error and no other node
+/// is asked.
+pub(crate) async fn try_nodes<L, F, E, M>(call: &NodeCall<'_>, nodes: &[String], link_for: L, mut mint: M) -> Tried
+where
+    L: Fn(String) -> F,
+    F: std::future::Future<Output = Result<crate::node_link::NodeLink, E>>,
+    E: std::fmt::Display,
+    M: FnMut() -> Result<crate::caller_assertion::Signed, crate::caller_assertion::Refusal>,
+{
+    let NodeCall { server, tool, args, signed, wait } = *call;
+    let mut sent_kid: Option<String> = None;
     let mut last_err = String::new();
     let mut refused: Option<String> = None;
     let mut incapable: Vec<&str> = Vec::new();
-    for node in &nodes {
-        let link = match crate::node_link::NodeLink::for_node(state, node).await {
+    for node in nodes {
+        let link = match link_for(node.clone()).await {
             Ok(l) => l,
             Err(e) => {
                 last_err = format!("{node}: {e}");
@@ -538,26 +641,15 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
         };
         // An agent that does not say it forwards the assertion would drop
         // it: skip it, never call it without one. `node_step` decides.
-        let for_call = crate::caller_assertion::Call {
-            server,
-            tool,
-            door: origin.door,
-            who: subject.as_ref(),
-            consumer: origin.consumer,
-            jti: &meta.request_id,
-        };
-        let body = match node_step(signed, link.forwards_signed_identity(), tool, args, || crate::caller_assertion::mint(&for_call)) {
+        let body = match node_step(signed, link.forwards_signed_identity(), tool, args, &mut mint) {
             NodeStep::Skip => {
                 incapable.push(node);
                 continue;
             }
-            NodeStep::Refuse(e) => {
-                record(state, server, tool, user, false, started, &meta).await;
-                return Err(e);
-            }
+            NodeStep::Refuse(e) => return Tried { kid: sent_kid, outcome: Err(e) },
             NodeStep::Send { body, kid } => {
                 if kid.is_some() {
-                    meta.kid = kid;
+                    sent_kid = kid;
                 }
                 body
             }
@@ -565,32 +657,10 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
         let req = link
             .request(reqwest::Method::POST, &format!("/api/mcp/{server}/call"))
             .json(&body)
-            .timeout(std::time::Duration::from_secs(130));
-        match req.send().await {
+            .timeout(wait);
+        let why = match req.send().await {
             Ok(resp) if resp.status().is_success() => {
-                // Not retried on the next node: the call may have run.
-                // The reply counts against `mcp_bridge.in_flight_mib` as it
-                // arrives (each chunk is held before it is kept) until this
-                // call returns; a reply that would pass it ends the read with
-                // `bridge_busy` saying the tool ran.
-                let mut held = crate::mcp_inflight::gate(&state.config.mcp_bridge).hold();
-                let parsed = crate::upstream_body::json_2xx_capped_with(resp, &format!("'{server}' on {node}"), crate::mcp_size::REPLY_READ_CAP, |total| held.grow_to(total).map_err(|busy| busy.message())).await;
-                // A file the server named becomes a handle in the caller's
-                // storage before the result is flattened to text.
-                let out = match parsed {
-                    Ok(body) => {
-                        let body = crate::mcp_files::adopt_links(&crate::mcp_files::Settings::current(state), &link, user, server, body).await;
-                        let reply = reply_content(&body);
-                        if let Ok(r) = &reply {
-                            let (images, image_bytes) = r.image_totals();
-                            tracing::debug!(blocks = r.blocks(), images, image_bytes, "mcp_bridge_reply");
-                        }
-                        reply
-                    }
-                    Err(e) => Err(e),
-                };
-                record(state, server, tool, user, out.is_ok(), started, &meta).await;
-                return out;
+                return Tried { kid: sent_kid, outcome: Ok(NodeAnswer { node: node.clone(), link, resp }) };
             }
             Ok(resp) => {
                 let st = resp.status();
@@ -598,24 +668,100 @@ pub async fn call(state: &AppState, user: Option<&str>, server: &str, tool: &str
                 match size_refusal(&text) {
                     // The tool ran and its reply is over a limit: that is the
                     // call's answer. Another node would run it again.
-                    Some(SizeRefusal::Reply(e)) => {
-                        record(state, server, tool, user, false, started, &meta).await;
-                        return Err(e);
-                    }
+                    Some(SizeRefusal::Reply(e)) => return Tried { kid: sent_kid, outcome: Err(e) },
                     // Nothing ran: a node with a wider path may still take it.
-                    Some(SizeRefusal::Request(e)) => refused = Some(e),
+                    Some(SizeRefusal::Request(e)) => {
+                        refused = Some(e);
+                        continue;
+                    }
                     None => {}
                 }
-                last_err = format!("{node}: HTTP {st} {}", text.chars().take(200).collect::<String>());
+                if not_started(st, &text) {
+                    last_err = format!("{node}: HTTP {st}: {}", node_error(&text).unwrap_or_else(|| relayed(&text)));
+                    continue;
+                }
+                node_error(&text).unwrap_or_else(|| format!("HTTP {st}: {}", relayed(&text)))
             }
-            Err(e) => last_err = format!("{node}: {e}"),
+            Err(e) if crate::node_link::nothing_sent(&e) => {
+                last_err = format!("{node}: {}", crate::node_link::send_error_text(e));
+                continue;
+            }
+            Err(e) if crate::node_link::timed_out(&e) => format!("no answer from the node within {}s", wait.as_secs()),
+            Err(e) => crate::node_link::send_error_text(e),
+        };
+        return Tried { kid: sent_kid, outcome: Err(may_have_run(tool, node, &why)) };
+    }
+    let e = refused.unwrap_or_else(|| no_node_error(server, signed, &incapable, nodes.len(), &last_err));
+    Tried { kid: sent_kid, outcome: Err(e) }
+}
+
+/// The error of a call that may have run: what the node said, and that no
+/// other node was asked.
+fn may_have_run(tool: &str, node: &str, why: &str) -> String {
+    format!("{node}: {why}. '{tool}' may have run there, so the call was not sent to another node")
+}
+
+/// The `error` (or `detail`) text of a node agent's JSON answer, as [`relayed`].
+fn node_error(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    v.get("error").or_else(|| v.get("detail")).and_then(Value::as_str).map(relayed)
+}
+
+/// Text from a node or a bridged server as the caller may read it: without
+/// the quoted addresses an HTTP client's error names (`Post "http://…": why`),
+/// because an address can carry a token; control characters escaped; at most
+/// 400 characters.
+fn relayed(text: &str) -> String {
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(at) = ["\"http://", "\"https://"].iter().filter_map(|m| rest.find(m)).min() {
+        plain.push_str(rest[..at].trim_end());
+        // Past the closing quote, or past the end when the text was cut short.
+        let mut escaped = false;
+        let close = rest[at + 1..].char_indices().find(|&(_, c)| {
+            let closes = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            closes
+        });
+        rest = close.map_or("", |(i, _)| &rest[at + 1 + i + 1..]);
+    }
+    plain.push_str(rest);
+    let mut out = String::new();
+    for c in plain.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
         }
     }
-    record(state, server, tool, user, false, started, &meta).await;
-    if let Some(e) = refused {
-        return Err(e);
+    out.chars().take(400).collect()
+}
+
+/// Does a node's non-2xx answer say the call certainly did not start there?
+/// The node agent says so itself (`started`). An answer without that field is
+/// a refusal made before the call handler, or an older agent's: a status only
+/// such a refusal has, or an error text only a call that was never handed to
+/// the server has. Everything else may have run.
+pub(crate) fn not_started(status: reqwest::StatusCode, text: &str) -> bool {
+    let answer: Option<Value> = serde_json::from_str(text).ok();
+    if let Some(started) = answer.as_ref().and_then(|v| v.get("started")).and_then(Value::as_bool) {
+        return !started;
     }
-    Err(no_node_error(server, signed, &incapable, nodes.len(), &last_err))
+    // The agent answers a call that reached the server with 200 or 502, never
+    // with one of these: a malformed or unauthorised request, a wrong node, no
+    // such route, a size limit, too many calls, no supervisor.
+    if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 405 | 413 | 421 | 429 | 503) {
+        return true;
+    }
+    let error = answer.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str).unwrap_or_default();
+    error.starts_with("no MCP server ")
+        || (error.starts_with("MCP server ") && error.contains(" is not running:"))
+        || error.starts_with("initialize: ")
+        // The agent could not connect to the server's address. An agent that
+        // sends no `started` writes the same text when the server answered
+        // with a redirect to an address it could not connect to; the text does
+        // not tell the two apart. One that sends the field does.
+        || error.strip_prefix("Post \"").and_then(|r| r.split_once("\": ")).is_some_and(|(_, why)| why.starts_with("dial "))
 }
 
 /// A node's refusal of a call for its size, by its stable name.
@@ -907,8 +1053,10 @@ mod caller_assertion_tests {
     fn the_call_routes_through_the_decision() {
         let src = own();
         let body = crate::test_src::fn_body(&src, "pub async fn call(");
-        assert!(body.contains("node_step(signed, link.forwards_signed_identity(),"));
-        assert!(body.contains("no_node_error(server, signed, &incapable, nodes.len(), &last_err)"));
+        let nodes = crate::test_src::fn_body(&src, "async fn try_nodes<");
+        assert!(nodes.contains("node_step(signed, link.forwards_signed_identity(),"));
+        assert!(nodes.contains("no_node_error(server, signed, &incapable, nodes.len(), &last_err)"));
+        assert!(body.contains("try_nodes("), "the call offers itself to its nodes in one place");
         assert!(body.contains("forwards_identity(&forward_mode)"), "the registration's mode decides");
     }
 
@@ -1016,7 +1164,7 @@ mod caller_assertion_tests {
     #[test]
     fn no_log_line_names_the_token() {
         let src = own();
-        for marker in ["pub async fn call(", "async fn record("] {
+        for marker in ["pub async fn call(", "async fn try_nodes<", "async fn record("] {
             let body = crate::test_src::fn_body(&src, marker);
             for line in body.lines().filter(|l| l.contains("tracing::")) {
                 for word in ["assertion", "token", "expose", "assert"] {
@@ -1281,23 +1429,288 @@ mod size_refusal_tests {
             assert_eq!(size_refusal(other), None, "{other}");
         }
     }
+}
 
-    /// A reply refusal ends the call at that node: the tool ran, and the next
-    /// node would run it again. A request refusal lets the next node try, and
-    /// is the call's error when none takes it. Mutation: let a reply refusal
-    /// fall through to the next node, or answer "no node could run" when a
-    /// node refused the request by name.
+/// Which node runs a call, driven with stand-in nodes: another node is asked
+/// only when the call certainly did not start on the one before.
+#[cfg(test)]
+mod node_choice_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const DEADLINE: &str = "deadline exceeded: MCP server \"srv_a\" did not answer tool \"render\" within 2m0s (the tool may still be running)";
+
+    /// A hosting node, and how many calls reached it.
+    struct Node {
+        base: String,
+        calls: Arc<AtomicUsize>,
+        /// Keeps the port of a node that refuses connections taken.
+        _held: Option<tokio::net::TcpSocket>,
+    }
+
+    impl Node {
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A node that answers every call with `status` and `body` after `delay`.
+    async fn slow_node(delay: Duration, status: u16, body: Value) -> Node {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (seen, text) = (calls.clone(), body.to_string());
+        let app = axum::Router::new().fallback(move |_request: axum::body::Bytes| {
+            let (seen, text) = (seen.clone(), text.clone());
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                (axum::http::StatusCode::from_u16(status).unwrap(), [("content-type", "application/json")], text)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Node { base, calls, _held: None }
+    }
+
+    async fn node(status: u16, body: Value) -> Node {
+        slow_node(Duration::ZERO, status, body).await
+    }
+
+    /// A node on which the tool answers.
+    async fn working() -> Node {
+        node(200, json!({"content": [{"type": "text", "text": "done"}]})).await
+    }
+
+    /// A node that refuses connections: its port is bound, so nothing else
+    /// can take it, and never listened on.
+    fn nobody() -> Node {
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        Node { base: format!("http://{}", held.local_addr().unwrap()), calls: Arc::new(AtomicUsize::new(0)), _held: Some(held) }
+    }
+
+    /// Offer one call of `render` to `node_a`, then `node_b`.
+    async fn offer_for(wait: Duration, a: &Node, b: &Node) -> Result<String, String> {
+        let nodes = vec!["node_a".to_string(), "node_b".to_string()];
+        let args = json!({"scene": 1});
+        let call = NodeCall { server: "srv_a", tool: "render", args: &args, signed: false, wait };
+        let (base_a, base_b) = (a.base.clone(), b.base.clone());
+        let link_for = move |n: String| {
+            let base = if n == "node_a" { base_a.clone() } else { base_b.clone() };
+            std::future::ready(Ok::<_, String>(crate::node_link::NodeLink::for_test_server(&base, &n, &json!({}))))
+        };
+        try_nodes(&call, &nodes, link_for, || panic!("minted for a server that did not opt in")).await.outcome.map(|r| r.node)
+    }
+
+    async fn offer(a: &Node, b: &Node) -> Result<String, String> {
+        offer_for(Duration::from_secs(20), a, b).await
+    }
+
+    /// `node_a` ended the call: the error is its own and says the tool may
+    /// have run, and `node_b` was never asked.
+    async fn ends_at_the_first(a: Node, want: &str) {
+        let b = working().await;
+        let e = offer(&a, &b).await.expect_err("the first node's error is the call's");
+        assert!(e.starts_with("node_a: ") && e.contains(want) && e.contains("'render' may have run there"), "{e}");
+        assert_eq!((a.calls(), b.calls()), (1, 0), "{e}");
+    }
+
+    /// `node_a` did not start the call, so `node_b` ran it.
+    async fn moves_to_the_second(a: Node, what: &str) {
+        let b = working().await;
+        assert_eq!(offer(&a, &b).await.as_deref(), Ok("node_b"), "{what}");
+        assert_eq!(b.calls(), 1, "{what}");
+    }
+
+    /// Mutation: end the call at a failed connection.
+    #[tokio::test]
+    async fn a_node_with_no_connection_is_passed_over() {
+        moves_to_the_second(nobody(), "nothing listens").await;
+    }
+
+    /// A node the gateway has no link to is passed over too. Mutation: end
+    /// the call when a link cannot be had.
+    #[tokio::test]
+    async fn a_node_with_no_link_is_passed_over() {
+        let b = working().await;
+        let nodes = vec!["node_a".to_string(), "node_b".to_string()];
+        let args = json!({});
+        let call = NodeCall { server: "srv_a", tool: "render", args: &args, signed: false, wait: Duration::from_secs(20) };
+        let base = b.base.clone();
+        let link_for = move |n: String| {
+            std::future::ready(if n == "node_a" { Err("no address".to_string()) } else { Ok(crate::node_link::NodeLink::for_test_server(&base, &n, &json!({}))) })
+        };
+        let tried = try_nodes(&call, &nodes, link_for, || panic!("minted for a server that did not opt in")).await;
+        assert_eq!(tried.outcome.map(|r| r.node).as_deref(), Ok("node_b"));
+    }
+
+    /// Mutation: go on to the next node after any non-2xx answer.
+    #[tokio::test]
+    async fn a_call_past_the_nodes_deadline_ends_there() {
+        ends_at_the_first(node(502, json!({"error": DEADLINE, "server": "srv_a", "tool": "render", "started": true})).await, DEADLINE).await;
+    }
+
+    /// An agent that does not send `started`: its deadline, its HTTP client's
+    /// timeout and an error the server answered all may have run. Mutation:
+    /// read a missing `started` as "did not start".
+    #[tokio::test]
+    async fn an_older_agents_mid_call_failure_ends_there() {
+        for (error, said) in [
+            (DEADLINE, DEADLINE),
+            ("context deadline exceeded", "context deadline exceeded"),
+            (
+                "Post \"http://127.0.0.1:9000/mcp\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
+                "Post: context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
+            ),
+            ("server closed the stream before answering", "server closed the stream before answering"),
+            ("rpc -32000: render failed", "rpc -32000: render failed"),
+        ] {
+            ends_at_the_first(node(502, json!({"error": error, "server": "srv_a", "tool": "render"})).await, said).await;
+        }
+    }
+
+    /// Mutation: ignore `started: false`.
+    #[tokio::test]
+    async fn a_node_that_says_the_call_did_not_start_is_passed_over() {
+        moves_to_the_second(node(502, json!({"error": "any text", "started": false})).await, "started: false").await;
+    }
+
+    /// The same from an older agent, read from its texts. Mutation: drop any
+    /// one of the texts `not_started` reads.
+    #[tokio::test]
+    async fn an_older_agents_refusal_is_passed_over() {
+        for error in [
+            "no MCP server \"srv_a\" is placed on this node",
+            "MCP server \"srv_a\" is not running: exited",
+            "initialize: context deadline exceeded",
+            "Post \"http://127.0.0.1:9000/mcp\": dial tcp 127.0.0.1:9000: connect: connection refused",
+        ] {
+            moves_to_the_second(node(502, json!({"error": error, "server": "srv_a", "tool": "render"})).await, error).await;
+        }
+    }
+
+    /// The gateway's own wait ran out: the node has the request. Mutation: go
+    /// on to the next node after any transport error.
+    #[tokio::test]
+    async fn a_node_that_does_not_answer_in_time_ends_the_call() {
+        let a = slow_node(Duration::from_secs(30), 200, json!({"content": []})).await;
+        let b = working().await;
+        let e = offer_for(Duration::from_secs(2), &a, &b).await.expect_err("no answer came");
+        assert!(e.contains("no answer from the node within 2s") && e.contains("may have run there"), "{e}");
+        assert_eq!((a.calls(), b.calls()), (1, 0));
+    }
+
+    /// The connection was made and dropped with the request on its way: it may
+    /// have been read. Mutation: treat every send error as "nothing was sent".
+    #[tokio::test]
+    async fn a_connection_lost_mid_call_ends_the_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let a = Node { base: format!("http://{}", listener.local_addr().unwrap()), calls: calls.clone(), _held: None };
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+            }
+        });
+        ends_at_the_first(a, "error sending request").await;
+    }
+
+    /// No failed call shows a node's or a server's address. Mutation: relay
+    /// the send error or the node's text as it came.
+    #[tokio::test]
+    async fn a_failed_call_names_no_address() {
+        let e = offer(&nobody(), &nobody()).await.expect_err("no node takes connections");
+        assert_eq!(e, "no node could run 'srv_a': node_b: no connection to the node could be made");
+        let posted = "Post \"http://127.0.0.1:9000/mcp?key=secret\": ";
+        for (why, started) in [("EOF", true), ("dial tcp: connection refused", false)] {
+            let answer = json!({"error": format!("{posted}{why}"), "started": started});
+            let e = offer(&nobody(), &node(502, answer).await).await.expect_err("neither node ran it");
+            assert!(e.contains(&format!("Post: {why}")) && !e.contains("http://") && !e.contains("secret"), "{e}");
+        }
+        // The connection drops with the request on its way.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let a = Node { base: format!("http://{addr}"), calls: Arc::new(AtomicUsize::new(0)), _held: None };
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        let e = offer(&a, &nobody()).await.expect_err("the connection was dropped");
+        assert!(e.starts_with("node_a: ") && !e.contains(&addr) && !e.contains("/api/mcp/"), "{e}");
+    }
+
+    /// Relayed text: quoted addresses out wherever they stand, also one cut
+    /// short; control characters escaped; at most 400 characters. Mutation:
+    /// drop any one of the three.
     #[test]
-    fn a_reply_refusal_ends_the_call_and_a_request_refusal_is_its_error() {
+    fn relayed_text_has_no_address_and_no_control_characters() {
+        for (text, want) in [
+            ("Post \"http://h/mcp?key=k\": EOF", "Post: EOF"),
+            ("initialize: Post \"https://h/mcp?key=k\": EOF", "initialize: Post: EOF"),
+            (r#"Get "http://h/a\"b?key=k": EOF"#, "Get: EOF"),
+            ("Post \"http://a/\": Get \"https://b/\": EOF", "Post: Get: EOF"),
+            ("Post \"http://h/mcp?key=k", "Post"),
+            ("MCP server \"srv_a\" is not running: x", "MCP server \"srv_a\" is not running: x"),
+            ("a\nb\u{1b}[31mc", "a\\nb\\u{1b}[31mc"),
+        ] {
+            assert_eq!(relayed(text), want, "{text}");
+        }
+        assert_eq!(relayed(&"é".repeat(500)).chars().count(), 400);
+    }
+
+    /// A reply over a limit ends the call at that node by its name: the tool
+    /// ran. A request over one lets the next node try, and is the call's error
+    /// when none takes it. Mutation: let a reply refusal fall through to the
+    /// next node, or answer "no node could run" when a node refused the
+    /// request by name.
+    #[tokio::test]
+    async fn a_reply_refusal_ends_the_call_and_a_request_refusal_is_its_error() {
+        let a = node(502, json!({"error": "reply_too_large: over the limit"})).await;
+        let b = working().await;
+        assert_eq!(offer(&a, &b).await, Err("reply_too_large: over the limit".to_string()));
+        assert_eq!(b.calls(), 0);
+        let request = json!({"error": "request_too_large: over the limit"});
+        moves_to_the_second(node(413, request.clone()).await, "a request refusal").await;
+        assert_eq!(offer(&node(413, request).await, &nobody()).await, Err("request_too_large: over the limit".to_string()));
+    }
+
+    /// The statuses of a refusal made before the call handler, and those that
+    /// say nothing. `started` decides over either. Mutation: read every
+    /// status as a refusal, or none.
+    #[test]
+    fn a_status_alone_says_not_started_only_for_a_refusal() {
+        let st = |n: u16| reqwest::StatusCode::from_u16(n).unwrap();
+        for n in [400, 401, 403, 404, 405, 413, 421, 429, 503] {
+            assert!(not_started(st(n), r#"{"detail":"refused"}"#), "{n}");
+            assert!(!not_started(st(n), r#"{"error":"x","started":true}"#), "{n}");
+        }
+        for n in [408, 500, 502, 504] {
+            for body in ["", "not JSON", r#"{"detail":"control op failed on the node"}"#] {
+                assert!(!not_started(st(n), body), "{n} {body}");
+            }
+            assert!(not_started(st(n), r#"{"error":"x","started":false}"#), "{n}");
+        }
+        // The texts are read where the agent puts them, not anywhere.
+        for error in ["rpc -32000: initialize: again", "rpc -32000: MCP server \"b\" is not running: x", "HTTP 500: Post \"http://h\": dial tcp"] {
+            assert!(!not_started(st(502), &json!({"error": error}).to_string()), "{error}");
+        }
+    }
+
+    /// The gateway outwaits the node's own deadline, so the node's named error
+    /// is what arrives, and `call` uses that wait. Mutation: wait for no
+    /// longer than the node does, or pass another wait.
+    #[test]
+    fn the_gateway_outwaits_the_nodes_deadline() {
+        assert_eq!(NODE_DEADLINE, Duration::from_secs(120), "defaultCallTimeout of the node agent");
+        assert!(NODE_WAIT >= NODE_DEADLINE + Duration::from_secs(10));
         let src = crate::test_src::own_code(include_str!("mcp_bridge.rs"));
-        let body = crate::test_src::fn_body(&src, "pub async fn call(");
-        let arm = body.split("Some(SizeRefusal::Reply(e)) =>").nth(1).expect("the reply arm");
-        let arm = arm.split("Some(SizeRefusal::Request(e))").next().unwrap_or_default();
-        assert!(arm.contains("return Err(e);"), "{arm}");
-        assert!(body.contains("Some(SizeRefusal::Request(e)) => refused = Some(e),"));
-        let tail = body.rsplit("for node in &nodes").next().unwrap_or_default();
-        let named = tail.find("if let Some(e) = refused").expect("the named refusal");
-        let generic = tail.find("no_node_error(").expect("the generic error");
-        assert!(named < generic, "a named request refusal comes before the generic error");
+        assert!(crate::test_src::fn_body(&src, "pub async fn call(").contains("wait: NODE_WAIT"));
     }
 }

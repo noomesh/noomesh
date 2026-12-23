@@ -764,6 +764,46 @@ pub fn security_user_set_org(g: &Globals, args: &[String]) -> Result<i32, Unhand
     Ok(0)
 }
 
+/// What a disable did to the account's running work, from the gateway's
+/// `sweep`: one line when tasks were stopped, and a warning for each part
+/// that is not confirmed or could not be done. A sweep that had not ended when
+/// the gateway answered has no counts, and the line says where they will be.
+/// Empty from a gateway that sends none. `true` = a warning. Pure.
+fn sweep_lines(sweep: &Value) -> Vec<(bool, String)> {
+    match sweep["state"].as_str() {
+        Some("pending") => {
+            return vec![(true, "the account's tasks and harness door keys are still being stopped; the result is in the audit log as `user_set_disabled_sweep`".to_string())];
+        }
+        Some("failed") => {
+            return vec![(true, "the account is disabled, but stopping its tasks and harness door keys did not finish (see the gateway log)".to_string())];
+        }
+        _ => {}
+    }
+    let n = |k: &str| sweep[k].as_u64().unwrap_or(0);
+    let mut out = Vec::new();
+    if n("tasks_stopped") > 0 {
+        out.push((false, format!("{} task(s) stopped, {} running loop(s) cut", n("tasks_stopped"), n("loops_cut"))));
+    }
+    if n("cuts_unconfirmed") > 0 {
+        out.push((true, format!("{} cut(s) not confirmed by the node yet; at the latest those loops end at their next checkpoint", n("cuts_unconfirmed"))));
+    }
+    if sweep["complete"].as_bool() == Some(false) {
+        let failed: Vec<&str> = sweep["failed"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        out.push((true, format!("the account is disabled, but this could not be completed: {} (see the gateway log)", failed.join(", "))));
+    }
+    out
+}
+
+fn print_sweep(sweep: &Value) {
+    for (warning, line) in sweep_lines(sweep) {
+        if warning {
+            ui::warned(&line);
+        } else {
+            ui::done(&line);
+        }
+    }
+}
+
 /// `noo security user disable USERNAME [--yes/-y]` —
 /// POST /api/security/users/{u}/disable. Locks the account out at once;
 /// `user enable` undoes it. Confirms like every destructive verb.
@@ -781,6 +821,7 @@ pub fn security_user_disable(g: &Globals, args: &[String]) -> Result<i32, Unhand
         println!("{body}");
     } else {
         ui::done(&format!("user '{username}' disabled"));
+        print_sweep(&body["sweep"]);
         ui::guide(&[
             ("noo security user list", "shows the account as disabled"),
             (&format!("noo security user enable {username}"), "re-enables the account"),
@@ -2111,9 +2152,12 @@ fn print_issued(body: &Value) {
     for line in issued_client_hints(&scopes) {
         println!("{}", ui::muted(&line));
     }
+    // The name itself only when it is a plain word in every shell.
+    let name = cell(&body["consumer"]);
+    let word = if super::consumer_word(&name) == name { name.as_str() } else { "<consumer>" };
     ui::guide(&[
         ("noo security service-key list", "shows every consumer and its last use"),
-        (&format!("noo security service-key rotate {}", cell(&body["consumer"])), "mints a new key; the old one stays live until `retire`"),
+        (&format!("noo security service-key rotate {word}"), "mints a new key; the old one stays live until `retire`"),
     ]);
 }
 
@@ -2172,9 +2216,9 @@ pub(crate) enum Revoked {
 }
 
 /// A row the gateway minted for itself to call add-ons (`addon_auth.rs`).
-/// Same prefix the gateway's prune and the 077 view match.
+/// The one name the gateway's prune and the verify view match.
 fn is_addon_caller(k: &Value) -> bool {
-    k["consumer"].as_str().is_some_and(|c| c.starts_with("addon-caller:"))
+    k["consumer"].as_str() == Some("addon-caller:gateway")
 }
 
 /// The rows the table shows: every active key (a superseded one is active
@@ -2197,6 +2241,14 @@ pub(crate) fn visible_keys(keys: &[Value], revoked: Revoked) -> Vec<&Value> {
         .collect()
 }
 
+/// `(what `revoke` takes for this key, why)`; the reason names the key when the
+/// command carries its id.
+fn revoke_row(key: &Value, why: String) -> (String, String) {
+    let arg = super::revoke_arg(key);
+    let why = if arg.starts_with("--id ") { format!("{why} ({})", super::consumer_word(&cell(&key["consumer"]))) } else { why };
+    (arg, why)
+}
+
 /// Active keys that carry a RETIRED scope (the gateway's `retired_scopes`,
 /// e.g. `kiosk` since the key lane went on 2026-09-30). The gateway refuses
 /// them on every route already; they are listed so the operator revokes
@@ -2206,9 +2258,26 @@ pub(crate) fn retired_scope_keys(keys: &[&Value]) -> Vec<(String, String)> {
         .filter(|k| k["active"].as_bool().unwrap_or(false))
         .filter_map(|k| {
             let words: Vec<&str> = k["retired_scopes"].as_array()?.iter().filter_map(Value::as_str).collect();
-            (!words.is_empty()).then(|| (cell(&k["consumer"]), words.join(",")))
+            (!words.is_empty()).then(|| revoke_row(k, words.join(",")))
         })
         .collect()
+}
+
+/// The consumers of active keys whose name carries a reserved prefix (the
+/// gateway's `reserved_prefix`) or is outside the form, each once: `(what
+/// `revoke` takes, why)`. The keys
+/// work; the operator re-issues them. Never changed automatically.
+pub(crate) fn reserved_name_keys(keys: &[&Value]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for k in keys.iter().filter(|k| k["active"].as_bool().unwrap_or(false)) {
+        let Some(prefix) = k["reserved_prefix"].as_str() else { continue };
+        let why = if prefix == super::MALFORMED_NAME { "a name outside the form".to_string() } else { format!("reserved prefix {prefix}") };
+        let row = revoke_row(k, why);
+        if !out.contains(&row) {
+            out.push(row);
+        }
+    }
+    out
 }
 
 /// `noo security service-key list [--all] [--callers]` — GET
@@ -2265,7 +2334,7 @@ pub fn security_service_key_list(g: &Globals, args: &[String]) -> Result<i32, Un
             let active = k["active"].as_bool().unwrap_or(false);
             vec![
                 ui::glyph_cell(if active { Glyph::Ok } else { Glyph::Warn }),
-                cell(&k["consumer"]),
+                super::consumer_word(&cell(&k["consumer"])),
                 super::truncate(&cell(&k["scopes"]), 34),
                 // An unfinished rotation must READ as unfinished. "active"
                 // beside "active" says two keys are fine; "superseded" says
@@ -2275,6 +2344,12 @@ pub fn security_service_key_list(g: &Globals, args: &[String]) -> Result<i32, Un
                 } else if k["retired_scopes"].as_array().is_some_and(|a| !a.is_empty()) {
                     // Refused on every route; still a row until revoked.
                     ui::warn("retired scope")
+                } else if k["reserved_prefix"].as_str() == Some(super::MALFORMED_NAME) {
+                    // Works; the name is outside the form. Re-issue it.
+                    ui::warn("invalid name")
+                } else if k["reserved_prefix"].is_string() {
+                    // Works; its name belongs to the gateway. Re-issue it.
+                    ui::warn("reserved name")
                 } else if k["superseded_at"].is_string() {
                     ui::warn("superseded")
                 } else {
@@ -2342,6 +2417,24 @@ pub fn security_service_key_list(g: &Globals, args: &[String]) -> Result<i32, Un
         let refs: Vec<(&str, &str)> = lines.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         ui::guide(&refs);
     }
+    let reserved = reserved_name_keys(&keys);
+    if !reserved.is_empty() {
+        println!(
+            "{}",
+            ui::warn(&format!(
+                "{} consumer(s) carry a reserved or invalid name; the keys still work. Issue each a key under another name, then revoke the old one:",
+                reserved.len()
+            ))
+        );
+        let lines: Vec<(String, String)> = reserved
+            .iter()
+            .map(|(c, why)| (format!("noo security service-key revoke {c}"), format!("{why}: once its client uses the new key")))
+            .collect();
+        let refs: Vec<(&str, &str)> = std::iter::once(("noo security service-key issue <new-consumer>", "the replacement, with the same --scopes and --user"))
+            .chain(lines.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+            .collect();
+        ui::guide(&refs);
+    }
     Ok(0)
 }
 
@@ -2364,6 +2457,69 @@ mod service_key_list_tests {
             vec![("kiosk-hall".to_string(), "kiosk".to_string())],
             "only an ACTIVE key with a retired scope needs revoking"
         );
+    }
+
+    #[test]
+    fn an_active_key_with_a_reserved_name_is_named_once() {
+        let keys = [
+            serde_json::json!({"consumer": "operator:laptop", "active": true, "reserved_prefix": "operator:"}),
+            serde_json::json!({"consumer": "operator:laptop", "active": true, "reserved_prefix": "operator:"}),
+            serde_json::json!({"consumer": "node:x", "active": false, "reserved_prefix": "node:"}),
+            serde_json::json!({"consumer": "self:alice", "active": true, "reserved_prefix": null}),
+            serde_json::json!({"consumer": " ci\u{200b}bot", "active": true, "reserved_prefix": "malformed"}),
+            // A gateway that does not send the field: nothing to say.
+            serde_json::json!({"consumer": "ci-bot", "active": true}),
+        ];
+        let refs: Vec<&serde_json::Value> = keys.iter().collect();
+        assert_eq!(
+            super::reserved_name_keys(&refs),
+            vec![
+                ("operator:laptop".to_string(), "reserved prefix operator:".to_string()),
+                ("$' ci\\u200bbot'".to_string(), "a name outside the form".to_string()),
+            ]
+        );
+    }
+
+    /// The route names the key exactly as stored.
+    #[test]
+    fn the_route_carries_the_stored_name() {
+        assert_eq!(super::service_key_path("ci-bot", "revoke").unwrap(), "/api/security/service-keys/ci-bot/revoke");
+        assert_eq!(super::service_key_path(" a/b ", "quota").unwrap(), "/api/security/service-keys/%20a%2Fb%20/quota");
+        assert_eq!(super::service_key_path("self:alice", "revoke").unwrap(), "/api/security/service-keys/self%3Aalice/revoke");
+    }
+
+    /// `revoke self` names a stored key called `self`: it calls no route by
+    /// that word, whose routes are the caller's own keys, and says `--id`.
+    #[test]
+    fn a_name_no_route_carries_calls_none_and_names_the_id_form() {
+        for name in ["self", ".", "..", "-x", ""] {
+            for action in ["revoke", "revoke-and-disable", "rotate", "retire", "quota", "context-overflow"] {
+                let said = super::service_key_path(name, action).unwrap_err();
+                assert!(said.contains("`noo security service-key revoke --id <id>`"), "{name:?} {action}: {said}");
+            }
+        }
+        let src = include_str!("security.rs");
+        for f in ["revoke", "retire", "rotate", "set_quota", "set_context_overflow"] {
+            let body = crate::test_src::fn_body(src, &format!("pub fn security_service_key_{f}("));
+            assert!(body.contains("key_path(g, &consumer, ") && !body.contains("\"/api/security/service-keys/"), "{f} addresses the key through key_path");
+        }
+    }
+
+    #[test]
+    fn a_key_with_such_a_name_is_listed_with_its_id_to_revoke() {
+        let keys = [
+            serde_json::json!({"id": "3f2a9c10-0000-4000-8000-000000000001", "consumer": "self", "active": true, "reserved_prefix": "malformed"}),
+            serde_json::json!({"id": "3f2a9c10-0000-4000-8000-000000000002", "consumer": "self", "active": true, "reserved_prefix": "malformed"}),
+            serde_json::json!({"id": "3f2a9c10-0000-4000-8000-000000000003", "consumer": "ci bot ", "active": true, "reserved_prefix": "malformed"}),
+        ];
+        let refs: Vec<&serde_json::Value> = keys.iter().collect();
+        let got = super::reserved_name_keys(&refs);
+        assert_eq!(
+            got.iter().map(|(arg, _)| arg.as_str()).collect::<Vec<_>>(),
+            ["--id 3f2a9c10-0000-4000-8000-000000000001", "--id 3f2a9c10-0000-4000-8000-000000000002", "--id 3f2a9c10-0000-4000-8000-000000000003"]
+        );
+        assert_eq!(got[2].1, "a name outside the form ($'ci bot ')");
+        assert_eq!(got[0].1, "a name outside the form (self)");
     }
 
     #[test]
@@ -3080,6 +3236,27 @@ fn finish(
     Ok(if outcome.exits_zero() { 0 } else { 1 })
 }
 
+/// The route of `action` on the key stored as exactly `consumer`, or why no
+/// route carries that name.
+fn service_key_path(consumer: &str, action: &str) -> Result<String, String> {
+    if super::by_id_only(consumer) {
+        return Err(format!(
+            "a key named {} is addressed by its id, not its name: issue its client a key under another name, then \
+             `noo security service-key revoke --id <id>` (`noo security service-key list` prints that command with the id)",
+            super::consumer_word(consumer)
+        ));
+    }
+    Ok(format!("/api/security/service-keys/{}/{action}", super::urlencode(consumer)))
+}
+
+/// [`service_key_path`], or a usage error.
+fn key_path(g: &Globals, consumer: &str, action: &str) -> String {
+    service_key_path(consumer, action).unwrap_or_else(|why| {
+        let own = (consumer == "self").then_some("your own key: noo security service-key self-revoke");
+        fail(g.json, ExitCode::Usage, "consumer_by_id", &why, own)
+    })
+}
+
 /// `CONSUMER` → the consumer. No flags.
 pub(crate) fn parse_service_key_retire(args: &[String]) -> Result<String, Unhandled> {
     crate::args::refuse_lone_dash(args)?;
@@ -3092,9 +3269,10 @@ pub(crate) fn parse_service_key_retire_with(a: &mut Args) -> Result<String, ArgE
 
 pub fn security_service_key_retire(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let consumer = parse_service_key_retire(args)?;
+    let shown = super::consumer_word(&consumer);
     let body = post_json(
         g,
-        &format!("/api/security/service-keys/{consumer}/retire"),
+        &key_path(g, &consumer, "retire"),
         &json!({}),
         true,
         TIMEOUT,
@@ -3106,12 +3284,12 @@ pub fn security_service_key_retire(g: &Globals, args: &[String]) -> Result<i32, 
     let n = body["retired"].as_u64().unwrap_or(0);
     if n == 0 {
         println!("{}", ui::muted(&format!(
-            "nothing retired for '{consumer}' — see the error above, or there was no \
+            "nothing retired for {shown} — see the error above, or there was no \
              superseded key left to retire"
         )));
         return Ok(0);
     }
-    ui::done(&format!("retired {n} superseded key(s) for '{consumer}'"));
+    ui::done(&format!("retired {n} superseded key(s) for {shown}"));
     println!("{}", ui::note(
         "the rotation is finished: only the key the consumer is actually presenting is \
          active now",
@@ -3119,16 +3297,48 @@ pub fn security_service_key_retire(g: &Globals, args: &[String]) -> Result<i32, 
     Ok(0)
 }
 
-/// `CONSUMER [--disable-account] [--yes|-y]` → (consumer, disable_account, yes).
-pub(crate) fn parse_service_key_revoke(args: &[String]) -> Result<(String, bool, bool), Unhandled> {
+/// Which key `service-key revoke` names.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RevokeTarget {
+    /// Every key of this consumer, by its exact stored name.
+    Consumer(String),
+    /// The one key with this id.
+    Id(String),
+}
+
+/// `(CONSUMER | --id ID) [--disable-account] [--yes|-y]` → (key, disable_account, yes).
+pub(crate) fn parse_service_key_revoke(args: &[String]) -> Result<(RevokeTarget, bool, bool), Unhandled> {
     crate::args::refuse_lone_dash(args)?;
     Ok(parse_service_key_revoke_with(&mut Args::new(args))?)
 }
 
-pub(crate) fn parse_service_key_revoke_with(a: &mut Args) -> Result<(String, bool, bool), ArgError> {
+pub(crate) fn parse_service_key_revoke_with(a: &mut Args) -> Result<(RevokeTarget, bool, bool), ArgError> {
     let disable_account = a.flag(&["--disable-account"]);
     let yes = a.flag(&["--yes", "-y"]);
-    Ok((a.one("<consumer>")?, disable_account, yes))
+    let Some(id) = a.value(&["--id"])? else {
+        return Ok((RevokeTarget::Consumer(a.one("<consumer>")?), disable_account, yes));
+    };
+    a.finish()?;
+    if id.len() != 36 || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Err(ArgError::new("--id takes a key's id, as `noo --json security service-key list` shows it"));
+    }
+    if disable_account {
+        return Err(ArgError::new("--disable-account takes a <consumer>, not --id"));
+    }
+    Ok((RevokeTarget::Id(id), false, yes))
+}
+
+/// `revoke --id`: the one key with this id, whatever its name.
+fn revoke_key_by_id(g: &Globals, id: &str, yes: bool) -> i32 {
+    super::confirm_destructive(g, yes, "revoke", &format!("the key with id {id}"));
+    let body = post_json(g, &format!("/api/security/service-key-ids/{id}/revoke"), &json!({}), true, TIMEOUT);
+    if g.json {
+        println!("{body}");
+        return 0;
+    }
+    ui::done(&format!("revoked the key with id {id} ({})", super::consumer_word(&cell(&body["consumer"]))));
+    ui::guide(&[("noo security service-key list", "confirms the key is no longer active")]);
+    0
 }
 
 pub fn security_service_key_revoke(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
@@ -3138,20 +3348,21 @@ pub fn security_service_key_revoke(g: &Globals, args: &[String]) -> Result<i32, 
     // the gateway re-checks a delegated token's subject on every request.
     // An operator stopping a runaway agent almost always means both, and
     // the gateway does them in one transaction so there is no half-state.
-    let (consumer, disable_account, yes) = parse_service_key_revoke(args)?;
+    let (target, disable_account, yes) = parse_service_key_revoke(args)?;
+    let consumer = match target {
+        RevokeTarget::Consumer(c) => c,
+        RevokeTarget::Id(id) => return Ok(revoke_key_by_id(g, &id, yes)),
+    };
+    let shown = super::consumer_word(&consumer);
+    let path = key_path(g, &consumer, if disable_account { "revoke-and-disable" } else { "revoke" });
     // Irreversible: a revoked key cannot be brought back, only replaced, and
     // --disable-account also locks the bound user out.
     super::confirm_destructive(
         g,
         yes,
         if disable_account { "revoke every key of, and DISABLE the bound account of," } else { "revoke every key of" },
-        &format!("consumer '{consumer}'"),
+        &format!("consumer {shown}"),
     );
-    let path = if disable_account {
-        format!("/api/security/service-keys/{consumer}/revoke-and-disable")
-    } else {
-        format!("/api/security/service-keys/{consumer}/revoke")
-    };
     let body = post_json(g, &path, &json!({}), true, TIMEOUT);
     if g.json {
         println!("{body}");
@@ -3164,7 +3375,8 @@ pub fn security_service_key_revoke(g: &Globals, args: &[String]) -> Result<i32, 
         // say so instead of printing a success line for nothing.
         match body["user_id"].as_str() {
             Some(user) => {
-                ui::done(&format!("revoked {n} key(s) for '{consumer}' and disabled '{user}'"));
+                ui::done(&format!("revoked {n} key(s) for {shown} and disabled '{user}'"));
+                print_sweep(&body["sweep"]);
                 println!("{}", ui::note(
                     "tokens already issued stop working within ~10s — the account is \
                      re-checked on every request made with a delegated token",
@@ -3172,25 +3384,25 @@ pub fn security_service_key_revoke(g: &Globals, args: &[String]) -> Result<i32, 
             }
             None => {
                 println!("{}", ui::muted(&format!(
-                    "nothing changed for '{consumer}' — see the error above; a key bound to no \
+                    "nothing changed for {shown} — see the error above; a key bound to no \
                      account has nothing to disable, so use `revoke` without --disable-account",
                 )));
                 return Ok(1);
             }
         }
     } else if n > 0 {
-        ui::done(&format!("revoked {n} key(s) for '{consumer}'"));
+        ui::done(&format!("revoked {n} key(s) for {shown}"));
         println!("{}", ui::note("the gateway reflects this within ~60s (key cache TTL)"));
         println!("{}", ui::note(
             "tokens ALREADY minted from this key keep working until they expire (up to 5 min). \
              To stop those too: --disable-account",
         ));
     } else {
-        println!("{}", ui::muted(&format!("no active keys found for '{consumer}'")));
+        println!("{}", ui::muted(&format!("no active keys found for {shown}")));
     }
     ui::guide(&[
         ("noo security service-key list", "confirms nothing active remains for the consumer"),
-        (&format!("noo security service-key issue {consumer} --scope <scope>"), "issues a replacement if the consumer still needs access"),
+        (&format!("noo security service-key issue {shown} --scopes <scope>"), "issues a replacement if the consumer still needs access"),
     ]);
     Ok(0)
 }
@@ -3226,6 +3438,8 @@ pub(crate) fn parse_service_key_rotate_with(a: &mut Args) -> Result<(String, Vec
 /// without `--scopes` the new key keeps the current key's scopes.
 pub fn security_service_key_rotate(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let (consumer, mut scopes, note) = parse_service_key_rotate_with(&mut Args::new(args))?;
+    let shown = super::consumer_word(&consumer);
+    let path = key_path(g, &consumer, "rotate");
     let mut kept = false;
     if scopes.is_empty() {
         // Rotating must not silently narrow (or widen) a key: carry the
@@ -3242,7 +3456,7 @@ pub fn security_service_key_rotate(g: &Globals, args: &[String]) -> Result<i32, 
     }
     let body = post_json(
         g,
-        &format!("/api/security/service-keys/{consumer}/rotate"),
+        &path,
         &json!({"scopes": scopes, "note": note}),
         true,
         TIMEOUT,
@@ -3258,8 +3472,8 @@ pub fn security_service_key_rotate(g: &Globals, args: &[String]) -> Result<i32, 
     ui::warned("the previous key(s) are still live: switch the consumer to the new key, then retire the old");
     ui::guide(&[
         ("noo security service-key list", "shows the new key and the old one as superseded"),
-        (&format!("noo security service-key retire {consumer}"), "deactivates the superseded key once the new one has been used"),
-        (&format!("noo security service-key set-quota {consumer} <rpm>"), "re-applies a rate cap; rotation keeps the consumer's cap as issued"),
+        (&format!("noo security service-key retire {shown}"), "deactivates the superseded key once the new one has been used"),
+        (&format!("noo security service-key set-quota {shown} <rpm>"), "re-applies a rate cap; rotation keeps the consumer's cap as issued"),
     ]);
     Ok(0)
 }
@@ -3271,7 +3485,7 @@ pub fn security_service_key_set_quota(g: &Globals, args: &[String]) -> Result<i3
     let rpm: i64 = rpm_raw.parse().map_err(|_| Unhandled)?;
     let body = post_json(
         g,
-        &format!("/api/security/service-keys/{consumer}/quota"),
+        &key_path(g, &consumer, "quota"),
         &json!({"rpm": rpm}),
         true,
         TIMEOUT,
@@ -3285,7 +3499,8 @@ pub fn security_service_key_set_quota(g: &Globals, args: &[String]) -> Result<i3
         v => v.to_string(),
     };
     ui::done(&format!(
-        "rpm cap for '{consumer}' set to {shown}  {}",
+        "rpm cap for {} set to {shown}  {}",
+        super::consumer_word(&consumer),
         ui::muted(&format!("{} active key(s)", body["updated_keys"].as_u64().unwrap_or(0)))
     ));
     ui::guide(&[("noo security service-key list", "shows the cap next to each active key")]);
@@ -3305,7 +3520,7 @@ pub fn security_service_key_set_context_overflow(g: &Globals, args: &[String]) -
     }
     let body = post_json(
         g,
-        &format!("/api/security/service-keys/{consumer}/context-overflow"),
+        &key_path(g, &consumer, "context-overflow"),
         &json!({"mode": mode}),
         true,
         TIMEOUT,
@@ -3321,7 +3536,8 @@ pub fn security_service_key_set_context_overflow(g: &Globals, args: &[String]) -
         "a prompt longer than the model's context is sent, and the cut is said after (X-Noo-Context-Truncated)"
     };
     ui::done(&format!(
-        "context overflow for '{consumer}' set to {set}  {}",
+        "context overflow for {} set to {set}  {}",
+        super::consumer_word(&consumer),
         ui::muted(&format!("{} active key(s)", body["updated_keys"].as_u64().unwrap_or(0)))
     ));
     println!("{}", ui::muted(means));
@@ -3853,10 +4069,18 @@ mod parse_pin_tests {
 
     #[test]
     fn old_parse_service_key_revoke_table() {
+        const ID: &str = "3f2a9c10-0000-4000-8000-000000000001";
+        let name = |c: &str| RevokeTarget::Consumer(st(c));
         check("service-key revoke", parse_service_key_revoke, &[
-            (&["agent-1"], Some((st("agent-1"), false, false))),
-            (&["agent-1", "--disable-account", "-y"], Some((st("agent-1"), true, true))),
-            (&["--yes", "agent-1"], Some((st("agent-1"), false, true))),
+            (&["agent-1"], Some((name("agent-1"), false, false))),
+            (&["agent-1", "--disable-account", "-y"], Some((name("agent-1"), true, true))),
+            (&["--yes", "agent-1"], Some((name("agent-1"), false, true))),
+            (&["--id", ID, "-y"], Some((RevokeTarget::Id(st(ID)), false, true))),
+            (&["--id", "self"], None),
+            (&["--id", "../../service-keys/self/x/y/z/abcdef"], None),
+            (&["--id", ID, "agent-1"], None),
+            (&["--id", ID, "--disable-account"], None),
+            (&["--id"], None),
             (&[], None),
             (&["--disable-account"], None),
             (&["agent-1", "agent-2"], None),
@@ -3963,6 +4187,29 @@ mod parse_pin_tests {
         assert!(issued_client_hints(&[])[0].contains("/api/external"));
         for l in both.iter().chain(m.iter()).chain(op.iter()) {
             assert!(!l.contains("/mcp\""), "{l}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    #[test]
+    fn a_disable_says_what_it_stopped_and_what_it_could_not() {
+        assert!(sweep_lines(&Value::Null).is_empty(), "a gateway that sends none");
+        assert!(sweep_lines(&json!({"complete": true, "failed": [], "tasks_stopped": 0, "loops_cut": 0, "cuts_unconfirmed": 0})).is_empty());
+        let l = sweep_lines(&json!({"complete": true, "failed": [], "tasks_stopped": 3, "loops_cut": 1, "cuts_unconfirmed": 1}));
+        assert_eq!(l[0], (false, "3 task(s) stopped, 1 running loop(s) cut".to_string()));
+        assert!(l[1].0 && l[1].1.starts_with("1 cut(s) not confirmed"));
+        let l = sweep_lines(&json!({"complete": false, "failed": ["stop_tasks"], "tasks_stopped": null}));
+        assert!(l.len() == 1 && l[0].0 && l[0].1.contains("could not be completed: stop_tasks"), "{l:?}");
+        let l = sweep_lines(&json!({"state": "done", "complete": true, "failed": [], "tasks_stopped": 1, "loops_cut": 1, "cuts_unconfirmed": 0}));
+        assert_eq!(l, vec![(false, "1 task(s) stopped, 1 running loop(s) cut".to_string())]);
+        // Not ended: a warning, and no count.
+        for (state, says) in [("pending", "`user_set_disabled_sweep`"), ("failed", "did not finish")] {
+            let l = sweep_lines(&json!({"state": state}));
+            assert!(l.len() == 1 && l[0].0 && l[0].1.contains(says) && !l[0].1.contains("(s)"), "{l:?}");
         }
     }
 }

@@ -2582,7 +2582,7 @@ pub(crate) fn leftover_backends_check(n: &Value, now_unix: i64) -> Option<Check>
             continue;
         }
         let when = match l["removes_at"].as_str() {
-            Some(at) => format!("the node agent removes it after its {LEFTOVER_GRACE} grace (at `{at}`)"),
+            Some(at) => format!("the node agent removes it after its {} grace (at `{at}`)", leftover_grace(l)),
             None => "the node agent is not removing it yet (its controller does not advertise the sweep, or its last read was not good)".to_string(),
         };
         lines.push(format!("{what} on `{id}` is left over from an earlier placement: `{b}` is served by the node's adopted runtime now; {age}; {when}"));
@@ -2600,9 +2600,20 @@ pub(crate) fn leftover_backends_check(n: &Value, now_unix: i64) -> Option<Check>
     Some(warn(NAME, lines.join("; "), Some(remedies.join("; "))))
 }
 
-/// The node agent's leftover grace (node-agent-go reconcile/agent_leftovers.go
-/// `leftoverGrace`), as the row prints it.
+/// The leftover grace the row prints for an agent that reports none
+/// (node-agent-go reconcile/agent_leftovers.go `leftoverGrace`, the default).
 pub(crate) const LEFTOVER_GRACE: &str = "10 min";
+
+/// The leftover grace in force on the node (the controller's
+/// `node_timing.leftover_grace_secs`, as the node applied it), from the
+/// entry's `grace_secs`; an entry without a usable one is the default.
+fn leftover_grace(entry: &Value) -> String {
+    match entry["grace_secs"].as_u64() {
+        Some(s) if s > 0 && s % 60 == 0 => format!("{} min", s / 60),
+        Some(s) if s > 0 => format!("{s} s"),
+        _ => LEFTOVER_GRACE.to_string(),
+    }
+}
 
 /// The `unsupported engine space` row: an embedding space whose model no node
 /// serves and that names a Hugging Face repo id (`org/name`), the shape a
@@ -16133,6 +16144,15 @@ mod tests {
         let r = c.remedy.as_deref().unwrap();
         assert!(r.starts_with("noo cluster stop-backend ctrl ollama"), "{r}");
         assert!(!r.contains("noo upgrade --stack") && !r.contains("-f"), "{r}");
+        // The node's own grace is the one printed; an agent that reports none
+        // (above), or not a number, reads as the default. Its container id is
+        // carried and changes nothing in the row.
+        for (grace, want) in [(json!(120), "after its 2 min grace"), (json!(150), "after its 150 s grace"), (json!("soon"), "after its 10 min grace"), (json!(0), "after its 10 min grace")] {
+            let n = json!({"id": "ctrl", "leftover_backends": [{"backend": "ollama", "container": "noo-ollama", "container_id": "0123abcd",
+                "created": "2026-11-25T10:00:00Z", "reason": "adopted", "removes_at": "2026-12-21T10:05:00Z", "grace_secs": grace}]});
+            let c = leftover_backends_check(&n, now).unwrap();
+            assert!(c.detail.contains(want), "{}", c.detail);
+        }
         // No removes_at: the agent will not remove it yet, and says so.
         let n = json!({"id": "ctrl", "leftover_backends": [{"backend": "ollama", "container": "noo-ollama", "created": "2026-11-25T10:00:00Z", "reason": "adopted"}]});
         assert!(leftover_backends_check(&n, now).unwrap().detail.contains("the node agent is not removing it yet"));

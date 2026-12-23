@@ -30,11 +30,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/noomesh/noomesh/node-agent-go/internal/containerdial"
 )
 
 // Tool is one entry of a server's catalog, in the shape the gateway records.
@@ -52,6 +56,34 @@ type Client interface {
 	CallTool(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error)
 	Close() error
 }
+
+// notStartedError marks a failed call whose `tools/call` was never handed to
+// the server. Its text is the cause's own.
+type notStartedError struct{ err error }
+
+func (e *notStartedError) Error() string { return e.err.Error() }
+func (e *notStartedError) Unwrap() error { return e.err }
+
+// NotStarted reports whether a failed Call certainly never reached the
+// server, so that running it on another node runs it once. False for every
+// error that leaves it open: a deadline, a connection lost once the request
+// was on its way, an answer from the server itself.
+func NotStarted(err error) bool {
+	var n *notStartedError
+	return errors.As(err, &n)
+}
+
+// dialError marks a connection to a bridged server that was never made.
+// `post` decides what it says about the call: after a redirect the server has
+// already had the request.
+type dialError struct{ err error }
+
+func (e *dialError) Error() string { return e.err.Error() }
+func (e *dialError) Unwrap() error { return e.err }
+
+// redirectedKey carries a request's *atomic.Bool, set once a redirect of it
+// is followed.
+type redirectedKey struct{}
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -245,7 +277,13 @@ func (c *pipeClient) ListTools(ctx context.Context) ([]Tool, error) {
 
 func (c *pipeClient) CallTool(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 	if err := c.Initialize(ctx); err != nil {
-		return nil, err
+		return nil, &notStartedError{err}
+	}
+	select {
+	case <-c.done:
+		// The server ended before this call: nothing is written to it.
+		return nil, &notStartedError{errors.New("server stream closed")}
+	default:
 	}
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
@@ -262,18 +300,133 @@ type httpClient struct {
 	url     string
 	headers map[string]string
 	http    *http.Client
+	// setup bounds what must be quick on a live server: connecting, the
+	// handshake and the catalog. A tools/call is bounded by its context.
+	setup   time.Duration
 	nextID  atomic.Int64
 	session atomic.Value // string
 	initOK  atomic.Bool
 }
 
+// setupTimeout is the bound on connecting to a bridged server and on its
+// answer to `initialize` and `tools/list`, so a dead one is reported soon
+// however long the tool call waiting on it may run.
+const setupTimeout = 10 * time.Second
+
 func newHTTPClient(url string, headers map[string]string, hc *http.Client) *httpClient {
-	if hc == nil {
-		hc = &http.Client{Timeout: 120 * time.Second}
-	}
-	c := &httpClient{url: url, headers: headers, http: hc}
+	return newHTTPClientWithSetup(url, headers, hc, setupTimeout)
+}
+
+func newHTTPClientWithSetup(url string, headers map[string]string, hc *http.Client, setup time.Duration) *httpClient {
+	c := &httpClient{url: url, headers: headers, http: bridgeClient(hc, setup), setup: setup}
 	c.session.Store("")
 	return c
+}
+
+// bridgeClient derives a bridged server's own HTTP client from the agent's
+// shared one: the same TLS material and dialer, no total timeout (a tool runs
+// as long as its caller asked; the call's context bounds it), and at most
+// `setup` to connect. It follows a redirect only within the origin of the
+// request's first address, and only one that keeps the method and the body
+// (307 and 308). `hc` itself is not changed.
+func bridgeClient(hc *http.Client, setup time.Duration) *http.Client {
+	var out http.Client
+	if hc != nil {
+		out = *hc
+	}
+	out.Timeout = 0
+	follow := out.CheckRedirect
+	if follow == nil {
+		follow = tenRedirects
+	}
+	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if r, ok := req.Context().Value(redirectedKey{}).(*atomic.Bool); ok {
+			r.Store(true)
+		}
+		if !withinOrigin(via[0].URL, req.URL) {
+			return otherOrigin(req.URL)
+		}
+		if code := req.Response.StatusCode; code != http.StatusTemporaryRedirect && code != http.StatusPermanentRedirect {
+			return &redirectError{fmt.Sprintf("%s: the server answered with HTTP %d, a redirect that would drop the request, so it was not followed", RedirectDropsRequest, code)}
+		}
+		return follow(req, via)
+	}
+	rt := out.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	base, ok := rt.(*http.Transport)
+	if !ok {
+		return &out // not ours to bound; the handshake still has `setup`
+	}
+	t := base.Clone()
+	if t.DialContext == nil {
+		containerdial.ApplyDial(t)
+	}
+	dial := t.DialContext
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		late := fmt.Errorf("no connection to %s within %s", addr, setup)
+		dctx, cancel := context.WithTimeoutCause(ctx, setup, late)
+		defer cancel()
+		conn, err := dial(dctx, network, addr)
+		if err != nil {
+			if context.Cause(dctx) == late {
+				err = late
+			}
+			return nil, &dialError{err}
+		}
+		return conn, nil
+	}
+	out.Transport = t
+	return &out
+}
+
+// The names a redirect that was not followed is reported by.
+const (
+	// RedirectToOtherOrigin: it leaves the registered scheme, host or port.
+	RedirectToOtherOrigin = "redirect_to_other_origin"
+	// RedirectDropsRequest: a 301, 302 or 303, after which a POST becomes a
+	// GET with no body.
+	RedirectDropsRequest = "redirect_drops_request"
+	// TooManyRedirects: the tenth redirect of one request.
+	TooManyRedirects = "too_many_redirects"
+	// RedirectUnreadable: its target is not a URL.
+	RedirectUnreadable = "redirect_unreadable"
+)
+
+// redirectError: the server answered with a redirect that was not followed.
+// The text names no path, query or user name.
+type redirectError struct{ text string }
+
+func (e *redirectError) Error() string { return e.text }
+
+// otherOrigin refuses a redirect to `to`. The origin is quoted: the gateway
+// takes quoted http(s) addresses out of what a tool's caller reads, and the
+// sentence stands without it. The agent's log and server status keep it.
+func otherOrigin(to *url.URL) error {
+	origin := ""
+	if to.Host != "" && (to.Scheme == "http" || to.Scheme == "https") {
+		origin = fmt.Sprintf(" %q", truncate(to.Scheme+"://"+to.Host, 200))
+	}
+	return &redirectError{RedirectToOtherOrigin + ": the server answered with a redirect to another address" + origin +
+		", which is outside the registered one, so it was not followed"}
+}
+
+// withinOrigin reports whether `to` is on the origin of `from`. A user name
+// in `to` changes neither the host nor what is sent there: a relative
+// redirect keeps the one the server was registered with.
+func withinOrigin(from, to *url.URL) bool {
+	target := *to
+	target.User = nil
+	return SameOrigin(from.String(), target.String())
+}
+
+// tenRedirects is net/http's own rule for a client that names none.
+func tenRedirects(_ *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return &redirectError{TooManyRedirects + ": the server answered with 10 redirects in a row"}
+	}
+	return nil
 }
 
 // MaxReplyBytes is the largest reply this agent reads from a bridged server
@@ -305,14 +458,41 @@ func callerAssertionFrom(ctx context.Context) string {
 	return v
 }
 
+// sendError is a failed send as this agent reports it: without the address,
+// which can carry a token in its query, and marked when no server had the
+// request.
+func sendError(err error, redirected bool) error {
+	var refused *redirectError
+	if errors.As(err, &refused) {
+		return refused
+	}
+	var named *url.Error
+	if errors.As(err, &named) {
+		err = named.Err
+	}
+	// net/http has no type for this one, and its text repeats the target.
+	if strings.HasPrefix(err.Error(), "failed to parse Location header") {
+		return &redirectError{RedirectUnreadable + ": the server answered with a redirect to an address that is not a URL"}
+	}
+	// No connection for the first hop: no server had the request. Once a
+	// redirect was followed, the server that answered with it did.
+	var d *dialError
+	if errors.As(err, &d) && !redirected {
+		return &notStartedError{err}
+	}
+	return err
+}
+
 func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, error) {
 	b, err := json.Marshal(msg)
 	if err != nil {
 		return nil, err
 	}
+	var redirected atomic.Bool
+	ctx = context.WithValue(ctx, redirectedKey{}, &redirected)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(b))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("the registered address is not a valid URL")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -327,15 +507,26 @@ func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, er
 			req.Header.Set(CallerAssertionHeader, a)
 		}
 	}
-	if sid, _ := c.session.Load().(string); sid != "" {
-		req.Header.Set("Mcp-Session-Id", sid)
+	// A handshake starts a session, so it names none.
+	sent, _ := c.session.Load().(string)
+	if msg.Method == "initialize" {
+		sent = ""
+	}
+	if sent != "" {
+		req.Header.Set("Mcp-Session-Id", sent)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sendError(err, redirected.Load())
 	}
 	defer resp.Body.Close()
-	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
+	if sent != "" && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest) {
+		// How a server answers a session it no longer holds (404 in the MCP
+		// transport, 400 from some servers). The status does not prove that
+		// the tool did not run, so this call is not sent again; the next one
+		// starts with a new handshake.
+		c.endSession(sent)
+	} else if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		c.session.Store(sid)
 	}
 	if resp.StatusCode == http.StatusAccepted {
@@ -360,6 +551,14 @@ func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, er
 		return nil, fmt.Errorf("response is not JSON-RPC: %s", truncate(string(payload), 120))
 	}
 	return &out, nil
+}
+
+// endSession forgets session `sid`, so the next request is preceded by a
+// handshake. A session another call has started since is kept.
+func (c *httpClient) endSession(sid string) {
+	if c.session.CompareAndSwap(sid, "") {
+		c.initOK.Store(false)
+	}
 }
 
 // lastSSEData returns the payload of the last `data:` line — the response
@@ -408,11 +607,24 @@ func (c *httpClient) call(ctx context.Context, method string, params any) (json.
 	return resp.Result, nil
 }
 
+// setupCall is `call` for the requests a live server answers at once: at most
+// `setup`, or what is left of the caller's own deadline when that is less.
+func (c *httpClient) setupCall(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	late := fmt.Errorf("the server did not answer %s within %s", method, c.setup)
+	sctx, cancel := context.WithTimeoutCause(ctx, c.setup, late)
+	defer cancel()
+	res, err := c.call(sctx, method, params)
+	if err != nil && context.Cause(sctx) == late {
+		return nil, late
+	}
+	return res, err
+}
+
 func (c *httpClient) Initialize(ctx context.Context) error {
 	if c.initOK.Load() {
 		return nil
 	}
-	_, err := c.call(ctx, "initialize", map[string]any{
+	_, err := c.setupCall(ctx, "initialize", map[string]any{
 		"protocolVersion": "2025-06-18",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "noo-node-agent", "version": "1"},
@@ -420,7 +632,9 @@ func (c *httpClient) Initialize(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("initialize: %w", err)
 	}
-	_, _ = c.post(ctx, rpcRequest{JSONRPC: "2.0", Method: "notifications/initialized"})
+	nctx, cancel := context.WithTimeout(ctx, c.setup)
+	defer cancel()
+	_, _ = c.post(nctx, rpcRequest{JSONRPC: "2.0", Method: "notifications/initialized"})
 	c.initOK.Store(true)
 	return nil
 }
@@ -429,7 +643,7 @@ func (c *httpClient) ListTools(ctx context.Context) ([]Tool, error) {
 	if err := c.Initialize(ctx); err != nil {
 		return nil, err
 	}
-	res, err := c.call(ctx, "tools/list", map[string]any{})
+	res, err := c.setupCall(ctx, "tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +652,7 @@ func (c *httpClient) ListTools(ctx context.Context) ([]Tool, error) {
 
 func (c *httpClient) CallTool(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 	if err := c.Initialize(ctx); err != nil {
-		return nil, err
+		return nil, &notStartedError{err}
 	}
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
@@ -446,4 +660,10 @@ func (c *httpClient) CallTool(ctx context.Context, name string, args json.RawMes
 	return c.call(ctx, "tools/call", map[string]any{"name": name, "arguments": args})
 }
 
-func (c *httpClient) Close() error { return nil }
+// Close drops the idle connections of this server's own transport.
+func (c *httpClient) Close() error {
+	if t, ok := c.http.Transport.(*http.Transport); ok {
+		t.CloseIdleConnections()
+	}
+	return nil
+}

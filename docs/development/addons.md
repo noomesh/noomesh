@@ -957,7 +957,7 @@ and nowhere else (every other route answers 403):
 | `POST /api/tasks/{id}/stop`, `/ask`, `/answer` | steer |
 | `POST /api/tasks/{id}/context` | `{text, revision}`: push context, picked up at the next loop |
 | `GET /api/tasks/{id}/events?after=<seq>` | pull events |
-| `POST /api/tasks/stop` | `{via: "addon:<name>"}`: revoke your own background work |
+| `POST /api/tasks/stop` | `{via: "addon:<name>"}`: revoke your own background work; loops in flight on a node are cut |
 
 `resubmit` (it spends the person's tokens) is not available: it needs the
 person directly. The token is refused when the account is disabled or its role
@@ -983,7 +983,7 @@ The token is a row in `noo_service_keys` under the consumer
 `addon-caller:gateway`, minted fresh on every gateway start
 (`gateway-rust/src/addon_auth.rs`). The raw value exists only in the gateway
 process; what is stored is its sha256. Each start revokes the previous row,
-and deletes revoked `addon-caller:*` rows older than 7 days; no other
+and deletes revoked `addon-caller:gateway` rows older than 7 days; no other
 consumer's revoked row is ever deleted. `noo security service-key list
 --all` leaves the retired caller rows out, and `--callers` shows them.
 
@@ -1002,7 +1002,7 @@ SELECT consumer FROM noo_addon_caller_keys WHERE key_hash = $1
 ```
 
 `noo_addon_caller_keys` exposes the consumer, the hash and the creation time
-for add-on-caller rows alone. Hash what you were presented, look it up,
+for the gateway's own `addon-caller:gateway` row alone. Hash what you were presented, look it up,
 and refuse the request when there is no row.
 
 **Declare it to read it.** Put `"verify_callers": true` in your bundle's
@@ -1025,7 +1025,8 @@ gateway and CLI; an older one refuses a `system.json` carrying it, so
 declare it in a bundle whose lock supports 0.6.14 and later only. (Mesh
 revision `077_addon_caller_verify_view` also grants the view directly to one
 role it names, from before the declaration existed; that grant is left as
-it is.)
+it is. Revision `131_addon_caller_view` defines the view as the gateway's own
+row and keeps every grant on it.)
 
 Cache the lookup briefly if you like; the gateway caches its own key
 resolution for 60 seconds. Do not cache the ABSENCE of a row for long —

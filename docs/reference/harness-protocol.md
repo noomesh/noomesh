@@ -100,14 +100,16 @@ id in a subject has `.`, `*`, `>` and spaces replaced by `_`.
 | Subject | Payload | Source |
 |---|---|---|
 | `harness.run.<node>` | a turn, `TurnRequest` | `coordinator/dispatch.rs` |
-| `harness.task.<node>` | a task, `TaskRequest` | `tasks.rs` |
-| `harness.ready.<node>` | published by the harness: `{"node": "<id>"}` | `tasks.rs` |
+| `harness.task.<node>` | a task, `TaskRequest`; or a stop, `{"stop": "<task id>"}` (from 0.6.40) | `tasks.rs` |
+| `harness.ready.<node>` | published by the harness: `{"node": "<id>"}`; after a task ends, `"slot_freed": true`, with `"stalled": [ids]` or `"cut": [ids]` when it ended them | `tasks.rs` |
 
 `TurnRequest` fields: `conversation_id`, `prompt`, `channel`,
 `max_iterations`, `model` (optional), `user`, `enable_thinking` (default
 false), `role_prompt` (optional), `stream` (default false: send only the
 result), `token`, `turn_id` (optional; from 0.6.31, one random UUID per
-dispatch, used only to cancel the turn, see **Cancel** below).
+dispatch, used only to cancel the turn, see **Cancel** below),
+`shown_conversation_id` (optional: the id the caller knows the conversation by,
+when it is not `conversation_id`; a harness names it in its log lines).
 
 `TaskRequest` fields: `task_id`, `objective`, `conversation_id`,
 `thread_id`, `channel`, `user`, `model` (optional), `loops_done`,
@@ -328,9 +330,8 @@ request object beside `op`.
 A harness publishes the loop's events on
 `harness.turn.<node>.<conversation>`, where `<node>` is its own `NODE_ID`
 (the bus grant is written against it). The gateway subscribes before it
-hands the turn over, so no event is lost. It also still listens on the
-legacy subject `harness.turn.<conversation>` for harnesses older than
-noo-cli 0.5.41; nothing should publish it.
+hands the turn over, so no event is lost. Turns are accepted only on this
+subject; a harness must be from noo-cli 0.5.41 or later to publish it.
 
 Each message is a JSON object with a `type`. A string payload is
 `{"type": "<event>", "text": "..."}`; an object payload has its fields
@@ -405,6 +406,22 @@ must not execute gated tools locally.
 10. For a task, run up to `loop_budget - loops_done` loops, calling
     `task_checkpoint` after each, and stop when the returned `state` is not
     `running` or `checkpointed` or the budget is reached.
+    On `{"stop": "<task id>"}` for a task you are running, end it now: cut
+    the loop in flight (its model request, and any CLI with the cleanup a
+    cancelled turn gets) without a checkpoint, free its slot, and publish
+    `harness.ready.<node>` with
+    `{"node", "slot_freed": true, "cut": ["<task id>"], "used": {...}}`.
+    `used` is what the cut loop's finished model calls used (`model`,
+    `backend`, `prompt_tokens`, `completion_tokens`), or null; the gateway
+    charges it to the task once. A call still in flight has reported no
+    count and is not in it. The gateway has
+    already set the task `stopped`; it records that the loop was cut and
+    hands the node's queued tasks back. Answer the stop's reply subject with
+    `{"cut": true|false, "ended": true|false, "node"}`: `cut` is false for a
+    task you do not hold, and nothing else is done for it. The gateway waits
+    3 s for that answer and otherwise reports the cut as unconfirmed. It
+    sends a stop to its own node's harness too. A harness older than 0.6.40 logs a stop as an unreadable
+    task request, and the loop ends at its next checkpoint.
 11. Never re-run a turn, and never publish on another node's subjects.
 
 ### Wire translator

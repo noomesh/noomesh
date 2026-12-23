@@ -76,6 +76,13 @@ pub async fn cancelled() {
     }
 }
 
+/// Run `work` with `cancel` as the signal [`cancelled`] and [`is_cancelled`]
+/// read: a harness task, whose slot and announcement its own job handles
+/// (a turn goes through [`spawn_tracked`]). `cancel` drops when `work` ends.
+pub async fn with_signal<F: Future>(cancel: watch::Receiver<bool>, work: F) -> F::Output {
+    CANCEL.scope(cancel, work).await
+}
+
 /// Whether the turn this task runs has been cancelled.
 pub fn is_cancelled() -> bool {
     CANCEL.try_with(|rx| *rx.borrow()).unwrap_or(false)
@@ -363,6 +370,7 @@ mod tests {
             stream: false,
             token: "t".into(),
             turn_id: turn_id.map(str::to_string),
+            shown_conversation_id: None,
         }
     }
 

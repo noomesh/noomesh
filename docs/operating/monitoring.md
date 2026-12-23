@@ -356,7 +356,7 @@ validated on real hardware (decision 2026-10-26).
 | `NatsDLQBacklog` | `nats_dlq_pending > 100` |
 | `AuthFailureSpike` | `noo_auth_failures_5m > 20` |
 | `ExecDenialSpike` | `noo_exec_denials_5m > 10` |
-| `SecurityAuditSinkStalled` | both security gauges are exactly 0 while the gateway has been up more than 30 minutes — the audit sink stopped writing |
+| `SecurityAuditSinkStalled` | `noo_audit_spool_depth` above 0 for 30 minutes — audit rows are waiting in the gateway's memory and the database is not taking them. Check the database and `noo security audit verify` (its `spool` section); a mesh with no security events does not fire it |
 
 Operational alerts (node offline, quarantine, certificate expiry, disk
 watermark, failed heartbeat tasks, and a stale autonomy loop — every loop

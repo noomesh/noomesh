@@ -1140,7 +1140,9 @@ admin account acts as that admin for as long as it lives, and one carrying the
 `identity` scope mints agent tokens through the identity exchange. `noo
 cluster verify --controller` warns on its **service key bindings** row
 (`service_key_bindings`, findings `bound_to_admin` and `identity_scope`),
-naming each such key by consumer only. Re-issue an admin-bound key under a new
+naming each such key by consumer only. The same row warns (`reserved_name`)
+when a stored key's consumer name begins with a prefix the gateway reserves,
+and (`invalid_name`) when it is outside the form a name is issued in. Re-issue an admin-bound key under a new
 consumer bound to an account with only the access it needs, then revoke the
 old one; revoke an identity key unless you use the identity add-on. Both are
 done by a person signed in as an admin. The keys an install mints for itself

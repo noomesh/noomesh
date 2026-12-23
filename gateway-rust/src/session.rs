@@ -148,6 +148,13 @@ pub fn coerce_conversation_id(raw: &str) -> String {
     uuid::Uuid::new_v5(&ns, raw.as_bytes()).to_string()
 }
 
+/// The id the conversation `raw` names is stored under, in the one spelling
+/// PostgreSQL prints: what an in-process map keys a conversation by.
+pub fn stored_conversation_id(raw: &str) -> String {
+    let id = coerce_conversation_id(raw);
+    uuid::Uuid::parse_str(&id).map_or(id, |u| u.to_string())
+}
+
 /// Persist a message to the conversation store.
 ///
 /// `user_id` attributes the conversation to a person. Pass `None` only when the
@@ -169,12 +176,37 @@ pub async fn save_message(
     metadata: Option<&Value>,
     user_id: Option<&str>,
 ) -> Result<()> {
+    append(db, conversation_id, role, content, metadata, user_id, false).await
+}
+
+/// [`save_message`] for a turn of `account`: refused when the conversation is
+/// not that account's.
+pub(crate) async fn save_own_message(
+    db: &PgPool,
+    conversation_id: &str,
+    role: &str,
+    content: &str,
+    metadata: Option<&Value>,
+    account: &str,
+) -> Result<()> {
+    append(db, conversation_id, role, content, metadata, Some(account), true).await
+}
+
+async fn append(
+    db: &PgPool,
+    conversation_id: &str,
+    role: &str,
+    content: &str,
+    metadata: Option<&Value>,
+    user_id: Option<&str>,
+    require_owner: bool,
+) -> Result<()> {
     let conversation = ConversationWrite {
         id: Uuid::parse_str(&coerce_conversation_id(conversation_id))?,
         user_id,
         metadata: None,
         started_at: None,
-        require_owner: false,
+        require_owner,
     };
     let message = MessageWrite {
         id: Uuid::new_v4(),
@@ -360,5 +392,17 @@ mod tests {
     fn coerce_conversation_id_passes_through_real_uuids() {
         let real = "f81d4fae-7dec-11d0-a765-00a0c91e6bf6";
         assert_eq!(coerce_conversation_id(real), real);
+    }
+
+    /// Every spelling of one conversation is one stored id.
+    #[test]
+    fn a_conversation_has_one_stored_id() {
+        let id = "f81d4fae-7dec-11d0-a765-00a0c91e6bf6";
+        for raw in [id, "F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6", "f81d4fae7dec11d0a76500a0c91e6bf6"] {
+            assert_eq!(stored_conversation_id(raw), id);
+        }
+        let named = stored_conversation_id("heartbeat-daily_briefing");
+        assert_eq!(named, "b7599e62-db9d-5dd7-93a3-acc0ca07325a");
+        assert_eq!(stored_conversation_id(&named.to_ascii_uppercase()), named);
     }
 }

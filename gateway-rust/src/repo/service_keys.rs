@@ -35,6 +35,18 @@ pub fn consumer_of(username: &str, name: Option<&str>) -> String {
     }
 }
 
+/// The keys matching a condition, locked in id order before the statement
+/// writes any of them. Every statement that writes more than one key names its
+/// rows through this, so two calls on the same keys take them in one order and
+/// the second waits for the first. The array is evaluated once, whole, and a
+/// key that no longer matches when its lock is granted is not in it.
+macro_rules! key_rows_in_order {
+    ($($rows:tt)+) => {
+        concat!("id = ANY(ARRAY(SELECT id FROM noo_service_keys WHERE ", $($rows)+, " ORDER BY id FOR UPDATE))")
+    };
+}
+pub(crate) use key_rows_in_order;
+
 /// The rows that are THIS account's active self keys: `$1` username, `$2`
 /// `self:<u>`, `$3` `self:<u>:`.
 macro_rules! own_rows {
@@ -52,14 +64,138 @@ pub(crate) const LIST_SQL: &str = concat!("SELECT consumer, created_at, last_use
 
 /// Deactivate one key of the caller: bound to them (`$1`), exactly consumer
 /// `$2`. Used to rotate a name and to revoke it.
-pub(crate) const DEACTIVATE_ONE_SQL: &str = "UPDATE noo_service_keys SET active = false WHERE user_id = $1 AND consumer = $2 AND active = true";
+pub(crate) const DEACTIVATE_ONE_SQL: &str = concat!("UPDATE noo_service_keys SET active = false WHERE ", key_rows_in_order!("user_id = $1 AND consumer = $2 AND active = true"));
 
 /// Deactivate every self key of the caller (`$1`-`$3`).
-pub(crate) const DEACTIVATE_ALL_SQL: &str = concat!("UPDATE noo_service_keys SET active = false WHERE ", own_rows!());
+pub(crate) const DEACTIVATE_ALL_SQL: &str = concat!("UPDATE noo_service_keys SET active = false WHERE ", key_rows_in_order!(own_rows!()));
 
 /// One active self key, as listed: `(consumer, created_at, last_used_at, note,
 /// rpm_limit)`.
 pub type KeyRow = (String, Option<jiff_sqlx::Timestamp>, Option<jiff_sqlx::Timestamp>, Option<String>, Option<i64>);
+
+/// One key of the whole listing, any state: `(consumer, scopes, active,
+/// created_at, last_used_at, note, rpm_limit, user_id, superseded_at,
+/// context_overflow, expires_at, id)`. Never the hash.
+pub type ListedKey = (
+    String,
+    serde_json::Value,
+    bool,
+    Option<jiff_sqlx::Timestamp>,
+    Option<jiff_sqlx::Timestamp>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<jiff_sqlx::Timestamp>,
+    String,
+    Option<jiff_sqlx::Timestamp>,
+    uuid::Uuid,
+);
+
+/// Every key, oldest first. `superseded_at` is there because an unfinished
+/// rotation is a state an operator has to be able to SEE: two live keys for
+/// one consumer is correct during a rotation and wrong if it is still true
+/// next week.
+pub async fn list_all(db: &PgPool) -> Result<Vec<ListedKey>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT consumer, scopes, active, created_at, last_used_at, note, rpm_limit, user_id, \
+                superseded_at, context_overflow, expires_at, id \
+         FROM noo_service_keys ORDER BY created_at",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// The accounts the active keys of `consumer` are bound to, each once. The
+/// consumer is the exact stored name.
+pub async fn bound_accounts(db: &PgPool, consumer: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id::text FROM noo_service_keys \
+         WHERE consumer = $1 AND active = true AND user_id IS NOT NULL",
+    )
+    .bind(consumer)
+    .fetch_all(db)
+    .await
+}
+
+/// `(rpm_limit, account)` of the newest active key of `consumer`.
+pub type Newest = (Option<i64>, Option<String>);
+
+/// The newest active key of `consumer`, the one a rotation replaces.
+pub async fn newest_active(db: impl sqlx::PgExecutor<'_>, consumer: &str) -> Result<Option<Newest>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT rpm_limit, user_id::text FROM noo_service_keys \
+         WHERE consumer = $1 AND active = true ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(consumer)
+    .fetch_optional(db)
+    .await
+}
+
+/// Lock every active key of `consumer` until the caller's transaction ends, in
+/// the order `key_rows_in_order!` takes them.
+pub async fn lock_active(tx: impl sqlx::PgExecutor<'_>, consumer: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT id FROM noo_service_keys WHERE consumer = $1 AND active = true ORDER BY id FOR UPDATE")
+        .bind(consumer)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// [`newest_active`], the row locked until the caller's transaction ends. Read
+/// after [`lock_active`], so it sees a key committed while that waited.
+pub async fn newest_active_held(tx: impl sqlx::PgExecutor<'_>, consumer: &str) -> Result<Option<Newest>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT rpm_limit, user_id::text FROM noo_service_keys \
+         WHERE consumer = $1 AND active = true ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+    )
+    .bind(consumer)
+    .fetch_optional(tx)
+    .await
+}
+
+/// `(consumer, account)` of the active key with this id.
+pub async fn active_by_id(db: &PgPool, id: uuid::Uuid) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT consumer, user_id::text FROM noo_service_keys WHERE id = $1 AND active = true")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// Deactivate the key with this id while it is bound to `account`; the number
+/// of keys revoked.
+pub async fn revoke_by_id(db: &PgPool, id: uuid::Uuid, account: Option<&str>) -> Result<u64, sqlx::Error> {
+    let n = sqlx::query(
+        "UPDATE noo_service_keys SET active = false WHERE id = $1 AND active = true AND user_id::text IS NOT DISTINCT FROM $2::text",
+    )
+    .bind(id)
+    .bind(account)
+    .execute(db)
+    .await?
+    .rows_affected();
+    crate::service_keys::invalidate_cache();
+    Ok(n)
+}
+
+/// Whether the newest active key of `consumer` carries no mark
+/// (`reserved_consumers::marked`): its name is an ordinary one, or its
+/// prefix's owner minted it. `false` when there is no such key.
+pub async fn unmarked(db: &PgPool, consumer: &str) -> Result<bool, sqlx::Error> {
+    let row: Option<(Option<String>, serde_json::Value, bool)> = sqlx::query_as(
+        "SELECT user_id::text, scopes, expires_at IS NOT NULL FROM noo_service_keys \
+         WHERE consumer = $1 AND active = true ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(consumer)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.is_some_and(|(user, scopes, expires)| {
+        crate::reserved_consumers::marked(consumer, user.as_deref(), &scope_words(&scopes), expires).is_none()
+    }))
+}
+
+/// A `scopes` column as words.
+pub fn scope_words(scopes: &serde_json::Value) -> Vec<String> {
+    scopes.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
 
 /// What [`issue_self`] did.
 #[derive(Debug, PartialEq, Eq)]
@@ -161,9 +297,112 @@ pub async fn revoke_all(db: &PgPool, username: &str) -> Result<u64, sqlx::Error>
     Ok(n)
 }
 
+/// Deactivate every active harness door key bound to `username`
+/// (`service_keys::mint_door_key`), and nothing else of theirs; the number
+/// revoked. For an account that is disabled: its harness can no longer
+/// revoke the key itself, and the key must not answer if the account is
+/// enabled again before it expires.
+pub async fn revoke_door_keys_of(db: &PgPool, username: &str) -> Result<u64, sqlx::Error> {
+    let n = sqlx::query(concat!(
+        "UPDATE noo_service_keys SET active = false WHERE ",
+        key_rows_in_order!("user_id = $1 AND active = true AND left(consumer, char_length($2::text)) = $2::text")
+    ))
+    .bind(username)
+    .bind(crate::service_keys::DOOR_KEY_CONSUMER_PREFIX)
+    .execute(db)
+    .await?
+    .rows_affected();
+    crate::service_keys::invalidate_cache();
+    Ok(n)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Every key of `consumer` revoked, in a transaction left open.
+    pub(crate) async fn hold_revoked(db: &PgPool, consumer: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = db.begin().await.expect("begin");
+        sqlx::query("UPDATE noo_service_keys SET active = false WHERE consumer = $1").bind(consumer).execute(&mut *tx).await.expect("revoke");
+        tx
+    }
+
+    /// Every key of `consumer` bound to `user`, in a transaction left open.
+    pub(crate) async fn hold_rebound(db: &PgPool, consumer: &str, user: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = db.begin().await.expect("begin");
+        sqlx::query("UPDATE noo_service_keys SET user_id = $2 WHERE consumer = $1")
+            .bind(consumer)
+            .bind(user)
+            .execute(&mut *tx)
+            .await
+            .expect("bind");
+        tx
+    }
+
+    /// The one key `id` bound to `user`, in a transaction left open.
+    pub(crate) async fn hold_key_rebound(db: &PgPool, id: uuid::Uuid, user: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = db.begin().await.expect("begin");
+        sqlx::query("UPDATE noo_service_keys SET user_id = $2 WHERE id = $1").bind(id).bind(user).execute(&mut *tx).await.expect("bind");
+        tx
+    }
+
+    /// Store a key of `consumer` with this `id`, bound to `user`, superseded.
+    pub(crate) async fn put_superseded(db: &PgPool, id: uuid::Uuid, consumer: &str, user: &str) {
+        sqlx::query(
+            "INSERT INTO noo_service_keys (id, consumer, key_hash, scopes, user_id, superseded_at) \
+             VALUES ($1, $2, $3, '[\"chat\"]'::jsonb, $4, now())",
+        )
+        .bind(id)
+        .bind(consumer)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(user)
+        .execute(db)
+        .await
+        .expect("store");
+    }
+
+    /// The key `id` locked, in a transaction left open.
+    pub(crate) async fn hold_key(db: &PgPool, id: uuid::Uuid) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = db.begin().await.expect("begin");
+        sqlx::query("SELECT id FROM noo_service_keys WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await.expect("lock");
+        tx
+    }
+
+    /// Whether no transaction holds the key `id`.
+    pub(crate) async fn is_free(db: &PgPool, id: uuid::Uuid) -> bool {
+        let got: Option<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM noo_service_keys WHERE id = $1 FOR UPDATE SKIP LOCKED")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .expect("read the key");
+        got.is_some()
+    }
+
+    /// From here a supersede is ended by the database, as it ends one of two
+    /// transactions that wait for each other, once its name holds two keys.
+    pub(crate) async fn end_supersedes(db: &PgPool) {
+        sqlx::raw_sql(
+            "CREATE FUNCTION end_supersede() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN \
+               IF (SELECT count(*) FROM noo_service_keys WHERE consumer = NEW.consumer) = 2 THEN \
+                 RAISE EXCEPTION 'ended' USING ERRCODE = '40P01'; \
+               END IF; \
+               RETURN NEW; \
+             END $f$; \
+             CREATE TRIGGER end_supersede BEFORE UPDATE OF superseded_at ON noo_service_keys \
+               FOR EACH ROW EXECUTE FUNCTION end_supersede()",
+        )
+        .execute(db)
+        .await
+        .expect("trigger");
+    }
+
+    /// Whether a statement in this database waits for a lock.
+    pub(crate) async fn a_call_waits(db: &PgPool) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')")
+            .fetch_one(db)
+            .await
+            .expect("read the activity")
+    }
     use crate::routes::users::SELF_KEY_MAX_PER_ACCOUNT as LIMIT;
 
     /// A scratch database holding just the columns these statements touch.
@@ -193,7 +432,9 @@ mod tests {
                  active boolean NOT NULL DEFAULT true, \
                  created_at timestamptz NOT NULL DEFAULT NOW(), \
                  last_used_at timestamptz, \
-                 superseded_at timestamptz )",
+                 superseded_at timestamptz, \
+                 expires_at timestamptz, \
+                 context_overflow text NOT NULL DEFAULT 'flag' )",
         )
         .execute(&db)
         .await
@@ -231,6 +472,20 @@ mod tests {
             .expect("insert row");
     }
 
+    #[tokio::test]
+    async fn an_accounts_door_keys_are_revoked_and_no_other_key() {
+        let Some((admin, db)) = scratch("door_keys_of_account").await else { return };
+        put_key(&db, "harness:node_a:11112222", Some("alice"), true).await;
+        put_key(&db, "harness:node_b:33334444", Some("alice"), true).await;
+        put_key(&db, "harness:node_c:55556666", Some("alice"), false).await;
+        put_key(&db, "harness:node_a:77778888", Some("bob"), true).await;
+        put_key(&db, "self:alice", Some("alice"), true).await;
+        assert_eq!(revoke_door_keys_of(&db, "alice").await.unwrap(), 2);
+        assert_eq!(active_consumers(&db).await, ["harness:node_a:77778888", "self:alice"]);
+        assert_eq!(revoke_door_keys_of(&db, "alice").await.unwrap(), 0);
+        drop_scratch(admin, db, "door_keys_of_account").await;
+    }
+
     async fn active_consumers(db: &PgPool) -> Vec<String> {
         // Sorted here, bytewise: the database's collation may order `:` and
         // `.` differently and the tests compare whole lists.
@@ -262,6 +517,58 @@ mod tests {
         assert_eq!(named_prefix("alice"), "self:alice:");
         assert_eq!(consumer_of("alice", None), "self:alice");
         assert_eq!(consumer_of("alice", Some("laptop")), "self:alice:laptop");
+    }
+
+    /// A stored key with a reserved name is still listed, active, and carries
+    /// the mark; a key its owner minted, and an ordinary one, do not.
+    #[tokio::test]
+    async fn a_stored_reserved_name_is_listed_active_with_its_mark() {
+        let Some((admin, db)) = scratch("service_key_list_mark_test").await else { return };
+        put_key(&db, "operator:laptop", Some("alice"), true).await;
+        put_key(&db, "ci-bot", Some("alice"), true).await;
+        issue(&db, "alice", Some("laptop")).await;
+        let mut got: Vec<(String, bool, Option<&'static str>)> = list_all(&db)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|(consumer, scopes, active, _, _, _, _, user, _, _, expires, _)| {
+                let mark = crate::reserved_consumers::marked(&consumer, user.as_deref(), &scope_words(&scopes), expires.is_some());
+                (consumer, active, mark)
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("ci-bot".to_string(), true, None),
+                ("operator:laptop".to_string(), true, Some("operator:")),
+                ("self:alice:laptop".to_string(), true, None),
+            ]
+        );
+        drop_scratch(admin, db, "service_key_list_mark_test").await;
+    }
+
+    /// A consumer is its exact stored name, and every account its active keys
+    /// are bound to is named.
+    #[tokio::test]
+    async fn the_accounts_of_a_consumer_are_read_by_its_exact_name() {
+        let Some((admin, db)) = scratch("service_key_bound_test").await else { return };
+        put_key(&db, "ci-bot", Some("alice"), true).await;
+        put_key(&db, "ci-bot", Some("bob"), true).await;
+        put_key(&db, "ci-bot", Some("carol"), false).await;
+        put_key(&db, "ci-bot", None, true).await;
+        put_key(&db, " ci-bot", Some("dave"), true).await;
+        let mut got = bound_accounts(&db, "ci-bot").await.expect("read");
+        got.sort();
+        assert_eq!(got, ["alice", "bob"]);
+        assert_eq!(bound_accounts(&db, " ci-bot").await.expect("read"), ["dave"]);
+        assert!(bound_accounts(&db, "ci-bot ").await.expect("read").is_empty());
+
+        issue(&db, "alice", Some("laptop")).await;
+        assert!(unmarked(&db, "self:alice:laptop").await.expect("read"));
+        assert!(!unmarked(&db, " ci-bot").await.expect("read"));
+        assert!(!unmarked(&db, "self:bob").await.expect("read"), "no such key");
+        drop_scratch(admin, db, "service_key_bound_test").await;
     }
 
     #[tokio::test]
