@@ -79,12 +79,32 @@ NOO_EXCLUDED_SERVICES=""   # services compose would touch the held one through
 NOO_PROBE_DONE=""          # 1 once noo_hold_hung ran for this launch
 _NOO_CFG_JSON=""
 
+# _noo_bounded_interrupted <dir> — INT/TERM while _noo_bounded waits: the child
+# has a session of its own, so the signal did not reach it. Its group gets TERM,
+# and KILL a second later; then the temp dir goes.
+_noo_bounded_interrupted() {
+    local d="$1" child="" i=0
+    trap '' INT TERM
+    # The pid is written right after the start: wait for it a moment.
+    while [ ! -s "$d/pid" ] && [ ! -f "$d/rc" ] && [ "$i" -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+    [ -f "$d/rc" ] || child="$(cat "$d/pid" 2>/dev/null)"
+    if [ -n "$child" ]; then
+        kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null
+        i=0
+        while kill -0 -- "-$child" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+        kill -KILL -- "-$child" 2>/dev/null
+        kill -KILL "$child" 2>/dev/null
+    fi
+    rm -rf "$d"
+}
+
 # _noo_bounded <secs> cmd args... — run cmd with a deadline that HOLDS (the
 # same shape as _noo_nvidia_smi_bounded in lib-compose.sh: the child runs in
 # the background with its output in files, nothing waits on it past the
 # deadline). Prints cmd's stdout, its stderr on stderr, and returns its
 # status; 124 = no answer in time (the child's whole group is sent KILL and
-# left; it may never die). The temp dir is removed on every path, and on
+# left; it may never die). INT/TERM while waiting end the child as well. It does not get fd 9, the compose lock: the
+# caller holds it, and a child left behind must not. The temp dir is removed on every path, and on
 # INT/TERM while waiting.
 _noo_bounded() {
     local secs="$1" d ticks rc child sub oldint oldterm
@@ -94,7 +114,7 @@ _noo_bounded() {
     d="$(mktemp -d "${TMPDIR:-/tmp}/noo-bounded.XXXXXX" 2>/dev/null)" || { echo "noo: no temp dir for a bounded call to docker (TMPDIR=${TMPDIR:-/tmp}); not running it unbounded" >&2; return 125; }
     oldint="$(trap -p INT)"; oldterm="$(trap -p TERM)"
     # shellcheck disable=SC2064
-    trap "rm -rf '$d'; exit 143" INT TERM
+    trap "_noo_bounded_interrupted '$d'; exit 143" INT TERM
     (
         if command -v setsid >/dev/null 2>&1; then
             setsid "$@" >"$d/out" 2>"$d/err" </dev/null &
@@ -105,7 +125,7 @@ _noo_bounded() {
         echo "$child" >"$d/pid"
         wait "$child"
         echo "$?" >"$d/rc.tmp" && mv "$d/rc.tmp" "$d/rc"
-    ) >/dev/null 2>&1 </dev/null &
+    ) >/dev/null 2>&1 </dev/null 9>&- &
     sub=$!
     ticks=$((secs * 10))
     while [ ! -f "$d/rc" ] && [ "$ticks" -gt 0 ]; do

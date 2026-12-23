@@ -160,6 +160,32 @@ func (d *spoolDir) openAppend(name string, perm uint32) (*os.File, error) {
 	return os.NewFile(uintptr(fd), filepath.Join(d.path, name)), nil
 }
 
+// openLock opens name read-only, creating it when absent, refusing a symlink
+// and any non-regular file. flock(2) needs no write access, so a file another
+// user created 0644 still serves as the lock.
+func (d *spoolDir) openLock(name string) (*os.File, error) {
+	if c, err := unix.Openat(d.fd, name,
+		unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644); err == nil {
+		_ = unix.Close(c)
+	} else if !errors.Is(err, unix.EEXIST) {
+		return nil, d.perr("create", name, err)
+	}
+	fd, err := unix.Openat(d.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, d.perr("open", name, err)
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(d.path, name))
+	st, err := f.Stat()
+	if err == nil && !st.Mode().IsRegular() {
+		err = errNotRegular
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, d.perr("open", name, err)
+	}
+	return f, nil
+}
+
 var (
 	errNotRegular = errors.New("not a regular file")
 	errTooLarge   = errors.New("file exceeds the size cap")

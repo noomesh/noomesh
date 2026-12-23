@@ -561,3 +561,30 @@ def test_an_install_directory_that_cannot_be_written_is_said_and_never_fails(tmp
         assert (ro / RECORD).is_dir() or (ro / RECORD).read_text() == STALE
     finally:
         ro.chmod(0o755)
+
+
+def test_unless_on_gpu_leaves_an_embedder_that_runs_with_the_gpu(tmp_path):
+    ins = _install(tmp_path, SMI_OK)
+    args = ("--force", "--unless-on-gpu", "ollama-embed")
+
+    def ups(**env):
+        p, out, calls = _run(ins, "noomesh-restart.sh", *args, NOO_COMPOSE_GPU="0", **env)
+        n = len([c for c in calls if " up " in c])
+        ins.log.unlink()
+        return p.returncode, n, out
+
+    assert ups()[:2] == (0, 0), "made for the GPU, and running"
+    rc, n, out = ups(FAKE_ENV_UNREADABLE="ollama-embed")
+    assert (rc, n) == (1, 0) and "Docker did not answer about ollama-embed" in out, out
+    st = ins.state()
+    next(c for c in st["containers"] if c["service"] == "ollama-embed")["status"] = "exited"
+    ins.state_path.write_text(json.dumps(st))
+    assert ups()[:2] == (0, 1), "not running: created on CPU"
+    assert next(c for c in ins.state()["containers"] if c["service"] == "ollama-embed")["visible"] == "void"
+
+
+@pytest.mark.parametrize("args", [("ollama-embed",), ("--force",), ("--force", "gateway"), ("--force", "ollama-embed", "gateway")])
+def test_unless_on_gpu_is_refused_for_anything_else(tmp_path, args):
+    p, out, calls = _run(_install(tmp_path, SMI_OK), "noomesh-restart.sh", "--unless-on-gpu", *args)
+    assert p.returncode == 2 and "--force --unless-on-gpu ollama-embed" in p.stderr, out
+    assert not [c for c in calls if re.search(r" (up|restart|stop|rm) ", c)], calls

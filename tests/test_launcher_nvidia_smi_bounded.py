@@ -110,6 +110,14 @@ def test_helper_works_under_a_posix_sh_too(tmp_path):
     assert time.monotonic() - t0 < BOUND
 
 
+def test_a_bounded_child_does_not_get_the_compose_lock(tmp_path):
+    # fd 9 is the lock (lib-compose-lock.sh); a child that never dies would keep it.
+    ask = "if [ -e /proc/$$/fd/9 ]; then echo HAS9; else echo NO9; fi"
+    fn = f'exec 9</dev/null; _noo_nvidia_smi_bounded 5; . {SCRIPTS}/lib-stuck-container.sh; _noo_bounded 5 /bin/bash -c \'{ask}\'; {ask}'
+    r, _ = _run(tmp_path, ask, fn, shell="/bin/bash")
+    assert r.stdout.split() == ["NO9", "NO9", "HAS9"], r
+
+
 # ── the state ──
 
 def test_a_stuck_gpu_is_busy_in_under_the_deadline(tmp_path):

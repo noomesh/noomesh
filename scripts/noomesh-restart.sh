@@ -161,6 +161,9 @@ FORCE_RECREATE=false
 # already printed the noo-data "NOT bound" warning. Set from the argument
 # only (assigned here, so the environment cannot preset it).
 DATA_WARNED_ARG=""
+# --unless-on-gpu: noo-hostd's gpu-recover, putting the embedder back on CPU
+# after a move to the GPU that it could not see the end of.
+UNLESS_ON_GPU=""
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -180,12 +183,21 @@ while [[ $# -gt 0 ]]; do
             DATA_WARNED_ARG="--already-warned"
             shift
             ;;
+        --unless-on-gpu)
+            UNLESS_ON_GPU=1
+            shift
+            ;;
         *)
             SERVICES+=("$1")
             shift
             ;;
     esac
 done
+
+if [ -n "$UNLESS_ON_GPU" ] && { [ "$FORCE_RECREATE" != true ] || [ "${SERVICES[*]}" != ollama-embed ]; }; then
+    echo "ERROR: --unless-on-gpu goes with --force and ollama-embed alone: noomesh-restart.sh --force --unless-on-gpu ollama-embed. Nothing was restarted." >&2
+    exit 2
+fi
 
 if [ -z "$PROFILE" ]; then
     # Same resolution as noomesh-start.sh: the persisted install profile
@@ -529,6 +541,17 @@ EOF_HELD
         done
     fi
     RESTART_RC=0; _gpu_seen=""
+    if [ -n "$UNLESS_ON_GPU" ]; then
+        # Asked here, under the compose lock: nothing moves it between this
+        # answer and the recreate.
+        _rc=0
+        # shellcheck disable=SC2086
+        restart_embedder_on_gpu $COMPOSE_FILES $PROFILE_ARGS || _rc=$?
+        case "$_rc" in
+            0) ui_close_done "$_EMBED runs with the GPU: left as it is"; exit 0 ;;
+            2) ui_close_failed "Docker did not answer about $_EMBED: nothing was restarted"; exit 1 ;;
+        esac
+    fi
     if [ "$FORCE_RECREATE" = true ]; then
         # --no-deps: "restart THESE" must not recreate half the stack via
         # depends_on; --no-build: a restart never compiles anything.

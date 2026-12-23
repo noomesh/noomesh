@@ -219,6 +219,17 @@ restart_embedder_needs_cpu() {
     ! printf '%s\n' "$env" | grep -qx 'NVIDIA_VISIBLE_DEVICES=void'
 }
 
+# restart_embedder_on_gpu <compose args> — 0 when the embedder runs and was made
+# for the GPU, 1 when not, 2 when Docker does not answer.
+restart_embedder_on_gpu() {
+    local id env
+    id="$(docker compose "$@" ps -q --status running "$_EMBED" 2>/dev/null)" || return 2
+    id="${id%%$'\n'*}"
+    [ -n "$id" ] || return 1
+    env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null)" || return 2
+    ! printf '%s\n' "$env" | grep -qx 'NVIDIA_VISIBLE_DEVICES=void'
+}
+
 # restart_clear_recorded <compose args> — after a plain restart, a recorded
 # service that runs loses its line when running means it has the GPU: one that
 # was `held` (the container got the GPU it was made with), and nvidia-exporter,

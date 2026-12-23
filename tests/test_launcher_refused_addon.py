@@ -26,6 +26,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tests.test_launcher_held_container import private_rundir
+
 ROOT = Path(__file__).resolve().parent.parent
 TAG = "v0.6.11"
 PREV = "v0.6.10"
@@ -203,6 +205,7 @@ def _restart(tmp: Path, lock: str, pins: str = PINS, rhold_overlay: str = RHOLD_
         "UPARGS": str(tmp / "up-args"),
         "NOOLOG": str(tmp / "noo-log"),
         "NOO_CLI_BIN": str(bindir / "noo"),
+        "NOO_SECRET_RUNDIR": private_rundir(),
         "FAKE_PINS": pins,
         "RUNNING": str(tmp / "running"),
         "FAKE_SERVICES_NEED_PROFILE": "1" if need_profile else "",

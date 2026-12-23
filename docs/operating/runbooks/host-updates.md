@@ -204,8 +204,8 @@ exits 0 once the rest is up. On the standalone profile the main embedder
 more slowly. A controller profile has no `ollama-embed`, and its GPU tier
 services are not started while the card cannot be read. Reboot the host to get
 the GPU back, then run `noo stack start`: once the card answers, that start puts
-the embedder back on the GPU and brings the exporter up. Until such a start
-runs, the embedder stays on CPU.
+the embedder back on the GPU and brings the exporter up. Until such a start or
+a `gpu-recover` (below) runs, the embedder stays on CPU.
 
 `noo stack restart` recreates an embedder made for the GPU on CPU and restarts
 the other services as they are. If the embedder cannot be recreated, the others
@@ -219,6 +219,48 @@ with nothing wrong removes its line. The file says what the launcher last saw,
 so check the container as well (`noo stack status`): a missing file does not
 prove that everything has its GPU. GPU tier services that are not started while
 the card is lost are not in it.
+
+`noo-hostd` on the controller has an operation, `gpu-recover`, that puts the
+recorded `nvidia-exporter` and `ollama-embed` back on the GPU without a whole
+start. It runs when a command file asks for it. From the install directory:
+
+```sh
+f=.noo-host-spool/gpu-recover-$(date +%s)
+echo '{"op":"gpu-recover","service":"stack"}' > $f.tmp && mv $f.tmp $f.cmd.json
+until grep -Eqs '"status": *"(done|failed)"' $f.result.json; do sleep 5; done
+cat $f.result.json
+```
+
+It asks the card first and changes nothing while the card does not answer. The
+exporter goes first; if its restart fails, the embedder is not touched. An
+exporter that was `busy` or `skipped` does not hold the embedder back.
+`recovered` means that the container was running and was made for the GPU at that
+moment; it is not a health check.
+The embedder is away while its container is replaced; `down_s` in the result
+says for how long, at most. If it does not start with the GPU, it is started on
+CPU again and stays recorded as `lost`. When Docker does not answer, nothing
+more is changed and the result is `failed`.
+
+Other services in the file are reported and left alone, and so is an embedder
+that `NOO_COMPOSE_GPU=0` under `compose_env:` keeps on CPU. What you stopped
+stays stopped: nothing is started while the stack is down (`noo stack stop`),
+nor an embedder that has no container (`noo stack stop ollama-embed`) or was
+ended by `docker stop`. A `nvidia-exporter` without a container is started,
+because a start without the GPU leaves it out in the same way. There is one
+exception, an embedder you stop while a move of it is unresolved: see below.
+While another
+start, restart, rebuild or recovery is running the answer is `busy`; ask again
+later.
+
+A move of the embedder is unresolved when `noo-hostd` stopped in the middle of
+it, when Docker did not say how it ended, or when the embedder would start
+neither way. `noo-hostd` ends it at its next start and then tries every 5
+minutes; the next `gpu-recover` does so too. The embedder then runs again, on
+CPU if need be, and a result left at `running` becomes `failed`. This cannot
+tell an embedder the move took down from one you stopped since: for up to 24
+hours, a stopped embedder is started again on CPU. The move is dropped instead
+when it began more than 24 hours ago, when the stack is down, or when the
+embedder is no longer a service of the stack.
 
 To run the embedder without the GPU on purpose, start with `NOO_COMPOSE_GPU=0`
 in the environment (`NOO_COMPOSE_GPU=0 noo stack start`). The embedder is then
@@ -313,6 +355,21 @@ then `noo stack start` starts the held services.
   `lost`. Check the container too: the file is what the last launcher run saw.
   The reboot is the person's; after it, `noo stack start` puts the embedder
   back on the GPU.
+- **`gpu-recover`** (noo-hostd, controller only) does that for the recorded
+  `nvidia-exporter` and `ollama-embed` alone, by a command file in
+  `.noo-host-spool` (above; it takes no `args`). The final
+  `<name>.result.json` has `status` `done` or `failed` and
+  `gpu_recover`: `outcome`, `card` (`ok`, `busy`, `lost`, `none`), `reason`,
+  and `services`, each with `service`, `outcome`, `reason` and, for an
+  embedder whose container was replaced, `down_s`. Outcomes:
+  `recovered`, `still_lost`, `skipped`, `busy`, `fell_back` (on CPU again),
+  `failed`; the whole can also be `nothing_to_recover`. `ok` is false for
+  `busy`, `fell_back` and `failed`. An `ollama-embed` that is `failed` may not
+  be running: check it. `recovered` is no health check. In
+  `hostd.heartbeat.json`, `gpu_degraded` is the record, and
+  `gpu_recover_pending` (`service`, `since` in unix seconds, 0 when unknown) is
+  a move of the embedder that is going on or unresolved; it is absent when there
+  is none. `noo-hostd` retries an unresolved move every 5 minutes.
 - **A GPU that did not answer at start** holds only the GPU services: the
   launcher exits 75, `noo upgrade --stack` reports "stack up except
   <service>", and verify's `GPU services` row stays FAIL. A host reboot

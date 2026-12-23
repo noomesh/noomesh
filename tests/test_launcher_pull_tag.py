@@ -37,6 +37,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tests.test_launcher_held_container import private_rundir
+
 ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "scripts" / "lib-compose.sh"
 
@@ -127,6 +129,7 @@ def _tree(tmp: Path, stale_store: bool) -> tuple[Path, dict]:
         "DOCKER_CONFIG": str(tmp / ".docker"),
         "LOGF": str(tmp / "log"),
         "NOO_CLI_BIN": str(bindir / "noo"),
+        "NOO_SECRET_RUNDIR": private_rundir(),
         "NOO_IMAGE_TAG": NEW,  # what `noo upgrade` puts in the child env
         "HOME": str(tmp),
     }

@@ -22,6 +22,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tests.test_launcher_held_container import private_rundir
+
 ROOT = Path(__file__).resolve().parent.parent
 
 FAKE_DOCKER = r"""#!/bin/bash
@@ -75,6 +77,7 @@ def _restart(tmp: Path, *, exists: bool, dead: bool = False) -> tuple[subprocess
         "LOGF": str(tmp / "log"),
         "STATE": str(state),
         "NOO_CLI_BIN": str(bindir / "noo"),
+        "NOO_SECRET_RUNDIR": private_rundir(),
     }
     if dead:
         env["FAKE_DEAD"] = "1"

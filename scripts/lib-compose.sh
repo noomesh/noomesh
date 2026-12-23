@@ -67,8 +67,9 @@ _noo_nvidia_smi_path() {
 #   default: every production caller passes 5)
 # The probe runs in the BACKGROUND in a subshell cut off from our stdin,
 # stdout and stderr (a caller inside $(...) must not be held open by a stuck
-# child), writing its output to a file and its exit status to another. We poll
-# for the status file. Finished: print the output, return nvidia-smi's own
+# child) and from fd 9 (the compose lock, lib-compose-lock.sh, which a stuck
+# child would keep), writing its output to a file and its exit status to
+# another. We poll for the status file. Finished: print the output, return nvidia-smi's own
 # status. Past the deadline: send TERM then KILL (it may not die; fine), do
 # NOT wait, do not read a pipe the child holds, remove the temp dir (the child
 # may keep the unlinked files) and return 124 = "stuck". POSIX sh.
@@ -93,7 +94,7 @@ _noo_nvidia_smi_bounded() {
         _nsb_rc=0
         wait "$_nsb_child" || _nsb_rc=$?
         echo "$_nsb_rc" >"$_nsb_dir/rc.tmp" && mv "$_nsb_dir/rc.tmp" "$_nsb_dir/rc"
-    ) >/dev/null 2>&1 </dev/null &
+    ) >/dev/null 2>&1 </dev/null 9>&- &
     _nsb_sub=$!
     # Not "disown": dash has none, and a bash job-table entry is harmless.
     _nsb_ticks=$((_nsb_secs * 10))
