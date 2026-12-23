@@ -16,10 +16,12 @@ touched.
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -58,6 +60,14 @@ def _containers(held: bool, extra=()):
     out = [{"id": i, "name": n, "service": s, "project": "noomesh", "status": "running"} for i, n, s in base]
     out += list(extra)
     return out
+
+
+def private_rundir() -> str:
+    """A secret directory of this test's own, on tmpfs as the launcher demands,
+    removed when the run ends. The default one belongs to this user's real install."""
+    d = tempfile.mkdtemp(prefix="noo-test-", dir="/dev/shm")
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return d
 
 
 class Install:
@@ -105,6 +115,7 @@ esac
         reown.chmod(0o755)
         (self.work / ".env").write_text(f"NOO_DATA_ROOT={tmp / 'data'}\nNOO_BIND_MODE=local\nNOO_SECRETS_BACKEND=sops\n")
         self.log = tmp / "docker.log"
+        self.rundir = private_rundir()
 
     def run(self, script: str, *args: str, env: dict | None = None):
         e = {
@@ -113,6 +124,7 @@ esac
             "NOO_CLI_BIN": str(self.bin / "noo"), "NOO_STUCK_REPORT": str(self.tmp / "report"),
             "NOO_DOCKER_PROBE_SECS": "1", "NOO_DOCKER_REPROBE_SECS": "1", "NOO_STAGE_WAIT_SECS": "3",
             "NOO_CREATED_GUARD_WAIT": "1", "NO_COLOR": "1", "LC_ALL": "C",
+            "NOO_SECRET_RUNDIR": self.rundir,
         }
         e.update(env or {})
         t0 = time.time()
