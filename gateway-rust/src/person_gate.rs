@@ -354,6 +354,7 @@ mod tests {
         ("users.rs", "async fn service_key_issue(", "require_person("),
         ("users.rs", "async fn service_key_rotate(", "require_person("),
         ("users.rs", "async fn service_key_revoke(", "require_person("),
+        ("users.rs", "async fn service_key_revoke_by_id(", "require_person("),
         ("users.rs", "async fn service_key_retire(", "require_person("),
         ("users.rs", "async fn service_key_revoke_and_disable(", "require_person("),
         ("users.rs", "async fn service_key_set_quota(", "require_person("),
@@ -405,7 +406,7 @@ mod tests {
 
     #[test]
     fn every_route_that_changes_who_can_do_what_calls_the_person_gate_first() {
-        assert_eq!(GATED.len(), 36, "keep the list and the count in step");
+        assert_eq!(GATED.len(), 37, "keep the list and the count in step");
         for (file, marker, call) in GATED {
             let own = crate::test_src::own_code(source(file));
             let body = crate::test_src::fn_body(&own, marker);

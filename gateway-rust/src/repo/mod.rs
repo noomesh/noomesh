@@ -261,7 +261,7 @@ mod ratchet {
     ("routes/seats.rs", 21),
     ("routes/ui.rs", 3),
     ("routes/usage.rs", 5),
-    ("routes/users.rs", 95),
+    ("routes/users.rs", 93),
     ("routes/walks.rs", 13),
     ("scheduler_engine.rs", 2),
     ("service_keys.rs", 6),

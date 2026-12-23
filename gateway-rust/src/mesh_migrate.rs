@@ -2692,7 +2692,46 @@ BEGIN
     END IF;
 END $$;
 "#,
+}, Migration {
+    revision: ADDON_CALLER_VIEW_REVISION,
+    down_revision: Some(MCP_TOOL_APPROVALS_REVISION),
+    // The caller-verify view (077) shows the gateway's own caller row and no
+    // other: `addon-caller:gateway` (`addon_auth::CALLER_CONSUMER`), by its
+    // exact name. The same columns, so CREATE OR REPLACE keeps the view's
+    // grants. Both names are written with their schema, read from the
+    // catalogue: the view where 077 put it, or beside the key table when there
+    // is none. Guarded like 077 for a database with no `noo_service_keys`.
+    sql: r#"
+DO $mig$
+DECLARE
+    keys  regclass := to_regclass('noo_service_keys');
+    sch   text;
+    view_ text;
+BEGIN
+    IF keys IS NULL THEN
+        RETURN;
+    END IF;
+    SELECT n.nspname INTO sch
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.oid = keys;
+    SELECT format('%I.%I', n.nspname, c.relname) INTO view_
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.oid = to_regclass('noo_addon_caller_keys');
+    EXECUTE format(
+        'CREATE OR REPLACE VIEW %s AS '
+        'SELECT consumer, key_hash, created_at FROM %s '
+        'WHERE active = true AND consumer = ''addon-caller:gateway''',
+        COALESCE(view_, format('%I.%I', sch, 'noo_addon_caller_keys')),
+        format('%I.%I', sch, 'noo_service_keys'));
+END
+$mig$
+"#,
 }];
+
+/// The caller-verify view by the gateway's exact consumer name, on the MCP
+/// tool approvals (130): numbered at the end of the chain. A constant so a
+/// renumber at rebase is one line.
+pub const ADDON_CALLER_VIEW_REVISION: &str = "131_addon_caller_view";
 
 /// A bridged MCP server's approved tool list and a changed list held for an
 /// operator's confirmation, on the bridged-server identity mode (129):
@@ -4663,12 +4702,11 @@ mod request_trace_ttft_migration_tests {
     /// and grants the app role as 065 does. Mutation: raise a pending item in
     /// the migration, or rewrite the served list.
     #[test]
-    fn mcp_tool_approvals_is_the_head_and_brings_existing_lists_in() {
+    fn mcp_tool_approvals_brings_existing_lists_in() {
         let m = MIGRATIONS.iter().find(|m| m.revision == MCP_TOOL_APPROVALS_REVISION).expect("in the chain");
         assert_eq!(m.revision, "130_mcp_tool_approvals");
         assert!(m.revision.len() <= VERSION_COLUMN_LEN);
         assert_eq!(m.down_revision, Some(MCP_FORWARD_IDENTITY_REVISION));
-        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(MCP_TOOL_APPROVALS_REVISION), "the chain head");
         assert!(m.sql.contains("CREATE TABLE IF NOT EXISTS noo_mcp_server_approvals ("));
         assert!(m.sql.contains("server_id       text PRIMARY KEY REFERENCES noo_mcp_servers(id) ON DELETE CASCADE"));
         assert!(m.sql.contains("FROM noo_mcp_server_tools"), "existing lists are read from what is served now");
@@ -4681,6 +4719,23 @@ mod request_trace_ttft_migration_tests {
             assert!(!m.sql.contains(banned), "{banned}: this migration only adds");
         }
         assert!(m.sql.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON noo_mcp_server_approvals TO noo_app;"));
+    }
+
+    /// The caller-verify view is the chain's head and selects the gateway's own
+    /// caller row by its exact name, with 077's columns.
+    #[test]
+    fn addon_caller_view_is_the_head_and_names_the_gateways_own_row() {
+        let m = MIGRATIONS.iter().find(|m| m.revision == ADDON_CALLER_VIEW_REVISION).expect("in the chain");
+        assert_eq!(m.revision, "131_addon_caller_view");
+        assert!(m.revision.len() <= VERSION_COLUMN_LEN);
+        assert_eq!(m.down_revision, Some(MCP_TOOL_APPROVALS_REVISION));
+        assert_eq!(MIGRATIONS.last().map(|m| m.revision), Some(ADDON_CALLER_VIEW_REVISION), "the chain head");
+        assert!(m.sql.contains("'SELECT consumer, key_hash, created_at FROM %s '"), "the same columns as 077");
+        assert!(m.sql.contains(&format!("'WHERE active = true AND consumer = ''{}'''", crate::addon_auth::CALLER_CONSUMER)));
+        assert_eq!(m.sql.matches("JOIN pg_namespace n ON n.oid = c.relnamespace").count(), 2, "both names carry their schema");
+        for banned in ["starts_with", "LIKE", "DROP", "GRANT", "REVOKE"] {
+            assert!(!m.sql.contains(banned), "{banned}: one name, the grants kept");
+        }
     }
 
     /// The release script (`scripts/mesh-migration-head.sh`) takes the

@@ -561,7 +561,7 @@ async fn token(
     // on whose authority.
     crate::audit::record(
         &state.db,
-        AuditEvent::new(AuditKind::IdentityTokenIssue, &format!("key:{}", consumer.name), subject)
+        AuditEvent::new(AuditKind::IdentityTokenIssue, &crate::audit::exchange_actor(&consumer.name), subject)
             .details(json!({
             "issuer_user": issuer_user,
             "role": minted_role.as_str(),

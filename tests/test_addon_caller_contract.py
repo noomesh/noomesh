@@ -4,7 +4,7 @@
 """The add-on caller credential is spelled the same in four places.
 
 The gateway mints a key under one consumer name, a Postgres view selects the
-rows whose consumer starts with a prefix, an add-on reads four header names,
+row by that name, an add-on reads four header names,
 and `docs/development/addons.md` is what an add-on author implements from.
 Nothing links them at build time: the Rust compiles, the migration applies,
 the doc renders, and a rename on any one side leaves the add-on verifying a
@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 AUTH_RS = ROOT / "gateway-rust/src/addon_auth.rs"
 PROXY_RS = ROOT / "gateway-rust/src/addon_proxy.rs"
 # The Alembic chain is frozen at 046; schema authored after the cut-over lives
-# in the Rust mesh chain as SQL. This view is revision 077 there.
+# in the Rust mesh chain as SQL. This view is revisions 077 and 131 there.
 MIGRATION = ROOT / "gateway-rust/src/mesh_migrate.rs"
 DOC = ROOT / "docs/development/addons.md"
 VIEW = "noo_addon_caller_keys"
@@ -45,29 +45,28 @@ def _rust_const(path: Path, name: str) -> str:
 
 
 def _view_sql() -> str:
-    """The body of the revision that creates the verify view."""
+    """The body of the last revision that defines the verify view."""
     code = _rust_code(MIGRATION)
-    start = code.index('revision: "077_addon_caller_verify_view"')
+    start = code.index("revision: ADDON_CALLER_VIEW_REVISION")
     end = code.index('"#,', code.index("CREATE OR REPLACE VIEW", start))
     return code[start:end]
 
 
-def test_the_gateways_consumer_name_matches_the_views_prefix():
+def test_the_view_selects_exactly_the_gateways_consumer_name():
     consumer = _rust_const(AUTH_RS, "CALLER_CONSUMER")
     # The literal is doubled inside the revision's dollar-quoted EXECUTE.
-    m = re.search(r"starts_with\(consumer, '+([a-z-]+:)'+\)", _view_sql())
-    assert m, "the view no longer filters on a consumer prefix"
-    prefix = m.group(1)
-    assert consumer.startswith(prefix), (
-        f"the gateway mints {consumer!r} but the view selects {prefix!r}* — "
+    m = re.search(r"consumer = '+([a-z:-]+)'+", _view_sql())
+    assert m, "the view no longer selects one consumer"
+    assert m.group(1) == consumer, (
+        f"the gateway mints {consumer!r} but the view selects {m.group(1)!r}: "
         "no add-on would ever find the row"
     )
 
 
 def test_the_view_the_migration_creates_is_the_one_the_doc_tells_authors_to_read():
-    assert VIEW in _view_sql(), f"revision 077 no longer creates {VIEW!r}"
+    assert VIEW in _view_sql(), f"revision 131 no longer creates {VIEW!r}"
     assert VIEW in DOC.read_text(), (
-        f"revision 077 creates {VIEW!r}; the add-on guide names a different view"
+        f"revision 131 defines {VIEW!r}; the add-on guide names a different view"
     )
 
 
@@ -121,7 +120,7 @@ def test_the_view_exposes_no_bound_user_or_quota():
     program, and who the call acts for rides in the headers, bound to the same
     bearer."""
     sql = _view_sql()
-    select = sql[sql.index("CREATE OR REPLACE VIEW") : sql.index("view_ :=")]
+    select = sql[sql.index("CREATE OR REPLACE VIEW") :]
     for forbidden in ("user_id", "user_uuid", "rpm_limit", "note", "last_used_at"):
         assert forbidden not in select, f"the verify view must not expose {forbidden}"
 

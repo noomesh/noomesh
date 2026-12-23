@@ -188,6 +188,33 @@ working; `list` shows it as `reserved name` and `noo cluster verify
 --controller` warns on `service key bindings`. Issue its client a key under
 another name, then revoke the old one. `svc:<service>` is not reserved.
 
+A consumer name is used exactly as issued: every command takes the stored
+name, unchanged. A new name has at most 100 characters, no whitespace at
+either end, no control or invisible character, no `/`, only the plain `:` and
+no `-` at its start, and is not `self`, `.` or `..`; `issue` and `rotate`
+answer `400 consumer_name_invalid` otherwise. A stored key with such a name
+keeps working and is managed by its exact stored name; `list` shows it as
+`invalid name`, quoted for the shell, and `noo cluster verify --controller`
+warns on `service key bindings` (`invalid_name`). Replace it the same way:
+issue a new name, then revoke it. No command takes the names `self`, `.`, `..`
+or one that begins with `-`: revoke such a key by its id. `list` prints the
+command with the id for those and for every name it shows in quotes, and
+`--json` carries every key's `id`:
+
+```sh
+noo security service-key revoke --id 3f2a9c10-0000-4000-8000-000000000001
+```
+
+One name can hold keys bound to different accounts. Issuing under a name,
+rotating, retiring, revoking or limiting it takes authority over every one of
+those accounts: an Operator manages the accounts strictly below their tier,
+plus their own; an Admin manages all.
+
+In the audit log a call through an MCP door has the actor
+`key:<consumer>:<account>` (`noo security audit list --event mcp_tool_call
+--actor key:reranker-bot:alice`; `--actor` is exact). A token exchange
+(`identity_token_issue`) has the actor `key-exchange:<consumer>`.
+
 ### An over-long prompt: flag or refuse
 
 When a consumer's prompt on `/v1/chat/completions` or
@@ -636,7 +663,7 @@ hardware (decision 2026-10-26).
 | `noo security posture apply-profile` | `<profile> [--include-bridges]` | Apply a posture profile (needs an operator cert); leaves rollout bridges; restart to apply |
 | `noo security service-key issue` | `<consumer> [--scopes <scope>]... [--note <text>] [--rpm <n>] [--user <username>]` | Issue a service key, shown once; scopes default to chat,embeddings,rerank,classify,mcp |
 | `noo security service-key list` | `[--all] [--callers]` | List service keys (hashes only); --all adds revoked ones, --callers retired add-on callers |
-| `noo security service-key revoke` | `<consumer> [--disable-account] [-y\|--yes]` | Revoke a consumer's keys, for good (-y); --disable-account also kills issued tokens |
+| `noo security service-key revoke` | `(<consumer> \| --id <id>) [--disable-account] [-y\|--yes]` | Revoke a consumer's keys, or one by id, for good; --disable-account also ends its tokens |
 | `noo security service-key rotate` | `<consumer> [--scopes <scope>]... [--note <text>]` | Rotate a consumer's key; scopes and rpm kept, old key live until `retire` |
 | `noo security service-key retire` | `<consumer>` | Finish a rotation: deactivate the superseded key, once the new one has been used |
 | `noo security service-key provision` | `<name> [--scopes <s>]... [--wait <secs>] [-y\|--yes]` | Show the declared grant and confirm, then mint, store, recreate and PROVE the key |

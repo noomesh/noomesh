@@ -472,7 +472,51 @@ pub(crate) fn term_width() -> usize {
     term_size().0
 }
 
-/// Percent-encode a query-string value (RFC 3986 unreserved set kept).
+/// The gateway's mark (`reserved_prefix` in the key list) of a service key
+/// whose name is outside the form a name is issued in.
+pub(crate) const MALFORMED_NAME: &str = "malformed";
+
+/// A stored consumer name as one shell word: itself when plain, else
+/// `$'...'` with every character that is not printable ASCII escaped, so the
+/// printed command names exactly that key and the reader sees what it holds.
+pub(crate) fn consumer_word(name: &str) -> String {
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '@')) {
+        return name.to_string();
+    }
+    let mut out = String::from("$'");
+    for c in name.chars() {
+        match c {
+            '\'' | '\\' => out.extend(['\\', c]),
+            ' '..='~' => out.push(c),
+            _ if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push_str(&format!("\\U{:08x}", c as u32)),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// A stored consumer name no route or command line carries as itself: `self`
+/// is the self-service routes' own word, `.` and `..` are path steps, a
+/// leading `-` is a flag. Its key is addressed by id.
+pub(crate) fn by_id_only(name: &str) -> bool {
+    matches!(name, "" | "self" | "." | "..") || name.starts_with('-')
+}
+
+/// What `noo security service-key revoke` takes for a listed key: its name when
+/// that is a plain word, else `--id <id>`, so the printed command reads the
+/// same in every shell. A gateway that lists no id leaves the
+/// [`consumer_word`].
+pub(crate) fn revoke_arg(key: &serde_json::Value) -> String {
+    let name = key["consumer"].as_str().unwrap_or("?");
+    match key["id"].as_str() {
+        Some(id) if by_id_only(name) || consumer_word(name) != name => format!("--id {id}"),
+        _ => consumer_word(name),
+    }
+}
+
+/// `s` as one URL path segment or query value, percent-encoded (the RFC 3986
+/// unreserved set kept).
 pub(crate) fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {

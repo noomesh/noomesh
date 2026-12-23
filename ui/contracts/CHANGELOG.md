@@ -14,6 +14,16 @@ approved `disable` proposal answer with `sweep`: `state` (`done`, `pending` or
 `failed`) and, when `done`, `complete`, `failed`, `tasks_stopped`, `loops_cut`,
 `cuts_unconfirmed` and `door_keys_revoked`. Additive.
 
+`reserved_prefix` is `malformed` for a stored name outside the form a name is
+issued in, and each key gains `rotatable`: whether `/{consumer}/rotate` takes
+its name. `POST /api/security/service-keys` and `/{consumer}/rotate` answer
+`400 {"code": "consumer_name_invalid"}` for a name outside that form. Each key
+also carries its `id`, and `POST /api/security/service-key-ids/{id}/revoke`
+revokes that one key. `/{consumer}/rotate` answers `409` when the current key
+changed during the call, and every key write answers `409` when the database
+ended it in favour of a concurrent one; nothing is written. Issuing under a name with active keys takes authority
+over every account they are bound to (`403` otherwise).
+
 ## 2026-12-21
 
 Added `POST /api/mcp/servers/{id}/upgrade` (operator only): confirm, or with
