@@ -392,6 +392,26 @@ that is only pulling a large image; the gateway keeps it between 1 minute and
 2 hours and never shorter than the loop's own period. A restart of the gateway
 applies a change to any of the four.
 
+GPU services on the controller that a start left without the GPU raise these,
+all from the gateway (`gpu_recover`, woken by each heartbeat of the controller's
+node):
+
+| Alert | Fires when | Closes when |
+|---|---|---|
+| `gpu_services.degraded` | the launcher recorded a service as running or left out without the GPU | none is recorded any more; the closing line says "GPU is back: moved …" and for how long the embedder was down |
+| `gpu_services.not_moved` | the set number of tries to move them back failed | nothing is left to move |
+| `gpu_services.embedder_silent` | the embedder was moved and does not embed 5 minutes later | it embeds, or the gateway has no endpoint for it any more |
+| `gpu_services.move_unresolved` | a move of the embedder has not ended after 10 minutes, or left it running neither with the GPU nor on CPU: it may not be running | a result says that it runs, or it embeds |
+| `gpu_services.waiting` | the card came back 4 hours ago and the gateway still waits to move them back; it says for what | an event, sent once per wait |
+| `gpu_services.moved` | some services were moved and others are still recorded | an event, sent once per move |
+| `gpu_services.recovery_off` | the embedder is recorded and `NOO_COMPOSE_GPU=0` keeps it on CPU | an event, sent at most once in 30 days |
+
+Those that close are persisting, with the reminders described above; while the card
+is back, a reminder of `gpu_services.degraded` says what the gateway waits for. The timing is
+the [`gpu_recovery` section](../reference/config.md#gpu_recovery--moving-gpu-services-back-gateway);
+how the gateway decides is in
+[Host updates](runbooks/host-updates.md#how-the-gateway-moves-them-back).
+
 ### What a channel alert carries, and what stays in the logs
 
 A chat channel is outside the trust boundary,

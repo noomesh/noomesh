@@ -248,6 +248,7 @@ async fn call_model(
     }
 
     let url = format!("{}/v1/chat/completions", backend.url.trim_end_matches('/'));
+    let _call = crate::coordinator::classes::OpenCall::open(&backend.url, &backend.backend_type);
     // Through the one door for backend calls: a node agent gets its
     // credential, the backend hint and the target node (i1174).
     let resp = match crate::node_link::backend_request(reqwest::Method::POST, &url, &backend.backend_type)

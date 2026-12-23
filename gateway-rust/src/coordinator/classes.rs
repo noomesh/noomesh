@@ -1736,6 +1736,58 @@ pub fn in_flight(url: &str, backend: &str) -> usize {
     in_flight_map().lock().map(|m| m.get(&(url.to_string(), backend.to_string())).copied().unwrap_or(0)).unwrap_or(0)
 }
 
+/// Model calls open now, of any kind, whose `(url, backend)` is `wanted`:
+/// the routed ones ([`InFlight`]) and the rest ([`OpenCall`]).
+pub(crate) fn open_calls(wanted: impl Fn(&str, &str) -> bool) -> usize {
+    [in_flight_map(), call_map()]
+        .into_iter()
+        .filter_map(|m| m.lock().ok().map(|m| m.iter().filter(|((url, b), _)| wanted(url, b)).map(|(_, n)| *n).sum::<usize>()))
+        .sum()
+}
+
+/// Model calls outside the raw chat routing: agent turns, summaries, single
+/// questions. Kept apart from [`IN_FLIGHT`], which a pool ranks its peers by.
+static CALLS: OnceLock<Mutex<HashMap<(String, String), usize>>> = OnceLock::new();
+
+fn call_map() -> &'static Mutex<HashMap<(String, String), usize>> {
+    CALLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One such call; dropping it closes it. Hold it until the answer is read.
+#[derive(Debug)]
+pub struct OpenCall((String, String));
+
+impl OpenCall {
+    pub fn open(url: &str, backend: &str) -> OpenCall {
+        let key = (url.to_string(), backend.to_string());
+        if let Ok(mut m) = call_map().lock() {
+            *m.entry(key.clone()).or_insert(0) += 1;
+        }
+        OpenCall(key)
+    }
+
+    /// `stream`, with this call open until the stream is dropped.
+    pub fn hold<S: futures::Stream>(self, stream: S) -> impl futures::Stream<Item = S::Item> {
+        futures::StreamExt::map(stream, move |item| {
+            let _held = &self;
+            item
+        })
+    }
+}
+
+impl Drop for OpenCall {
+    fn drop(&mut self) {
+        if let Ok(mut m) = call_map().lock() {
+            if let Some(n) = m.get_mut(&self.0) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
 /// One open request; dropping it closes it. Held for the whole answer,
 /// including a stream the client is still reading.
 #[derive(Debug)]
@@ -3123,6 +3175,39 @@ mod tests {
         assert_eq!(in_flight(url, be), 1);
         drop(b);
         assert_eq!(in_flight(url, be), 0);
+    }
+
+    /// The answer's body holds the call: while it is read, and until the
+    /// client is gone.
+    #[tokio::test]
+    async fn a_streamed_answer_is_an_open_call_until_its_body_is_dropped() {
+        let (url, be) = ("https://192.0.2.79:8081", "open-stream-backend");
+        let here = |u: &str, b: &str| u == url && b == be;
+        let chunks = futures::stream::iter(["one", "two"].map(Ok::<_, std::io::Error>));
+        let body = axum::body::Body::from_stream(OpenCall::open(url, be).hold(chunks));
+        assert_eq!(open_calls(here), 1, "before it is read");
+        let mut read = body.into_data_stream();
+        let first = futures::StreamExt::next(&mut read).await.expect("a chunk").expect("readable");
+        assert_eq!(&first[..], b"one", "the answer passes through");
+        assert_eq!(open_calls(here), 1, "half read");
+        drop(read);
+        assert_eq!(open_calls(here), 0);
+    }
+
+    #[test]
+    fn both_kinds_of_open_call_are_counted_and_only_one_ranks_a_pool() {
+        let (url, be) = ("https://192.0.2.78:8081", "open-call-backend");
+        let here = |u: &str, b: &str| u == url && b == be;
+        let routed = InFlight::open(url, be);
+        let turn = OpenCall::open(url, be);
+        let again = OpenCall::open(url, be);
+        assert_eq!(open_calls(here), 3);
+        assert_eq!(in_flight(url, be), 1);
+        drop(turn);
+        drop(routed);
+        assert_eq!(open_calls(here), 1);
+        drop(again);
+        assert_eq!(open_calls(here), 0);
     }
 
     #[test]
