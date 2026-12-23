@@ -68,6 +68,34 @@ floor is stored in milliseconds (`floor_ms`). The
 reset does not call the gateway, deliberately: it must work when the gateway
 cannot be reached or the password is lost.
 
+The account is a super admin afterwards. Nobody else's flag changes: if no
+super admin was named before, every admin counted as one, and now only this
+account does.
+
+### Super admins
+
+```sh
+noo security user super-admin <username> on --reason "<why>"
+```
+
+A super admin is an enabled admin with the super-admin flag. Only a super
+admin names or removes one, with a reason and their own password; wrong
+passwords count toward the login lockout.
+
+- A super admin is managed only by a super admin: an admin without the flag
+  cannot change the account, change the service keys bound to it, exchange a
+  key for a token of it, approve a proposal about it, or revoke its operator
+  certificates.
+- The last super admin stays: it cannot be unflagged, disabled, demoted or
+  erased. Name another one first.
+- The first admin of a new install is a super admin. An admin made later is
+  not, until one is named.
+- While nobody is named, every enabled admin counts as a super admin.
+
+`noo cluster verify --controller` counts them on its `super admins` row. Once
+you have a second admin, name two, each a person's own account. If no super
+admin can sign in, reset the admin password on the controller.
+
 ### Verify the audit log
 
 ```sh

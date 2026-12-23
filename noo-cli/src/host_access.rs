@@ -62,6 +62,16 @@ impl HostDb {
         }
     }
 
+    /// Does this database have the super-admin flag (migration 104)? `None`
+    /// when it could not be asked. No account name is in the statement.
+    pub fn has_super_admin_flag(&self) -> Option<bool> {
+        let ask = ["exec", self.container.as_str(), "psql", "-X", "-w", "-U", self.superuser.as_str(), "-d", self.db.as_str(), "-tAc", HAS_FLAG_SQL];
+        match crate::bounded::docker(&ask, std::time::Duration::from_secs(10)) {
+            crate::bounded::Bounded::Answered(out) if out.status.success() => yes_or_no(&String::from_utf8_lossy(&out.stdout)),
+            _ => None,
+        }
+    }
+
     fn run(&self, sql: &str) -> Result<(), String> {
         #[cfg(test)]
         if let Some(()) = TEST_SQL.with(|t| t.borrow_mut().as_mut().map(|v| v.push(sql.to_string()))) {
@@ -82,6 +92,21 @@ thread_local! {
     /// In-process tests capture the SQL instead of running `docker exec`.
     /// `Some` = capture on this thread; `None` (the default) = really run.
     pub(crate) static TEST_SQL: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The same table [`SEARCH_PATH`] resolves to, and the same column test as
+/// [`reset_admin_sql`].
+const HAS_FLAG_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+     WHERE attrelid = COALESCE(to_regclass('mesh.noo_users'), to_regclass('public.noo_users')) \
+     AND attname = 'super_admin' AND NOT attisdropped)";
+
+/// psql's boolean; anything else is no answer.
+fn yes_or_no(out: &str) -> Option<bool> {
+    match out.trim() {
+        "t" => Some(true),
+        "f" => Some(false),
+        _ => None,
+    }
 }
 
 /// An account name safe to put in SQL and in a log line.
@@ -154,6 +179,11 @@ pub(crate) fn login_with_ticket(g: &Globals, account: &str, purpose: &str) -> Re
 /// the password still resets and the refresh tokens are still revoked;
 /// already-issued access tokens then last until they expire (15 minutes by
 /// default), as before this change.
+///
+/// The account is also named a super admin, in the same transaction: a super
+/// admin is managed only by a super admin, so an install where none can sign
+/// in gets one back here. Nobody else's flag changes. The column is migration
+/// 104's; without it the block does nothing, like the floor.
 pub(crate) fn reset_admin_sql(account: &str, bcrypt_hash: &str, floor_ttl_secs: i64) -> String {
     let (u, h) = (quote(account), quote(bcrypt_hash));
     format!(
@@ -166,6 +196,10 @@ pub(crate) fn reset_admin_sql(account: &str, bcrypt_hash: &str, floor_ttl_secs: 
          scopes = CASE WHEN COALESCE(noo_users.scopes, '[]'::jsonb) @> '[\"admin\"]'::jsonb \
          THEN noo_users.scopes ELSE '{ADMIN_SCOPES}'::jsonb END, \
          role = 'admin';\n\
+         DO $super$ BEGIN IF EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('noo_users') AND attname = 'super_admin' AND NOT attisdropped) THEN \
+         UPDATE noo_users SET super_admin = true WHERE username = {u}; \
+         END IF; END $super$;\n\
          UPDATE noo_refresh_tokens SET revoked_at = now() WHERE user_id = {u} AND revoked_at IS NULL;\n\
          DO $floor$ BEGIN IF to_regclass('noo_session_floors') IS NOT NULL THEN \
          INSERT INTO noo_session_floors (account, floor_ms, expires_at) \
@@ -278,6 +312,27 @@ mod tests {
             assert!(begin < at && at < commit, "{needle} must sit inside the transaction");
         }
         assert!(!sql.contains("CREATE TABLE"), "the CLI must never create schema: {sql}");
+    }
+
+    /// The reset gives back a super admin: the flag is set for this account
+    /// alone, in the transaction that sets the password, and only where the
+    /// gateway's migration made the column.
+    #[test]
+    fn the_reset_restores_a_super_admin() {
+        let sql = reset_admin_sql("alice", "$2b$12$abcdefghijklmnopqrstuv", 1200);
+        let at = |s: &str| sql.find(s).unwrap_or_else(|| panic!("missing {s}: {sql}"));
+        let set = at("UPDATE noo_users SET super_admin = true WHERE username = 'alice'; END IF; END $super$;");
+        let column = at("WHERE attrelid = to_regclass('noo_users') AND attname = 'super_admin' AND NOT attisdropped) THEN");
+        assert!(at("INSERT INTO noo_users") < column && column < set && set < at("COMMIT;"), "{sql}");
+        assert_eq!(sql.matches("super_admin = true").count(), 1, "nobody else's flag changes: {sql}");
+        let mig = include_str!("../../gateway-rust/src/mesh_migrate.rs");
+        assert!(mig.contains("ALTER TABLE noo_users ADD COLUMN IF NOT EXISTS super_admin boolean"), "the gateway's column");
+    }
+
+    #[test]
+    fn only_a_clear_answer_says_whether_the_flag_exists() {
+        assert_eq!((yes_or_no("t\n"), yes_or_no("f\n"), yes_or_no("")), (Some(true), Some(false), None));
+        assert!(HAS_FLAG_SQL.contains("attname = 'super_admin' AND NOT attisdropped"));
     }
 
     #[test]

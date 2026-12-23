@@ -1742,7 +1742,7 @@ pub fn scoped_account(
 ///
 /// | caller | may manage |
 /// |---|---|
-/// | `Admin`    | everyone, including other Admins and itself |
+/// | `Admin`    | everyone, including other Admins and itself (a super admin: [`may_manage_super_admin`]) |
 /// | `Operator` | `User`-tier accounts, and itself |
 /// | `User`     | only itself (self-service password, self keys) |
 ///
@@ -1786,6 +1786,32 @@ pub fn may_manage(
          '{target_sub}' is {} — an admin must make this change",
         caller_role.as_str(),
         target_role.as_str(),
+    ))
+}
+
+/// The super-admin half of [`may_manage`]: a super admin is managed only by a
+/// super admin, or by itself (the self rule of [`may_manage`]).
+///
+/// `target_flagged` is the account's stored flag, whatever its role and
+/// whether or not it is enabled: a disabled account that still carries the
+/// flag is a super admin again once it is enabled, so its password and state
+/// are a super admin's to change. `caller_is_super` is the caller NOW
+/// (`addon_access::acts_as_super_admin`). Both halves must pass; this one
+/// never grants anything the tier rule refuses.
+pub fn may_manage_super_admin(
+    caller_is_super: bool,
+    caller_sub: &str,
+    target_flagged: bool,
+    target_sub: &str,
+) -> Result<(), String> {
+    if !target_flagged || caller_is_super {
+        return Ok(());
+    }
+    if caller_sub == target_sub && !caller_sub.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "'{target_sub}' is a super admin and is managed only by a super admin; '{caller_sub}' is not one"
     ))
 }
 
@@ -6719,6 +6745,31 @@ mod harness_rail_tests {
             may_manage(Role::Operator, "", Role::Admin, "").is_err(),
             "a blank sub must not collapse into the self-escape"
         );
+    }
+
+    /// An admin without the flag manages other admins, never a super admin.
+    #[test]
+    fn an_admin_cannot_manage_a_super_admin() {
+        let e = may_manage_super_admin(false, "bob", true, "alice").unwrap_err();
+        assert!(e.contains("'alice' is a super admin") && e.contains("only by a super admin"), "{e}");
+    }
+
+    #[test]
+    fn a_super_admin_manages_a_super_admin() {
+        assert!(may_manage_super_admin(true, "bob", true, "alice").is_ok());
+    }
+
+    #[test]
+    fn an_account_without_the_flag_needs_no_super_admin() {
+        assert!(may_manage_super_admin(false, "bob", false, "alice").is_ok());
+    }
+
+    /// The flagged account keeps its self-service (its own password), and a
+    /// blank subject is nobody's self.
+    #[test]
+    fn a_flagged_account_manages_itself_and_a_blank_subject_does_not() {
+        assert!(may_manage_super_admin(false, "alice", true, "alice").is_ok());
+        assert!(may_manage_super_admin(false, "", true, "").is_err());
     }
 
     /// The clamp is strictly stricter than the `is_operator` check it sits

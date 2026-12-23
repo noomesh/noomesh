@@ -1717,10 +1717,18 @@ async fn seed_bootstrap_admin(db: &sqlx::PgPool, user: &UserRecord) {
     )
     .await
     {
-        Ok(n) if n > 0 => tracing::warn!(
-            user = %user.username,
-            "bootstrap_admin_seeded_env_fallback_now_closed"
-        ),
+        Ok(n) if n > 0 => {
+            tracing::warn!(
+                user = %user.username,
+                "bootstrap_admin_seeded_env_fallback_now_closed"
+            );
+            // The install's first admin is its super admin by name, so an
+            // admin made later is not one. If this write fails nobody is
+            // named, and every admin counts as one until somebody is.
+            if let Err(e) = crate::repo::addon_access::set_super_admin(db, &user.username, true).await {
+                tracing::error!(error = %e, user = %user.username, "bootstrap_admin_not_named_a_super_admin");
+            }
+        }
         Ok(_) => tracing::warn!(
             user = %user.username,
             "bootstrap_admin_seed_skipped_row_already_present"
@@ -1863,6 +1871,182 @@ async fn record_failed_login(db: &sqlx::PgPool, username: &str) -> Result<(), sq
         tracing::error!(username = %username, error = %e, "failed-login strike could not be recorded; refusing the attempt");
     }
     r
+}
+
+/// What re-entering one's own password answered.
+#[derive(Debug, PartialEq, Eq)]
+enum OwnPassword {
+    Proved,
+    /// Wrong, and counted as a failed login.
+    Wrong,
+    /// Not judged: the account is locked or disabled, or the failure could
+    /// not be counted. Carries the seconds until it is worth trying again.
+    Locked(u64),
+}
+
+/// Seconds left of a lockout; the whole window when no end is known.
+fn lockout_secs_left(until: Option<jiff::Timestamp>, now: jiff::Timestamp) -> u64 {
+    match until {
+        Some(until) if until > now => (until.as_second() - now.as_second()).max(1) as u64,
+        _ => LOCKOUT_MINUTES as u64 * 60,
+    }
+}
+
+/// What a wrong password answers: a failure that could not be counted is
+/// refused as locked, as the login does.
+fn after_wrong_password(strike: StrikeOutcome) -> OwnPassword {
+    match strike {
+        StrikeOutcome::Counted => OwnPassword::Wrong,
+        StrikeOutcome::Unrecorded => OwnPassword::Locked(lockout_secs_left(None, jiff::Timestamp::now())),
+    }
+}
+
+fn too_many_password_attempts(retry_after_secs: u64) -> super::AppError {
+    super::AppError::TooManyRequests {
+        msg: "too many password attempts, or the account is locked; try again later".into(),
+        retry_after_secs,
+    }
+}
+
+/// The answer to the caller; `wrong` is the refusal for a wrong password.
+fn own_password_answer(got: OwnPassword, wrong: &str) -> Result<(), super::AppError> {
+    match got {
+        OwnPassword::Proved => Ok(()),
+        OwnPassword::Wrong => Err(super::AppError::Forbidden(wrong.to_string())),
+        OwnPassword::Locked(secs) => Err(too_many_password_attempts(secs)),
+    }
+}
+
+/// Check the caller's own password again before an action that asks for it.
+/// It is a password check like the login's, so it spends the login's
+/// per-username bucket and the account's failure count: the same strikes lock
+/// the same account, wherever they were made.
+pub(crate) async fn require_own_password(
+    state: &AppState,
+    username: &str,
+    password: &str,
+    wrong: &str,
+) -> Result<(), super::AppError> {
+    if login_rate_refusal(state, username, None).await.is_some() {
+        return Err(too_many_password_attempts(LOGIN_WINDOW_SECS as u64));
+    }
+    own_password_answer(check_own_password(&state.db, username, password).await?, wrong)
+}
+
+/// The part of [`require_own_password`] the database answers. A right
+/// password leaves the failure count alone: only a login resets it.
+async fn check_own_password(db: &sqlx::PgPool, username: &str, password: &str) -> Result<OwnPassword, sqlx::Error> {
+    let Some(user) = lookup_user_db(db, username).await? else {
+        return Ok(OwnPassword::Wrong);
+    };
+    // `lookup_user_db` folds a lockout into `disabled`. Read before bcrypt: a
+    // locked account's password is not judged, right or wrong.
+    if user.disabled {
+        let until = crate::repo::users::login_row(db, username).await?.and_then(|row| row.5);
+        return Ok(OwnPassword::Locked(lockout_secs_left(until, jiff::Timestamp::now())));
+    }
+    if bcrypt::verify(password, &user.hashed_password).unwrap_or(false) {
+        return Ok(OwnPassword::Proved);
+    }
+    audit_auth(db, crate::audit::AuditKind::AuthFailure, username, "bad_password", None).await;
+    Ok(after_wrong_password(strike_outcome(&record_failed_login(db, username).await)))
+}
+
+#[cfg(test)]
+mod own_password_tests {
+    use super::{
+        after_wrong_password, check_own_password, lockout_secs_left, own_password_answer, seed_bootstrap_admin,
+        OwnPassword, StrikeOutcome, UserRecord, LOCKOUT_STRIKES,
+    };
+    use crate::repo::addon_access::{flagged_accounts, super_admins};
+    use axum::response::IntoResponse as _;
+
+    /// Wrong is `403`; locked is `429` with the time left in `Retry-After`; a
+    /// failure that could not be counted is locked, never just wrong.
+    #[test]
+    fn each_answer_has_its_status_and_the_lock_says_how_long() {
+        assert!(own_password_answer(OwnPassword::Proved, "again").is_ok());
+        let wrong = own_password_answer(OwnPassword::Wrong, "again").unwrap_err();
+        assert!(matches!(&wrong, crate::routes::AppError::Forbidden(m) if m == "again"), "{wrong}");
+        assert_eq!(wrong.into_response().status(), 403);
+        let locked = own_password_answer(OwnPassword::Locked(77), "again").unwrap_err().into_response();
+        assert_eq!(locked.status(), 429);
+        assert_eq!(locked.headers()["retry-after"], "77");
+        assert_eq!(after_wrong_password(StrikeOutcome::Counted), OwnPassword::Wrong);
+        assert_eq!(after_wrong_password(StrikeOutcome::Unrecorded), OwnPassword::Locked(900));
+    }
+
+    #[test]
+    fn a_lock_answers_with_the_time_left() {
+        let now = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+        let at = |secs: i64| Some(now + jiff::SignedDuration::from_secs(secs));
+        assert_eq!(lockout_secs_left(at(300), now), 300);
+        assert_eq!(lockout_secs_left(Some(now + jiff::SignedDuration::from_millis(1)), now), 1, "never zero while it holds");
+        assert_eq!(lockout_secs_left(at(-5), now), 900);
+        assert_eq!(lockout_secs_left(None, now), 900);
+    }
+
+    /// Five wrong passwords lock the check, and then the right one does not
+    /// pass either; the login reads the same lock. Real schema; skips without
+    /// a DSN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wrong_passwords_lock_the_super_admin_check() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("own_password").await else { return };
+        let hash = bcrypt::hash("the right one", 4).unwrap();
+        let scopes = serde_json::json!(["read", "write", "admin"]);
+        crate::repo::users::create(&db, "alice", &hash, &scopes, None).await.unwrap();
+        assert_eq!(check_own_password(&db, "alice", "the right one").await.unwrap(), OwnPassword::Proved);
+        for n in 1..=LOCKOUT_STRIKES {
+            assert_eq!(check_own_password(&db, "alice", "a guess").await.unwrap(), OwnPassword::Wrong, "guess {n}");
+        }
+        let audited = crate::repo::audit::list(&db, None, Some("auth_failure"), Some("alice"), None, 100).await.unwrap();
+        assert_eq!(audited.iter().filter(|r| r.6 == "bad_password").count(), LOCKOUT_STRIKES as usize, "each wrong password is in the audit log");
+        // Five minutes of the lock are left, and the answer says so.
+        crate::repo::users::lock_for_test(&db, "alice", 5).await;
+        let locked = check_own_password(&db, "alice", "the right one").await.unwrap();
+        assert!(matches!(locked, OwnPassword::Locked(secs) if (200..=301).contains(&secs)), "{locked:?}");
+        let login = super::lookup_user_db(&db, "alice").await.unwrap().expect("alice");
+        assert!(login.disabled, "the login is locked by the same strikes");
+        assert_eq!(check_own_password(&db, "nobody", "a guess").await.unwrap(), OwnPassword::Wrong);
+    }
+
+    /// The first admin is a super admin by name, so an admin made later is
+    /// not one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fresh_install_flags_its_first_admin_only() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("first_admin").await else { return };
+        let scopes = vec!["read".to_string(), "write".to_string(), "admin".to_string()];
+        let first = UserRecord {
+            username: "alice".into(),
+            hashed_password: "x".into(),
+            disabled: false,
+            scopes: scopes.clone(),
+            role: crate::auth::Role::Admin,
+        };
+        seed_bootstrap_admin(&db, &first).await;
+        assert_eq!(flagged_accounts(&db).await.unwrap(), ["alice"]);
+        crate::repo::users::create(&db, "bob", "x", &serde_json::json!(scopes), None).await.unwrap();
+        assert_eq!(super_admins(&db).await.unwrap(), ["alice"], "bob is an admin, not a super admin");
+        // A login that finds the row there names nobody.
+        let again = UserRecord { username: "bob".into(), ..first };
+        seed_bootstrap_admin(&db, &again).await;
+        assert_eq!(flagged_accounts(&db).await.unwrap(), ["alice"]);
+    }
+
+    /// The order that makes the limit a limit: the bucket before any lookup,
+    /// the lock before bcrypt, and every wrong password recorded.
+    #[test]
+    fn the_own_password_check_uses_the_logins_limits() {
+        let own = crate::test_src::own_code(include_str!("core.rs"));
+        let outer = crate::test_src::fn_body(&own, "async fn require_own_password(");
+        let at = |body: &str, s: &str| body.find(s).unwrap_or_else(|| panic!("lost {s}"));
+        assert!(at(outer, "login_rate_refusal(state, username, None).await.is_some()") < at(outer, "check_own_password(&state.db"));
+        let inner = crate::test_src::fn_body(&own, "async fn check_own_password(");
+        assert!(at(inner, "if user.disabled {") < at(inner, "bcrypt::verify("), "a locked account is refused before bcrypt");
+        assert!(at(inner, "bcrypt::verify(") < at(inner, "strike_outcome(&record_failed_login(db, username).await)"));
+    }
 }
 
 /// Reset failed login count on successful login. A failure is logged and the
