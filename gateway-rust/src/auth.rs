@@ -991,7 +991,20 @@ pub fn mint_grafana_jwt_with(
 /// tokens going dead has to be small enough to describe in a sentence.
 const DELEGATED_SUBJECT_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
-static DELEGATED_SUBJECTS: OnceLock<RwLock<HashMap<String, (Option<Role>, Instant)>>> = OnceLock::new();
+static DELEGATED_SUBJECTS: OnceLock<RwLock<HashMap<String, (AccountStanding, Instant)>>> = OnceLock::new();
+
+/// What the database holds for an account NOW. A database that cannot answer
+/// is none of these: it is the `Err` of [`account_standing`], so a caller that
+/// acts on "inactive" never acts on a failed read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountStanding {
+    /// Enabled, with this role.
+    Active(Role),
+    /// Disabled, or there is no such account.
+    Inactive,
+    /// Enabled, with a role this build cannot read.
+    UnreadableRole,
+}
 
 /// Is the subject of a DELEGATED token still an enabled account?
 ///
@@ -1014,41 +1027,55 @@ pub async fn delegated_subject_enabled(db: &sqlx::PgPool, subject: &str) -> bool
 /// disabled, absent, holds a role this build cannot read, or the database
 /// cannot answer. Shares [`delegated_subject_enabled`]'s cache and bound.
 pub async fn live_account_role(db: &sqlx::PgPool, subject: &str) -> Option<Role> {
+    match account_standing(db, subject).await {
+        Ok(AccountStanding::Active(role)) => Some(role),
+        // Disabled, or no such account, or an unreadable role: fail closed.
+        Ok(AccountStanding::Inactive | AccountStanding::UnreadableRole) => None,
+        // A database that cannot answer must not be read as "enabled":
+        // that would turn a DB blip into a window where a killed agent
+        // works again. Not cached, so it re-asks on the next request.
+        Err(e) => {
+            tracing::warn!(subject = %subject, error = %e, "delegated subject check failed; refusing");
+            None
+        }
+    }
+}
+
+/// The account's [`AccountStanding`], cached for [`DELEGATED_SUBJECT_TTL`].
+/// `Err` when the database cannot answer; that is never cached.
+pub async fn account_standing(db: &sqlx::PgPool, subject: &str) -> Result<AccountStanding, sqlx::Error> {
+    let account = account_of(subject);
+    let cache = DELEGATED_SUBJECTS.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(map) = cache.read() {
+        if let Some((standing, at)) = map.get(account) {
+            if at.elapsed() < DELEGATED_SUBJECT_TTL {
+                return Ok(*standing);
+            }
+        }
+    }
+    account_standing_now(db, subject).await
+}
+
+/// [`account_standing`] read from the database now, past the cache (which it
+/// refreshes): for a decision that cannot be taken back.
+pub async fn account_standing_now(db: &sqlx::PgPool, subject: &str) -> Result<AccountStanding, sqlx::Error> {
     // A connection subject is checked against its OWNER: the account is
     // the row in `noo_users`, and disabling the person must stop every
     // connection they hold. Without this the lookup would search for
     // `owner/session` as a username, find nothing, and fail closed on
     // every request — the kill switch would look like a total outage.
     let subject = account_of(subject);
-    let cache = DELEGATED_SUBJECTS.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(map) = cache.read() {
-        if let Some((live, at)) = map.get(subject) {
-            if at.elapsed() < DELEGATED_SUBJECT_TTL {
-                return *live;
-            }
-        }
-    }
-    let row: Result<Option<(bool, String)>, _> =
-        crate::repo::users::role_and_disabled(db, subject).await;
-    let live = match row {
-        Ok(Some((false, role))) => role.parse::<Role>().ok(),
-        // Disabled, or no such account — fail closed.
-        Ok(_) => None,
-        // A database that cannot answer must not be read as "enabled":
-        // that would turn a DB blip into a window where a killed agent
-        // works again. Not cached, so it re-asks on the next request.
-        Err(e) => {
-            tracing::warn!(subject = %subject, error = %e, "delegated subject check failed; refusing");
-            return None;
-        }
+    let standing = match crate::repo::users::role_and_disabled(db, subject).await? {
+        Some((false, role)) => role.parse::<Role>().map_or(AccountStanding::UnreadableRole, AccountStanding::Active),
+        Some((true, _)) | None => AccountStanding::Inactive,
     };
-    if let Ok(mut map) = cache.write() {
+    if let Ok(mut map) = DELEGATED_SUBJECTS.get_or_init(|| RwLock::new(HashMap::new())).write() {
         if map.len() > 10_000 {
             map.clear();
         }
-        map.insert(subject.to_string(), (live, Instant::now()));
+        map.insert(subject.to_string(), (standing, Instant::now()));
     }
-    live
+    Ok(standing)
 }
 
 /// Does a node-harness token still speak for its account? Only while the

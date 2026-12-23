@@ -130,7 +130,7 @@ pub const DEFAULT_DRAIN_SECS: u64 = 120;
 /// before its handle was stored).
 fn stalled_tasks(
     running: &std::collections::HashSet<String>,
-    handles: &std::collections::HashMap<String, tokio::task::AbortHandle>,
+    handles: &std::collections::HashMap<String, TaskHandle>,
     age: &dyn Fn(&str) -> Option<Duration>,
     bound: Duration,
 ) -> (Vec<String>, Vec<String>) {
@@ -152,7 +152,7 @@ fn spawn_stall_watchdog(
     nats: async_nats::Client,
     node: String,
     running: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    handles: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>>,
+    handles: Arc<std::sync::Mutex<std::collections::HashMap<String, TaskHandle>>>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let bound = crate::tasks::progress::stall_bound(&|k| std::env::var(k).ok());
@@ -194,6 +194,78 @@ fn spawn_stall_watchdog(
                 .await;
         }
     });
+}
+
+/// A running task: how to end it, and its cancel signal
+/// ([`turn_cancel::cancelled`]). The signal closes when the run has ended,
+/// however it ended.
+struct TaskHandle {
+    abort: tokio::task::AbortHandle,
+    signal: tokio::sync::watch::Sender<bool>,
+    /// A vendor CLI's task: it cleans up after itself on the signal.
+    graceful: bool,
+    /// What its current loop has used, for the report of a cut.
+    used: coordinator::UsedCell,
+}
+
+impl TaskHandle {
+    fn abort(&self) {
+        self.abort.abort();
+    }
+
+    /// Wait at most `bound` for the run to have ended (its permit is free).
+    async fn ended_within(&self, bound: Duration) -> bool {
+        tokio::time::timeout(bound, self.signal.closed()).await.is_ok()
+    }
+}
+
+/// A stop for a task this harness holds arrives on the task subject as
+/// `{"stop": "<task id>"}`; anything else there is a task request. The
+/// gateway sends it when a task running on this node is stopped, so the stop
+/// does not wait for the loop in flight.
+fn stop_request(payload: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    v.get("stop")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// How long a cut waits for an aborted run to end before it reports the
+/// slot anyway. An aborted run ends at its next await point (an in-flight
+/// HTTP request is one), so this is a ceiling, not a wait.
+const CUT_BOUND: Duration = Duration::from_secs(5);
+
+/// Cut a task this harness is running: take it out of the running set, end
+/// its run, and wait for the run to have really ended, so the slot is free
+/// when the gateway hands the queue back. A vendor CLI's run is signalled and
+/// has `grace` to kill the CLI's process group, revoke its door key and
+/// remove its files, the way a cancelled turn does; any other run (and one
+/// that outlives the grace) is aborted, which drops its model request, and
+/// has `bound` to end. `None`: the task is not running here. `Some(ended)`:
+/// it was cut; `ended` says the run finished in time.
+async fn cut_task(
+    id: &str,
+    running: &std::sync::Mutex<std::collections::HashSet<String>>,
+    handles: &std::sync::Mutex<std::collections::HashMap<String, TaskHandle>>,
+    grace: Duration,
+    bound: Duration,
+) -> Option<bool> {
+    if !running.lock().map(|r| r.contains(id)).unwrap_or(false) {
+        return None;
+    }
+    let handle = handles.lock().ok().and_then(|mut h| h.remove(id));
+    if let Ok(mut r) = running.lock() {
+        r.remove(id);
+    }
+    crate::tasks::progress::forget(id);
+    let Some(h) = handle else { return Some(true) };
+    if h.graceful {
+        let _ = h.signal.send(true);
+        if h.ended_within(grace).await {
+            return Some(true);
+        }
+        tracing::error!(task = %id, grace_secs = grace.as_secs(), "harness: a stopped task was force-stopped before its cleanup completed");
+    }
+    h.abort();
+    Some(h.ended_within(bound).await)
 }
 
 /// The drain bound from the environment: whole seconds, 1..=3600, else the
@@ -456,7 +528,7 @@ pub async fn run() -> Result<()> {
     // permit (noomesh-internal i176).
     let running: Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Arc::default();
     // How to end each running task when it stalls (i227 fix 1).
-    let handles: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
+    let handles: Arc<std::sync::Mutex<std::collections::HashMap<String, TaskHandle>>> = Arc::default();
     spawn_stall_watchdog(nats.clone(), node.clone(), running.clone(), handles.clone(), stop.clone());
 
     // Tasks: the same slot, many loops. A task holds
@@ -479,6 +551,37 @@ pub async fn run() -> Result<()> {
                     _ = stop_t.changed() => break,
                     m = tasks.next() => match m { Some(m) => m, None => break },
                 };
+                if let Some(id) = stop_request(&msg.payload) {
+                    // Cut it now, off this loop so the subscription keeps
+                    // reading, then tell the gateway the slot is free (it
+                    // hands this node's queue back) and which task was cut.
+                    // Before the egress check: a stop takes no work.
+                    let (running_c, handles_c, nats_c, node_c, reply) = (running_t.clone(), handles_t.clone(), nats_t.clone(), node_t.clone(), msg.reply.clone());
+                    tokio::spawn(async move {
+                        let used = handles_c.lock().ok().and_then(|h| h.get(&id).map(|h| h.used.clone()));
+                        let cut = cut_task(&id, &running_c, &handles_c, turn_cancel::CANCEL_GRACE, CUT_BOUND).await;
+                        match cut {
+                            None => tracing::info!(task = %id, "harness: stop for a task not running here; nothing to cut"),
+                            Some(ended) => {
+                                if ended {
+                                    tracing::info!(task = %id, "harness: task cut by its stop; slot freed");
+                                } else {
+                                    tracing::warn!(task = %id, "harness: task cut by its stop; its run had not ended in time");
+                                }
+                                // What the cut loop's finished model calls
+                                // used: the gateway charges it to the task.
+                                let used = used.and_then(|u| u.lock().ok().and_then(|u| u.clone()));
+                                let _ = nats_c
+                                    .publish(crate::tasks::ready_subject(&node_c), serde_json::to_vec(&json!({"node": node_c, "slot_freed": true, "cut": [id], "used": used})).unwrap_or_default().into())
+                                    .await;
+                            }
+                        }
+                        if let Some(reply) = reply {
+                            let _ = nats_c.publish(reply, serde_json::to_vec(&json!({"cut": cut.is_some(), "ended": cut.unwrap_or(false), "node": node_c})).unwrap_or_default().into()).await;
+                        }
+                    });
+                    continue;
+                }
                 let req: crate::tasks::TaskRequest = match serde_json::from_slice(&msg.payload) {
                     Ok(r) => r,
                     Err(e) => {
@@ -531,7 +634,11 @@ pub async fn run() -> Result<()> {
                 let node_done = node_t.clone();
                 let handles_done = handles_t.clone();
                 let task_id = req.task_id.clone();
-                let job = tokio::spawn(async move {
+                let graceful = driver.is_some();
+                let used = coordinator::UsedCell::default();
+                let used_job = used.clone();
+                let (signal, cancel) = tokio::sync::watch::channel(false);
+                let job = tokio::spawn(turn_cancel::with_signal(cancel, async move {
                     let _permit = permit;
                     let outcome = async {
                         // One CLI invocation per loop, same checkpoints.
@@ -539,11 +646,12 @@ pub async fn run() -> Result<()> {
                             return crate::harness::driver::run_task(ctx, client, &req).await;
                         }
                         let rt = RemoteRuntime::connect(&gateway, &req.token, client).await?.pin_backend(pinned);
-                        crate::tasks::run_task_loops(rt, &req).await
+                        coordinator::with_loop_used(used_job, crate::tasks::run_task_loops(rt, &req)).await
                     }
                     .await;
                     match outcome {
                         Ok(state) => tracing::info!(task = %req.task_id, state = %state, "harness: task finished"),
+                        Err(e) if turn_cancel::is_cancelled() => tracing::info!(task = %req.task_id, outcome = %e, "harness: task ended by its stop"),
                         Err(e) => tracing::error!(task = %req.task_id, error = %e, "harness: task failed"),
                     }
                     if let Ok(mut r) = running_done.lock() {
@@ -559,9 +667,9 @@ pub async fn run() -> Result<()> {
                     let _ = nats_done
                         .publish(crate::tasks::ready_subject(&node_done), serde_json::to_vec(&json!({"node": node_done, "slot_freed": true})).unwrap_or_default().into())
                         .await;
-                });
+                }));
                 if let Ok(mut h) = handles_t.lock() {
-                    h.insert(task_id, job.abort_handle());
+                    h.insert(task_id, TaskHandle { abort: job.abort_handle(), signal, graceful, used });
                 }
             }
         });
@@ -962,7 +1070,7 @@ mod tests {
         let running: std::collections::HashSet<String> = ["fresh", "stuck", "untouched"].iter().map(|s| s.to_string()).collect();
         let mut handles = std::collections::HashMap::new();
         for id in ["fresh", "stuck", "gone"] {
-            handles.insert(id.to_string(), tokio::spawn(async {}).abort_handle());
+            handles.insert(id.to_string(), TaskHandle { abort: tokio::spawn(async {}).abort_handle(), signal: tokio::sync::watch::channel(false).0, graceful: false, used: Default::default() });
         }
         let age = |id: &str| match id {
             "fresh" => Some(Duration::from_secs(60)),
@@ -982,7 +1090,7 @@ mod tests {
         assert!(src.contains("spawn_stall_watchdog(nats.clone(), node.clone(), running.clone(), handles.clone(), stop.clone());"));
         assert!(src.contains("crate::tasks::progress::touch(&req.task_id);"));
         assert!(src.contains("crate::tasks::progress::forget(&req.task_id);"));
-        assert!(src.contains("h.insert(task_id, job.abort_handle());"));
+        assert!(src.contains("h.insert(task_id, TaskHandle { abort: job.abort_handle(), signal, graceful, used });"));
         let remote = include_str!("coordinator/remote.rs");
         let ck = remote.split("async fn checkpoint(&mut self, task_id: &str").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(ck.contains("crate::tasks::progress::touch(task_id);"), "every checkpoint is progress");
@@ -1034,8 +1142,16 @@ mod tests {
         // one is the egress gate's, i1246, pinned in egress_gate_tests).
         let busy = permit + loop_body[permit..].find("\"busy\": true").expect("at capacity: a busy reply");
         assert!(permit < busy && busy < loop_body.find("\"ack\": true, \"node\"").unwrap(), "busy is answered on the refusal path");
-        assert!(loop_body.contains("\"slot_freed\": true"), "a finished task re-announces ready");
-        assert!(loop_body.find("r.remove(&req.task_id)").unwrap() < loop_body.find("\"slot_freed\": true").unwrap(), "the id leaves the running set before the re-announce");
+        // Two paths re-announce a freed slot; on each the id leaves the
+        // running set first. A finished task: its job's tail.
+        let job = loop_body.split("let _permit = permit;").nth(1).expect("the task's job");
+        assert!(job.contains("\"slot_freed\": true"), "a finished task re-announces ready");
+        assert!(job.find("r.remove(&req.task_id)").unwrap() < job.find("\"slot_freed\": true").unwrap(), "the id leaves the running set before the re-announce");
+        // A stopped task: cut_task takes it out of the running set,
+        // and only then is the cut re-announced.
+        let cut = loop_body.split("if let Some(id) = stop_request(&msg.payload)").nth(1).expect("the stop path");
+        let cut = &cut[..cut.find("continue;").expect("the stop path ends")];
+        assert!(cut.find("cut_task(&id").unwrap() < cut.find("\"slot_freed\": true").unwrap(), "a cut task leaves the running set before the re-announce");
         let turns = src.split("harness: at capacity; not taking this turn").nth(1).unwrap();
         assert!(turns[..300].contains("\"busy\": true"), "a turn at capacity is answered busy too");
     }
@@ -1396,5 +1512,112 @@ mod egress_gate_tests {
         }
         let start = run.find("egress_selftest::run_at_start(&gateway).await").expect("checked at start");
         assert!(start < run.find("crate::bus::connect(").expect("connects"), "checked before anything connects");
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    //! A stop cuts the in-flight turn of a harness task and frees its
+    //! capacity permit at once, not at the loop's next checkpoint.
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+
+    /// A model endpoint that accepts and never answers: the request stalls.
+    async fn stalled_endpoint() -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = l.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s); // keep the connection open, say nothing
+            }
+        });
+        format!("http://{addr}/v1/chat/completions")
+    }
+
+    /// A capacity-1 harness slot held by a task whose model request stalls.
+    async fn stalled_task(id: &str) -> (Arc<tokio::sync::Semaphore>, Mutex<HashSet<String>>, Mutex<HashMap<String, TaskHandle>>) {
+        let limit = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = limit.clone().try_acquire_owned().expect("the slot");
+        let url = stalled_endpoint().await;
+        let (signal, cancel) = tokio::sync::watch::channel(false);
+        let job = tokio::spawn(turn_cancel::with_signal(cancel, async move {
+            let _permit = permit;
+            let _ = reqwest::Client::new().post(url).body("{}").send().await;
+        }));
+        tokio::time::sleep(Duration::from_millis(100)).await; // the request is in flight
+        assert_eq!(limit.available_permits(), 0, "the stalled task holds the slot");
+        let running = Mutex::new(HashSet::from([id.to_string()]));
+        let handles = Mutex::new(HashMap::from([(id.to_string(), TaskHandle { abort: job.abort_handle(), signal, graceful: false, used: Default::default() })]));
+        (limit, running, handles)
+    }
+
+    #[test]
+    fn a_stop_message_is_told_from_a_task_request() {
+        assert_eq!(stop_request(br#"{"stop":"t-1"}"#), Some("t-1".to_string()));
+        assert_eq!(stop_request(br#"{"stop":"  "}"#), None);
+        assert_eq!(stop_request(br#"{"task_id":"t-1","objective":"x"}"#), None, "a task request is not a stop");
+        assert_eq!(stop_request(b"not json"), None);
+    }
+
+    #[tokio::test]
+    async fn a_stop_cuts_a_stalled_model_request_and_frees_the_slot() {
+        let (limit, running, handles) = stalled_task("t-1").await;
+        let t0 = std::time::Instant::now();
+        let cut = cut_task("t-1", &running, &handles, turn_cancel::CANCEL_GRACE, CUT_BOUND).await;
+        assert_eq!(cut, Some(true), "the stalled run ended");
+        assert!(t0.elapsed() < Duration::from_secs(2), "the slot was freed promptly, not at a checkpoint: {:?}", t0.elapsed());
+        assert_eq!(limit.available_permits(), 1, "the permit is free");
+        assert!(limit.clone().try_acquire_owned().is_ok(), "the next task can take the slot");
+        assert!(!running.lock().unwrap().contains("t-1"), "no longer running here");
+        assert!(handles.lock().unwrap().is_empty(), "its handle is gone");
+    }
+
+    #[tokio::test]
+    async fn a_stop_for_a_task_not_here_cuts_nothing() {
+        let (limit, running, handles) = stalled_task("t-1").await;
+        assert_eq!(cut_task("t-other", &running, &handles, turn_cancel::CANCEL_GRACE, CUT_BOUND).await, None);
+        assert_eq!(limit.available_permits(), 0, "the running task keeps its slot");
+        assert!(running.lock().unwrap().contains("t-1"));
+        let _ = cut_task("t-1", &running, &handles, turn_cancel::CANCEL_GRACE, CUT_BOUND).await; // tidy up
+    }
+
+    /// A capacity-1 slot held by a vendor CLI's task: `work` is its run.
+    fn driver_task<F>(id: &str, work: F) -> (Arc<tokio::sync::Semaphore>, Mutex<HashSet<String>>, Mutex<HashMap<String, TaskHandle>>)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let limit = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = limit.clone().try_acquire_owned().expect("the slot");
+        let (signal, cancel) = tokio::sync::watch::channel(false);
+        let job = tokio::spawn(turn_cancel::with_signal(cancel, async move {
+            let _permit = permit;
+            work.await;
+        }));
+        let running = Mutex::new(HashSet::from([id.to_string()]));
+        let handles = Mutex::new(HashMap::from([(id.to_string(), TaskHandle { abort: job.abort_handle(), signal, graceful: true, used: Default::default() })]));
+        (limit, running, handles)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_lets_a_vendor_cli_run_clean_up_before_the_slot_is_reported() {
+        let cleaned = Arc::new(Mutex::new(false));
+        let flag = cleaned.clone();
+        let (limit, running, handles) = driver_task("t-1", async move {
+            turn_cancel::cancelled().await;
+            tokio::time::sleep(Duration::from_secs(2)).await; // kill the group, revoke the key
+            *flag.lock().unwrap() = true;
+        });
+        assert_eq!(cut_task("t-1", &running, &handles, turn_cancel::CANCEL_GRACE, CUT_BOUND).await, Some(true));
+        assert!(*cleaned.lock().unwrap(), "its cleanup ran to the end");
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_vendor_cli_run_that_ignores_the_stop_is_aborted_after_the_grace() {
+        let (limit, running, handles) = driver_task("t-1", std::future::pending());
+        assert_eq!(cut_task("t-1", &running, &handles, turn_cancel::CANCEL_GRACE, CUT_BOUND).await, Some(true));
+        assert_eq!(limit.available_permits(), 1, "the slot is free all the same");
     }
 }

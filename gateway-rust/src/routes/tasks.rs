@@ -7,7 +7,7 @@
 //!                                (Idempotency-Key: a retry within 24 h returns the same task, "idempotent_replay": true)
 //!   GET  /api/tasks?state=&limit=                                 → own tasks (operators: all)
 //!   GET  /api/tasks/{id}                                          → with its budget and the owner's allowance
-//!   POST /api/tasks/{id}/stop                                     → stopped (a loop in flight ends at its checkpoint)
+//!   POST /api/tasks/{id}/stop                                     → stopped (on a node's harness the loop in flight is cut now; in process it ends at its checkpoint)
 //!   POST /api/tasks/stop         {via, user?}                     → stop the caller's own tasks created via `addon:<name>`
 //!   POST /api/tasks/{id}/resubmit {token_budget?}                 → more tokens; a parked task resumes
 //!   POST /api/tasks/{id}/ask      {question}                      → a question to the owner; parks at the boundary
@@ -319,20 +319,28 @@ async fn tasks_answer(State(state): State<Arc<AppState>>, ctx: Option<Extension<
     Ok(Json(json!({"task": after, "node": started.node, "dispatched": started.dispatched, "queued": started.queued, "why": started.why})))
 }
 
-/// Stop a task: it is `stopped` now; a loop already in flight (`was`
-/// running) ends at its next checkpoint, and its loops' tool calls stand.
-/// `was` lets the caller say which (i227 fix 3).
+/// Stop a task: it is `stopped` now. On a node's harness the loop in flight
+/// is cut there at once (`cut` true: the harness confirmed it, frees its slot
+/// and the node's queue moves up); a task running in process ends its loop at
+/// the next checkpoint, and its loops' tool calls stand. `was`, `cut` and
+/// `cut_state` let the caller say which (i227).
 async fn tasks_stop(State(state): State<Arc<AppState>>, ctx: Option<Extension<RequesterCtx>>, adt: Option<Extension<AddonDelegation>>, Path(id): Path<String>) -> AppResult {
     let task = owned(&state, &ctx, &adt, &id).await?;
     let stopped = crate::tasks::stop(&state.db, &task.id).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    let outcome = if stopped {
+        crate::tasks::send_cut(&state, task.node.as_deref(), &task.state, &task.id).await
+    } else {
+        crate::tasks::Cut::NotRunning
+    };
+    let (cut, cut_state) = (outcome == crate::tasks::Cut::Confirmed, outcome.as_str());
     let (user, _) = person(&ctx)?;
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::TaskStopped, &user, &task.id)
             .outcome(if stopped { crate::audit::Outcome::custom("stopped") } else { crate::audit::Outcome::custom("not_running") })
-            .details(json!({"was": task.state})),
+            .details(json!({"was": task.state, "cut": cut, "cut_state": cut_state})),
     ).await;
-    Ok(Json(json!({"stopped": stopped, "task_id": task.id, "was": task.state})))
+    Ok(Json(json!({"stopped": stopped, "task_id": task.id, "was": task.state, "cut": cut, "cut_state": cut_state})))
 }
 
 #[derive(Deserialize)]

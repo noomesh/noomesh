@@ -192,6 +192,24 @@ pub async fn revoke_all(db: &PgPool, username: &str) -> Result<u64, sqlx::Error>
     Ok(n)
 }
 
+/// Deactivate every active harness door key bound to `username`
+/// (`service_keys::mint_door_key`), and nothing else of theirs; the number
+/// revoked. For an account that is disabled: its harness can no longer
+/// revoke the key itself, and the key must not answer if the account is
+/// enabled again before it expires.
+pub async fn revoke_door_keys_of(db: &PgPool, username: &str) -> Result<u64, sqlx::Error> {
+    let n = sqlx::query(
+        "UPDATE noo_service_keys SET active = false WHERE user_id = $1 AND active = true AND left(consumer, char_length($2::text)) = $2::text",
+    )
+    .bind(username)
+    .bind(crate::service_keys::DOOR_KEY_CONSUMER_PREFIX)
+    .execute(db)
+    .await?
+    .rows_affected();
+    crate::service_keys::invalidate_cache();
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +280,20 @@ mod tests {
             .execute(db)
             .await
             .expect("insert row");
+    }
+
+    #[tokio::test]
+    async fn an_accounts_door_keys_are_revoked_and_no_other_key() {
+        let Some((admin, db)) = scratch("door_keys_of_account").await else { return };
+        put_key(&db, "harness:node_a:11112222", Some("alice"), true).await;
+        put_key(&db, "harness:node_b:33334444", Some("alice"), true).await;
+        put_key(&db, "harness:node_c:55556666", Some("alice"), false).await;
+        put_key(&db, "harness:node_a:77778888", Some("bob"), true).await;
+        put_key(&db, "self:alice", Some("alice"), true).await;
+        assert_eq!(revoke_door_keys_of(&db, "alice").await.unwrap(), 2);
+        assert_eq!(active_consumers(&db).await, ["harness:node_a:77778888", "self:alice"]);
+        assert_eq!(revoke_door_keys_of(&db, "alice").await.unwrap(), 0);
+        drop_scratch(admin, db, "door_keys_of_account").await;
     }
 
     async fn active_consumers(db: &PgPool) -> Vec<String> {

@@ -566,10 +566,23 @@ pub async fn for_conversation(db: &sqlx::PgPool, conversation_id: &str, owner: &
     Ok(row.as_ref().map(row_to_task))
 }
 
-async fn set_state(db: &sqlx::PgPool, id: &str, state: &str, node: Option<&str>) -> Result<()> {
+/// What a move to `open` or `running` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Marked {
+    /// The task is in that state now.
+    Yes,
+    /// The task had ended, in this state (`gone` = no such row), and stays
+    /// as it is: the caller must not run it.
+    Ended(String),
+}
+
+async fn set_state(db: &sqlx::PgPool, id: &str, state: &str, node: Option<&str>) -> Result<Marked> {
     let uuid = uuid::Uuid::parse_str(id)?;
-    crate::repo::tasks::set_state(db, uuid, state, node).await?;
-    Ok(())
+    if crate::repo::tasks::set_state(db, uuid, state, node).await? > 0 {
+        return Ok(Marked::Yes);
+    }
+    let now = crate::repo::tasks::state_of(db, uuid).await?;
+    Ok(Marked::Ended(now.unwrap_or_else(|| "gone".into())))
 }
 
 /// Finish a task: the model said so (`noo_task_done`), or the budget ran
@@ -740,7 +753,218 @@ async fn finish_row(db: &sqlx::PgPool, id: &str, ok: bool, text: &str) -> Result
     Ok(n > 0)
 }
 
-/// The owner's stop: honoured at the next checkpoint.
+/// The message a stop sends to the harness of the node a task is
+/// running on (`{"stop": id}` on that node's task subject, which the harness
+/// already reads), so the loop in flight is cut there and its slot freed
+/// now. The controller's own node is a node like any other: it may run a
+/// harness, and the task's row does not say whether the harness or this
+/// process runs it, so the harness is asked and answers whether it held the
+/// task. `None` for a task that is not running anywhere (`open` and queued,
+/// or finished) or has no node.
+pub fn cut_signal(task_node: Option<&str>, was: &str, id: &str) -> Option<(String, Vec<u8>)> {
+    let node = task_node.map(str::trim).filter(|n| !n.is_empty())?;
+    if !matches!(was, "running" | "checkpointed") {
+        return None;
+    }
+    Some((task_subject(node), serde_json::to_vec(&json!({"stop": id})).ok()?))
+}
+
+/// What became of the stop sent to a node's harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// The task was not running anywhere: nothing was sent.
+    NotRunning,
+    /// The harness confirmed it: the loop in flight is cut.
+    Confirmed,
+    /// No harness there holds the task: it runs in process (and ends at its
+    /// next checkpoint) or its loop is over.
+    NotHeld,
+    /// Sent, and not confirmed in time: a vendor CLI may still be cleaning
+    /// up, or the harness did not answer.
+    Unconfirmed,
+    /// The bus did not take it.
+    NotSent,
+}
+
+impl Cut {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Cut::NotRunning => "not_running",
+            Cut::Confirmed => "cut",
+            Cut::NotHeld => "not_held",
+            Cut::Unconfirmed => "unconfirmed",
+            Cut::NotSent => "not_sent",
+        }
+    }
+}
+
+/// Read a harness's reply to a stop: `{"cut": bool}`. Anything else confirms
+/// nothing.
+fn cut_answer(reply: &[u8]) -> Cut {
+    match serde_json::from_slice::<Value>(reply).ok().and_then(|v| v.get("cut").and_then(Value::as_bool)) {
+        Some(true) => Cut::Confirmed,
+        Some(false) => Cut::NotHeld,
+        None => Cut::Unconfirmed,
+    }
+}
+
+/// Send a stopped task's cut ([`cut_signal`]) to its node and wait, briefly,
+/// for the harness to say whether it held the task.
+pub async fn send_cut(state: &AppState, node: Option<&str>, was: &str, id: &str) -> Cut {
+    use async_nats::client::RequestErrorKind;
+    let Some((subject, body)) = cut_signal(node, was, id) else { return Cut::NotRunning };
+    let request = crate::coordinator::node_request(&state.nats, node.unwrap_or_default().trim(), body);
+    let answer = match tokio::time::timeout(std::time::Duration::from_secs(3), state.nats.send_request(subject, request)).await {
+        Ok(Ok(msg)) => cut_answer(&msg.payload),
+        Ok(Err(e)) => match e.kind() {
+            // Nobody reads that node's task subject: no harness holds it.
+            RequestErrorKind::NoResponders => Cut::NotHeld,
+            RequestErrorKind::TimedOut => Cut::Unconfirmed,
+            _ => {
+                tracing::warn!(task = id, error = %e, "task: its stop was not sent to its node; its loop ends at the next checkpoint");
+                Cut::NotSent
+            }
+        },
+        Err(_) => Cut::Unconfirmed,
+    };
+    tracing::info!(task = id, node = node.unwrap_or(""), cut = answer.as_str(), "task: stop sent to its node's harness");
+    answer
+}
+
+/// What stopping an account's tasks did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccountStop {
+    /// Tasks stopped.
+    pub stopped: usize,
+    /// Of those, loops a harness confirmed cut.
+    pub cut: usize,
+    /// Of those, cuts sent and not confirmed, or not sent.
+    pub unconfirmed: usize,
+}
+
+impl AccountStop {
+    fn of(cuts: &[Cut]) -> Self {
+        Self {
+            stopped: cuts.len(),
+            cut: cuts.iter().filter(|c| **c == Cut::Confirmed).count(),
+            unconfirmed: cuts.iter().filter(|c| matches!(c, Cut::Unconfirmed | Cut::NotSent)).count(),
+        }
+    }
+}
+
+/// An account was DISABLED: stop every live task it owns, in one statement,
+/// and only then cut the loop in flight of each one that was running on a
+/// node's harness, so a slot a cut frees finds no queued task of the
+/// account. A task running in process ends its loop at the next checkpoint,
+/// where it reads that it is stopped. `Err`: the tasks could not be stopped;
+/// none was (each is refused at its next start or checkpoint).
+pub async fn stop_account_tasks(state: &AppState, owner: &str) -> Result<AccountStop> {
+    let tasks = crate::repo::tasks::stop_all_of_owner(&state.db, owner).await.context("the account's tasks could not be stopped")?;
+    let cuts = futures::future::join_all(tasks.iter().map(|(id, node, was)| async move {
+        send_cut(state, node.as_deref(), was, &id.to_string()).await
+    }));
+    let events = async {
+        for (id, _, _) in &tasks {
+            let id = id.to_string();
+            crate::task_events::emit_revoked(&state.db, &id, "account_disabled").await;
+            crate::task_events::emit_final_state(&state.db, &id, Some("account_disabled")).await;
+        }
+    };
+    let (cuts, ()) = tokio::join!(cuts, events);
+    let done = AccountStop::of(&cuts);
+    tracing::info!(event = "account_tasks_stopped", user = owner, stopped = done.stopped, cut = done.cut, unconfirmed = done.unconfirmed, "task: a disabled account's tasks stopped");
+    Ok(done)
+}
+
+/// The note a cut task carries. It says what happened and claims no
+/// checkpoint that was not reached: the loop in flight (loop `done + 1`) was
+/// ended, and only what the last checkpoint (`done` loops) recorded stands.
+pub fn cut_note(node: &str, done: i32) -> String {
+    format!(
+        "stopped mid-loop: the stop cut loop {} on {node}; nothing after the last checkpoint ({done} loop(s) done) is kept",
+        done + 1
+    )
+}
+
+/// Whether a `cut` report applies to this task: it came on the ready
+/// subject of the node the task ran on, and the task is stopped. A node can
+/// only describe its own work, and only a stopped task was cut.
+pub fn cut_note_applies(task_node: Option<&str>, state: &str, ready_subject_seen: &str) -> bool {
+    task_node.is_some_and(|n| ready_subject(n) == ready_subject_seen) && state == "stopped"
+}
+
+/// The task ids a harness reported as cut on `harness.ready`.
+fn cut_from_ready(body: &serde_json::Value) -> Vec<String> {
+    body.get("cut").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// What a cut loop had used, as its harness reported it with the cut
+/// (`used` on `harness.ready`): the model calls that had finished. `None`
+/// when it reported none, or more than one task was cut.
+fn used_from_ready(body: &serde_json::Value) -> Option<crate::coordinator::LoopUsed> {
+    if cut_from_ready(body).len() != 1 {
+        return None;
+    }
+    serde_json::from_value(body.get("used")?.clone()).ok()
+}
+
+/// The usage row of a cut loop, on the node the task ran on. `None` when
+/// there is nothing to charge, or the backend is not one a node serves (the
+/// rule the harness rail applies to a loop's own report).
+fn cut_loop_usage(task: &Task, used: &crate::coordinator::LoopUsed) -> Option<crate::usage::TaskUsage> {
+    let nothing = used.prompt_tokens == 0 && used.completion_tokens == 0;
+    if nothing || used.backend.starts_with("cloud-") || used.backend.starts_with("harness:") {
+        return None;
+    }
+    let or_unknown = |s: &str| if s.trim().is_empty() { "unknown".to_string() } else { s.to_string() };
+    let clamp = |n: u32| n.min(i32::MAX as u32);
+    Some(crate::usage::TaskUsage {
+        node_id: task.node.clone(),
+        backend: or_unknown(&used.backend),
+        model: or_unknown(&used.model),
+        source: crate::usage::TASK_SOURCE,
+        username: task.owner.clone().unwrap_or_default(),
+        harness_kind: None,
+        task_id: task.id.clone(),
+        prompt_tokens: clamp(used.prompt_tokens),
+        completion_tokens: clamp(used.completion_tokens),
+    })
+}
+
+/// Record that a stopped task's loop was cut, and charge what it had used,
+/// once.
+async fn note_cut(db: &sqlx::PgPool, id: &str, ready_subject_seen: &str, used: Option<&crate::coordinator::LoopUsed>) {
+    let task = match get(db, id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(task = id, error = %e, "task: cut report not applied");
+            return;
+        }
+    };
+    if !cut_note_applies(task.node.as_deref(), &task.state, ready_subject_seen) {
+        tracing::warn!(task = id, subject = ready_subject_seen, state = %task.state, "task: cut report from another node or for a task that is not stopped; ignored");
+        return;
+    }
+    let note = cut_note(task.node.as_deref().unwrap_or("its node"), task.loops as i32);
+    let Ok(uuid) = uuid::Uuid::parse_str(id) else { return };
+    match crate::repo::tasks::note_cut(db, uuid, &note).await {
+        Ok(0) => {}
+        Ok(_) => {
+            tracing::info!(event = "task_cut", task = id, "task: its stop cut the loop in flight");
+            if let Some(usage) = used.and_then(|u| cut_loop_usage(&task, u)) {
+                if let Err(e) = crate::task_budget::account(db, &usage).await {
+                    tracing::warn!(task = id, error = %e, "task: a cut loop's usage not recorded");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(task = id, error = %e, "task: cut note not recorded"),
+    }
+}
+
+/// The owner's stop. A task on a node's harness is also cut there now (the
+/// route calls [`send_cut`]); one running in process ends at its next
+/// checkpoint.
 pub async fn stop(db: &sqlx::PgPool, id: &str) -> Result<bool> {
     stop_with(db, id, "stopped_by_owner").await
 }
@@ -862,13 +1086,13 @@ pub fn place_after(node: &str, answer: &HarnessAnswer) -> Placement {
 /// Keep the task `open`, assigned to `node`, for the node's busy harness to
 /// take when a slot frees (its `harness.ready` hand-back lists open tasks
 /// on the node).
-pub async fn mark_queued(db: &sqlx::PgPool, id: &str, node: &str) -> Result<()> {
+pub async fn mark_queued(db: &sqlx::PgPool, id: &str, node: &str) -> Result<Marked> {
     set_state(db, id, "open", Some(node)).await
 }
 
 /// Mark the task running on `node` (or in process when `None`) before a
-/// runner takes it.
-pub async fn mark_running(db: &sqlx::PgPool, id: &str, node: Option<&str>) -> Result<()> {
+/// runner takes it. A task that has ended stays ended ([`Marked::Ended`]).
+pub async fn mark_running(db: &sqlx::PgPool, id: &str, node: Option<&str>) -> Result<Marked> {
     // An unreadable prior state is an error (i460), not "not running": read
     // as not running, a resume re-emitted the once-only state event.
     let before = match uuid::Uuid::parse_str(id) {
@@ -877,12 +1101,106 @@ pub async fn mark_running(db: &sqlx::PgPool, id: &str, node: Option<&str>) -> Re
             .with_context(|| format!("cannot read task {id}'s state before marking it running"))?,
         Err(_) => None,
     };
-    set_state(db, id, "running", node).await?;
+    let marked = set_state(db, id, "running", node).await?;
     // i143 D: a state change, once (a resume of a running task is not one).
-    if before.as_deref() != Some("running") {
+    if marked == Marked::Yes && before.as_deref() != Some("running") {
         crate::task_events::emit_state(db, id, "running", None).await;
     }
-    Ok(())
+    Ok(marked)
+}
+
+/// A node's harness took the task, and [`mark_running`] answered `marked`:
+/// must the run there be cut? Yes when the task was stopped (or its row is
+/// gone) while the harness was taking it. A task that finished in that
+/// moment ran to its end.
+fn cut_after_dispatch(marked: &Marked) -> bool {
+    matches!(marked, Marked::Ended(state) if !matches!(state.as_str(), "done" | "failed"))
+}
+
+// ── whose task may run ──────────────────────────────────────────────────
+
+/// Whether a task may run, by the account that owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// No account owns it (an internal caller's work): it runs, in process.
+    Unattended,
+    /// Its account is active, with this role.
+    Active(crate::auth::Role),
+    /// Its account is not active (disabled, or deleted). The task does not
+    /// run and is `stopped`; `now` is true when this call stopped it.
+    Inactive { now: bool },
+    /// Whether the account is active could not be read. The task neither
+    /// starts nor stops; the next attempt asks again.
+    Unread(String),
+}
+
+/// Read the account behind `task` from the database (not the cache: a stop
+/// cannot be taken back) and stop the task, once, when it is not active.
+pub(crate) async fn admit(db: &sqlx::PgPool, task: &Task) -> Result<Admission> {
+    use crate::auth::AccountStanding;
+    let Some(owner) = task.owner.as_deref().filter(|o| !o.is_empty()) else { return Ok(Admission::Unattended) };
+    match crate::auth::account_standing_now(db, owner).await {
+        Ok(AccountStanding::Active(role)) => Ok(Admission::Active(role)),
+        Ok(AccountStanding::Inactive) => {
+            let now = stop_with(db, &task.id, "account_disabled").await?;
+            if now {
+                tracing::info!(event = "task_owner_inactive", task = %task.id, user = owner, "task: its account is not active; stopped, not run");
+            }
+            Ok(Admission::Inactive { now })
+        }
+        Ok(AccountStanding::UnreadableRole) => Ok(Admission::Unread(format!("the role of account '{owner}' is not one this gateway knows"))),
+        Err(e) => Ok(Admission::Unread(format!("account '{owner}' could not be read: {e}"))),
+    }
+}
+
+/// The in-process loop's checkpoint asks again whether the task's account is
+/// active, through the cached read; a cached "no" is confirmed by [`admit`]
+/// before it stops anything. Returns the task's state: `after`, or `stopped`.
+/// An unreadable account changes nothing here.
+pub(crate) async fn recheck_owner(db: &sqlx::PgPool, id: &str, after: String) -> Result<String> {
+    use crate::auth::AccountStanding;
+    if !is_live(&after) {
+        return Ok(after);
+    }
+    let task = match get(db, id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return Ok(after),
+        Err(e) => {
+            tracing::warn!(task = id, error = %e, "task: its owner could not be read at the checkpoint; asked again at the next");
+            return Ok(after);
+        }
+    };
+    let Some(owner) = task.owner.as_deref() else { return Ok(after) };
+    match crate::auth::account_standing(db, owner).await {
+        Ok(AccountStanding::Inactive) => {}
+        Ok(_) => return Ok(after),
+        Err(e) => {
+            tracing::warn!(task = id, user = owner, error = %e, "task: its account could not be read at the checkpoint; asked again at the next");
+            return Ok(after);
+        }
+    }
+    match admit(db, &task).await? {
+        Admission::Inactive { .. } => Ok(get(db, id).await?.map_or_else(|| "stopped".to_string(), |t| t.state)),
+        Admission::Unread(why) => {
+            tracing::warn!(task = id, why, "task: its account could not be read at the checkpoint; asked again at the next");
+            Ok(after)
+        }
+        Admission::Unattended | Admission::Active(_) => Ok(after),
+    }
+}
+
+fn is_live(state: &str) -> bool {
+    crate::repo::tasks::LIVE_STATES.contains(&state)
+}
+
+/// The task's row as it is now, or (`Err`) the state it ended in, `gone` for
+/// no row. A caller's copy may come from a listing read before a stop.
+async fn live_now(db: &sqlx::PgPool, id: &str) -> Result<std::result::Result<Task, String>> {
+    Ok(match get(db, id).await? {
+        Some(t) if is_live(&t.state) => Ok(t),
+        Some(t) => Err(t.state),
+        None => Err("gone".to_string()),
+    })
 }
 
 // ── the runner ──────────────────────────────────────────────────────────
@@ -1026,6 +1344,8 @@ pub async fn run_task_loops<R: TaskRuntime>(mut rt: R, req: &TaskRequest) -> Res
         )
         .await;
         loops += 1;
+        // The loop is over: from here its usage is charged below, not by a cut.
+        crate::coordinator::clear_loop_used();
         // The loop's tokens, against the task (and in the usage table with
         // its id and real backend) before the next boundary reads them.
         if let Ok(r) = &outcome {
@@ -1089,6 +1409,13 @@ impl Started {
     fn queued(node: String, why: impl Into<String>) -> Self {
         Self { node, dispatched: false, queued: true, why: Some(why.into()) }
     }
+    /// It runs nowhere, and `why`.
+    fn not_started(why: impl Into<String>) -> Self {
+        Self { node: "(not started)".into(), dispatched: false, queued: false, why: Some(why.into()) }
+    }
+    fn ended(state: &str) -> Self {
+        Self::not_started(format!("the task is {state}"))
+    }
     /// Where it went, for callers that only need the name.
     pub fn node(&self) -> &str {
         &self.node
@@ -1097,11 +1424,31 @@ impl Started {
 
 /// Hand a task to the harness on the node that holds its model, or run
 /// it in this process when no harness answers. Returns where it went,
-/// and why, when it stayed.
+/// and why, when it stayed. A task runs only while it is live and its
+/// account is active ([`admit`]); an account that could not be read is an
+/// error, and leaves the task as it is for the next attempt.
 pub async fn start(state: &std::sync::Arc<AppState>, task: &Task) -> Result<Started> {
+    let fresh = match live_now(&state.db, &task.id).await? {
+        Ok(t) => t,
+        Err(ended) => return Ok(Started::ended(&ended)),
+    };
+    let task = &fresh;
+    let live = match admit(&state.db, task).await? {
+        Admission::Unattended => None,
+        Admission::Active(role) => Some(role),
+        Admission::Inactive { now } => {
+            if now {
+                send_cut(state, task.node.as_deref(), &task.state, &task.id).await;
+            }
+            return Ok(Started::not_started("its account is not active, so the task is stopped"));
+        }
+        Admission::Unread(why) => return Err(anyhow!("task {} not started: {why}", task.id)),
+    };
     if task.is_aggregation() {
         // Nothing to run: it settles when its children do.
-        mark_running(&state.db, &task.id, None).await?;
+        if let Marked::Ended(s) = mark_running(&state.db, &task.id, None).await? {
+            return Ok(Started::ended(&s));
+        }
         return Ok(Started::here("(children)".into(), "an aggregation runs nowhere; it settles when its children do"));
     }
     // An unattended task (no person — an internal caller's collaboration)
@@ -1114,12 +1461,14 @@ pub async fn start(state: &std::sync::Arc<AppState>, task: &Task) -> Result<Star
     } else {
         crate::coordinator::harness_node_explained(state, task.model.as_deref()).await
     };
+    // A harness that was handed the task and gave no answer in time.
+    let mut silent: Option<String> = None;
     let mut why = match &target {
         Ok(_) => String::new(),
         Err(e) => e.clone(),
     };
     if let Ok(node) = target {
-        if let Some(live) = crate::coordinator::role_of(state, owner).await {
+        if let Some(live) = live {
             // i538: min(owner's live role, the snapshot the task was
             // submitted under), live or not.
             let snapshot = match uuid::Uuid::parse_str(&task.id) {
@@ -1161,13 +1510,20 @@ pub async fn start(state: &std::sync::Arc<AppState>, task: &Task) -> Result<Star
                         } else {
                             tracing::info!(task = %task.id, node = %node, "task_dispatched");
                         }
-                        mark_running(&state.db, &task.id, Some(&node)).await?;
+                        let marked = mark_running(&state.db, &task.id, Some(&node)).await?;
+                        if cut_after_dispatch(&marked) {
+                            tracing::info!(task = %task.id, node = %node, "task: stopped while its harness took it; cutting the run there");
+                            send_cut(state, Some(&node), "running", &task.id).await;
+                            return Ok(Started::ended("stopped"));
+                        }
                         return Ok(Started::dispatched(node));
                     }
                     Placement::Queued { why: q, running, capacity } => {
                         // Busy is not dead: the task waits for THIS node's
                         // harness, which hands it back when a slot frees.
-                        mark_queued(&state.db, &task.id, &node).await?;
+                        if let Marked::Ended(s) = mark_queued(&state.db, &task.id, &node).await? {
+                            return Ok(Started::ended(&s));
+                        }
                         tracing::info!(task = %task.id, node = %node, running, capacity, "task_queued_for_node");
                         return Ok(Started::queued(node.clone(), q));
                     }
@@ -1176,6 +1532,7 @@ pub async fn start(state: &std::sync::Arc<AppState>, task: &Task) -> Result<Star
                         // Running a node-placed task on the controller is
                         // a fallback, said so in the record and at warn.
                         why = f;
+                        silent = (!answered).then(|| node.clone());
                         tracing::warn!(task = %task.id, node = %node, answered, "task: harness did not take it; running in process (fallback)");
                     }
                 }
@@ -1183,15 +1540,38 @@ pub async fn start(state: &std::sync::Arc<AppState>, task: &Task) -> Result<Star
                 why = format!("no harness token could be minted for '{owner}' on node '{node}'");
             }
         } else {
-            why = format!("'{owner}' has no role on this gateway, so no harness turn could be authorised");
+            why = "this task has no owner, and a harness acts as a person — so it runs here".to_string();
         }
     }
-    // In process: the controller's own harness.
+    // In process: the controller's own harness. It acts as the owner's
+    // account, narrowed to the snapshot the task was submitted under (i538),
+    // so what it signs on the bus, a turn it sends to a node and the external
+    // tools it is shown are no wider than that view. Resolved before the task
+    // is marked running: a task that has an owner never runs as nobody.
+    let snapshot = match uuid::Uuid::parse_str(&task.id) {
+        Ok(id) => crate::perspective::task_snapshot(&state.db, id).await,
+        Err(_) => None,
+    };
+    let principal = if owner.is_empty() {
+        None
+    } else {
+        let mut p = task_principal(&state.db, owner, snapshot.clone()).await;
+        if p.is_none() {
+            // The account is active (read above), so a cached "none" is old.
+            crate::bus_principal::invalidate_account(owner);
+            p = task_principal(&state.db, owner, snapshot.clone()).await;
+        }
+        Some(p.ok_or_else(|| anyhow!("task {} not started: the identity of account '{owner}' could not be read", task.id))?)
+    };
     let here = crate::agent_messages::controller_node();
     // The budget first: an unreadable one fails the start before the task
     // is marked running, not after.
     let loop_budget = apply_node_budget(&state.db, task, &here).await?;
-    mark_running(&state.db, &task.id, Some(&here)).await?;
+    if let Marked::Ended(s) = mark_running(&state.db, &task.id, Some(&here)).await? {
+        // The silent harness may have taken it all the same.
+        send_cut(state, silent.as_deref(), "running", &task.id).await;
+        return Ok(Started::ended(&s));
+    }
     let req = TaskRequest {
         task_id: task.id.clone(),
         objective: task.objective.clone(),
@@ -1206,7 +1586,7 @@ pub async fn start(state: &std::sync::Arc<AppState>, task: &Task) -> Result<Star
         token: String::new(),
         role_prompt,
     };
-    tokio::spawn(run_in_process(state.clone(), req));
+    tokio::spawn(run_in_process(state.clone(), req, snapshot, principal));
     Ok(Started::here(here, why))
 }
 
@@ -1226,7 +1606,16 @@ pub(crate) async fn task_principal(
 /// call (`noo_task_delegate`) starts a runner whose loops make tool calls;
 /// without the erasure the three futures are one opaque type that refers
 /// to itself, and the compiler cannot decide whether it is `Send`.
-fn run_in_process(st: std::sync::Arc<AppState>, req: TaskRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+///
+/// `principal` is the owner's, from [`start`]. `None` only for a task with no
+/// owner: the runner is spawned, so no request principal reaches it, and the
+/// no-principal fallback is the read-only floor.
+fn run_in_process(
+    st: std::sync::Arc<AppState>,
+    req: TaskRequest,
+    snapshot: Option<crate::perspective::RequesterPerspective>,
+    principal: Option<crate::bus_principal::Principal>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
         use futures::FutureExt;
         // A panic inside a spawned runner would end the tokio task and
@@ -1235,23 +1624,6 @@ fn run_in_process(st: std::sync::Arc<AppState>, req: TaskRequest) -> std::pin::P
         // it and a resume does not pick a poisoned task back up.
         let outcome = std::panic::AssertUnwindSafe(async {
             let rt = crate::coordinator::InProcessRuntime::new(&st);
-            // The owner's REAL role and scopes. This runner is spawned, so
-            // no request principal reaches it, and the no-principal fallback
-            // is the read-only floor. A disabled or unresolvable owner (and a
-            // task with no owner) runs on that floor, never wider.
-            // i538: the loops run under the task's perspective snapshot, so
-            // what they sign on the bus, a turn they send to a node and the
-            // external tools they are shown are no wider than the view the
-            // task was submitted from.
-            let snapshot = match uuid::Uuid::parse_str(&req.task_id) {
-                Ok(id) => crate::perspective::task_snapshot(&st.db, id).await,
-                Err(_) => None,
-            };
-            let principal = if req.user.is_empty() {
-                None
-            } else {
-                task_principal(&st.db, &req.user, snapshot.clone()).await
-            };
             match principal {
                 Some(p) => {
                     crate::perspective::scope(snapshot, crate::bus_principal::with_principal(p, run_task_loops(rt, &req)))
@@ -1316,6 +1688,12 @@ pub fn spawn_ready_watcher(state: std::sync::Arc<AppState>) {
             let (stalled, secs) = stalled_from_ready(&body);
             for id in stalled {
                 fail_stalled(&state.db, &id, &msg.subject, secs).await;
+            }
+            // Tasks whose stop cut their loop there; the slot they
+            // held is free, and the hand-back below moves the queue up.
+            let used = used_from_ready(&body);
+            for id in cut_from_ready(&body) {
+                note_cut(&state.db, &id, &msg.subject, used.as_ref()).await;
             }
             match list_unfinished_on(&state.db, &node).await {
                 Ok(tasks) if !tasks.is_empty() => {
@@ -1965,5 +2343,297 @@ mod mark_running_read_error_tests {
         let id = uuid::Uuid::new_v4().to_string();
         let e = super::mark_running(&pool, &id, None).await.expect_err("an unreadable DB is an error");
         assert!(format!("{e:#}").contains("state before marking it running"), "{e:#}");
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    //! A stop for a task on a node's harness is sent there and cuts the
+    //! loop in flight; the cut task says so, and claims no checkpoint.
+    use super::*;
+
+    #[test]
+    fn a_running_task_on_a_node_is_cut_there() {
+        let (subject, body) = cut_signal(Some("node-a"), "running", "t-1").expect("cut");
+        assert_eq!(subject, task_subject("node-a"));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"stop": "t-1"}));
+        assert!(cut_signal(Some("node-a"), "checkpointed", "t-1").is_some(), "between loops it still holds the slot");
+    }
+
+    #[test]
+    fn nothing_is_sent_for_a_task_that_is_not_running_anywhere() {
+        assert!(cut_signal(None, "running", "t-1").is_none());
+        assert!(cut_signal(Some(""), "running", "t-1").is_none());
+        for was in ["open", "done", "failed", "stopped"] {
+            assert!(cut_signal(Some("node-a"), was, "t-1").is_none(), "{was}");
+        }
+    }
+
+    /// The controller's own node may run a harness, so its tasks are sent
+    /// their stop too; the harness says whether it held the task.
+    #[test]
+    fn a_task_on_the_controllers_own_node_is_sent_its_stop() {
+        let here = crate::agent_messages::controller_node();
+        let (subject, _) = cut_signal(Some(&here), "running", "t-1").expect("sent");
+        assert_eq!(subject, task_subject(&here));
+    }
+
+    /// `cut` is what the harness confirmed, never what was sent.
+    #[test]
+    fn a_cut_is_confirmed_only_by_the_harness() {
+        assert_eq!(cut_answer(br#"{"cut": true, "ended": true, "node": "n"}"#), Cut::Confirmed);
+        assert_eq!(cut_answer(br#"{"cut": false, "ended": false, "node": "n"}"#), Cut::NotHeld);
+        for other in [&b""[..], b"{}", b"not json", br#"{"ack": true}"#, br#"{"cut": "yes"}"#] {
+            assert_eq!(cut_answer(other), Cut::Unconfirmed);
+        }
+        let names = [Cut::NotRunning, Cut::Confirmed, Cut::NotHeld, Cut::Unconfirmed, Cut::NotSent].map(Cut::as_str);
+        assert_eq!(names, ["not_running", "cut", "not_held", "unconfirmed", "not_sent"]);
+    }
+
+    #[test]
+    fn an_accounts_stop_counts_confirmed_and_unconfirmed_cuts() {
+        let got = AccountStop::of(&[Cut::NotRunning, Cut::Confirmed, Cut::Confirmed, Cut::NotHeld, Cut::Unconfirmed, Cut::NotSent]);
+        assert_eq!(got, AccountStop { stopped: 6, cut: 2, unconfirmed: 2 });
+        assert_eq!(AccountStop::of(&[]), AccountStop::default());
+    }
+
+    #[test]
+    fn a_cut_loops_usage_is_read_from_its_harness_report() {
+        let used = crate::coordinator::LoopUsed { model: "m".into(), backend: "vllm".into(), prompt_tokens: 900, completion_tokens: 40 };
+        let body = json!({"node": "n", "slot_freed": true, "cut": ["a"], "used": used});
+        assert_eq!(used_from_ready(&body), Some(used));
+        assert_eq!(used_from_ready(&json!({"cut": ["a"]})), None, "a harness that reports none");
+        assert_eq!(used_from_ready(&json!({"cut": ["a"], "used": null})), None);
+        let two = json!({"cut": ["a", "b"], "used": {"model": "m", "backend": "vllm", "prompt_tokens": 1, "completion_tokens": 1}});
+        assert_eq!(used_from_ready(&two), None, "whose it is cannot be told");
+    }
+
+    #[test]
+    fn the_cut_note_claims_no_checkpoint_it_did_not_reach() {
+        let n = cut_note("node-a", 3);
+        assert!(n.starts_with("stopped mid-loop: the stop cut loop 4 on node-a"), "{n}");
+        assert!(n.contains("nothing after the last checkpoint (3 loop(s) done) is kept"), "{n}");
+        assert!(!n.contains("ends at its") && !n.contains("checkpoint reached"), "{n}");
+    }
+
+    #[test]
+    fn a_cut_report_applies_only_from_the_tasks_node_and_to_a_stopped_task() {
+        let subj = ready_subject("node-a");
+        assert!(cut_note_applies(Some("node-a"), "stopped", &subj));
+        assert!(!cut_note_applies(Some("node-b"), "stopped", &subj), "another node's report");
+        assert!(!cut_note_applies(Some("node-a"), "running", &subj), "not stopped: not cut");
+        assert!(!cut_note_applies(None, "stopped", &subj));
+    }
+
+    /// Every task of the account is stopped before the first cut frees a
+    /// slot, and the cuts come from what the stop itself returned. Held on
+    /// the routine's own source: it needs a bus to run.
+    #[test]
+    fn a_disabled_accounts_tasks_are_all_stopped_before_any_is_cut() {
+        let own = crate::test_src::own_code(include_str!("tasks.rs"));
+        let body = crate::test_src::fn_body(&own, "pub async fn stop_account_tasks(");
+        let stop = body.find("let tasks = crate::repo::tasks::stop_all_of_owner(&state.db, owner).await").expect("one stop for all");
+        let cut = body.find("send_cut(state, node.as_deref(), was,").expect("the loop in flight is cut");
+        assert!(stop < cut && body[stop..cut].contains("tasks.iter()"), "stop all, then cut what was stopped");
+        assert_eq!(body.matches("crate::repo::tasks::").count(), 1, "no earlier listing");
+        assert!(body.find("emit_revoked(").unwrap() < body.find("emit_final_state(").unwrap(), "the reason, then the final state");
+    }
+
+    #[test]
+    fn the_ready_body_names_the_cut_tasks() {
+        assert_eq!(cut_from_ready(&json!({"node": "n", "slot_freed": true, "cut": ["a", "b"]})), vec!["a", "b"]);
+        assert!(cut_from_ready(&json!({"node": "n", "slot_freed": true})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod start_guard_tests {
+    //! A task starts only for an account that is active, and a task that has
+    //! ended is not started again.
+    use super::*;
+    use crate::auth::Role;
+    use crate::ops::tests::{scratch, DB_LOCK};
+
+    fn dead_pool() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+            .expect("lazy pool")
+    }
+
+    fn task_of(owner: Option<&str>) -> Task {
+        Task {
+            id: uuid::Uuid::new_v4().to_string(), objective: "o".into(), owner: owner.map(str::to_string), node: None, state: "open".into(),
+            conversation_id: "c".into(), thread_id: "thr_1".into(), channel: "task".into(), model: None, loops: 0, loop_budget: 3,
+            last_checkpoint: None, last_note: None, result: None, error: None, created_at: "t0".into(), updated_at: "t0".into(),
+            parent_id: None, role: None, budget_default: false, stale: false, token_budget: None, tokens_spent: 0, budget_state: None,
+            remaining: None, created_via: None,
+        }
+    }
+
+    async fn made(db: &sqlx::PgPool, owner: Option<&str>) -> Task {
+        create_task(db, NewTask { owner, objective: "check the account", ..Default::default() }).await.expect("create")
+    }
+
+    async fn state_now(db: &sqlx::PgPool, t: &Task) -> String {
+        get(db, &t.id).await.expect("read").expect("a row").state
+    }
+
+    #[tokio::test]
+    async fn an_account_that_could_not_be_read_neither_starts_nor_stops_a_task() {
+        let got = admit(&dead_pool(), &task_of(Some("start-guard-unread"))).await.expect("not an attempt to stop it");
+        assert!(matches!(&got, Admission::Unread(why) if why.contains("start-guard-unread") && why.contains("could not be read")), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_task_with_no_owner_runs_without_asking_for_an_account() {
+        assert_eq!(admit(&dead_pool(), &task_of(None)).await.unwrap(), Admission::Unattended);
+        assert_eq!(admit(&dead_pool(), &task_of(Some(""))).await.unwrap(), Admission::Unattended);
+    }
+
+    #[tokio::test]
+    async fn an_ended_task_is_not_asked_about_at_a_checkpoint() {
+        for s in ["done", "failed", "stopped"] {
+            assert_eq!(recheck_owner(&dead_pool(), "not-read", s.to_string()).await.unwrap(), s);
+        }
+        // Live, and nothing can be read: the loop goes on.
+        let id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(recheck_owner(&dead_pool(), &id, "checkpointed".into()).await.unwrap(), "checkpointed");
+    }
+
+    #[test]
+    fn a_run_taken_by_a_harness_is_cut_only_when_the_task_was_stopped() {
+        assert!(cut_after_dispatch(&Marked::Ended("stopped".into())));
+        assert!(cut_after_dispatch(&Marked::Ended("gone".into())));
+        for m in [Marked::Yes, Marked::Ended("done".into()), Marked::Ended("failed".into())] {
+            assert!(!cut_after_dispatch(&m), "{m:?}");
+        }
+        assert!(cut_signal(Some("node_a"), "running", "t-1").is_some(), "and that cut reaches the node");
+    }
+
+    /// `start` needs a gateway to run, so its order is held on its source:
+    /// the account before any run, and no run after a lost mark.
+    #[test]
+    fn start_asks_for_the_account_before_any_run_and_heeds_a_lost_mark() {
+        let own = crate::test_src::own_code(include_str!("tasks.rs"));
+        let body = crate::test_src::fn_body(&own, "pub async fn start(");
+        let row = body.find("match live_now(&state.db, &task.id).await?").expect("the row is read again");
+        let admit = body.find("match admit(&state.db, task).await?").expect("the account is asked for");
+        assert!(row < admit && body[row..admit].contains("Err(ended) => return Ok(Started::ended(&ended))"), "an ended task goes no further");
+        assert!(body.contains("send_cut(state, silent.as_deref(), \"running\", &task.id)"), "a harness that did not answer in time is told too");
+        for run in ["task.is_aggregation()", "harness_node_explained(", "send_request(", "mark_running(", "tokio::spawn(run_in_process("] {
+            assert!(admit < body.find(run).unwrap_or_else(|| panic!("{run} is gone")), "{run} comes after the account");
+        }
+        let inactive = &body[body.find("Admission::Inactive").unwrap()..];
+        assert!(inactive.find("return Ok(Started::not_started(").unwrap() < inactive.find("Admission::Unread(why) => return Err(").unwrap());
+        let cut = body.find("if cut_after_dispatch(&marked)").expect("a lost mark after a dispatch");
+        assert!(body[cut..].find("send_cut(state, Some(&node), \"running\", &task.id)").unwrap() < body[cut..].find("return Ok(Started::dispatched(node))").unwrap());
+        assert_eq!(body.matches("mark_running(").count(), 3, "aggregation, harness, in process");
+        assert_eq!(body.matches("if let Marked::Ended(s) = mark_").count(), 3, "aggregation, queued, in process: nothing runs after a lost mark");
+        let spawn = body.find("tokio::spawn(run_in_process(").unwrap();
+        assert!(body[..spawn].rfind("return Ok(Started::ended(&s));").unwrap() > body.rfind("mark_running(").unwrap(), "in process: a lost mark returns before the spawn");
+        assert!(body.contains("Some(p.ok_or_else("), "a task with an owner never runs as nobody");
+    }
+
+    #[test]
+    fn an_in_process_checkpoint_asks_for_the_account() {
+        let own = crate::test_src::own_code(include_str!("coordinator/runtime.rs"));
+        let at = own.find("impl TaskRuntime for InProcessRuntime<'_>").expect("the in-process runtime");
+        let body = crate::test_src::fn_body(&own[at..], "async fn checkpoint(");
+        let write = body.find("crate::tasks::checkpoint(").expect("records the checkpoint");
+        assert!(write < body.find("crate::tasks::recheck_owner(&self.state.db, task_id, after)").expect("then asks for the account"));
+        // The runner ends on the state it is handed.
+        assert!(!keep_looping("stopped", 1, 5) && !text_answer("stopped", 0, "an answer"));
+    }
+
+    // ── against a real schema (skipped without NOO_BROKER_TEST_DSN) ──
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_of_an_inactive_account_is_stopped_once_and_not_offered_again() {
+        let _serial = DB_LOCK.lock().await;
+        let Some(db) = scratch("task_owner_inactive").await else { return };
+        crate::repo::perspectives::fixtures::add_user(&db, "sg-alice", "user").await;
+        crate::repo::perspectives::fixtures::add_user(&db, "sg-bob", "operator").await;
+        let (a, b) = (made(&db, Some("sg-alice")).await, made(&db, Some("sg-bob")).await);
+        for t in [&a, &b] {
+            assert_eq!(mark_queued(&db, &t.id, "node_a").await.unwrap(), Marked::Yes);
+        }
+        assert_eq!(admit(&db, &a).await.unwrap(), Admission::Active(Role::User));
+        crate::repo::conversations::fixtures::disable_user(&db, "sg-alice").await;
+        assert_eq!(admit(&db, &a).await.unwrap(), Admission::Inactive { now: true });
+        assert_eq!(admit(&db, &a).await.unwrap(), Admission::Inactive { now: false }, "stopped once");
+        assert_eq!(state_now(&db, &a).await, "stopped");
+        assert_eq!(admit(&db, &b).await.unwrap(), Admission::Active(Role::Operator), "another account's task runs");
+        let offered: Vec<String> = list_unfinished_on(&db, "node_a").await.unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(offered, vec![b.id.clone()]);
+        // No such account: the same answer.
+        let gone = Task { owner: Some("sg-nobody".into()), ..b.clone() };
+        assert_eq!(admit(&db, &gone).await.unwrap(), Admission::Inactive { now: true });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_in_process_loop_of_an_inactive_account_ends_at_its_checkpoint() {
+        let _serial = DB_LOCK.lock().await;
+        let Some(db) = scratch("task_owner_recheck").await else { return };
+        crate::repo::perspectives::fixtures::add_user(&db, "sg-carol", "user").await;
+        crate::repo::perspectives::fixtures::add_user(&db, "sg-dave", "user").await;
+        let (c, d, nobody) = (made(&db, Some("sg-carol")).await, made(&db, Some("sg-dave")).await, made(&db, None).await);
+        for t in [&c, &d, &nobody] {
+            assert_eq!(mark_running(&db, &t.id, Some("ctrl")).await.unwrap(), Marked::Yes);
+        }
+        crate::repo::conversations::fixtures::disable_user(&db, "sg-carol").await;
+        assert_eq!(recheck_owner(&db, &c.id, "checkpointed".into()).await.unwrap(), "stopped");
+        assert_eq!(state_now(&db, &c).await, "stopped");
+        for t in [&d, &nobody] {
+            assert_eq!(recheck_owner(&db, &t.id, "checkpointed".into()).await.unwrap(), "checkpointed", "it goes on");
+            assert_eq!(state_now(&db, t).await, "running");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_stopped_before_its_mark_stays_stopped() {
+        let _serial = DB_LOCK.lock().await;
+        let Some(db) = scratch("task_stop_then_mark").await else { return };
+        let t = made(&db, None).await;
+        assert_eq!(live_now(&db, &t.id).await.unwrap().map(|r| r.id), Ok(t.id.clone()));
+        // `t` is now a copy read before the stop: the row decides.
+        assert!(stop(&db, &t.id).await.unwrap());
+        assert_eq!(live_now(&db, &t.id).await.unwrap().map(|r| r.id), Err("stopped".to_string()));
+        assert_eq!(live_now(&db, &uuid::Uuid::new_v4().to_string()).await.unwrap().map(|r| r.id), Err("gone".to_string()));
+        let marked = mark_running(&db, &t.id, Some("node_a")).await.unwrap();
+        assert_eq!(marked, Marked::Ended("stopped".into()));
+        assert!(cut_after_dispatch(&marked), "the run its harness took is cut");
+        assert_eq!(mark_queued(&db, &t.id, "node_a").await.unwrap(), Marked::Ended("stopped".into()));
+        assert_eq!(state_now(&db, &t).await, "stopped");
+    }
+
+    #[test]
+    fn a_cut_loop_is_charged_to_its_task_on_its_node() {
+        let used = |p, c, backend: &str| crate::coordinator::LoopUsed { model: "m".into(), backend: backend.into(), prompt_tokens: p, completion_tokens: c };
+        let task = Task { node: Some("node_a".into()), ..task_of(Some("alice")) };
+        let u = cut_loop_usage(&task, &used(900, 40, "vllm")).expect("charged");
+        assert_eq!((u.task_id.as_str(), u.username.as_str(), u.node_id.as_deref()), (task.id.as_str(), "alice", Some("node_a")));
+        assert_eq!((u.prompt_tokens, u.completion_tokens, u.backend.as_str(), u.model.as_str()), (900, 40, "vllm", "m"));
+        assert!(cut_loop_usage(&task, &used(0, 0, "vllm")).is_none(), "no finished call: nothing to charge");
+        assert!(cut_loop_usage(&task, &used(1, 1, "cloud-x")).is_none() && cut_loop_usage(&task, &used(1, 1, "harness:x")).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_loop_is_charged_once() {
+        let _serial = DB_LOCK.lock().await;
+        let Some(db) = scratch("task_cut_charge").await else { return };
+        let t = made(&db, None).await;
+        mark_running(&db, &t.id, Some("node_a")).await.unwrap();
+        let used = crate::coordinator::LoopUsed { model: "m".into(), backend: "vllm".into(), prompt_tokens: 900, completion_tokens: 40 };
+        let subject = ready_subject("node_a");
+        note_cut(&db, &t.id, &subject, Some(&used)).await;
+        assert_eq!(get(&db, &t.id).await.unwrap().unwrap().tokens_spent, 0, "a live task was not cut");
+        assert!(stop(&db, &t.id).await.unwrap());
+        note_cut(&db, &t.id, &ready_subject("node_b"), Some(&used)).await;
+        assert_eq!(get(&db, &t.id).await.unwrap().unwrap().tokens_spent, 0, "another node's report");
+        for _ in 0..2 {
+            note_cut(&db, &t.id, &subject, Some(&used)).await;
+            assert_eq!(get(&db, &t.id).await.unwrap().unwrap().tokens_spent, 940);
+        }
     }
 }

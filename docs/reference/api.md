@@ -177,7 +177,27 @@ a token without it counts from the start of its `iat` second. The floor is read 
 neither store can be read the gateway applies the floors it holds in memory
 (never fewer), logs a warning, and does not refuse every request.
 `noo security admin-password reset` raises the same row from the host. Keys not
-bound to the account are not touched by `disable`. Passwords set through
+bound to the account are not touched by `disable`.
+
+A disable also stops every live task of the account, cuts the loops running on
+a node's harness and revokes the account's harness door keys. The disable's own
+audit row (`user_set_disabled`, `service_key_revoke_and_disable` or
+`user_proposal_approved`) is written first. This sweep then runs in a task of
+its own, which finishes even when the caller disconnects, and writes a second
+row, `user_set_disabled_sweep`, with the same resource; its details name the
+first row's event (`after`), the account (`user_id`) and the result (`sweep`):
+`tasks_stopped`, `loops_cut` (confirmed by the harness), `cuts_unconfirmed`,
+`door_keys_revoked`, and `complete`, which is `false` when a step could not be
+done (`failed` names it: `stop_tasks` or `revoke_door_keys`; the row's outcome
+is then `incomplete` and its severity `warning`).
+
+The route answers once the sessions have ended and waits up to 5 s more for the
+sweep. Its `sweep.state` is `done` (the fields above are there too), `pending`
+(still running: no counts, read the audit row) or `failed` (it stopped before
+its end; the gateway log has the cause). A first row with no second one means
+the sweep did not finish. The account is disabled in every case.
+
+Passwords set through
 `POST /api/security/users` and `PUT …/{username}/password` must be at least
 12 characters, not on the common list and not contain the username (`400`);
 existing passwords are not re-checked. Lifetimes:
@@ -1304,13 +1324,20 @@ It runs as the person who created it, on the harness of the node holding
 its model or on the controller, and posts notes and its result to its own
 agent-message thread.
 
+A task starts only for an account that is active. A task whose account is
+disabled is marked `stopped` instead of started, and one already looping on
+the controller stops at its next checkpoint. When the account cannot be read,
+the task is not started and its state stays as it is. `done`, `failed` and
+`stopped` are final: a task's state moves only along allowed transitions, and
+none leads out of those three.
+
 | Method | Path | Notes |
 |---|---|---|
 | POST | `/api/tasks` | `{objective, model?, loop_budget?, token_budget?}` — creates and starts a task for the caller (`noo tasks create`). `token_budget` caps the prompt + completion tokens its loops may spend; leave it out for no cap of its own. `Idempotency-Key` header: a retry within 24 h returns the same task with `idempotent_replay: true`. Optional `context`. Every task carries `created_via` (`addon:<name>` when an add-on created it through a delegated token, else null); that token sees only its own add-on's tasks for the person |
 | GET | `/api/tasks` | the caller's tasks; operators see everyone's, or one person's with `user=`; `state=`, `limit=` |
 | GET | `/api/tasks/{id}` | state (`running` while a loop is in flight, `checkpointed` between loops or parked), loops, last note, result, `token_budget`, `tokens_spent`, `remaining` (null = no cap), `budget_state` (`exhausted`, `awaiting_clarification` or null), the owner's `allowance` when one is set, and its children (sub-tasks a loop delegated with `noo_task_delegate`, or the roles a collaboration fanned out) |
-| POST | `/api/tasks/{id}/stop` | `stopped` now; `was` is the state before, and a task that `was` running finishes the loop in flight at its next checkpoint. The loops' tool calls stand |
-| POST | `/api/tasks/stop` | `{via, user?}` — stops the caller's unfinished tasks created via `addon:<name>` (revoking an add-on's background work); `user` is operator-only and not allowed with an add-on's delegated token, which may name only its own `addon:<name>` (`noo tasks stop --via`) |
+| POST | `/api/tasks/{id}/stop` | `stopped` now; `was` is the state before. A task running on a node's harness has the loop in flight cut there at once (`cut: true`: the harness confirmed it): its slot frees and the node's queued tasks move up, and its note says the loop was cut (nothing after the last checkpoint is kept). A task running in process (`cut: false`) finishes the loop in flight at its next checkpoint. `cut_state` says which: `cut`, `not_held` (no harness there holds it: it runs in process, or its loop is over), `unconfirmed` (sent, but the harness did not confirm within 3 s; at the latest the loop ends at its next checkpoint), `not_sent` (the bus did not take it) or `not_running`. The loops' tool calls stand |
+| POST | `/api/tasks/stop` | `{via, user?}` — stops the caller's unfinished tasks created via `addon:<name>` (revoking an add-on's background work); `user` is operator-only and not allowed with an add-on's delegated token, which may name only its own `addon:<name>` (`noo tasks stop --via`). These stops end a loop already in flight at its next checkpoint (not cut, unlike a stop by id); an account that is DISABLED has every live task stopped and each harness loop cut at once |
 | POST | `/api/tasks/{id}/context` | `{text, revision}` — context pushed into a task (`revision` >= 1, text at most 32 KiB), applied at the next loop. `200 {accepted: true, applies: "next_loop"}`; a retry of the same revision `200 {accepted: false, current_revision}`; `409` for a lower revision or a finished task; `413` when too large |
 | GET | `/api/tasks/{id}/events` | `after=<seq>`, `limit=` — `{events, earliest_seq, last_seq}` |
 | POST | `/api/tasks/{id}/resubmit` | `{token_budget?}` — owner only. A task parked `exhausted` gets the new budget and resumes from its checkpoint (`resumed: true`); `409` when it would still be out of tokens (the reason says whether the task or the allowance is spent). On a running task it only changes the cap (`resumed: false`) (`noo tasks resubmit`) |

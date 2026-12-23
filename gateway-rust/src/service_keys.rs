@@ -837,6 +837,7 @@ mod invalidation_guard {
         ("repo/service_keys.rs", "pub async fn issue_self(", "INSERT INTO noo_service_keys"),
         ("repo/service_keys.rs", "pub async fn revoke_one(", "DEACTIVATE_ONE_SQL"),
         ("repo/service_keys.rs", "pub async fn revoke_all(", "DEACTIVATE_ALL_SQL"),
+        ("repo/service_keys.rs", "pub async fn revoke_door_keys_of(", "UPDATE noo_service_keys SET active = false"),
         ("routes/users.rs", "async fn service_key_retire(", "(RETIRE_SUPERSEDED_SQL)"),
         ("routes/users.rs", "async fn service_key_revoke(", "UPDATE noo_service_keys SET active = false"),
         ("routes/users.rs", "async fn service_key_revoke_and_disable(", "tx.commit().await?"),

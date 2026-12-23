@@ -382,6 +382,93 @@ async fn user_set_password(
     Ok(Json(json!({ "status": "ok", "username": username })))
 }
 
+/// What a disable did beyond the account itself, for the sweep's audit row
+/// and the answer. `complete` is false when a step could not be done, and `failed`
+/// names it; the account is disabled either way.
+fn disable_sweep_view(tasks: &anyhow::Result<crate::tasks::AccountStop>, door_keys: &Result<u64, sqlx::Error>) -> Value {
+    let mut failed: Vec<&str> = Vec::new();
+    if tasks.is_err() {
+        failed.push("stop_tasks");
+    }
+    if door_keys.is_err() {
+        failed.push("revoke_door_keys");
+    }
+    let n = tasks.as_ref().ok();
+    json!({
+        "complete": failed.is_empty(),
+        "failed": failed,
+        "tasks_stopped": n.map(|t| t.stopped),
+        "loops_cut": n.map(|t| t.cut),
+        "cuts_unconfirmed": n.map(|t| t.unconfirmed),
+        "door_keys_revoked": door_keys.as_ref().ok(),
+    })
+}
+
+/// How long a disabling route waits for the rest of the sweep once the
+/// account's sessions have ended. A harness gets 3 s to answer a cut, so a
+/// node that does not answer still fits.
+const SWEEP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The sweep's own audit row, about the same `resource` as the disable's row
+/// (`after` is that row's event). An incomplete sweep is a warning.
+fn disable_sweep_event(by: &str, resource: &str, mut details: Value, view: &Value) -> AuditEvent {
+    details["sweep"] = view.clone();
+    let ev = AuditEvent::new(AuditKind::UserSetDisabledSweep, by, resource).details(details);
+    if view["complete"].as_bool() == Some(true) {
+        ev
+    } else {
+        ev.outcome(crate::audit::Outcome::custom("incomplete")).severity(crate::audit::Severity::Warning)
+    }
+}
+
+/// What a disabling route answers about its sweep. Counts only from a sweep
+/// that has ended; one still running is `pending`, and its audit row has them.
+fn disable_sweep_answer(ended: Result<Result<Value, tokio::task::JoinError>, tokio::time::error::Elapsed>) -> Value {
+    match ended {
+        Ok(Ok(mut view)) => {
+            view["state"] = json!("done");
+            view
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "a disabled account's sweep did not finish");
+            json!({ "state": "failed" })
+        }
+        Err(_) => json!({ "state": "pending" }),
+    }
+}
+
+/// Everything that follows a COMMITTED disable whose own audit row (`after`,
+/// about `resource`) the route has written: the account's sessions end
+/// (refresh chain, open sockets, the not-before floor that kills the access
+/// JWT, the service-key cache), its tasks stop with each loop in flight on a
+/// harness cut, its harness door keys are revoked, and a second audit row says
+/// what that did. It runs in a task of its own, so once begun it finishes even
+/// when the caller hangs up. Returns after the sessions have ended, with what
+/// is known of the rest ([`disable_sweep_answer`]).
+async fn after_disable(state: &Arc<AppState>, username: &str, after: AuditKind, by: &str, resource: &str) -> Value {
+    // The request's origin, read here: the task below is outside it.
+    let details = crate::audit_context::with_origin(json!({ "after": after.as_str(), "user_id": username }));
+    let (state, username, by, resource) = (state.clone(), username.to_string(), by.to_string(), resource.to_string());
+    let (ended, sessions_ended) = tokio::sync::oneshot::channel::<()>();
+    let sweep = tokio::spawn(async move {
+        crate::session_floor::end_account_sessions(&state, &username, crate::session_floor::Reason::AccountChange).await;
+        let _ = ended.send(());
+        let tasks = crate::tasks::stop_account_tasks(&state, &username).await;
+        if let Err(e) = &tasks {
+            tracing::error!(user = %username, error = %format!("{e:#}"), "a disabled account's tasks were not stopped here; each is refused at its next start or checkpoint");
+        }
+        let door_keys = crate::repo::service_keys::revoke_door_keys_of(&state.db, &username).await;
+        if let Err(e) = &door_keys {
+            tracing::error!(user = %username, error = %e, "a disabled account's harness door keys were not revoked; each expires with its turn");
+        }
+        let view = disable_sweep_view(&tasks, &door_keys);
+        crate::audit::record(&state.db, disable_sweep_event(&by, &resource, details, &view)).await;
+        view
+    });
+    let _ = sessions_ended.await;
+    disable_sweep_answer(tokio::time::timeout(SWEEP_WAIT, sweep).await)
+}
+
 /// POST /api/security/users/{username}/disable
 ///
 /// Workflow-gated — see `security_users_mutation_guard`.
@@ -406,17 +493,15 @@ async fn user_disable(
     if result == 0 {
         return Err(AppError::NotFound(format!("user '{username}' not found")));
     }
-    // Disable ends the account's sessions NOW: refresh chain, open sockets,
-    // the not-before floor that kills the access JWT, the service-key cache.
-    crate::session_floor::end_account_sessions(&state, &username, crate::session_floor::Reason::AccountChange).await;
-    tracing::info!(user = %username, by = %by, "user_disabled");
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())
             .details(json!({ "disabled": true })),
     )
     .await;
-    Ok(Json(json!({ "status": "ok", "username": username, "disabled": true })))
+    let sweep = after_disable(&state, &username, AuditKind::UserSetDisabled, &by, username.trim()).await;
+    tracing::info!(user = %username, by = %by, "user_disabled");
+    Ok(Json(json!({ "status": "ok", "username": username, "disabled": true, "sweep": sweep })))
 }
 
 #[derive(Deserialize)]
@@ -2296,7 +2381,7 @@ async fn proposal_decide(
             tx.commit().await?;
             // An approved `scopes` change or `disable` ends the account's
             // sessions exactly as the direct routes do.
-            if action == "scopes" || (action == "disable" && result["disabled"].as_bool() == Some(true)) {
+            if action == "scopes" {
                 crate::session_floor::end_account_sessions(&state, &username, crate::session_floor::Reason::AccountChange).await;
             }
             tracing::info!(id, action = %action, user = %username, by = %by, "proposal_approved");
@@ -2311,6 +2396,11 @@ async fn proposal_decide(
                     .details(json!({ "proposal_id": id, "action": action, "result": result })),
             )
             .await;
+            let sweep = if action == "disable" && result["disabled"].as_bool() == Some(true) {
+                Some(after_disable(&state, &username, AuditKind::UserProposalApproved, &by, &subject).await)
+            } else {
+                None
+            };
             let mut resp = json!({
                 "status": "approved",
                 "id": id,
@@ -2320,6 +2410,9 @@ async fn proposal_decide(
             });
             if let Some(pw) = generated_password {
                 resp["generated_password"] = json!(pw);
+            }
+            if let Some(sweep) = sweep {
+                resp["sweep"] = sweep;
             }
             Ok(Json(resp))
         }
@@ -3225,24 +3318,25 @@ async fn service_key_revoke_and_disable(
     // Committed: the revoked key stops answering now (invalidated after the
     // commit, so a concurrent resolve cannot re-cache the old row).
     crate::service_keys::invalidate_cache();
-    crate::session_floor::end_account_sessions(&state, &username, crate::session_floor::Reason::AccountChange).await;
-
-    tracing::warn!(
-        consumer = %consumer, user = %username, revoked,
-        by = %actor(&actor_ext), "service_key_revoked_and_account_disabled"
-    );
     crate::audit::record(
         &state.db,
         AuditEvent::new(AuditKind::ServiceKeyRevokeAndDisable, &actor(&actor_ext), &consumer)
             .details(json!({ "revoked": revoked, "user_id": username })),
     )
     .await;
+    let sweep = after_disable(&state, &username, AuditKind::ServiceKeyRevokeAndDisable, &actor(&actor_ext), &consumer).await;
+
+    tracing::warn!(
+        consumer = %consumer, user = %username, revoked,
+        by = %actor(&actor_ext), "service_key_revoked_and_account_disabled"
+    );
     Ok(Json(json!({
         "status": "ok",
         "consumer": consumer,
         "revoked": revoked,
         "user_id": username,
         "account_disabled": true,
+        "sweep": sweep,
         // The one thing the caller must not assume away. Stated in the
         // response so a UI can render it without having to know the rule.
         "note": "outstanding tokens cannot be recalled, but the disabled account makes them \
@@ -3968,7 +4062,7 @@ async fn api_users_disable(
     if disabled == Some(true) {
         require_not_last_admin(&state.db, &username, "disable").await?;
     }
-    let outcome = exec_user_set_disabled(&state.db, &username, disabled, &by)
+    let mut outcome = exec_user_set_disabled(&state.db, &username, disabled, &by)
         .await
         .map_err(AppError::BadRequest)?;
     crate::audit::record(
@@ -3978,7 +4072,7 @@ async fn api_users_disable(
     )
     .await;
     if outcome["disabled"].as_bool() == Some(true) {
-        crate::session_floor::end_account_sessions(&state, username.trim(), crate::session_floor::Reason::AccountChange).await;
+        outcome["sweep"] = after_disable(&state, username.trim(), AuditKind::UserSetDisabled, &by, username.trim()).await;
     }
     tracing::info!(user = %username.trim(), by = %by, "user_set_disabled (mesh-ui surface)");
     Ok(Json(outcome))
@@ -6192,12 +6286,105 @@ mod session_end_tests {
         ] {
             let body = handler(src, sig);
             let w = body.find(write).unwrap_or_else(|| panic!("{sig}: write marker {write:?} missing"));
+            // `after_disable` ends them first (see `a_disable_is_swept_...`).
             let e = body
                 .find("session_floor::end_account_sessions(")
+                .or_else(|| body.find("after_disable(&state, "))
                 .unwrap_or_else(|| panic!("{sig} does not end the account's sessions"));
             assert!(e > w, "{sig}: sessions must end AFTER the change is written");
-            assert!(body.contains("Reason::AccountChange"), "{sig}");
+            assert!(body.contains("Reason::AccountChange") || body.contains("after_disable(&state, "), "{sig}");
         }
+    }
+
+    /// Every route that DISABLES an account writes its own audit row in the
+    /// handler, after the change and before the sweep that runs in a task of
+    /// its own, and hands what is known of the sweep to its caller.
+    #[test]
+    fn every_disabling_route_audits_the_disable_itself_then_sweeps_and_reports() {
+        let own = crate::test_src::own_code(include_str!("users.rs"));
+        for (sig, write, row, answer) in [
+            ("async fn user_disable(", "set_disabled(&state.db", "AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())", "\"sweep\": sweep"),
+            ("async fn api_users_disable(", "exec_user_set_disabled(", "AuditEvent::new(AuditKind::UserSetDisabled, &by, username.trim())", "outcome[\"sweep\"] = after_disable("),
+            ("async fn service_key_revoke_and_disable(", "tx.commit().await?", "AuditEvent::new(AuditKind::ServiceKeyRevokeAndDisable, &actor(&actor_ext), &consumer)", "\"sweep\": sweep"),
+            ("async fn proposal_decide(", "finalise(&mut tx, id, &by, \"approved\", &result).await?;", "AuditEvent::new(AuditKind::UserProposalApproved, &by, &subject)", "resp[\"sweep\"] = sweep"),
+        ] {
+            let body = crate::test_src::fn_body(&own, sig);
+            let w = body.find(write).unwrap_or_else(|| panic!("{sig}: write marker {write:?} missing"));
+            let sweep = body.find("after_disable(&state, ").unwrap_or_else(|| panic!("{sig} does not sweep the disabled account"));
+            let r = body.find(row).unwrap_or_else(|| panic!("{sig} does not write its own audit row"));
+            assert!(w < r && r < sweep, "{sig}: the disable, then its audit row, then the sweep");
+            assert!(body[w..r].contains("crate::audit::record("), "{sig}: the row is recorded");
+            assert!(!body[..sweep].contains("spawn("), "{sig}: written by the handler, not by a task it starts");
+            assert!(body[r..sweep].contains(".await;"), "{sig}: the row is awaited before the sweep starts");
+            assert!(body.contains(answer), "{sig}: its answer says what the sweep did");
+        }
+    }
+
+    /// The sweep runs in a task of its own (a caller that hangs up does not
+    /// end it), and its own audit row is written last, with what it did.
+    #[test]
+    fn a_disable_is_swept_in_its_own_task_and_audited_with_the_result() {
+        let own = crate::test_src::own_code(include_str!("users.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn after_disable(");
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("after_disable lost {s}"));
+        let order = [
+            at("audit_context::with_origin(json!({ \"after\": after.as_str()"),
+            at("tokio::spawn(async move"),
+            at("session_floor::end_account_sessions("),
+            at("tasks::stop_account_tasks("),
+            at("revoke_door_keys_of("),
+            at("audit::record(&state.db, disable_sweep_event(&by, &resource, details, &view))"),
+            at("sessions_ended.await"),
+            at("timeout(SWEEP_WAIT, sweep)"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+
+    #[test]
+    fn a_sweeps_audit_row_is_its_own_event_about_the_same_target() {
+        let details = serde_json::json!({"after": "user_set_disabled", "user_id": "alice"});
+        let row = |view: serde_json::Value| super::disable_sweep_event("bob", "alice", details.clone(), &view);
+        let ok = row(serde_json::json!({"complete": true, "failed": [], "tasks_stopped": 2}));
+        assert_eq!(ok.resolved_severity(), crate::audit::Severity::Info);
+        let text = format!("{ok:?}");
+        for part in ["UserSetDisabledSweep", "\"bob\"", "\"alice\"", "user_set_disabled", "tasks_stopped"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let part_done = row(serde_json::json!({"complete": false, "failed": ["stop_tasks"]}));
+        assert_eq!(part_done.resolved_severity(), crate::audit::Severity::Warning);
+        let text = format!("{part_done:?}");
+        assert!(text.contains("incomplete") && text.contains("stop_tasks"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_has_counts_only_from_a_sweep_that_ended() {
+        use std::time::Duration;
+        let view = serde_json::json!({"complete": true, "failed": [], "tasks_stopped": 4});
+        let job = tokio::spawn(async move { view });
+        let v = super::disable_sweep_answer(tokio::time::timeout(Duration::from_secs(5), job).await);
+        assert_eq!(v, serde_json::json!({"state": "done", "complete": true, "failed": [], "tasks_stopped": 4}));
+        let job = tokio::spawn(std::future::pending::<serde_json::Value>());
+        let stop = job.abort_handle();
+        let v = super::disable_sweep_answer(tokio::time::timeout(Duration::from_millis(20), job).await);
+        assert_eq!(v, serde_json::json!({"state": "pending"}));
+        assert!(!stop.is_finished(), "it goes on without its caller");
+        stop.abort();
+        let job = tokio::spawn(std::future::pending::<serde_json::Value>());
+        job.abort();
+        let v = super::disable_sweep_answer(tokio::time::timeout(Duration::from_secs(5), job).await);
+        assert_eq!(v, serde_json::json!({"state": "failed"}));
+    }
+
+    #[test]
+    fn a_sweep_that_could_not_complete_says_so() {
+        let done = crate::tasks::AccountStop { stopped: 4, cut: 2, unconfirmed: 1 };
+        let v = super::disable_sweep_view(&Ok(done), &Ok(1));
+        assert_eq!(v, serde_json::json!({"complete": true, "failed": [], "tasks_stopped": 4, "loops_cut": 2, "cuts_unconfirmed": 1, "door_keys_revoked": 1}));
+        let v = super::disable_sweep_view(&Err(anyhow::anyhow!("no database")), &Ok(0));
+        assert_eq!((&v["complete"], &v["failed"], &v["tasks_stopped"]), (&serde_json::json!(false), &serde_json::json!(["stop_tasks"]), &serde_json::Value::Null));
+        assert!(!v.to_string().contains("no database"), "the cause is the log's: {v}");
+        let v = super::disable_sweep_view(&Ok(done), &Err(sqlx::Error::PoolTimedOut));
+        assert_eq!((&v["complete"], &v["failed"], &v["tasks_stopped"]), (&serde_json::json!(false), &serde_json::json!(["revoke_door_keys"]), &serde_json::json!(4)));
     }
 
     #[test]
