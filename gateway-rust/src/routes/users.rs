@@ -1287,6 +1287,7 @@ async fn user_erase(
     require_may_manage(&state.db, &ctx, &username).await?;
     let Json(body) = body.unwrap_or(Json(EraseBody { dry_run: true, keep_account: false }));
 
+    let conversations = if body.dry_run { Vec::new() } else { crate::repo::conversations::ids_of(&state.db, &username).await? };
     let out = match erase_account(&state.db, &username, body.dry_run, body.keep_account).await {
         Ok(v) => v,
         Err(e @ AppError::RetryLater { .. }) => {
@@ -1304,6 +1305,7 @@ async fn user_erase(
         }
         Err(e) => return Err(e),
     };
+    crate::conversation_owner::forget(&state, &conversations).await;
     if !body.dry_run {
         let by = actor(&actor_ext);
         crate::audit::record(

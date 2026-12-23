@@ -287,7 +287,7 @@ pub(super) async fn run_cloud_completion(
     let start = Instant::now();
     tracing::info!(
         model = model,
-        conversation_id = conversation_id,
+        conversation_id = %super::log_conversation_id(&crate::conversation_owner::shown(conversation_id)),
         channel = channel,
         "Running cloud model request natively (rust_cloud)"
     );

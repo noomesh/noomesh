@@ -552,7 +552,7 @@ Give reasoning models room: a 16-token budget can go entirely to reasoning, and
 | Field | Type | Meaning |
 |---|---|---|
 | `prompt` | string | required |
-| `conversation_id` | string | continue a session |
+| `conversation_id` | string | continue your own conversation. An id that is not yours, or not known, starts a new one of yours that the same id continues; so does the id of a conversation stored with no owner. `503 conversation_store_unavailable` when ownership cannot be read |
 | `channel` | string | `api`, `dashboard`, `telegram`, … |
 | `max_iterations` | int | cap on agentic rounds, clamped to `coordinator.max_iterations_limit` (15) |
 | `model` | string | override; `claude-*` / `gpt-*` / `gemini-*` go to a cloud provider when enabled |
@@ -1156,7 +1156,7 @@ results and the batch ends `partial`. Resuming a batch is a later slice.
 | POST | `/api/memory/cleanup`, `/api/memory/batch-index` | prune old conversations; index unembedded entries |
 | POST, GET | `/api/memory/embed/start`, `/status`, `/stop` | the background embedding worker |
 | GET | `/api/conversations`, `/api/conversations/{conversation_id}`, `/with-preview`, `/stats/tools`, `/stats/overview`, `/feedback/stats`, `/feedback/export/dpo` | conversation reads and the DPO export |
-| POST | `/api/conversations/{conversation_id}/feedback` | rate a turn |
+| POST | `/api/conversations/{conversation_id}/feedback` | rate a turn of your own conversation; `entry_id`, when given, must be one of its entries (`404` otherwise) |
 
 ## Recall (`routes/recall.rs`)
 

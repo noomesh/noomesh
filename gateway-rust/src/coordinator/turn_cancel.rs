@@ -370,6 +370,7 @@ mod tests {
             stream: false,
             token: "t".into(),
             turn_id: turn_id.map(str::to_string),
+            shown_conversation_id: None,
         }
     }
 

@@ -121,9 +121,12 @@ pub(super) async fn receive(
         ));
     }
     let channel = source_channel(&requester.0);
-    import(&state.db, account_of(&requester.0.sub), &channel, body.publication)
-        .await
-        .map(Json)
+    let deletes = body.publication.operation == "delete";
+    let receipt = import(&state.db, account_of(&requester.0.sub), &channel, body.publication).await?;
+    if let Some(id) = receipt["conversation_id"].as_str().filter(|_| deletes) {
+        crate::conversation_owner::forget(&state, &[id.to_string()]).await;
+    }
+    Ok(Json(receipt))
 }
 
 /// Only the person's own credential publishes: a login (no `act`), or the
@@ -260,7 +263,7 @@ impl From<ConversationWriteError> for AppError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::repo::conversations::fixtures;
 
@@ -412,7 +415,7 @@ mod tests {
 
     // CI's DSN points to the real, migrated mesh+Trellion catalogue. No
     // hand-written replacement tables: that would miss provider schema drift.
-    async fn database() -> Option<PgPool> {
+    pub(crate) async fn database() -> Option<PgPool> {
         let Ok(dsn) = std::env::var("NOO_BROKER_TEST_DSN") else {
             return None;
         };
@@ -440,13 +443,13 @@ mod tests {
         Some(db)
     }
 
-    async fn user(db: &PgPool) -> String {
+    pub(crate) async fn user(db: &PgPool) -> String {
         let user = format!("publication_{}", Uuid::new_v4().simple());
         fixtures::add_user(db, &user, &format!("org_{user}")).await;
         user
     }
 
-    async fn cleanup(db: &PgPool, users: &[&str]) {
+    pub(crate) async fn cleanup(db: &PgPool, users: &[&str]) {
         for user in users {
             fixtures::remove_user(db, user).await;
         }

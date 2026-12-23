@@ -88,6 +88,7 @@ mod config;
 mod coordinator;
 mod config_mount;
 mod conn_timeouts;
+mod conversation_owner;
 mod dependency_watchdog;
 mod bundle_etag;
 mod fd_watch;

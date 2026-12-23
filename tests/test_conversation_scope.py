@@ -67,13 +67,21 @@ def test_every_bind_in_the_list_handler_uses_the_enforced_scope():
     assert body.count(".bind(&scope)") >= 2, "the list and the total both bind the scope"
 
 
-def test_reading_one_conversation_compares_the_rows_owner():
-    """The id says nothing about who owns it, so the row must be fetched and
-    compared — and the refusal must be a 404, or ids are enumerable by
-    status code."""
-    body = _handler("conv_detail")
-    assert "conv.1.as_deref() != Some(want.as_str())" in body
-    assert "NotFound" in body and "Forbidden" not in body.split("let conv =")[1]
+def test_reading_one_conversation_looks_it_up_for_the_enforced_scope():
+    """The id says nothing about who owns it, so the scope is part of the
+    lookup itself, and someone else's row is the same 404 as a missing one."""
+    body = _handler("conv_detail", code_only=True)
+    assert "conversations::detail(&state.db, &conversation_id, scope.as_deref())" in body
+    after = body.split("conversations::detail(")[1]
+    assert "NotFound" in after and "Forbidden" not in after
+    repo = (ROOT / "gateway-rust/src/repo/conversations.rs").read_text(encoding="utf-8")
+    predicate = "WHERE id = $1::uuid AND ($2::text IS NULL OR user_id = $2)"
+    for fn in ("detail", "exists_for"):
+        sql = repo[repo.index(f"pub async fn {fn}<") :]
+        assert predicate in sql[: sql.index("\n}\n")], f"{fn} no longer binds the owner"
+    assert "conversations::exists_for(&state.db, &conversation_id, scope.as_deref())" in _handler(
+        "conv_feedback", code_only=True
+    )
 
 
 def test_a_user_tier_caller_cannot_name_another_user():
