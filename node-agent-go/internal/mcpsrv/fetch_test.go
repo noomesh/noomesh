@@ -37,6 +37,31 @@ func TestSameOriginRefusesAnotherOrigin(t *testing.T) {
 	}
 }
 
+// The rule for a file's address and for a redirect of a call: only the case
+// of ASCII letters is ignored. Letters that share a case mapping name
+// different hosts, and an IPv6 zone is exact.
+func TestSameOriginForFilesAndRedirectsIgnoresOnlyASCIICase(t *testing.T) {
+	for _, c := range []struct {
+		base, target string
+		want         bool
+	}{
+		{"https://κοσμος.test/mcp", "https://κοσμοσ.test/n", false},
+		{"https://straße.test/mcp", "https://STRAẞE.test/n", false},
+		{"https://k.test/mcp", "https://\u212a.test/n", false}, // the Kelvin sign
+		{"https://κοσμος.test/mcp", "https://ΚΟΣΜΟΣ.test/n", false},
+		{"https://\xff.test/mcp", "https://\xfe.test/n", false},
+		{"https://κοσμος.test/mcp", "https://κοσμος.TEST/n", true},
+		{"https://straße.test/mcp", "https://STRAßE.test/n", true},
+		{"https://[fe80::A%25eth0]/mcp", "https://[FE80::a%25eth0]/n", true},
+		{"https://[fe80::a%25eth0]/mcp", "https://[fe80::a%25ETH0]/n", false},
+		{"https://[fe80::a%25eth0]/mcp", "https://[fe80::a]/n", false},
+	} {
+		if got := SameOrigin(c.base, c.target); got != c.want {
+			t.Errorf("SameOrigin(%q, %q) = %v, want %v", c.base, c.target, got, c.want)
+		}
+	}
+}
+
 // A file on another origin is refused before any request: the server's
 // headers (its secrets) must not be sent there.
 func TestFetchSendsNothingToAnotherOrigin(t *testing.T) {
