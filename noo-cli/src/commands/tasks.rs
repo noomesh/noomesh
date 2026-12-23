@@ -4,8 +4,9 @@
 //! `noo tasks …` — an objective the agent loops on until done.
 //!
 //! `create` starts a task as you, on the harness of the node holding its
-//! model or on the controller; `list`/`show` read; `stop` ends one at its
-//! next checkpoint (`stop --via addon:<name>` revokes an add-on's background
+//! model or on the controller; `list`/`show` read; `stop` ends one now
+//! (a loop in flight on a node is cut; one in process ends at its next
+//! checkpoint; `stop --via addon:<name>` revokes an add-on's background
 //! work). A task may carry a token budget (`--token-budget`):
 //! when it runs out the task parks between loops, and `resubmit` gives it
 //! more; a task that asked you a question waits for `answer`. Progress and the result live in the task's
@@ -85,7 +86,7 @@ pub fn tasks_create(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     ui::guide(&[
         (&format!("noo tasks show {id}"), "state, loops, last note, result"),
         (&format!("noo agents thread {}", t["thread_id"].as_str().unwrap_or("?")), "its notes and result as they arrive"),
-        (&format!("noo tasks stop {id}"), "stop it (a loop in flight finishes first)"),
+        (&format!("noo tasks stop {id}"), "stop it (a loop in flight on a node is cut)"),
     ]);
     Ok(0)
 }
@@ -304,13 +305,18 @@ pub fn tasks_stop(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     Ok(0)
 }
 
-/// What a stop did, from the gateway's answer (i227 fix 3): a task with a
-/// loop in flight (`was` running) is stopped and that loop ends at its next
-/// checkpoint; any other live task is stopped now. A gateway older than
-/// 0.6.13 sends no `was`, and the old wording stands. Pure.
+/// What a stop did, from the gateway's answer (i227): a task on
+/// a node's harness (`cut` true) is stopped and the loop it was running is
+/// cut now; a task with a loop in flight in process (`was` running, no cut)
+/// ends that loop at its next checkpoint; any other live task is stopped
+/// now. A gateway older than 0.6.13 sends no `was`, and the old wording
+/// stands; one older than 0.6.40 sends no `cut`. Pure.
 pub(crate) fn stop_outcome(id: &str, resp: &serde_json::Value) -> (bool, String) {
     if resp["stopped"].as_bool() != Some(true) {
         return (false, format!("task {id} was not running"));
+    }
+    if resp["cut"].as_bool() == Some(true) {
+        return (true, format!("task {id} is stopped; the loop it was running is cut now (nothing after its last checkpoint is kept)"));
     }
     match resp["was"].as_str() {
         Some("running") => (true, format!("task {id} is stopped; the loop it is running ends at its next checkpoint")),
@@ -487,6 +493,12 @@ mod stop_outcome_tests {
     fn a_stop_says_whether_a_loop_was_in_flight() {
         let r = |v: serde_json::Value| stop_outcome("t1", &v);
         assert_eq!(r(json!({"stopped": true, "was": "running"})), (true, "task t1 is stopped; the loop it is running ends at its next checkpoint".into()));
+        assert_eq!(r(json!({"stopped": true, "was": "running", "cut": false})), (true, "task t1 is stopped; the loop it is running ends at its next checkpoint".into()), "in process: no cut");
+        // On a node's harness the loop in flight is cut, and the line says so
+        assert_eq!(
+            r(json!({"stopped": true, "was": "running", "cut": true})),
+            (true, "task t1 is stopped; the loop it was running is cut now (nothing after its last checkpoint is kept)".into())
+        );
         assert_eq!(r(json!({"stopped": true, "was": "open"})), (true, "task t1 stopped now (it was open, with no loop in flight)".into()));
         assert_eq!(r(json!({"stopped": true})), (true, "task t1 will stop at its next checkpoint".into()), "an older gateway");
         assert_eq!(r(json!({"stopped": false, "was": "done"})), (false, "task t1 was not running".into()));
