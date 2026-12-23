@@ -4,7 +4,36 @@
 
 # Start Noomesh cluster services
 
-set -e
+# -E: a failing command inside a function runs the ERR trap below too.
+set -eE
+
+# ── A launcher that stops says why ─────────────────────────────────────
+# An explicit `exit N` follows a line that gives the reason. A command that
+# fails under `set -e` gives none, so the ERR trap notes it and the EXIT trap
+# prints one line: the status, where, and the command as written (its
+# variables are not expanded, so no value is printed). A function that prints
+# its own reason and then returns non-zero to a plain call sets
+# NOO_EXIT_SAID=1. The exit status is never changed: the CLI reads it (75 =
+# up except the named services, lib-stuck-container.sh).
+NOO_EXIT_SAID=""
+_noo_stop_at=""
+_noo_note_failure() {  # <file> <line> <command>
+    case $- in *e*) ;; *) return 0 ;; esac
+    _noo_stop_at="${1##*/} line $2"
+    # The launcher's own line, when the command is inside a function.
+    local top=$((${#FUNCNAME[@]} - 1))
+    if [ "$top" -gt 1 ]; then
+        _noo_stop_at="$_noo_stop_at (from ${BASH_SOURCE[$top]##*/} line ${BASH_LINENO[$((top - 1))]})"
+    fi
+    _noo_stop_at="$_noo_stop_at: ${3%%$'\n'*}"
+}
+_noo_say_stop() {  # <exit status>
+    if [ "$1" -ne 0 ] && [ -n "$_noo_stop_at" ] && [ -z "$NOO_EXIT_SAID" ]; then
+        echo "ERROR: the launcher stopped (exit $1) at $_noo_stop_at" >&2 || :
+    fi
+}
+trap '_noo_note_failure "${BASH_SOURCE[0]}" "$LINENO" "$BASH_COMMAND"' ERR
+trap '_noo_say_stop "$?"' EXIT
 
 # Single-flight across every compose-mutating entry point (an earlier change —
 # the 2026-07-31 outage was two recreate paths interleaving).
