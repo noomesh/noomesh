@@ -2,7 +2,9 @@
 # Copyright 2026 PersonifAI LLC
 
 # Security alerting rules (H-L4). Evaluated by Prometheus against the
-# gateway's DB-backed security gauges (see gateway-rust: collect_db_gauges).
+# gateway's /metrics: the DB-backed security gauges (gateway-rust:
+# collect_db_gauges) and the audit trail's own series (audit_spool.rs,
+# audit_verify.rs).
 # Thresholds are conservative defaults — tune per environment.
 groups:
   - name: security
@@ -33,19 +35,26 @@ groups:
             approval-gated tools (event_type='exec_denied').
 
       - alert: SecurityAuditSinkStalled
-        # The worker_pool emits an 'audit_logger_started' marker at boot and
-        # security events continuously; if NO auth events land in 30m while the
-        # gateway is up, the audit sink may be unwired (CRIT-5 regression).
-        expr: (noo_auth_failures_5m == 0) and (noo_exec_denials_5m == 0) and (time() - process_start_time_seconds{job="gateway"} > 1800)
+        # Audit rows are waiting in the gateway's spool and the database has
+        # not taken them for 30m. The drainer retries every 2s, so a healthy
+        # sink holds nothing for longer than a database restart takes. A mesh
+        # with no security events is healthy and holds nothing. Lost rows are
+        # AuditSpoolRowsLost, below. No absent(): a gateway that exports
+        # nothing is GatewayDown's (availability.yml).
+        expr: noo_audit_spool_depth > 0
         for: 30m
         labels:
           severity: warning
           category: security
         annotations:
-          summary: "No security-audit events observed in 30m"
+          summary: "Security audit rows have been waiting 30m to be written"
           description: >-
-            Confirm the audit sink is live (worker_pool.audit_logger_initialized
-            db_sink=true) and that noo_security_audit is receiving rows.
+            noo_audit_spool_depth={{ $value }} and above 0 for 30m: the audit
+            sink is not accepting rows. Check the database the gateway writes
+            to, the gateway log (audit_spool_holding) and `noo security audit
+            verify` (its `spool` section). The spool is in memory: rows still
+            held when the gateway stops are lost, so restore the database
+            before restarting the gateway.
 
       # i520: the audit trail itself. Both are CRITICAL, so Alertmanager sends
       # them to the gateway's intake (i515b), which raises them as operator

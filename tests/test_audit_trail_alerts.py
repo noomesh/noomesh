@@ -13,6 +13,9 @@ These checks keep the three halves joined: each rule is critical, each rule
 reads a metric the gateway really emits, and the deliberate exclusion of
 `source="head_export"` from the verify rule cannot turn into silence (that
 path must keep paging through its own PERSISTING operator alert).
+
+`SecurityAuditSinkStalled` is the third rule on the sink: it reads the spool's
+depth, never the count of security events, so a quiet mesh does not fire it.
 """
 
 from __future__ import annotations
@@ -59,6 +62,17 @@ def test_every_metric_the_rules_read_is_one_the_gateway_emits():
         read = set(re.findall(r"\b(noo_audit_[a-z_]+)\b", _rules()[name]["expr"]))
         assert read, f"{name} reads no noo_audit_* metric"
         assert read <= emitted, f"{name} reads {sorted(read - emitted)}, which the gateway does not emit (renamed?)"
+
+
+def test_the_stall_rule_reads_the_spool_and_not_how_quiet_the_mesh_is():
+    r = _rules()["SecurityAuditSinkStalled"]
+    expr = r["expr"]
+    for event_gauge in ("noo_auth_failures_5m", "noo_exec_denials_5m"):
+        assert event_gauge not in expr, f"no security events is a healthy mesh, not a stalled sink: {expr}"
+    assert expr == "noo_audit_spool_depth > 0", expr
+    assert "noo_audit_spool_depth" in _emitted(), "the gateway does not emit the series the stall rule reads"
+    assert r["for"] == "30m", "rows held through a database restart must not fire it"
+    assert r["labels"]["severity"] == "warning"
 
 
 def test_the_verify_rule_leaves_out_head_export_and_that_path_still_pages():
