@@ -198,6 +198,7 @@ def _launch_tree(tmp: Path) -> tuple[Path, dict[str, str], Path]:
     env = {
         "PATH": f"{bindir}:{os.environ['PATH']}",
         "HOME": str(tmp),
+        "NOO_NVIDIA_SMI_PATHS": "",
         "DOCKER_CONFIG": str(tmp / ".docker"),  # no login: pull-free
         "LOGF": str(tmp / "log"),
         "NOO_CLI_BIN": str(bindir / "noo"),

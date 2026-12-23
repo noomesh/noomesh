@@ -108,7 +108,7 @@ esac
 
     def run(self, script: str, *args: str, env: dict | None = None):
         e = {
-            "PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.tmp),
+            "PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.tmp), "NOO_NVIDIA_SMI_PATHS": "",
             "FAKE_STATE": str(self.state_path), "FAKE_LOG": str(self.log),
             "NOO_CLI_BIN": str(self.bin / "noo"), "NOO_STUCK_REPORT": str(self.tmp / "report"),
             "NOO_DOCKER_PROBE_SECS": "1", "NOO_DOCKER_REPROBE_SECS": "1", "NOO_STAGE_WAIT_SECS": "3",

@@ -123,6 +123,7 @@ def _tree(tmp: Path, stale_store: bool) -> tuple[Path, dict]:
     # runner's launcher-facing environment: only PATH and what the harness sets.
     env = {
         "PATH": f"{bindir}:{os.environ['PATH']}",
+        "NOO_NVIDIA_SMI_PATHS": "",
         "DOCKER_CONFIG": str(tmp / ".docker"),
         "LOGF": str(tmp / "log"),
         "NOO_CLI_BIN": str(bindir / "noo"),

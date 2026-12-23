@@ -209,7 +209,6 @@ fi
 . "$_LIBDIR/lib-restart.sh"
 _compose_gpu_probe   # in THIS shell, so the notice below reuses the answer
 COMPOSE_FILES="$(compose_file_args .)"
-compose_gpu_notice
 
 # Standalone: the single ollama-embed serves chat too (gateway static
 # fallback, stack-v0.2.5). An install whose .env predates that (0.3.31
@@ -266,6 +265,8 @@ derive_profile_env
 # Grafana, Loki and Tempo: on unless noomesh.yaml declares
 # `cluster.monitoring: lean` (unset = full; lib-config.sh).
 PROFILE_ARGS="$PROFILE_ARGS $(monitoring_profile_args)"
+# shellcheck disable=SC2086
+compose_gpu_notice $COMPOSE_FILES $PROFILE_ARGS -- ${SERVICES[@]+"${SERVICES[@]}"}
 # Every add-on service compose renders must run exactly its verified pin
 # (require_addon_pins above exported them); empty render = refusal. Dist only.
 # Rendered with the SAME --profile flags `up` gets: without them compose can
@@ -273,6 +274,35 @@ PROFILE_ARGS="$PROFILE_ARGS $(monitoring_profile_args)"
 # on one only the launcher's own profile defines).
 # shellcheck disable=SC2086
 dist_assert_addon_refs $COMPOSE_FILES $PROFILE_ARGS || exit 1
+
+# restart_recreate_on_cpu SERVICE... — recreate the embedder (and its door when
+# named) from the CPU definition (lib-restart.sh restart_embedder_needs_cpu),
+# record it, and heal a container left Created. A subshell: a refusal's `exit`
+# leaves only this, and the caller restarts the other services. Non-zero (said)
+# when it did not work.
+restart_recreate_on_cpu() (
+    ui_note "$_EMBED: recreating it on CPU instead of restarting it"
+    restart_require_lock || exit 1
+    start_inputs_label_for_up "$@" || exit 1
+    # shellcheck disable=SC2086
+    check_bind_sources --no-deps "$@" || exit 1
+    docker compose $COMPOSE_FILES $PROFILE_ARGS up -d --no-build --no-deps --force-recreate "$@" || {
+        _rc=$?
+        start_inputs_discard_state
+        ui_failed "compose failed (exit $_rc) recreating $* on CPU; the other services are restarted"
+        exit "$_rc"
+    }
+    start_inputs_commit_state
+    compose_record_gpu . named 0 "$_EMBED" || :
+    # shellcheck disable=SC2046
+    NOO_CREATED_GUARD_SERVICES="$*" noo_created_guard $(noo_stack_ps_ids "$@")
+    # shellcheck disable=SC2086
+    [ -z "$(restart_not_running $COMPOSE_FILES $PROFILE_ARGS -- "$@")" ] || {
+        ui_failed "not running after recreating $* on CPU; the other services are restarted"
+        exit 1
+    }
+)
+_embed_failed=""   # what restart_recreate_on_cpu did not recreate, for the last line
 
 if [ ${#SERVICES[@]} -eq 0 ]; then
     ui_phase "Stack"
@@ -296,11 +326,21 @@ if [ ${#SERVICES[@]} -eq 0 ]; then
         compose_active_services $COMPOSE_FILES $PROFILE_ARGS
         ACTIVE_SVCS="$COMPOSE_OUT"
         GPU_SCALE=""
+        GPU_WANTED_SVCS="$ACTIVE_SVCS"   # what the GPU record is judged on
         if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia; then
             if printf '%s\n' "$ACTIVE_SVCS" | grep -qx nvidia-exporter; then
                 GPU_SCALE="--scale nvidia-exporter=0"
                 ACTIVE_SVCS="$(printf '%s\n' "$ACTIVE_SVCS" | grep -vx nvidia-exporter)"
                 echo "  (no nvidia container runtime — skipping noo-nvidia-exporter)"
+            fi
+            GPU_WANTED_SVCS="$ACTIVE_SVCS"
+        elif compose_gpu_lost; then
+            # As noomesh-start.sh: the exporter could only fail, and nothing
+            # below waits for it.
+            if printf '%s\n' "$ACTIVE_SVCS" | grep -qx nvidia-exporter; then
+                GPU_SCALE="--scale nvidia-exporter=0"
+                ACTIVE_SVCS="$(printf '%s\n' "$ACTIVE_SVCS" | grep -vx nvidia-exporter)"
+                echo "  (the GPU cannot be read — skipping noo-nvidia-exporter)"
             fi
         fi
         AGENT_SCALE=""
@@ -326,6 +366,7 @@ if [ ${#SERVICES[@]} -eq 0 ]; then
         # shellcheck disable=SC2086
         check_bind_sources --no-deps $ACTIVE_SVCS || exit 1
         noo_compose_up_isolating_stuck compose $COMPOSE_FILES $PROFILE_ARGS up -d --no-build --force-recreate $GPU_SCALE $AGENT_SCALE $ADDON_HOLD_SCALE || _up_rc=$?
+        compose_record_gpu . all "${_up_rc:-0}" "$GPU_WANTED_SVCS" || :
         if [ "${_up_rc:-0}" -ne 0 ] && [ "${_up_rc:-0}" -ne "$NOO_EXIT_STACK_PARTIAL" ]; then start_inputs_discard_state; exit "$_up_rc"; fi
         start_inputs_commit_state
         # Report, never reap: a container no compose file of this install declares
@@ -341,26 +382,62 @@ if [ ${#SERVICES[@]} -eq 0 ]; then
         # Exit 75 comes AFTER the add-on stop and its refused-add-on report below.
         [ "${_up_rc:-0}" -eq "$NOO_EXIT_STACK_PARTIAL" ] && _partial_names="${NOO_ISOLATED_SERVICES:-a held service}${NOO_EXCLUDED_SERVICES:+ $NOO_EXCLUDED_SERVICES}"
     else
+        # The embedder is recreated on CPU first when it has to be, together
+        # with its door: restarting the door alone restarts the embedder a
+        # second time. Neither is then in the restart below, nor the exporter
+        # when the card is lost.
+        _plain_svcs=(); _plain_skip=""
+        # shellcheck disable=SC2086
+        if compose_embedder_on_cpu; then
+            compose_active_services $COMPOSE_FILES $PROFILE_ARGS
+            GPU_WANTED_SVCS="$COMPOSE_OUT"
+            if printf '%s\n' "$GPU_WANTED_SVCS" | grep -qx "$_EMBED"; then
+                if restart_embedder_needs_cpu $COMPOSE_FILES $PROFILE_ARGS; then
+                    _plain_skip="$_EMBED $_EMBED_DOOR"
+                    restart_recreate_on_cpu "$_EMBED_DOOR" "$_EMBED" || _embed_failed="$_EMBED_DOOR and $_EMBED"
+                elif [ -n "$(restart_container_of "$_EMBED" $COMPOSE_FILES $PROFILE_ARGS)" ]; then
+                    compose_record_gpu . named 0 "$_EMBED" || :
+                fi
+            fi
+            if compose_gpu_lost && printf '%s\n' "$GPU_WANTED_SVCS" | grep -qx nvidia-exporter; then
+                _plain_skip="$_plain_skip nvidia-exporter"
+                # Only one that is there was left out: a host without the
+                # NVIDIA runtime has none.
+                if [ -n "$(restart_container_of nvidia-exporter $COMPOSE_FILES $PROFILE_ARGS)" ]; then
+                    echo "  (the GPU cannot be read — skipping noo-nvidia-exporter)"
+                    compose_record_gpu . restart 0 nvidia-exporter || :
+                fi
+            fi
+            while IFS= read -r _s; do
+                case " $_plain_skip " in *" $_s "*) continue ;; esac
+                [ -n "$_s" ] && _plain_svcs+=("$_s")
+            done <<EOF_PLAIN
+$GPU_WANTED_SVCS
+EOF_PLAIN
+        fi
         # A container Docker does not answer for would hang `compose restart`
         # as it hung the 2026-11-25 one: it and the services linked to it are
         # left out, everything else is restarted by stage (the data stores
         # and the bus first, each waited for, then the rest by dependency
         # layer), and the launcher exits $NOO_EXIT_STACK_PARTIAL after.
         if [ -n "$NOO_ISOLATED_SERVICES" ]; then
-            # shellcheck disable=SC2086
-            noo_staged_restart $(docker compose $COMPOSE_FILES $PROFILE_ARGS config --services 2>/dev/null) || {
+            # shellcheck disable=SC2046,SC2086
+            [ ${#_plain_svcs[@]} -gt 0 ] || _plain_svcs=($(docker compose $COMPOSE_FILES $PROFILE_ARGS config --services 2>/dev/null))
+            noo_staged_restart ${_plain_svcs[@]+"${_plain_svcs[@]}"} || {
                 _rc=$?
                 ui_close_failed "compose failed (exit $_rc) restarting the stack"
                 exit "$_rc"
             }
             _partial_names="${NOO_ISOLATED_SERVICES}${NOO_EXCLUDED_SERVICES:+ $NOO_EXCLUDED_SERVICES}"
         else
-            docker compose $COMPOSE_FILES $PROFILE_ARGS restart || {
+            docker compose $COMPOSE_FILES $PROFILE_ARGS restart ${_plain_svcs[@]+"${_plain_svcs[@]}"} || {
                 _rc=$?
                 ui_close_failed "compose failed (exit $_rc) restarting the stack"
                 exit "$_rc"
             }
         fi
+        # shellcheck disable=SC2086
+        restart_clear_recorded $COMPOSE_FILES $PROFILE_ARGS
     fi
     # Add-ons refused this start (require_addon_pins): a container left from
     # an earlier start must not keep running. Only services the add-on OWNS
@@ -433,7 +510,25 @@ EOF_HELD
             FORCE_RECREATE=true
         fi
     fi
-    RESTART_RC=0
+    # An embedder made for the GPU is recreated on CPU, and only it: every
+    # other service named restarts as usual. Naming its door restarts the
+    # embedder too, so then both are recreated.
+    _recreated=" "; _restart_svcs=("${SERVICES[@]}")
+    # shellcheck disable=SC2086
+    if [ "$FORCE_RECREATE" != true ] && printf '%s\n' "${SERVICES[@]}" | grep -qxE "$_EMBED|$_EMBED_DOOR" \
+        && restart_embedder_needs_cpu $COMPOSE_FILES $PROFILE_ARGS; then
+        _recreated=" $_EMBED "; _both="$_EMBED"
+        if printf '%s\n' "${SERVICES[@]}" | grep -qx "$_EMBED_DOOR"; then
+            _recreated=" $_EMBED_DOOR $_EMBED "; _both="$_EMBED_DOOR and $_EMBED"
+        fi
+        # shellcheck disable=SC2086
+        restart_recreate_on_cpu $_recreated || _embed_failed="$_both"
+        _restart_svcs=()
+        for _s in "${SERVICES[@]}"; do
+            case "$_recreated" in *" $_s "*) ;; *) _restart_svcs+=("$_s") ;; esac
+        done
+    fi
+    RESTART_RC=0; _gpu_seen=""
     if [ "$FORCE_RECREATE" = true ]; then
         # --no-deps: "restart THESE" must not recreate half the stack via
         # depends_on; --no-build: a restart never compiles anything.
@@ -451,9 +546,10 @@ EOF_HELD
         # for it and exits 0. Create it (--no-deps, as a recreate would);
         # restart the rest.
         # shellcheck disable=SC2086
-        MISSING="$(restart_missing $COMPOSE_FILES $PROFILE_ARGS -- "${SERVICES[@]}" | tr '\n' ' ')"
+        MISSING="$(restart_missing $COMPOSE_FILES $PROFILE_ARGS -- ${_restart_svcs[@]+"${_restart_svcs[@]}"} | tr '\n' ' ')"
+        _gpu_seen="$MISSING"
         _present=()
-        for _s in "${SERVICES[@]}"; do
+        for _s in ${_restart_svcs[@]+"${_restart_svcs[@]}"}; do
             case " $MISSING " in *" $_s "*) ;; *) _present+=("$_s") ;; esac
         done
         if [ -n "${MISSING// /}" ]; then
@@ -483,15 +579,38 @@ EOF_HELD
     fi
     # Compose exiting 0 is not "restarted": every service named must be
     # running now, or the restart failed and says which.
+    # An embedder whose recreate failed is already said, and fails the run below.
+    _want_up=("${SERVICES[@]}")
+    [ -z "$_embed_failed" ] || _want_up=(${_restart_svcs[@]+"${_restart_svcs[@]}"})
     # shellcheck disable=SC2086
-    NOT_RUNNING="$(restart_not_running $COMPOSE_FILES $PROFILE_ARGS -- "${SERVICES[@]}" | tr '\n' ' ')"
+    NOT_RUNNING="$(restart_not_running $COMPOSE_FILES $PROFILE_ARGS -- ${_want_up[@]+"${_want_up[@]}"} | tr '\n' ' ')"
     if [ -n "${NOT_RUNNING// /}" ]; then
         ui_close_failed "not running after the restart: ${NOT_RUNNING% }"
         ui_note "see why: noo stack status, then the service's logs" >&2
         exit 1
     fi
+    # The record follows what was created here, and an embedder that is on CPU
+    # already; any other container restarted as it was.
+    if [ "$FORCE_RECREATE" = true ]; then
+        _gpu_seen="${SERVICES[*]}"
+    elif [ -z "$_embed_failed" ] && printf '%s\n' "${SERVICES[@]}" | grep -qx "$_EMBED" && compose_embedder_on_cpu; then
+        _gpu_seen="$_gpu_seen $_EMBED"
+    fi
+    [ -z "${_gpu_seen// /}" ] || compose_record_gpu . named 0 "$_gpu_seen" || :
+    # shellcheck disable=SC2086
+    restart_clear_recorded $COMPOSE_FILES $PROFILE_ARGS
 fi
 
+if [ -n "$_embed_failed" ]; then
+    _except="${_dropped:-}${_partial_names:-}"
+    ui_close_failed "$_embed_failed could not be recreated on CPU (above); the other services were restarted${_except:+, except the held $_except}"
+    if [ -n "${NOO_ADDONS_REFUSED:-}" ]; then
+        ui_warned "add-on(s) ${NOO_ADDONS_REFUSED//,/, } were refused: NOT running"
+        addons_report_refused
+    fi
+    ui_note "see why: noo stack status, then the service's logs" >&2
+    exit 1
+fi
 if [ -n "${_dropped:-}${_partial_names:-}" ]; then
     # Held or linked to a held container (lib-stuck-container.sh): said last,
     # after the add-on report, then exit 75 ("up except ...").

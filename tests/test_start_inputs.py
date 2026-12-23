@@ -900,8 +900,8 @@ def test_every_up_outside_a_start_is_labelled(script: Path) -> None:
 
 def test_restart_commits_its_state_only_after_a_good_up() -> None:
     text = "\n".join(_code_lines(RESTART))
-    assert text.count("start_inputs_label_for_up") == 3, "the full, the named and the missing-container `up`"
-    assert text.count("start_inputs_commit_state") == 3 and text.count("start_inputs_discard_state") == 3
+    assert text.count("start_inputs_label_for_up") == 4, "the full, the CPU embedder's, the named and the missing-container `up`"
+    assert text.count("start_inputs_commit_state") == 4 and text.count("start_inputs_discard_state") == 4
 
 
 def test_label_for_up_never_forces_and_appends_the_override(tmp_path: Path) -> None:

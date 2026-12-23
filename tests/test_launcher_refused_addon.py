@@ -197,6 +197,7 @@ def _restart(tmp: Path, lock: str, pins: str = PINS, rhold_overlay: str = RHOLD_
     env = {
         "PATH": f"{bindir}:{os.environ['PATH']}",
         "HOME": str(tmp),
+        "NOO_NVIDIA_SMI_PATHS": "",
         "LOGF": str(tmp / "log"),
         "ENVDUMP": str(tmp / "env-at-up"),
         "UPARGS": str(tmp / "up-args"),

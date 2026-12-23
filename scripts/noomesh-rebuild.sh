@@ -313,6 +313,8 @@ NO_CACHE=""
 
 # The file list has ONE home.
 . "$(dirname "$0")/lib-compose.sh"
+. "$(dirname "$0")/lib-stuck-container.sh"   # _noo_bounded, for compose_gpu_notice
+_compose_gpu_probe   # in THIS shell, so every later question reuses the answer
 COMPOSE_FILES="$(compose_file_args .)"
 # Composed add-on overlays read NOO_ADDON_IMAGE_<NAME> (no tag fallback):
 # a rebuild is a dev start, so they get the dev build's names here
@@ -431,6 +433,9 @@ for svc in ${SERVICES[@]}; do
         PROFILE_ARGS="$PROFILE_ARGS --profile $p"
     fi
 done
+# The start at the end is the whole stack's, whatever is rebuilt.
+# shellcheck disable=SC2086
+[ "$START_STACK" != true ] || compose_gpu_notice $COMPOSE_FILES $PROFILE_ARGS
 
 # evolve profile (set by the addons map above; empty when off)
 
@@ -675,6 +680,26 @@ if [ "$START_STACK" = true ]; then
     # recreated alongside the gateway; it no longer exists — access is
     # tailnet/LAN only.)
     RECREATE_SERVICES="${SERVICES[@]}"
+    # As noomesh-start.sh: a lost card, or a Docker without the NVIDIA runtime,
+    # leaves the exporter out of both `up`s, and only the lost card is
+    # something to record. The scale flag names it only when this profile set
+    # runs it: compose refuses it otherwise.
+    GPU_SCALE=""
+    # shellcheck disable=SC2086
+    compose_active_services $COMPOSE_FILES $PROFILE_ARGS
+    GPU_WANTED_SVCS="$COMPOSE_OUT"
+    _skip_exporter=""
+    if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia; then
+        _skip_exporter="no nvidia container runtime"
+    elif compose_gpu_lost; then
+        _skip_exporter="the GPU cannot be read"
+    fi
+    if [ -n "$_skip_exporter" ] && printf '%s\n' "$GPU_WANTED_SVCS" ${RECREATE_SERVICES} | grep -qx nvidia-exporter; then
+        RECREATE_SERVICES="$(printf '%s\n' ${RECREATE_SERVICES} | grep -vx nvidia-exporter | tr '\n' ' ')" || :
+        if printf '%s\n' "$GPU_WANTED_SVCS" | grep -qx nvidia-exporter; then GPU_SCALE="--scale nvidia-exporter=0"; fi
+        [ "$_skip_exporter" = "the GPU cannot be read" ] || GPU_WANTED_SVCS="$(printf '%s\n' "$GPU_WANTED_SVCS" | grep -vx nvidia-exporter)" || :
+        echo "  ($_skip_exporter — skipping noo-nvidia-exporter)"
+    fi
 
     echo "Recreating services: ${RECREATE_SERVICES}"
     # shellcheck disable=SC2086
@@ -688,8 +713,14 @@ if [ "$START_STACK" = true ]; then
     addons_stop_leftovers addons_stop_disabled || exit 1
     # Every service: the blanket `up` below applies the labels to all of them.
     start_inputs_label_for_up || exit 1
-    check_bind_sources ${RECREATE_SERVICES} || exit 1
-    docker compose $COMPOSE_FILES $PROFILE_ARGS up -d --force-recreate ${RECREATE_SERVICES}
+    if [ -n "${RECREATE_SERVICES// /}" ]; then
+        check_bind_sources ${RECREATE_SERVICES} || exit 1
+        docker compose $COMPOSE_FILES $PROFILE_ARGS up -d --force-recreate ${RECREATE_SERVICES} || {
+            _up_rc=$?
+            compose_record_gpu . all "$_up_rc" "$GPU_WANTED_SVCS" || :
+            exit "$_up_rc"
+        }
+    fi
 
     # Opt-out enforcement — same as noomesh-start.sh.
     if [ "${TRELLION_STOP_ON_OFF:-}" = "1" ]; then
@@ -706,8 +737,11 @@ if [ "$START_STACK" = true ]; then
     # BLANKET up is scaled — an explicit `noo stack rebuild node-agent` above
     # still honours a deliberate request for the containerised shape.
     echo "Ensuring all services are running..."
-    check_bind_sources --skip node-agent || exit 1
-    docker compose $COMPOSE_FILES $PROFILE_ARGS up -d --scale node-agent=0 $ADDON_HOLD_SCALE
+    _up_rc=0
+    check_bind_sources --skip node-agent ${GPU_SCALE:+--skip nvidia-exporter} || exit 1
+    docker compose $COMPOSE_FILES $PROFILE_ARGS up -d --scale node-agent=0 $GPU_SCALE $ADDON_HOLD_SCALE || _up_rc=$?
+    compose_record_gpu . all "$_up_rc" "$GPU_WANTED_SVCS" || :
+    [ "$_up_rc" -eq 0 ] || exit "$_up_rc"
     start_inputs_commit_state
     # Report, never reap: a container no compose file of this install declares
     # (186b). Exit status unchanged; `--remove-orphans` is not passed to any `up`.
