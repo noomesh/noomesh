@@ -62,6 +62,7 @@ const NAMED: &[Named] = &[
     ("caller_assertion.rs", "TTL_SECS", 60.0, "Protocol", "how long a caller assertion sent to a bridged MCP server stays valid: the bound on a copied token, not a poll"),
     ("config.rs", "default_drives_poll_interval", 300.0, "ExternalPoll", "a drive does not tell us when a file changes, so it is listed on this period"),
     ("config.rs", "default_folders_poll_interval", 60.0, "ExternalPoll", "a watched folder does not tell us when a file changes, so it is listed on this period"),
+    ("config.rs", "default_gpu_recovery_interval_secs", 60.0, "Resync", "the controller node's heartbeat wakes the GPU recovery check; this look finds what the host helper reports while no beat arrives. An operator setting (gpu_recovery), default pinned here"),
     ("config.rs", "default_placement_stuck_interval_secs", 300.0, "Resync", "a placement its node reports not running is found on this period; the node going wrong is no event. An operator setting (alerts), default pinned here"),
     ("config.rs", "default_seat_display_debounce_secs", 300.0, "Debounce", "a seat display down this long pages, so a roll or bundle apply that restarts it never does. An operator setting (alerts), default pinned here"),
     ("config.rs", "default_seat_watch_interval_secs", 60.0, "Resync", "a seat's last heartbeat is looked at on this period; a seat going quiet is no event. An operator setting (alerts), default pinned here"),

@@ -788,6 +788,7 @@ pub(crate) async fn chat_completion_on_node(
     // 240s: edge nodes are slow — host9 (gemma-4-E2B on a Pi) needs
     // ~40s for even one-word replies, so 60s failed any real prompt
     // with a misleading "backend unreachable" (reqwest timeout).
+    let _call = crate::coordinator::classes::OpenCall::open(base_url, backend_type);
     let mut span = crate::request_trace::backend_span(backend_type, model, &url, crate::request_trace::SpanEnd::Body);
     let req = crate::node_link::backend_request(reqwest::Method::POST, &url, backend_type)
         .json(&body)
@@ -1748,6 +1749,7 @@ async fn native_inference_stream(
     // Add X-Noo-Backend hint for node-agent proxy URLs.
     let mut span =
         crate::request_trace::backend_span(&backend.backend_type, &backend.model, &url, crate::request_trace::SpanEnd::Stream);
+    let call = crate::coordinator::classes::OpenCall::open(&backend.url, &backend.backend_type);
     let req = crate::node_link::backend_stream(reqwest::Method::POST, &url, &backend.backend_type)
         .json(&body);
     let req = crate::request_trace::propagate(req, span.as_ref());
@@ -1774,8 +1776,8 @@ async fn native_inference_stream(
                 chat_counters: None,
             };
             let stream = crate::usage::tap_stream(resp.bytes_stream(), usage_ctx);
-            // The backend span ends with the stream it answered.
-            let body = Body::from_stream(crate::request_trace::hold_until_dropped(stream, span));
+            // The backend span, and the open call, end with the stream it answered.
+            let body = Body::from_stream(call.hold(crate::request_trace::hold_until_dropped(stream, span)));
 
             axum::response::Response::builder()
                 .status(200)

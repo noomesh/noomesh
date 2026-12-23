@@ -390,6 +390,13 @@ impl EmbeddingEndpoint {
         texts: &[String],
         timeout: Duration,
     ) -> Result<Vec<Vec<f64>>, EmbedError> {
+        let cands = self.candidates(state).await;
+        self.embed_over(&BALANCER, cands, texts, timeout).await
+    }
+
+    /// Every target an embed may go to: the mesh nodes, then the static
+    /// endpoints.
+    async fn candidates(&self, state: &crate::state::AppState) -> Vec<Candidate> {
         let mesh = crate::routes::external::mesh_targets(state, "embed", "embed", 5).await;
         let statics = self.static_endpoints();
         let mut cands: Vec<Candidate> = Vec::with_capacity(mesh.len() + statics.len());
@@ -398,7 +405,13 @@ impl EmbeddingEndpoint {
             cands.push(Candidate::Mesh(t, declared));
         }
         cands.extend(statics.into_iter().map(Candidate::Static));
-        self.embed_over(&BALANCER, cands, texts, timeout).await
+        cands
+    }
+
+    /// Whether one of `cands` that is not the stack's own embedder embeds now.
+    async fn others_answer(&self, cands: Vec<Candidate>, own: &str) -> bool {
+        let others: Vec<Candidate> = cands.into_iter().filter(|c| !is_stack_embedder(&c.key(), own)).collect();
+        !others.is_empty() && self.embed_over(&EmbedBalancer::for_asking(), others, &[ASK_TEXT.to_string()], ASK_LIMIT).await.is_ok()
     }
 
     /// Embed with an EXPLICIT model over the mesh pool only (i150): no static
@@ -486,6 +499,9 @@ impl EmbeddingEndpoint {
             let c = &cands[idx];
             let key = &keys[idx];
             let _inflight = balancer.begin(key);
+            // A question of the gateway's own is not use, and its failure is
+            // an answer, not a fault to log.
+            let _in_use = (!balancer.asking).then(|| TargetUse::open(key));
             let res = match c {
                 Candidate::Mesh(t, _) => self.embed_via_mesh(&t.url, &t.headers, texts, timeout).await,
                 Candidate::Static(ep) => ep.embed_retrying_transport(texts, timeout).await,
@@ -538,6 +554,10 @@ impl EmbeddingEndpoint {
                 }
                 Err(e) => {
                     balancer.failed(key, now_secs());
+                    if balancer.asking {
+                        last = Some(format!("{key}: {e}"));
+                        continue;
+                    }
                     match EMBED_NODE_FAIL.should_log(key, now_secs()) {
                         Some(suppressed) => tracing::warn!(
                             node = %key, error = %e, suppressed,
@@ -551,6 +571,9 @@ impl EmbeddingEndpoint {
                     last = Some(format!("{key}: {e}"));
                 }
             }
+        }
+        if balancer.asking {
+            return Err(EmbedError::Unavailable(format!("no target answered (last {})", last.unwrap_or_else(|| "unknown".into()))));
         }
         match EMBED_NODE_FAIL.should_log(ALL_NODES_KEY, now_secs()) {
             Some(suppressed) => tracing::warn!(
@@ -662,6 +685,94 @@ impl EmbeddingEndpoint {
             _ => format!("{}/health", self.url),
         }
     }
+}
+
+/// What the two questions below embed, and how long they wait for it.
+const ASK_TEXT: &str = "ready";
+const ASK_LIMIT: Duration = Duration::from_secs(10);
+
+/// Per target key: requests open to it, and when one last began or ended
+/// (unix seconds). Every embed sent through [`EmbeddingEndpoint::embed_over`]
+/// for a caller is in here. Not in here: the gateway's own short questions
+/// (below, and the endpoint checks of the embedding-spaces view and the start),
+/// and what another service sends to an embedder itself.
+static TARGET_USE: LazyLock<Mutex<HashMap<String, (usize, u64)>>> = LazyLock::new(Default::default);
+
+/// One open request to a target; dropping it ends it.
+struct TargetUse(String);
+
+impl TargetUse {
+    fn open(key: &str) -> Self {
+        let mut m = TARGET_USE.lock().unwrap_or_else(|e| e.into_inner());
+        let u = m.entry(key.to_string()).or_default();
+        *u = (u.0 + 1, now_secs());
+        Self(key.to_string())
+    }
+}
+
+impl Drop for TargetUse {
+    fn drop(&mut self) {
+        let mut m = TARGET_USE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(u) = m.get_mut(&self.0) {
+            *u = (u.0.saturating_sub(1), now_secs());
+        }
+    }
+}
+
+/// Is this URL the door of the stack's own embedder, the compose service
+/// `ollama-embed`? (`ollama-embed-cpu` is another container.)
+pub(crate) fn is_stack_embedder_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| u.host_str().is_some_and(|h| h.ends_with("ollama-embed")))
+}
+
+/// Is this target the stack's own embedder, or possibly it? The agent of the
+/// controller's own node (`own`) may pass an embed on to that container.
+fn is_stack_embedder(key: &str, own: &str) -> bool {
+    match key.strip_prefix("static:") {
+        Some(url) => is_stack_embedder_url(url),
+        None => key == own,
+    }
+}
+
+/// Requests open to the stack's own embedder, and when one last began or ended
+/// (unix seconds, 0 = never since the gateway started).
+pub(crate) fn stack_embedder_use(own: &str) -> (usize, i64) {
+    let m = TARGET_USE.lock().unwrap_or_else(|e| e.into_inner());
+    m.iter()
+        .filter(|(k, _)| is_stack_embedder(k, own))
+        .fold((0, 0), |(open, last), (_, u)| (open + u.0, last.max(u.1 as i64)))
+}
+
+/// Does a target other than the stack's own embedder embed now, for every
+/// embedding space? Asked by sending each one a short text.
+pub(crate) async fn another_target_answers(state: &crate::state::AppState, own: &str) -> bool {
+    let base = resolve();
+    let mut spaces: Vec<EmbeddingEndpoint> = crate::embedding_spaces::all()
+        .into_iter()
+        .map(|s| EmbeddingEndpoint { model: s.model, dims: s.dims.unwrap_or(0), ..base.clone() })
+        .collect();
+    if spaces.is_empty() {
+        spaces.push(base);
+    }
+    for ep in &spaces {
+        let cands = ep.candidates(state).await;
+        if !ep.others_answer(cands, own).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Does the stack's own embedder embed now? `None` when the gateway has no
+/// endpoint for it.
+pub(crate) async fn stack_embedder_answers() -> Option<bool> {
+    let ep = resolve();
+    let ours: Vec<Candidate> =
+        ep.static_endpoints().into_iter().filter(|e| is_stack_embedder_url(&e.url)).map(Candidate::Static).collect();
+    if ours.is_empty() {
+        return None;
+    }
+    Some(ep.embed_over(&EmbedBalancer::for_asking(), ours, &[ASK_TEXT.to_string()], ASK_LIMIT).await.is_ok())
 }
 
 /// Format an embedding as a pgvector literal: `[0.1,0.2,...]`.
@@ -793,6 +904,8 @@ pub(crate) struct EmbedBalancer {
     learned_dim: std::sync::atomic::AtomicU64,
     slots: usize,
     admission_wait: Duration,
+    /// For a question of the gateway's own ("does it embed now?").
+    asking: bool,
 }
 
 /// Releases the admission slot when the request ends.
@@ -835,6 +948,10 @@ impl EmbedBalancer {
         Self::with_limits(EMBED_SLOTS_PER_TARGET, EMBED_ADMISSION_WAIT)
     }
 
+    fn for_asking() -> Self {
+        Self { asking: true, ..Self::new() }
+    }
+
     pub(crate) fn with_limits(slots: usize, admission_wait: Duration) -> Self {
         Self {
             admitted: AtomicUsize::new(0),
@@ -842,6 +959,7 @@ impl EmbedBalancer {
             learned_dim: std::sync::atomic::AtomicU64::new(0),
             slots,
             admission_wait,
+            asking: false,
             inflight: Mutex::new(HashMap::new()),
             cooling_until: Mutex::new(HashMap::new()),
             served: Mutex::new(HashMap::new()),
@@ -1012,6 +1130,75 @@ mod tests {
 
     fn texts() -> Vec<String> {
         vec!["hello".to_string()]
+    }
+
+    /// The embedder that gets replaced is never counted as "another target".
+    #[test]
+    fn the_stack_embedder_is_told_from_every_other_target() {
+        for ours in ["static:https://noo-stunnel-ollama-embed:11434", "static:http://ollama-embed:11434", "ctrl"] {
+            assert!(is_stack_embedder(ours, "ctrl"), "{ours}");
+        }
+        for other in ["static:https://noo-stunnel-ollama-embed-cpu:11434", "static:https://stunnel-ollama:11434", "static:not a url", "node_a"] {
+            assert!(!is_stack_embedder(other, "ctrl"), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_target_that_is_not_the_stack_embedder_and_embeds_counts() {
+        let (good, _) = server(200).await;
+        let (bad, _) = server(500).await;
+        let ep = ollama("http://unused");
+        assert!(ep.others_answer(vec![mesh("ctrl", &good), mesh("node_a", &good)], "ctrl").await);
+        assert!(!ep.others_answer(vec![mesh("ctrl", &good)], "ctrl").await, "the only target is the one to be replaced");
+        assert!(!ep.others_answer(vec![mesh("ctrl", &good), mesh("node_a", &bad)], "ctrl").await, "the other one does not embed");
+        assert!(!ep.others_answer(Vec::new(), "ctrl").await);
+    }
+
+    /// The embed server answers only when the test lets it, so "open" is seen
+    /// however slow the machine is.
+    #[tokio::test]
+    async fn a_request_to_the_embedder_is_in_use_while_open_and_dated_after() {
+        let (came, go) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let (c2, g2) = (came.clone(), go.clone());
+        let app = axum::Router::new().fallback(axum::routing::post(move |axum::Json(_): axum::Json<Value>| {
+            let (came, go) = (c2.clone(), g2.clone());
+            async move {
+                came.notify_one();
+                go.notified().await;
+                // The shape a node agent answers in, which a mesh target is.
+                axum::Json(json!({"data": [{"index": 0, "embedding": [0.5, 0.25]}], "model": "harrier"}))
+            }
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let own = "node-in-use-test";
+        assert_eq!(stack_embedder_use(own), (0, 0), "never used");
+        let long = Duration::from_secs(60);
+        let task = tokio::spawn(async move {
+            ollama("http://unused").embed_over(&EmbedBalancer::new(), vec![mesh(own, &url)], &texts(), long).await
+        });
+        tokio::time::timeout(long, came.notified()).await.expect("the request reaches the server");
+        assert_eq!(stack_embedder_use(own).0, 1, "open");
+        let before = now_secs() as i64;
+        go.notify_one();
+        let answer = task.await.expect("the embed task does not panic");
+        assert_eq!(answer.expect("the embedder's answer is read"), [[0.5, 0.25]]);
+        let (open, last) = stack_embedder_use(own);
+        assert_eq!(open, 0, "ended");
+        assert!(last >= before, "dated when it ended: {last}");
+    }
+
+    #[tokio::test]
+    async fn a_question_of_the_gateway_is_not_use() {
+        let (url, seen) = server(200).await;
+        let ep = ollama("http://unused");
+        assert!(ep.embed_over(&EmbedBalancer::for_asking(), vec![mesh("node-asked-test", &url)], &texts(), T).await.is_ok());
+        assert_eq!(seen.lock().unwrap().len(), 1, "it was asked");
+        assert_eq!(stack_embedder_use("node-asked-test"), (0, 0));
+        let (bad, _) = server(500).await;
+        let e = ep.embed_over(&EmbedBalancer::for_asking(), vec![mesh("node-asked-test", &bad)], &texts(), T).await.unwrap_err();
+        assert!(e.to_string().contains("no target answered"), "{e}");
     }
 
     // Both ollama paths must ask for the small context window; without it

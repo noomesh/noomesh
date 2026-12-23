@@ -204,8 +204,9 @@ exits 0 once the rest is up. On the standalone profile the main embedder
 more slowly. A controller profile has no `ollama-embed`, and its GPU tier
 services are not started while the card cannot be read. Reboot the host to get
 the GPU back, then run `noo stack start`: once the card answers, that start puts
-the embedder back on the GPU and brings the exporter up. Until such a start or
-a `gpu-recover` (below) runs, the embedder stays on CPU.
+the embedder back on the GPU and brings the exporter up. If the card answers
+again without such a start, the gateway moves both back by itself
+([below](#how-the-gateway-moves-them-back)).
 
 `noo stack restart` recreates an embedder made for the GPU on CPU and restarts
 the other services as they are. If the embedder cannot be recreated, the others
@@ -222,7 +223,8 @@ the card is lost are not in it.
 
 `noo-hostd` on the controller has an operation, `gpu-recover`, that puts the
 recorded `nvidia-exporter` and `ollama-embed` back on the GPU without a whole
-start. It runs when a command file asks for it. From the install directory:
+start. It runs when a command file asks for it. The gateway writes that file
+once the card answers; to ask yourself, from the install directory:
 
 ```sh
 f=.noo-host-spool/gpu-recover-$(date +%s)
@@ -261,6 +263,63 @@ tell an embedder the move took down from one you stopped since: for up to 24
 hours, a stopped embedder is started again on CPU. The move is dropped instead
 when it began more than 24 hours ago, when the stack is down, or when the
 embedder is no longer a service of the stack.
+
+#### How the gateway moves them back
+
+The controller's node reports its card in every heartbeat, and each heartbeat
+makes the gateway look. It asks for a `gpu-recover` when all of this holds:
+
+- `nvidia-exporter` or `ollama-embed` is recorded as without the GPU;
+- the last 4 heartbeats all reported a card that answers and is not lent,
+  yielded or being drained;
+- no `gpu-recover` is queued or running, and no move is unresolved;
+- for the embedder: another embed target answers for every embedding space, or
+  the embedder has had no embed request from the gateway for 60 seconds. It also
+  waits while the embedder's container, or an `ollama` on the controller's node,
+  is answering a chat the gateway sent. The gateway waits however long that
+  takes. When the wait begins before `noo-hostd` picked the request up, the
+  request is taken back. It is also taken back when `noo-hostd` stops reporting,
+  as it does during a long operation such as a backup, and made again after.
+
+To find out whether another target answers, the gateway sends it a short text,
+again at each look while it waits; that can load the embedding model there.
+
+Some work can still fail during the move:
+
+- work that reaches the embedder without the gateway, which is not seen: embeds
+  that another service sends to it directly, and chats sent by a harness on a
+  node;
+- a chat or an embed that begins after `noo-hostd` picked the request up.
+  `noo-hostd` does not look at chats, and until the embedder restarts there can
+  be 2 seconds until the request is picked up, up to a minute for the check of
+  the card and up to 5 minutes for the restart of `nvidia-exporter`.
+
+After a try that ends `fell_back` or `failed` it waits 1 minute, then 5; after
+3 such tries in a row it stops and sends an alert. It starts again when the card
+is lost once more, a service is newly recorded, or the host restarts. Six such
+tries in 24 hours also stop it, and a new loss does not lift that: it starts
+again when the first of them is a day old, or the host restarts. An answer that
+changed nothing is not a try: after `busy` it asks again in 1, 5 and then every
+15 minutes, after `still_lost` in 15, 30 and then every 60. The tries are read
+from the results in `.noo-host-spool`, and the time of the last loss is kept in
+Redis, so a gateway restart does not begin the count again. When the results
+cannot be read, it does not ask.
+
+After a move it asks the embedder for an embedding and alerts when none comes
+within 5 minutes. When a move has not ended after 10 minutes, or left the
+embedder down, it alerts that the embedder may not be running. That alert stays
+until a result says where the embedder runs or it embeds, also when `noo-hostd`
+no longer tries: after 24 hours it drops a move without looking. An embedder that
+`NOO_COMPOSE_GPU=0` keeps on CPU is left there, and one alert says so. Other
+recorded services stay in the alert, for a person.
+
+You get a message when services run without the GPU, when they are back (with the
+time the embedder was down), when the card has been back for 4 hours and the
+gateway still waits, and when moving them back did not work: see
+[Monitoring](../monitoring.md#alert-rules). The numbers are settings:
+[`gpu_recovery`](../../reference/config.md#gpu_recovery--moving-gpu-services-back-gateway).
+
+#### Choosing CPU or GPU yourself
 
 To run the embedder without the GPU on purpose, start with `NOO_COMPOSE_GPU=0`
 in the environment (`NOO_COMPOSE_GPU=0 noo stack start`). The embedder is then
@@ -370,6 +429,24 @@ then `noo stack start` starts the held services.
   `gpu_recover_pending` (`service`, `since` in unix seconds, 0 when unknown) is
   a move of the embedder that is going on or unresolved; it is absent when there
   is none. `noo-hostd` retries an unresolved move every 5 minutes.
+- **The gateway asks for `gpu-recover` itself** once the card answers, so do not
+  queue one while it does. `GET /api/mesh/operations` has its last decision in
+  `gpu_recovery`: `state` (`none`, `waiting`, `running`, `gave_up`, `off` for
+  `NOO_COMPOSE_GPU=0`, `not_recoverable` when only other services are recorded,
+  `unknown` with `why: helper_not_reporting` when `noo-hostd` is not reporting,
+  and then only `checked_at` beside them), `why` when it waits
+  (`counting_readings`, `card_lost`, `card_not_measured`, `card_lent_or_yielded`,
+  `no_card_report`, `chat_open`, `embeds_in_use`, `no_other_embed_target`,
+  `waiting_to_retry` with `retry_at`, `unfinished_move` with
+  `move_unresolved_since`, `left_alone`, `spool_unreadable`, `not_queued`),
+  `waiting_since` (since when the card is back and something else is in the way),
+  `services`, `good_readings` in a row of `good_readings_needed`, `failed_tries`
+  of `max_tries` and `failed_tries_24h` of `max_tries_24h` (both `null` when this
+  look did not read the results), `embedder_answers` (`null` when it was not
+  asked: only after a move, or while an alert about it is open), the `last` result
+  and `checked_at` (unix seconds of the look). It is `null` until the
+  first look after a gateway start. On `gave_up`, read `last` and
+  report it; on `unfinished_move`, check that `ollama-embed` runs.
 - **A GPU that did not answer at start** holds only the GPU services: the
   launcher exits 75, `noo upgrade --stack` reports "stack up except
   <service>", and verify's `GPU services` row stays FAIL. A host reboot
