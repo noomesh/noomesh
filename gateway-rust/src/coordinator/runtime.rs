@@ -187,6 +187,14 @@ impl<'a> InProcessRuntime<'a> {
     pub(crate) fn new(state: &'a AppState) -> Self {
         Self { state }
     }
+
+    /// Whether a running account turn may still write to its conversation:
+    /// it is that account's. Any other writer is not asked.
+    async fn may_write(&self, conversation_id: &str) -> Result<bool> {
+        let Some(account) = crate::conversation_owner::turn_account(conversation_id, None) else { return Ok(true) };
+        let id = crate::session::stored_conversation_id(conversation_id);
+        Ok(crate::repo::conversations::exists_for(&self.state.db, &id, Some(&account)).await?)
+    }
 }
 
 impl TaskRuntime for InProcessRuntime<'_> {
@@ -287,10 +295,14 @@ impl HarnessRuntime for InProcessRuntime<'_> {
     }
 
     async fn save_message(&self, conversation_id: &str, role: &str, content: &str, metadata: Option<&Value>, user_id: Option<&str>) -> Result<()> {
+        if let Some(account) = crate::conversation_owner::turn_account(conversation_id, user_id) {
+            return crate::session::save_own_message(&self.state.db, conversation_id, role, content, metadata, &account).await;
+        }
         crate::session::save_message(&self.state.db, conversation_id, role, content, metadata, user_id).await
     }
 
     async fn update_conversation_metadata(&self, conversation_id: &str, metadata: &Value) -> Result<()> {
+        anyhow::ensure!(self.may_write(conversation_id).await?, "the conversation is not this account's");
         crate::session::update_conversation_metadata(&self.state.db, conversation_id, metadata).await
     }
 
@@ -377,6 +389,17 @@ impl HarnessRuntime for InProcessRuntime<'_> {
     }
 
     async fn record_tool_call(&self, conversation_id: &str, tool_name: &str, arguments: &Value, success: bool, output: &str, error: Option<&str>, elapsed_ms: u64) {
+        match self.may_write(conversation_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(tool = tool_name, "tool_record.skipped: the conversation is not this account's");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(tool = tool_name, error = %e, "tool_record.skipped: cannot read whose the conversation is");
+                return;
+            }
+        }
         super::agent_loop::record_tool_call(self.state, conversation_id, tool_name, arguments, success, output, error, elapsed_ms).await
     }
 

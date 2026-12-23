@@ -66,32 +66,35 @@ async fn claim_ownership(state: &AppState, conversation_id: &str) {
 }
 
 /// Get session from cache or load from DB. Updates last_access timestamp.
+/// The cache and the owner key name a conversation by its stored id, whatever
+/// spelling the caller has.
 pub(super) async fn get_or_load_session(
     state: &AppState,
     conversation_id: &str,
     channel: &str,
 ) -> Session {
+    let stored = session::stored_conversation_id(conversation_id);
     // Ownership first: a cached copy is only ours to trust if no other
     // process has served this conversation since we cached it.
     let owner = match state.redis.as_ref() {
-        Some(redis) => redis.get_string(&format!("{OWNER_KEY_PREFIX}{conversation_id}")).await,
+        Some(redis) => redis.get_string(&format!("{OWNER_KEY_PREFIX}{stored}")).await,
         None => None,
     };
     if !cache_trustworthy(owner.as_deref(), instance_id()) {
         let mut cache = state.session_cache.write().await;
-        if cache.remove(conversation_id).is_some() {
+        if cache.remove(&stored).is_some() {
             tracing::info!(
                 conversation = %conversation_id, owner = owner.as_deref().unwrap_or("?"),
                 "session_cache.dropped_after_foreign_owner"
             );
         }
     }
-    claim_ownership(state, conversation_id).await;
+    claim_ownership(state, &stored).await;
 
     // Check cache first
     {
         let mut cache = state.session_cache.write().await;
-        if let Some(cached) = cache.get_mut(conversation_id) {
+        if let Some(cached) = cache.get_mut(&stored) {
             cached.last_access = Instant::now();
             return cached.session.clone();
         }
@@ -113,9 +116,10 @@ pub(super) async fn get_or_load_session(
 /// Evicts least-recently-used entries first if the cache is at capacity —
 /// guard-rails the cache from growing unboundedly under bursty traffic.
 pub(super) async fn cache_session(state: &AppState, conversation_id: &str, session: Session) {
+    let stored = session::stored_conversation_id(conversation_id);
     let max_count = session_cache_max_count();
     let mut cache = state.session_cache.write().await;
-    if cache.len() >= max_count && !cache.contains_key(conversation_id) {
+    if cache.len() >= max_count && !cache.contains_key(&stored) {
         // Evict the single least-recently-used entry. With TTL + this cap,
         // memory stays bounded under any traffic pattern.
         if let Some((evict_id, _)) = cache
@@ -127,7 +131,7 @@ pub(super) async fn cache_session(state: &AppState, conversation_id: &str, sessi
             tracing::debug!(evicted = %evict_id, cap = max_count, "session_cache.lru_evicted");
         }
     }
-    cache.insert(conversation_id.to_string(), crate::state::CachedSession {
+    cache.insert(stored, crate::state::CachedSession {
         session,
         last_access: Instant::now(),
     });

@@ -1674,6 +1674,9 @@ mod tests {
 /// POST /api/agent/run — run one task under a role (or auto-classify).
 async fn agent_run(
     State(state): State<Arc<AppState>>,
+    actor: Option<Extension<crate::auth::AuthActor>>,
+    cluster: Option<Extension<ClusterNode>>,
+    consumer: Option<Extension<crate::service_keys::Consumer>>,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
     let prompt = body
@@ -1687,13 +1690,26 @@ async fn agent_run(
     let cid = body
         .get("conversation_id")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("agent-run-{}", &uuid_hex()[..12]));
+    // The caller's own conversation, whatever id it presented.
+    let caller = crate::conversation_owner::TurnCaller::of(
+        actor.as_ref().map(|Extension(a)| a),
+        cluster.as_ref().map(|Extension(c)| c),
+        consumer.as_ref().map(|Extension(c)| c),
+    );
+    let conversation = match crate::conversation_owner::turn_conversation(&state, &caller, Some(&cid)).await {
+        Ok(c) => c,
+        Err(e) => return crate::conversation_owner::unavailable(&e),
+    };
 
-    match crate::agent_roles::run_agent(&state, prompt, role, &cid).await {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(e)).into_response(),
-    }
+    let (status, mut answer) = match conversation.scope(crate::agent_roles::run_agent(&state, prompt, role, &conversation.stored)).await {
+        Ok(v) => (StatusCode::OK, v),
+        Err(e) => (StatusCode::BAD_REQUEST, e),
+    };
+    conversation.show(&mut answer);
+    (status, Json(answer)).into_response()
 }
 
 /// POST /api/agents/collaborate — run one task through several roles.

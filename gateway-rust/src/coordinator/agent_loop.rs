@@ -1283,7 +1283,7 @@ const LOG_CONVERSATION_ID_MAX: usize = 64;
 /// so a caller cannot grow log volume or put control characters into a line
 /// through it. What the coordinator ACCEPTS is unchanged: this is the logged
 /// form only. A UUID or a `cf-<hex>` id is logged as sent.
-fn log_conversation_id(raw: &str) -> String {
+pub(crate) fn log_conversation_id(raw: &str) -> String {
     raw.chars()
         .take(LOG_CONVERSATION_ID_MAX)
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-') { c } else { '_' })
@@ -2497,7 +2497,7 @@ async fn run_streaming_on_bound<R: HarnessRuntime, S: crate::websocket::TurnSink
     // (`log_conversation_id`), so a log reader can match every loop line to
     // its turn. The session store keys the coerced form
     // (`session::coerce_conversation_id`, a UUIDv5 of the raw id).
-    let turn_conv = log_conversation_id(conversation_id);
+    let turn_conv = log_conversation_id(&crate::conversation_owner::shown(conversation_id));
     let mut usage = UsageStats::default();
 
     // 1. Resolve backend — pass user's model preference for targeted routing
@@ -2637,7 +2637,7 @@ async fn run_streaming_on_bound<R: HarnessRuntime, S: crate::websocket::TurnSink
     let mut recall_status: Option<super::context::RecallStatus> = None;
     let abc_ctx: Option<String> = if !dropped.is_empty() {
         let mut s = String::new();
-        if let Some(outline) = build_history_summary(&dropped, conversation_id) {
+        if let Some(outline) = build_history_summary(&dropped, &turn_conv) {
             s.push_str("\n\n");
             s.push_str(&outline);
         }
@@ -2737,8 +2737,11 @@ async fn run_streaming_on_bound<R: HarnessRuntime, S: crate::websocket::TurnSink
         record_layer_chars(rt.metrics(), "retrieved_data_frame", f).await;
     }
 
+    let stored_conv = Some(log_conversation_id(conversation_id)).filter(|s| *s != turn_conv);
     tracing::info!(
         conversation_id = %turn_conv,
+        // Only when it differs from the id the caller presented.
+        stored_conversation_id = stored_conv.as_deref(),
         has_rag = has_rag,
         has_memory = has_memory,
         has_channel = has_channel,
@@ -3836,7 +3839,7 @@ async fn run_inner_bound<R: HarnessRuntime>(
     // (`log_conversation_id`), so a log reader can match every loop line to
     // its turn. The session store keys the coerced form
     // (`session::coerce_conversation_id`, a UUIDv5 of the raw id).
-    let turn_conv = log_conversation_id(conversation_id);
+    let turn_conv = log_conversation_id(&crate::conversation_owner::shown(conversation_id));
     let mut usage = UsageStats::default();
 
     // Resolve backend — pass user's model preference for targeted routing
@@ -3951,7 +3954,7 @@ async fn run_inner_bound<R: HarnessRuntime>(
     let mut recall_status: Option<super::context::RecallStatus> = None;
     let abc_ctx: Option<String> = if !dropped_run.is_empty() {
         let mut s = String::new();
-        if let Some(outline) = build_history_summary(&dropped_run, conversation_id) {
+        if let Some(outline) = build_history_summary(&dropped_run, &turn_conv) {
             s.push_str("\n\n");
             s.push_str(&outline);
         }

@@ -1704,6 +1704,7 @@ mod tests {
             stream: false,
             token: TURN_TOKEN.into(),
             turn_id: None,
+            shown_conversation_id: None,
         };
         let e = run_turn_on(&ctx, &rail, &req, &crate::websocket::NullSink).await.unwrap_err();
         assert!(e.downcast_ref::<NeverReachedTheModel>().is_some(), "{e}");
@@ -1854,6 +1855,7 @@ mod tests {
             stream: false,
             token: TURN_TOKEN.into(),
             turn_id: None,
+            shown_conversation_id: None,
         };
         let e = run_turn_on(&ctx, &rail, &turn, &crate::websocket::NullSink).await.unwrap_err();
         assert!(e.to_string().contains("foreign CLIs never run unjailed"), "{e}");
@@ -2365,6 +2367,7 @@ mod tests {
             stream: true,
             token: TURN_TOKEN.into(),
             turn_id: None,
+            shown_conversation_id: None,
         };
         let r = run_turn_on(&ctx, &rail, &req, &crate::websocket::NullSink).await.unwrap();
         assert_eq!(r.response, "the answer is 42");
@@ -2452,6 +2455,7 @@ mod tests {
             stream: false,
             token: TURN_TOKEN.into(),
             turn_id: Some("turn-cancel".into()),
+            shown_conversation_id: None,
         };
         let reg = Arc::new(TurnRegistry::default());
         let slots = Arc::new(tokio::sync::Semaphore::new(1));

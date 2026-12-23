@@ -253,7 +253,7 @@ mod ratchet {
     ("routes/intelligence.rs", 19),
     ("routes/knowledge.rs", 5),
     ("routes/mcp_registry.rs", 11),
-    ("routes/memory.rs", 30),
+    ("routes/memory.rs", 28),
     ("routes/operator_certs.rs", 3),
     ("routes/ops.rs", 1),
     ("routes/other.rs", 1),

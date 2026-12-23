@@ -589,7 +589,7 @@ pub async fn run() -> Result<()> {
         if !crate::harness::egress_selftest::serving() {
             // Fail closed: the hold's latest check is not held. Busy: the gateway
             // runs the turn itself, outside this unit.
-            tracing::warn!(conversation = %req.conversation_id, "harness: egress hold not held; taking no turn until it is");
+            tracing::warn!(conversation = %coordinator::log_conversation_id(req.shown()), "harness: egress hold not held; taking no turn until it is");
             if let Some(reply) = msg.reply.clone() {
                 let _ = nats.publish(reply, serde_json::to_vec(&json!({"ack": false, "busy": true, "node": node, "egress": "not_held"})).unwrap_or_default().into()).await;
             }
@@ -598,7 +598,7 @@ pub async fn run() -> Result<()> {
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             // Full: say busy (a turn cannot wait, so the gateway runs it
             // itself, and its log says busy rather than dead).
-            tracing::info!(conversation = %req.conversation_id, "harness: at capacity; not taking this turn (busy)");
+            tracing::info!(conversation = %coordinator::log_conversation_id(req.shown()), "harness: at capacity; not taking this turn (busy)");
             if let Some(reply) = msg.reply.clone() {
                 let _ = nats.publish(reply, serde_json::to_vec(&json!({"ack": false, "busy": true, "node": node})).unwrap_or_default().into()).await;
             }
@@ -617,13 +617,14 @@ pub async fn run() -> Result<()> {
         turn_cancel::spawn_tracked(&running_turns, req.turn_id.clone(), driver.is_some(), permit, async move {
             // Our OWN node id on the subject — the grant is written against it.
             let sink = NatsTurnSink::new(nats.clone(), &node, &req.conversation_id);
-            let outcome = match driver.as_deref() {
+            // Log lines name the id the caller knows the conversation by.
+            let outcome = req.turn_conversation().scope(async { match driver.as_deref() {
                 // A vendor CLI's answer is one `content` at the end, then the
                 // result; while it runs, the model's text streams as
                 // `working` (i278 phase D).
                 Some(ctx) => crate::harness::driver::run_turn(ctx, client, &req, &sink).await,
                 None => run_turn(&gateway, client, pinned, &sink, &req).await,
-            };
+            } }).await;
             if let (Some(_), Ok(r), true) = (driver.as_deref(), &outcome, req.stream) {
                 let _ = sink.send_event("content", json!(r.response)).await;
             }
@@ -638,7 +639,7 @@ pub async fn run() -> Result<()> {
                     // forwards the error as before.
                     let retry_safe = e.downcast_ref::<crate::harness::driver::NeverReachedTheModel>().is_some()
                         || e.downcast_ref::<crate::harness::driver::RanOnlyReadTools>().is_some();
-                    tracing::error!(error = %e, conversation = %req.conversation_id, retry_safe, "harness: turn failed");
+                    tracing::error!(error = %e, conversation = %coordinator::log_conversation_id(req.shown()), retry_safe, "harness: turn failed");
                     let _ = sink.send_event("error", json!({"text": format!("{e}"), "retry_safe": retry_safe})).await;
                 }
             }

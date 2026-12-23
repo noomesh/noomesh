@@ -107,7 +107,9 @@ id in a subject has `.`, `*`, `>` and spaces replaced by `_`.
 `max_iterations`, `model` (optional), `user`, `enable_thinking` (default
 false), `role_prompt` (optional), `stream` (default false: send only the
 result), `token`, `turn_id` (optional; from 0.6.31, one random UUID per
-dispatch, used only to cancel the turn, see **Cancel** below).
+dispatch, used only to cancel the turn, see **Cancel** below),
+`shown_conversation_id` (optional: the id the caller knows the conversation by,
+when it is not `conversation_id`; a harness names it in its log lines).
 
 `TaskRequest` fields: `task_id`, `objective`, `conversation_id`,
 `thread_id`, `channel`, `user`, `model` (optional), `loops_done`,

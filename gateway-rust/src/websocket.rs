@@ -179,6 +179,8 @@ pub fn verify_ws_auth(params: &WsParams, jwt_secret: &str) -> Result<auth::Claim
 #[derive(Clone)]
 pub struct WsWriter {
     tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    /// `(stored, shown)`: see [`WsWriter::showing`].
+    shown: Option<std::sync::Arc<(String, String)>>,
 }
 
 impl WsWriter {
@@ -202,7 +204,7 @@ impl WsWriter {
                 }
             }
         });
-        (WsWriter { tx }, stream, handle)
+        (WsWriter { tx, shown: None }, stream, handle)
     }
 
     /// A writer with no socket behind it: its frames go to the returned
@@ -213,7 +215,15 @@ impl WsWriter {
     /// for a closed socket).
     pub fn detached() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Message>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
-        (WsWriter { tx }, rx)
+        (WsWriter { tx, shown: None }, rx)
+    }
+
+    /// This writer for one turn: a frame that names the turn's stored
+    /// conversation carries the id the client knows it by
+    /// (`conversation_owner::TurnConversation`).
+    pub(crate) fn showing(&self, turn: &crate::conversation_owner::TurnConversation) -> Self {
+        let shown = (turn.stored != turn.shown).then(|| std::sync::Arc::new((turn.stored.clone(), turn.shown.clone())));
+        WsWriter { tx: self.tx.clone(), shown }
     }
 
     /// Queue a JSON value as a text frame. Returns false when the
@@ -221,7 +231,15 @@ impl WsWriter {
     /// these are `async fn` purely so call sites keep the exact shape of
     /// the old socket helpers (`.await` on every send).
     pub async fn send_json(&self, value: &Value) -> bool {
-        match serde_json::to_string(value) {
+        let text = serde_json::to_string(value).and_then(|text| match self.shown.as_deref() {
+            Some((stored, shown)) if text.contains(stored.as_str()) => {
+                let mut v = value.clone();
+                crate::conversation_owner::show_in(&mut v, stored, shown);
+                serde_json::to_string(&v)
+            }
+            _ => Ok(text),
+        });
+        match text {
             Ok(text) => self.tx.send(Message::Text(text.into())).is_ok(),
             Err(_) => false,
         }
@@ -1307,5 +1325,32 @@ mod ws_ticket_tests {
             assert!(handler.contains(&format!("verify_ws_ticket(&params, \"{socket}\"")), "{socket}");
             assert!(!handler.contains("verify_ws_auth("), "{socket} must not take a JWT from its URL");
         }
+    }
+}
+
+#[cfg(test)]
+mod shown_conversation_tests {
+    use super::*;
+
+    /// A turn's frames name the conversation by the id the client presented.
+    #[tokio::test]
+    async fn a_turns_frames_carry_the_id_the_client_presented() {
+        let (w, mut rx) = WsWriter::detached();
+        let turn = crate::conversation_owner::TurnConversation { shown: "cli-1".into(), stored: "stored-1".into(), account: None };
+        let t = w.showing(&turn);
+        t.send_event("metadata", json!({"conversation_id": "stored-1", "model": "m"})).await;
+        t.clone().send_event("content", json!("hi")).await;
+        t.send_event("tool_call", json!({"name": "noo_coding_task", "arguments": {"conversation_id": "stored-1", "channel": "dashboard"}})).await;
+        t.send_event("tool_result", json!({"output": "{\"conversation_id\": \"stored-1\"}"})).await;
+        w.send_event("metadata", json!({"conversation_id": "other"})).await;
+        let mut got = Vec::new();
+        while let Ok(Message::Text(x)) = rx.try_recv() {
+            got.push(serde_json::from_str::<Value>(&x).unwrap());
+        }
+        assert_eq!(got[0], json!({"type": "metadata", "conversation_id": "cli-1", "model": "m"}));
+        assert_eq!(got[1], json!({"type": "content", "text": "hi"}));
+        assert_eq!(got[2]["arguments"], json!({"conversation_id": "cli-1", "channel": "dashboard"}));
+        assert_eq!(got[3]["output"], "{\"conversation_id\": \"cli-1\"}");
+        assert_eq!(got[4]["conversation_id"], "other");
     }
 }

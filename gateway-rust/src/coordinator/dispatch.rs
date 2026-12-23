@@ -60,6 +60,26 @@ pub struct TurnRequest {
     /// older gateway's request: the turn then cannot be cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    /// The id the caller knows the conversation by, when it is not
+    /// `conversation_id`: the turn's log lines name this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_conversation_id: Option<String>,
+}
+
+impl TurnRequest {
+    /// The id this turn's log lines name.
+    pub(crate) fn shown(&self) -> &str {
+        self.shown_conversation_id.as_deref().unwrap_or(&self.conversation_id)
+    }
+
+    /// The conversation the gateway resolved for this turn.
+    pub(crate) fn turn_conversation(&self) -> crate::conversation_owner::TurnConversation {
+        crate::conversation_owner::TurnConversation {
+            shown: self.shown().to_string(),
+            stored: self.conversation_id.clone(),
+            account: Some(self.user.clone()),
+        }
+    }
 }
 
 /// The subject a node's harness takes turns on.
@@ -545,6 +565,7 @@ pub async fn try_dispatch<S: TurnSink>(
     // accepted only there.
     let events = TurnEvents::subscribe(&state.nats, &node, conversation_id).await?;
     let turn_id = turn_cancel::new_turn_id();
+    let shown = crate::conversation_owner::shown(conversation_id);
     let req = TurnRequest {
         conversation_id: conversation_id.to_string(),
         prompt: prompt.to_string(),
@@ -557,6 +578,7 @@ pub async fn try_dispatch<S: TurnSink>(
         stream,
         token,
         turn_id: Some(turn_id.clone()),
+        shown_conversation_id: (shown != conversation_id).then(|| shown.clone()),
     };
     // From here the node may be running the turn. If this future is dropped
     // before the turn ends (tab closed, client gone, revoke) or the deadline
@@ -590,7 +612,7 @@ pub async fn try_dispatch<S: TurnSink>(
             return Ok(None);
         }
     };
-    tracing::info!(node = %node, kind = kind.as_deref().unwrap_or("?"), conversation = conversation_id, user, stream, "harness_dispatched");
+    tracing::info!(node = %node, kind = kind.as_deref().unwrap_or("?"), conversation = %super::log_conversation_id(&shown), user, stream, "harness_dispatched");
     // Say who is answering before the wait starts (i233 fix 3): a vendor
     // CLI turn can run for minutes, and a silent wait reads as a hang.
     sink.send_event("harness_dispatched", dispatched_event(&node, kind.as_deref())).await;
@@ -620,7 +642,7 @@ pub async fn try_dispatch<S: TurnSink>(
     if kind != HARNESS_RESULT_EVENT {
         let msg = terminal.get("text").and_then(|t| t.as_str()).unwrap_or("harness error");
         if crate::websocket::retry_safe(&terminal) {
-            tracing::warn!(node = %node, conversation = conversation_id, error = %msg, "harness dispatch: the node's CLI never reached its model; running the turn in process");
+            tracing::warn!(node = %node, conversation = %super::log_conversation_id(&shown), error = %msg, "harness dispatch: the node's CLI never reached its model; running the turn in process");
             return Ok(None);
         }
         return Err(anyhow!("harness on {node}: {msg}"));
@@ -665,6 +687,7 @@ mod tests {
             stream: true,
             token: "t".into(),
             turn_id: Some("t-1".into()),
+            shown_conversation_id: Some("cli-1".into()),
         };
         let back: TurnRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
         assert_eq!(back, req);
