@@ -32,6 +32,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -325,7 +326,9 @@ func newHTTPClientWithSetup(url string, headers map[string]string, hc *http.Clie
 // bridgeClient derives a bridged server's own HTTP client from the agent's
 // shared one: the same TLS material and dialer, no total timeout (a tool runs
 // as long as its caller asked; the call's context bounds it), and at most
-// `setup` to connect. `hc` itself is not changed.
+// `setup` to connect. It follows a redirect only within the origin of the
+// request's first address, and only one that keeps the method and the body
+// (307 and 308). `hc` itself is not changed.
 func bridgeClient(hc *http.Client, setup time.Duration) *http.Client {
 	var out http.Client
 	if hc != nil {
@@ -339,6 +342,12 @@ func bridgeClient(hc *http.Client, setup time.Duration) *http.Client {
 	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if r, ok := req.Context().Value(redirectedKey{}).(*atomic.Bool); ok {
 			r.Store(true)
+		}
+		if !withinOrigin(via[0].URL, req.URL) {
+			return otherOrigin(req.URL)
+		}
+		if code := req.Response.StatusCode; code != http.StatusTemporaryRedirect && code != http.StatusPermanentRedirect {
+			return &redirectError{fmt.Sprintf("%s: the server answered with HTTP %d, a redirect that would drop the request, so it was not followed", RedirectDropsRequest, code)}
 		}
 		return follow(req, via)
 	}
@@ -372,10 +381,50 @@ func bridgeClient(hc *http.Client, setup time.Duration) *http.Client {
 	return &out
 }
 
+// The names a redirect that was not followed is reported by.
+const (
+	// RedirectToOtherOrigin: it leaves the registered scheme, host or port.
+	RedirectToOtherOrigin = "redirect_to_other_origin"
+	// RedirectDropsRequest: a 301, 302 or 303, after which a POST becomes a
+	// GET with no body.
+	RedirectDropsRequest = "redirect_drops_request"
+	// TooManyRedirects: the tenth redirect of one request.
+	TooManyRedirects = "too_many_redirects"
+	// RedirectUnreadable: its target is not a URL.
+	RedirectUnreadable = "redirect_unreadable"
+)
+
+// redirectError: the server answered with a redirect that was not followed.
+// The text names no path, query or user name.
+type redirectError struct{ text string }
+
+func (e *redirectError) Error() string { return e.text }
+
+// otherOrigin refuses a redirect to `to`. The origin is quoted: the gateway
+// takes quoted http(s) addresses out of what a tool's caller reads, and the
+// sentence stands without it. The agent's log and server status keep it.
+func otherOrigin(to *url.URL) error {
+	origin := ""
+	if to.Host != "" && (to.Scheme == "http" || to.Scheme == "https") {
+		origin = fmt.Sprintf(" %q", truncate(to.Scheme+"://"+to.Host, 200))
+	}
+	return &redirectError{RedirectToOtherOrigin + ": the server answered with a redirect to another address" + origin +
+		", which is outside the registered one, so it was not followed"}
+}
+
+// withinOrigin reports whether `to` is on the origin of `from`. A user name
+// in `to` changes neither the host nor what is sent there: a relative
+// redirect keeps the one the server was registered with.
+func withinOrigin(from, to *url.URL) bool {
+	target := *to
+	target.User = nil
+	return SameOrigin(from.String(), target.String())
+}
+
 // tenRedirects is net/http's own rule for a client that names none.
 func tenRedirects(_ *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
+		return &redirectError{TooManyRedirects + ": the server answered with 10 redirects in a row"}
 	}
 	return nil
 }
@@ -409,6 +458,31 @@ func callerAssertionFrom(ctx context.Context) string {
 	return v
 }
 
+// sendError is a failed send as this agent reports it: without the address,
+// which can carry a token in its query, and marked when no server had the
+// request.
+func sendError(err error, redirected bool) error {
+	var refused *redirectError
+	if errors.As(err, &refused) {
+		return refused
+	}
+	var named *url.Error
+	if errors.As(err, &named) {
+		err = named.Err
+	}
+	// net/http has no type for this one, and its text repeats the target.
+	if strings.HasPrefix(err.Error(), "failed to parse Location header") {
+		return &redirectError{RedirectUnreadable + ": the server answered with a redirect to an address that is not a URL"}
+	}
+	// No connection for the first hop: no server had the request. Once a
+	// redirect was followed, the server that answered with it did.
+	var d *dialError
+	if errors.As(err, &d) && !redirected {
+		return &notStartedError{err}
+	}
+	return err
+}
+
 func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, error) {
 	b, err := json.Marshal(msg)
 	if err != nil {
@@ -418,7 +492,7 @@ func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, er
 	ctx = context.WithValue(ctx, redirectedKey{}, &redirected)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(b))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("the registered address is not a valid URL")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -443,13 +517,7 @@ func (c *httpClient) post(ctx context.Context, msg rpcRequest) (*rpcResponse, er
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		// No connection for the first hop: no server had the request. Once a
-		// redirect was followed, the server that answered with it did.
-		var d *dialError
-		if errors.As(err, &d) && !redirected.Load() {
-			return nil, &notStartedError{err}
-		}
-		return nil, err
+		return nil, sendError(err, redirected.Load())
 	}
 	defer resp.Body.Close()
 	if sent != "" && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest) {

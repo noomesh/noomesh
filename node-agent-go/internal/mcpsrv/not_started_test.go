@@ -71,21 +71,23 @@ func dialing(allowed func(addr string) bool) *http.Client {
 	}}
 }
 
-// The server had the call and answered it with a redirect to an address with
-// no connection: the tool may have run.
+// The server had the call and answered it with a redirect within its origin,
+// where no further connection is made: the tool may have run.
 func TestAFailedConnectionAfterARedirectMayHaveRun(t *testing.T) {
-	for _, status := range []int{302, 303, 307, 308} {
+	for _, status := range []int{307, 308} {
 		var calls atomic.Int32
+		var gone atomic.Bool
 		srv := toolServer(t, func(w http.ResponseWriter, _ *http.Request) {
 			calls.Add(1)
-			w.Header().Set("Location", "http://192.0.2.1:9/result")
+			gone.Store(true)
+			w.Header().Set("Location", "/result")
 			w.WriteHeader(status)
 		})
-		c := newHTTPClient(srv.URL, nil, dialing(func(addr string) bool { return addr != "192.0.2.1:9" }))
+		c := newHTTPClient(srv.URL, nil, dialing(func(string) bool { return !gone.Load() }))
 		err := callFor(t, c, 10*time.Second)
 		c.Close()
 		if !strings.Contains(err.Error(), "connection refused") {
-			t.Fatalf("%d: %v: want the failed connection of the second address", status, err)
+			t.Fatalf("%d: %v: want the failed second connection", status, err)
 		}
 		if NotStarted(err) || calls.Load() != 1 {
 			t.Errorf("%d: %v: not started = %v after %d call(s)", status, err, NotStarted(err), calls.Load())
@@ -93,23 +95,14 @@ func TestAFailedConnectionAfterARedirectMayHaveRun(t *testing.T) {
 	}
 }
 
-// A redirect is still followed, and only so far.
-func TestABridgedServersRedirectIsFollowed(t *testing.T) {
-	srv := toolServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"ok":true}}`)
-	})
-	front := httptest.NewServer(http.RedirectHandler(srv.URL+"/mcp/", http.StatusTemporaryRedirect))
-	defer front.Close()
-	c := newHTTPClient(front.URL+"/mcp", nil, nil)
-	defer c.Close()
-	if res, err := c.CallTool(context.Background(), "render", nil); err != nil || string(res) != `{"ok":true}` {
-		t.Fatalf("%s %v", res, err)
-	}
+// Redirects are followed only so far.
+func TestARedirectLoopEnds(t *testing.T) {
 	loop := httptest.NewServer(http.RedirectHandler("/", http.StatusTemporaryRedirect))
 	defer loop.Close()
 	l := newHTTPClient(loop.URL, nil, nil)
 	defer l.Close()
-	if err := callFor(t, l, 10*time.Second); !strings.Contains(err.Error(), "stopped after 10 redirects") {
+	l.initOK.Store(true)
+	if err := callFor(t, l, 10*time.Second); NotStarted(err) || !strings.Contains(err.Error(), TooManyRedirects) {
 		t.Fatal(err)
 	}
 }

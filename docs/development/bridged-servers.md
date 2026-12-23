@@ -81,6 +81,23 @@ A registration may not set the header `X-Noo-Caller-Assertion` itself, in any
 mode, and the node agent removes any copy of it before it sets its own. The
 node-local secret headers (`--header K=$NAME`) keep working unchanged alongside.
 
+**Redirects.** A bridged call follows a redirect only within the registered
+server's origin (the same scheme, host and port), and only a 307 or 308, which
+keep the method and the body. Register the server under the address it finally
+answers on: a proxy that answers `/mcp` with a 301 to `/mcp/` needs `/mcp/`, and
+a server that moves `http` to `https` needs the `https` address. Any other
+redirect fails the call:
+
+| Error | What the server answered |
+|---|---|
+| `redirect_to_other_origin` | a redirect to another scheme, host or port |
+| `redirect_drops_request` | a 301, 302 or 303 within its origin, after which the call would not be sent |
+| `too_many_redirects` | 10 redirects in a row |
+| `redirect_unreadable` | a redirect to something that is not a URL |
+
+The tool error does not name the other address. The operator reads its scheme,
+host and port in the hosting node's agent log (`noo cluster logs <node> agent`).
+
 ## Content a tool returns
 
 What the gateway hands the caller of a bridged tool, block by block:
@@ -325,18 +342,18 @@ changes something is not run twice by the gateway:
 | What happened on a node | Another node is tried |
 |---|---|
 | No connection to the node, or no way to reach it | yes |
-| The node says the server is not placed or not running there, its handshake failed, or nothing listens at its address | yes |
+| The node says the server is not placed or not running there, its handshake failed (a redirect that was not followed included), or nothing listens at its address | yes |
 | The node refused the request before running it (its size, its authorization, too many calls at once) | yes |
 | The call reached its deadline, or the node did not answer in time | no |
 | The connection to the node was lost once the request was on its way | no |
-| The server answered with a redirect, and there is no connection to the address it names | no |
+| The server answered the tool call with a redirect that was not followed, or that led to no connection | no |
 | The server answered with an error of its own (an HTTP error status, a JSON-RPC error) | no |
 | The reply was too large, or could not be read | no |
 
 Where no other node is tried because the call failed part-way, the caller gets
 that node's error as a tool error ending `'render' may have run there, so the
 call was not sent to another node`. Check whether the tool did its work before
-calling it again. The error does not repeat the node's or the server's address.
+calling it again. The error does not repeat the URL of the node or of the server.
 The gateway does not read a tool's `readOnlyHint` or
 `idempotentHint`: every tool is treated as one that must not run twice.
 

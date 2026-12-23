@@ -645,7 +645,13 @@ func (s *Supervisor) Call(ctx context.Context, id, tool string, args json.RawMes
 	if client == nil {
 		return nil, &notStartedError{fmt.Errorf("MCP server %q is not running: %s", id, lastErr)}
 	}
-	return client.CallTool(ctx, tool, args)
+	res, err := client.CallTool(ctx, tool, args)
+	var refused *redirectError
+	if errors.As(err, &refused) {
+		// What the caller reads leaves out the address; the operator needs it.
+		slog.Warn("mcpsrv.redirect_not_followed", "server", id, "error", err)
+	}
+	return res, err
 }
 
 // Close stops every live server (agent shutdown).
