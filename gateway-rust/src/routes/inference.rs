@@ -486,8 +486,8 @@ async fn native_inference_inner(
     }
     if unmet.is_some() || req.context == Some(false) {
         // Raw model call as this user. Auth lane is the
-        // route's own (a user-door JWT opens it); the `chat` consumer scope
-        // gates the `/v1/*` surface, not this one.
+        // route's own: a person's session opens it, and the auth layer asks an
+        // exchanged add-on token for its key's `chat` scope.
         let actor_sub = actor.as_ref().map(|Extension(a)| a.0.as_str());
         let (_, usage_actor) = bind_identity(
             actor_sub,
@@ -1437,8 +1437,7 @@ fn default_stream_channel() -> String { "api".to_string() }
 /// It lives under `/api/inference` on purpose: every gate keyed on that
 /// prefix (`CHAT_QUERY_PREFIXES`, `USER_READ_PREFIXES`) applies unchanged,
 /// a kiosk key is refused (no inference path is on its list), and an add-on
-/// token is a consumer only on `/v1/` and `/api/external/`, so here it is
-/// its user, exactly as on `/api/inference`.
+/// token needs its key's `chat` scope, exactly as on `/api/inference`.
 pub(crate) const CHAT_STREAM_PATH: &str = "/api/inference/chat";
 
 #[derive(Debug, Deserialize)]
@@ -1833,6 +1832,7 @@ mod identity_tests {
             user_scopes: Vec::new(),
             user_role: None,
             key_id: None,
+            account_disabled: false,
         }
     }
 
@@ -1964,6 +1964,7 @@ mod responses_route_tests {
             user_scopes: Vec::new(),
             user_role: None,
             key_id: None,
+            account_disabled: false,
         };
         assert!(!c.has_scope("chat"));
         let resp = forbidden_v1("chat");
