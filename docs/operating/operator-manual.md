@@ -736,6 +736,7 @@ Crash recovery: check Docker is up, `noo doctor docker`, then
 | `noo stack restart [--profile <p>] [--force] [<service>...]` | compose restart; `--force` recreates (`--no-deps` when services are named) |
 | `noo stack rebuild [<service>...] [--quick] [--no-cache] [--profile <p>] [--background]` | `scripts/noomesh-rebuild.sh`, or spool it to noo-hostd (`--background`) |
 | `noo stack rebuild-status [--follow]` | the newest background rebuild result and log |
+| `noo stack gpu-recover` | asks noo-hostd to put the recorded embedder and GPU exporter back on the GPU, and waits for the end |
 | `noo stack status` | `docker ps -a` filtered to `noo-` |
 | `noo stack logs [<service>...] [--follow] [--tail <n>]` | `docker logs` for one service, compose logs for several |
 | `noo stack clean [--volumes] [--images] [--all] [--deep] [--cache] [--hf-cache] [-y]` | `scripts/noomesh-clean.sh` |

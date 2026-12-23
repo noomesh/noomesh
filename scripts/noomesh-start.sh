@@ -1082,7 +1082,7 @@ require_compose_v2 || exit 1
     # fingerprinted. It wraps noo_compose_up_isolating_stuck: an unkillable
     # leftover container (lib-stuck-container.sh) must not abort the whole
     # `up`: everything else is started and the launcher exits
-    # $NOO_EXIT_STACK_PARTIAL (75) after the guard below has run.
+    # $NOO_EXIT_STACK_PARTIAL (75) after the guard and the add-on stops below.
     start_inputs_full_up $BUILD_FLAG $GPU_SCALE $AGENT_SCALE $ADDON_HOLD_SCALE || _up_rc=$?
     compose_record_gpu . all "${_up_rc:-0}" "$GPU_WANTED_SVCS" || :
     if [ "${_up_rc:-0}" -ne 0 ] && [ "${_up_rc:-0}" -ne "$NOO_EXIT_STACK_PARTIAL" ]; then exit "$_up_rc"; fi
@@ -1099,22 +1099,43 @@ require_compose_v2 || exit 1
     # while running the `standalone` profile) is removed, not `docker
     # start`-ed as if it were the wedge this guard exists for.
     NOO_CREATED_GUARD_SERVICES="$ACTIVE_SVCS" noo_created_guard $(noo_stack_ps_ids)
-    [ "${_up_rc:-0}" -eq "$NOO_EXIT_STACK_PARTIAL" ] && exit "$NOO_EXIT_STACK_PARTIAL"
+
+    # After a start that left a container out (75) a cleanup below that fails
+    # is said and does not take the place of that exit, which names what is
+    # held. After any other start its failure stops the launcher.
+    _cleanup_keeping_75() {
+        if [ "${_up_rc:-0}" -eq "$NOO_EXIT_STACK_PARTIAL" ]; then
+            "$@" || echo "WARNING: $1 did not finish (exit $?)" >&2
+        else
+            "$@"
+        fi
+    }
 
     # Opt-out enforcement: stop a leftover trellion from a previous
     # enabled run — `up` above ignores unselected profiles entirely.
     if [ "${TRELLION_STOP_ON_OFF:-}" = "1" ]; then
-        addons_compose_stop_intended "trellion is off" $COMPOSE_FILES -f "$(addons_trellion_overlay)" -- trellion
+        _cleanup_keeping_75 addons_compose_stop_intended "trellion is off" $COMPOSE_FILES -f "$(addons_trellion_overlay)" -- trellion
     fi
     # A lean install's Grafana, Loki or Tempo container from an earlier full
     # start (or an older noo's roll) is removed; `up` ignores it otherwise.
-    monitoring_remove_when_lean "$ACTIVE_SVCS"
+    _cleanup_keeping_75 monitoring_remove_when_lean "$ACTIVE_SVCS"
     # Add-ons refused this start (require_addon_pins): a container left from
     # an earlier start must not keep running. Only services an add-on OWNS
     # are stopped; a core service found stopped afterwards fails the start.
     addons_stop_leftovers addons_stop_refused || exit 1
     if [ "${VOICE_STOP_ON_OFF:-}" = "1" ]; then
-        addons_compose_stop_intended "voice is off" $COMPOSE_FILES -f "$(addons_voice_overlay)" -- whisper piper
+        _cleanup_keeping_75 addons_compose_stop_intended "voice is off" $COMPOSE_FILES -f "$(addons_voice_overlay)" -- whisper piper
+    fi
+    # Exit 75 comes AFTER the add-on stops, and names a refused add-on as a
+    # whole start does: `noo upgrade` goes on from a start that only the GPU
+    # held. Before the model pull below, whose `docker exec` could wait on a
+    # held container.
+    if [ "${_up_rc:-0}" -eq "$NOO_EXIT_STACK_PARTIAL" ]; then
+        if [ -n "${NOO_ADDONS_REFUSED:-}" ]; then
+            ui_close_warned "Services started WITHOUT add-on(s) ${NOO_ADDONS_REFUSED//,/, }: refused, NOT running"
+            addons_report_refused
+        fi
+        exit "$NOO_EXIT_STACK_PARTIAL"
     fi
 else
     # Specific services requested — auto-detect profiles

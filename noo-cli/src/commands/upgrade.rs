@@ -45,6 +45,7 @@
 //! CONTENT (`phase_src` at the bottom of this file).
 
 use std::process::Command;
+use crate::commands::gpu_recover;
 use crate::host_exec::which;
 use crate::output::{fail, ExitCode};
 use crate::release_fetch::{self, FetchError};
@@ -956,6 +957,9 @@ fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_over
     let mut rc = 0;
     let mut failed_stage = "";
     let mut roll_started: Option<i64> = None;
+    // How the roll left the stack: said when it is up, and once more when the
+    // whole run ends.
+    let mut rolled = RollVerdict::default();
     let mut roll_baseline = crate::commands::cluster_verify::restart_loops::Baseline::default();
     // The node-image staging started inside upgrade_stack (overlapping the
     // launcher). It is joined AFTER the gateway health wait below, so the
@@ -978,7 +982,7 @@ fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_over
         // The containers the launcher stops on purpose are recorded here, so
         // the gate never reads one as a crash of the roll.
         let stops = launcher_stops_file(g);
-        let (stack_rc, run) = upgrade_stack(g, tag_override, force, skip_gw_key_check, allow_downgrade, recreate, stops.as_ref().map(|(_, f)| f.as_path()))?;
+        let (stack_rc, run, gpu) = upgrade_stack(g, tag_override, force, skip_gw_key_check, allow_downgrade, recreate, stops.as_ref().map(|(_, f)| f.as_path()))?;
         if let Some((dir, file)) = stops {
             match crate::commands::cluster_verify::restart_loops::read_intended(&file) {
                 Ok(s) => roll_baseline.1 = s,
@@ -990,6 +994,11 @@ fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_over
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+        // A container the GPU holds is down for that reason, not a crash.
+        roll_baseline.1.0.extend(gpu.held().iter().map(|h| {
+            (h.id.clone(), crate::commands::cluster_verify::restart_loops::HELD_BY_GPU.to_string())
+        }));
+        rolled = gpu;
         rc = stack_rc;
         staging = run;
         if rc != 0 {
@@ -1109,7 +1118,132 @@ fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_over
             println!("{}", ui::note(h));
         }
     }
+    match closing(rc, &rolled, g.json, phased || ui::quiet()) {
+        Closing::Nothing => {}
+        Closing::Json(v) => println!("{v}"),
+        // --quiet drops every other line of a roll that worked, not this one.
+        Closing::Warn { line, .. } if ui::quiet() => ui::say_err(&ui::status_line(Glyph::Warn, &line)),
+        Closing::Warn { line, next } => {
+            ui::close_warned(&line);
+            if next {
+                ui::guide(&rolled.next_steps());
+            }
+        }
+    }
     Ok(rc)
+}
+
+/// How the launcher left the stack.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum RollVerdict {
+    #[default]
+    Clean,
+    /// Up, with these services without the GPU; `held` are the containers that
+    /// are down for it.
+    Degraded { services: Vec<gpu_recover::NoGpu>, held: Vec<gpu_recover::Hold> },
+    /// Up, but the launcher's record cannot be read: which services run
+    /// without the GPU is not known, beyond the held ones.
+    Unknown { why: String, held: Vec<gpu_recover::Hold> },
+    /// Not up: the roll stops here.
+    Stop { message: String, hint: &'static str },
+}
+
+/// The roll's decision, from the launcher's exit, its report of what it left
+/// out and its record of the services without the GPU. Pure.
+fn roll_verdict(code: Option<i32>, report: &str, record: Result<Vec<gpu_recover::NoGpu>, String>, tag: &str) -> RollVerdict {
+    let Some(held) = gpu_recover::launcher_settled(code, report) else {
+        return if code == Some(LAUNCHER_EXIT_STACK_PARTIAL) {
+            RollVerdict::Stop { message: stuck_stack_message(report, tag), hint: "noo upgrade --stack   # after the reboot" }
+        } else {
+            let message = format!("launcher exited with {} twice; the pin IS moved to {tag}", code.unwrap_or(-1));
+            RollVerdict::Stop { message, hint: "noo stack logs" }
+        };
+    };
+    match record {
+        Err(why) => RollVerdict::Unknown { why, held },
+        Ok(r) => {
+            let services = gpu_recover::degraded_after(r, &held);
+            if services.is_empty() { RollVerdict::Clean } else { RollVerdict::Degraded { services, held } }
+        }
+    }
+}
+
+impl RollVerdict {
+    fn held(&self) -> &[gpu_recover::Hold] {
+        match self {
+            RollVerdict::Degraded { held, .. } | RollVerdict::Unknown { held, .. } => held,
+            RollVerdict::Clean | RollVerdict::Stop { .. } => &[],
+        }
+    }
+
+    /// The services known to run without the GPU.
+    fn services(&self) -> Vec<gpu_recover::NoGpu> {
+        match self {
+            RollVerdict::Degraded { services, .. } => services.clone(),
+            RollVerdict::Unknown { held, .. } => gpu_recover::degraded_after(Vec::new(), held),
+            RollVerdict::Clean | RollVerdict::Stop { .. } => Vec::new(),
+        }
+    }
+
+    /// What a stack that is up lacks, to follow "stack now on <tag>, "; `None`
+    /// when it lacks nothing.
+    fn lacks(&self) -> Option<String> {
+        let known = gpu_recover::words(&self.services());
+        match self {
+            RollVerdict::Clean | RollVerdict::Stop { .. } => None,
+            RollVerdict::Degraded { .. } => Some(format!("without the GPU: {known}")),
+            RollVerdict::Unknown { why, .. } => {
+                let known = if known.is_empty() { known } else { format!("; {known}") };
+                Some(format!("but it cannot be told which services run without the GPU ({why}){known}"))
+            }
+        }
+    }
+
+    /// The `--json` line of a run whose stack is up and lacks something.
+    /// `unknown`: why the services are not all known, else null.
+    fn json(&self, line: &str) -> serde_json::Value {
+        let unknown = if let RollVerdict::Unknown { why, .. } = self { Some(why) } else { None };
+        serde_json::json!({"gpu_degraded": {
+            "services": self.services().iter().map(gpu_recover::NoGpu::json).collect::<Vec<_>>(),
+            "unknown": unknown,
+            "warnings": [line],
+            "next": self.next_steps().iter().map(|(cmd, _)| crate::output::next_cmd(cmd, &[])).collect::<Vec<_>>(),
+        }})
+    }
+
+    /// What to run once the GPU answers again. `noo stack gpu-recover` moves
+    /// two services only, so it is offered when one of them is known to be
+    /// without the GPU.
+    fn next_steps(&self) -> Vec<(&'static str, &'static str)> {
+        let mut next = vec![("noo stack start", gpu_recover::REBOOTED)];
+        if gpu_recover::any_recoverable(&self.services()) {
+            next.insert(0, ("noo stack gpu-recover", "once the GPU answers: puts the embedder and the GPU exporter back on it"));
+        }
+        next
+    }
+}
+
+/// How a whole run ends when its stack lacks something.
+#[derive(Debug, PartialEq)]
+enum Closing {
+    Nothing,
+    Json(serde_json::Value),
+    /// `next`: with the commands to run. A run that stopped has its own.
+    Warn { line: String, next: bool },
+}
+
+/// The last word of a run on its stack. `said_again`: the run had more to say
+/// after "stack now on <tag>", or that line was not shown. Pure.
+fn closing(rc: i32, rolled: &RollVerdict, json: bool, said_again: bool) -> Closing {
+    let Some(lacks) = rolled.lacks() else { return Closing::Nothing };
+    let line = format!("the stack is up, {lacks}");
+    if json {
+        Closing::Json(rolled.json(&line))
+    } else if said_again {
+        Closing::Warn { line, next: rc == 0 }
+    } else {
+        Closing::Nothing
+    }
 }
 
 /// The gateway's MCP tool-catalogue digest (`/health`, authenticated).
@@ -1300,7 +1434,7 @@ fn reconcile_addon_nats_principals(g: &Globals, root: &std::path::Path) {
 /// The phase functions follow, in list order.
 fn upgrade_stack(g: &Globals, tag_override: Option<&str>, force: bool, skip_gw_key_check: bool, allow_downgrade: bool,
     recreate: bool, stops: Option<&std::path::Path>)
-    -> Result<(i32, Option<crate::commands::image_stage::StageRun>), Unhandled>
+    -> Result<(i32, Option<crate::commands::image_stage::StageRun>, RollVerdict), Unhandled>
 {
     // What and whether: nothing below writes anything.
     let root = standalone_root(g);
@@ -2047,6 +2181,9 @@ fn reapply_meaning(force_recreate: bool) -> &'static str {
 
 /// Run the launcher (one retry, never for the partial-stack exit), then settle.
 /// Hands the node-image staging run back on success; joins it on the failure paths.
+/// A stack that is up except services the GPU holds is a success with a
+/// warning ([`gpu_recover::launcher_settled`]); the services left without the
+/// GPU are handed back too.
 ///
 /// Relaunch. The tag is passed EXPLICITLY in the child environment:
 /// The CLI loads .env into its own process env at startup
@@ -2057,7 +2194,7 @@ fn reapply_meaning(force_recreate: bool) -> &'static str {
 /// Command printed "✓ stack now on v0.1.76" — a false success on the
 /// Exact hotfix the operator was waiting for.
 fn launch_stack(g: &Globals, roll: &Roll, staging: crate::commands::image_stage::StageRun, stops: Option<&std::path::Path>)
-    -> Result<(i32, Option<crate::commands::image_stage::StageRun>), Unhandled>
+    -> Result<(i32, Option<crate::commands::image_stage::StageRun>, RollVerdict), Unhandled>
 {
     let root = &roll.root;
     let tag = &roll.tag;
@@ -2105,17 +2242,25 @@ fn launch_stack(g: &Globals, roll: &Roll, staging: crate::commands::image_stage:
     // summary line (errors pass through verbatim). --verbose and --json keep
     // the live stream.
     let launch = || -> std::io::Result<std::process::ExitStatus> {
+        // The launcher appends: each launch is judged by its own report.
+        let _ = std::fs::remove_file(&stuck_report);
         let mut c = build_launch();
         if g.verbose || g.json {
             return c.status();
         }
         let (status, tally, tail) = crate::onboard::sh::run_summarised(c)?;
+        // A launcher that failed is never silent: its last lines, unfiltered,
+        // even the ones the summary absorbed. A stack that is up except what
+        // the GPU holds is not one: the close names what it lacks.
+        let said = std::fs::read_to_string(&stuck_report).unwrap_or_default();
+        let (mark, lines) = crate::onboard::sh::run_words(status.code(), &said, tally.failed(), &tail, "noo upgrade --stack --verbose");
         for s in [tally.pull_summary(), tally.summary()].into_iter().flatten() {
-            if status.success() && tally.failed() == 0 { ui::done(&s); } else { ui::failed(&s, None); }
+            match mark {
+                Glyph::Ok => ui::done(&s),
+                Glyph::Warn => ui::warned(&s),
+                _ => ui::failed(&s, None),
+            }
         }
-        // A launcher that exits non-zero is never silent: its last lines,
-        // unfiltered, even the ones the summary absorbed.
-        let lines = crate::onboard::sh::failure_tail(status.success(), &tail, "noo upgrade --stack --verbose");
         if let Some((head, rest)) = lines.split_first() {
             ui::failed(&format!("the launcher exited {}: {head}", status.code().map_or("by a signal".to_string(), |c| c.to_string())), None);
             for l in rest {
@@ -2140,8 +2285,16 @@ fn launch_stack(g: &Globals, roll: &Roll, staging: crate::commands::image_stage:
     // arms below join it themselves: a detached thread could be killed
     // mid-export by the process exit, and fail() exits.
     let mut staging = Some(staging);
-    match status {
-        Ok(s) if s.success() => {
+    let report = std::fs::read_to_string(&stuck_report).unwrap_or_default();
+    // A stack that is up, all of it or all but services the GPU holds, is a
+    // roll that went through: the rest of the roll goes on (with a warning).
+    match status.map(|s| roll_verdict(s.code(), &report, gpu_recover::read_record(root), tag)) {
+        Ok(RollVerdict::Stop { message, hint }) => {
+            ui::close_failed(&message, Some(hint));
+            if let Some(st) = staging.take() { st.finish(g); }
+            Ok((1, None, RollVerdict::default()))
+        }
+        Ok(rolled) => {
             // The process's idea of NOO_IMAGE_TAG is now STALE, and the
             // nodes stage runs next in this same process.
             //
@@ -2170,9 +2323,21 @@ fn launch_stack(g: &Globals, roll: &Roll, staging: crate::commands::image_stage:
                 if let Some(line) = roll_apply_line(&before, &after, roll.force_recreate) {
                     ui::done(&line);
                 }
-                ui::close_done(&format!("stack now on {tag}"));
-                ui::guide(&[("noo cluster verify --wait",
-                    "checks the stack, every node and the PKI once the rolled services settle")]);
+                let verify = ("noo cluster verify --wait", "checks the stack, every node and the PKI once the rolled services settle");
+                if let Some(lacks) = rolled.lacks() {
+                    ui::close_warned(&format!("stack now on {tag}, {lacks}"));
+                    if rolled.held().iter().any(|h| h.service == gpu_recover::EMBEDDER) {
+                        if let Some(n) = held_embedder_note() {
+                            println!("{}", ui::note(n));
+                        }
+                    }
+                    let mut next = rolled.next_steps();
+                    next.push(verify);
+                    ui::guide(&next);
+                } else {
+                    ui::close_done(&format!("stack now on {tag}"));
+                    ui::guide(&[verify]);
+                }
             }
             // Image retention: after a verified roll, the superseded images
             // that are provably ours go (the first roll only previews).
@@ -2209,19 +2374,7 @@ fn launch_stack(g: &Globals, roll: &Roll, staging: crate::commands::image_stage:
             // Node images were staged BEFORE the launcher (see the call above
             // it): nothing the roll does changes what the signed lock says, so
             // there is no second pass here. The run is joined by the caller.
-            Ok((0, staging.take()))
-        }
-        Ok(s) if s.code() == Some(LAUNCHER_EXIT_STACK_PARTIAL) => {
-            let report = std::fs::read_to_string(&stuck_report).unwrap_or_default();
-            let _ = std::fs::remove_file(&stuck_report);
-            ui::close_failed(&stuck_stack_message(&report, tag), Some("noo upgrade --stack   # after the reboot"));
-            if let Some(st) = staging.take() { st.finish(g); }
-            Ok((1, None))
-        }
-        Ok(s) => {
-            ui::close_failed(&format!("launcher exited with {} twice; the pin IS moved to {tag}", s.code().unwrap_or(-1)), Some("noo stack logs"));
-            if let Some(st) = staging.take() { st.finish(g); }
-            Ok((1, None))
+            Ok((0, staging.take(), rolled))
         }
         Err(e) => {
             // fail() exits the process: join first.
@@ -2230,6 +2383,14 @@ fn launch_stack(g: &Globals, roll: &Roll, staging: crate::commands::image_stage:
             &format!("could not run the launcher: {e}"), None)
         }
     }
+}
+
+/// Who embeds while the embedder is held; nothing when docker does not say.
+fn held_embedder_note() -> Option<&'static str> {
+    use crate::commands::cluster_verify::{gpu_held, restart_loops};
+    gpu_held::scan(&restart_loops::real_docker, &crate::envfile::container_prefix())
+        .ok()
+        .map(|(_, cpu_embed)| gpu_held::embed_note(cpu_embed))
 }
 
 
@@ -2374,24 +2535,30 @@ fn keyless_in_store_of(required: &[(String, String)], set: &dyn Fn(&str) -> bool
 
 /// The launcher's "stack is up except one stuck service" exit
 /// (`NOO_EXIT_STACK_PARTIAL` in scripts/lib-stuck-container.sh).
-const LAUNCHER_EXIT_STACK_PARTIAL: i32 = 75;
+pub(crate) const LAUNCHER_EXIT_STACK_PARTIAL: i32 = 75;
 
 /// The failure line for [`LAUNCHER_EXIT_STACK_PARTIAL`]. `report` is the
 /// launcher's `NOO_STUCK_REPORT` file: service name, container id, per line;
 /// the id line of a service held because the GPU did not answer ends in
 /// " gpu" (i277e).
 fn stuck_stack_message(report: &str, tag: &str) -> String {
+    const STUCK: &str = "its container will not exit";
+    const GPU: &str = "the GPU did not answer when it started (a GPU driver fault)";
     let lines: Vec<&str> = report.lines().map(str::trim).collect();
-    let mut svcs: Vec<&str> = lines.iter().step_by(2).copied().filter(|l| !l.is_empty()).collect();
-    svcs.dedup();
-    let gpu = lines.iter().skip(1).step_by(2).any(|l| l.ends_with(" gpu"));
-    let which = if svcs.is_empty() { "one service".to_string() } else { svcs.join(", ") };
-    let why = if gpu {
-        "the GPU did not answer when it started (a GPU driver fault)"
-    } else {
-        "its container will not exit"
+    let (mut stuck, mut gpu): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    for pair in lines.chunks(2) {
+        let of = if pair.get(1).is_some_and(|id| id.ends_with(" gpu")) { &mut gpu } else { &mut stuck };
+        if !pair[0].is_empty() && !of.contains(&pair[0]) {
+            of.push(pair[0]);
+        }
+    }
+    let except = match (stuck.is_empty(), gpu.is_empty()) {
+        (true, true) => format!("one service; {STUCK}"),
+        (false, true) => format!("{}; {STUCK}", stuck.join(", ")),
+        (true, false) => format!("{}; {GPU}", gpu.join(", ")),
+        (false, false) => format!("{}; {STUCK}; and {}; {GPU}", stuck.join(", "), gpu.join(", ")),
     };
-    format!("stack up except {which}; {why}, so reboot this host to clear it, then `noo upgrade --stack` \
+    format!("stack up except {except}, so reboot this host to clear it, then `noo upgrade --stack` \
              (the pin IS moved to {tag})")
 }
 
@@ -6547,13 +6714,13 @@ mod tests {
         let body = super::phase_src::body("launch_stack");
         let lat = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle} not in launch_stack"));
         let launcher = lat("let mut status = launch();");
-        // Inside the launch phase only the two failure paths join (launcher
-        // failure; spawn error, whose fail() exits the process), each after the launcher.
-        assert_eq!(body.matches("st.finish(g)").count(), 3, "join only on launcher failure (generic and partial-stack) and spawn error");
+        // Inside the launch phase only the two failure paths join (a verdict
+        // that stops; spawn error, whose fail() exits the process), each after the launcher.
+        assert_eq!(body.matches("st.finish(g)").count(), 2, "join only on a verdict that stops and spawn error");
         assert!(launcher < lat("st.finish(g)"), "joined after the launcher returns");
-        let success = &body[lat("Ok(s) if s.success() => {")..lat("Ok(s) if s.code() == Some(LAUNCHER_EXIT_STACK_PARTIAL)")];
+        let success = &body[lat("Ok(rolled) => {")..lat("Err(e) => {")];
         assert!(!success.contains("finish("), "the success arm hands the run back, it does not join");
-        assert!(success.contains("Ok((0, staging.take()))"), "the live run is returned to the caller on success");
+        assert!(success.contains("Ok((0, staging.take(), rolled))"), "the live run is returned to the caller on success");
         assert!(!list.contains("stage_after_roll") && !body.contains("stage_after_roll")
             && !list.contains("image_stage::stage_release_images(") && !body.contains("image_stage::stage_release_images("), "no synchronous staging pass");
 
@@ -7723,7 +7890,137 @@ mod keyless_tests {
         let body = super::phase_src::body("launch_stack");
         let retry = body.find("launcher failed").unwrap();
         assert!(body[..retry].rfind("LAUNCHER_EXIT_STACK_PARTIAL").is_some_and(|i| retry - i < 300), "no retry for 75");
-        assert!(body.contains("Ok(s) if s.code() == Some(LAUNCHER_EXIT_STACK_PARTIAL)"), "its own arm, before the generic failure");
+    }
+
+    /// The two reasons are of two services: each gets its own.
+    #[test]
+    fn a_mixed_report_gives_each_service_its_own_reason() {
+        let m = super::stuck_stack_message("redis\naaa\nollama-embed\nbbb gpu\n", "v0.6.7");
+        assert!(m.starts_with("stack up except redis; its container will not exit; and ollama-embed; the GPU did not answer"), "{m}");
+    }
+
+    use super::{closing, roll_verdict, Closing, RollVerdict};
+    use crate::commands::gpu_recover::{Cause, NoGpu};
+
+    fn lost_embedder() -> Result<Vec<NoGpu>, String> {
+        Ok(vec![NoGpu { service: "ollama-embed".into(), cause: Cause::Lost }])
+    }
+
+    #[test]
+    fn a_clean_exit_with_an_empty_record_is_clean() {
+        assert_eq!(roll_verdict(Some(0), "", Ok(Vec::new()), "v1"), RollVerdict::Clean);
+    }
+
+    #[test]
+    fn a_lost_card_goes_on_and_is_not_clean() {
+        let v = roll_verdict(Some(0), "", lost_embedder(), "v1");
+        assert!(matches!(&v, RollVerdict::Degraded { held, .. } if held.is_empty()), "{v:?}");
+        assert!(v.lacks().is_some_and(|l| l.starts_with("without the GPU: ollama-embed runs on CPU")));
+    }
+
+    #[test]
+    fn a_start_only_the_gpu_held_goes_on_and_names_the_container() {
+        let v = roll_verdict(Some(75), "ollama-embed\nbbb gpu\n", Ok(Vec::new()), "v1");
+        assert_eq!(v.held().iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["bbb"]);
+        assert!(v.lacks().is_some_and(|l| l.contains("ollama-embed is not running")));
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_unknown_never_clean() {
+        let v = roll_verdict(Some(0), "", Err("permission denied".into()), "v1");
+        assert!(matches!(v, RollVerdict::Unknown { .. }), "{v:?}");
+        assert!(v.lacks().is_some_and(|l| l.contains("cannot be told") && l.contains("permission denied")));
+        let held = roll_verdict(Some(75), "ollama-embed\nbbb gpu\n", Err("permission denied".into()), "v1");
+        assert!(held.lacks().is_some_and(|l| l.contains("ollama-embed is not running")), "what this start held is still known");
+    }
+
+    #[test]
+    fn a_stack_that_is_not_up_stops_whatever_the_record_says() {
+        let stop = |code, report: &str| match roll_verdict(code, report, lost_embedder(), "v1") {
+            RollVerdict::Stop { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        assert!(stop(Some(75), "redis\naaa\n").starts_with("stack up except redis;"));
+        assert!(stop(Some(75), "redis\naaa\nollama-embed\nbbb gpu\n").contains("redis"));
+        assert!(stop(Some(1), "").contains("launcher exited with 1"));
+        assert!(stop(None, "").contains("the pin IS moved to v1"));
+    }
+
+    #[test]
+    fn a_clean_run_has_no_last_word_on_the_gpu() {
+        for (json, again) in [(true, true), (false, true), (false, false)] {
+            assert_eq!(closing(0, &RollVerdict::Clean, json, again), Closing::Nothing);
+        }
+    }
+
+    #[test]
+    fn a_run_without_the_gpu_ends_with_it_and_a_stopped_one_keeps_its_own_next_step() {
+        let v = roll_verdict(Some(0), "", lost_embedder(), "v1");
+        assert!(matches!(closing(0, &v, false, true), Closing::Warn { next: true, .. }));
+        assert!(matches!(closing(1, &v, false, true), Closing::Warn { next: false, .. }));
+        assert_eq!(closing(0, &v, false, false), Closing::Nothing, "said a moment ago");
+    }
+
+    #[test]
+    fn the_json_line_names_each_service_its_reason_and_what_to_run() {
+        let Closing::Json(v) = closing(0, &roll_verdict(Some(0), "", lost_embedder(), "v1"), true, true) else { panic!("json") };
+        let d = &v["gpu_degraded"];
+        assert_eq!(d["services"], serde_json::json!([{"service": "ollama-embed", "reason": "lost"}]));
+        assert!(d["unknown"].is_null(), "{v}");
+        assert!(d["warnings"][0].as_str().is_some_and(|w| w.contains("ollama-embed runs on CPU")), "{v}");
+        assert_eq!(d["next"][0]["command"], "noo stack gpu-recover");
+    }
+
+    #[test]
+    fn gpu_recover_is_offered_only_for_a_service_it_moves() {
+        let next = |report: &str| {
+            let v = roll_verdict(Some(75), report, Ok(Vec::new()), "v1");
+            v.next_steps().iter().map(|(cmd, _)| *cmd).collect::<Vec<_>>()
+        };
+        assert_eq!(next("vllm\nccc gpu\n"), ["noo stack start"]);
+        for moved in ["ollama-embed", "nvidia-exporter"] {
+            assert_eq!(next(&format!("vllm\nccc gpu\n{moved}\nbbb gpu\n")), ["noo stack gpu-recover", "noo stack start"], "{moved}");
+        }
+    }
+
+    #[test]
+    fn the_json_line_says_when_the_services_are_not_known() {
+        let v = roll_verdict(Some(0), "", Err("permission denied".into()), "v1");
+        let Closing::Json(v) = closing(0, &v, true, false) else { panic!("json") };
+        assert_eq!(v["gpu_degraded"]["unknown"], "permission denied");
+    }
+
+    /// The process moves to the new tag before it says how the stack is, in
+    /// the one arm every stack that is up takes.
+    #[test]
+    fn every_stack_that_is_up_takes_the_arm_that_sets_the_tag() {
+        let body = super::phase_src::body("launch_stack");
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} not in launch_stack"));
+        let stop = at("Ok(RollVerdict::Stop { message, hint }) => {");
+        let up = at("Ok(rolled) => {");
+        let pin = at("std::env::set_var(\"NOO_IMAGE_TAG\", tag)");
+        assert!(stop < up && up < pin && pin < at("if let Some(lacks) = rolled.lacks() {"));
+        assert!(body.contains("roll_verdict(s.code(), &report, gpu_recover::read_record(root), tag)"));
+    }
+
+    /// --quiet: the shared close is silent, so the caller prints the line on
+    /// stderr itself.
+    #[test]
+    fn a_quiet_run_still_says_that_its_stack_lacks_the_gpu() {
+        let run = super::phase_src::body("run_fleet_stages");
+        assert!(run.contains("closing(rc, &rolled, g.json, phased || ui::quiet())"));
+        assert!(run.contains("if ui::quiet() => ui::say_err("));
+    }
+
+    /// The launcher appends to its report, so a retry must not be judged by
+    /// what the first launch wrote.
+    #[test]
+    fn each_launch_starts_with_an_empty_report() {
+        let body = super::phase_src::body("launch_stack");
+        let launch = body.find("let launch = ||").expect("the launch");
+        let cleared = body.find("std::fs::remove_file(&stuck_report)").expect("the report is cleared");
+        let built = body.find("let mut c = build_launch();").expect("the command");
+        assert!(launch < cleared && cleared < built, "inside the launch, so the retry clears it too");
     }
 
     #[test]
@@ -8651,7 +8948,7 @@ mod roll_recreates_tests {
         let go = up.find("launch_stack(g, &roll, staging, stops)").expect("then launched");
         assert!(slice < go, "the launcher that may get --recreate is this binary's own");
         // The apply line is printed on success, before "stack now on".
-        let ok = launch.find("Ok(s) if s.success() =>").expect("the success arm");
+        let ok = launch.find("Ok(rolled) =>").expect("the success arm");
         let line = launch.find("roll_apply_line(&before, &after, roll.force_recreate)").expect("the apply line");
         let done = launch.find("stack now on").expect("the success close");
         assert!(ok < line && line < done);
@@ -8668,7 +8965,7 @@ mod embedder_after_roll_tests {
     fn a_successful_roll_ensures_the_embedder_in_a_running_embed_container() {
         let src = crate::test_src::own_code(include_str!("upgrade.rs"));
         let launch = crate::test_src::fn_body(&src, "fn launch_stack(");
-        let success = launch.find("Ok(s) if s.success() =>").expect("the success arm");
+        let success = launch.find("Ok(rolled) =>").expect("the success arm");
         let done = launch.find("stack now on").expect("the success close");
         let call = launch.find("ensure_embedder_after_roll(g)").expect("the roll ensures the embedder");
         assert!(success < done && done < call, "the embedder is ensured in the success arm, after the stack is up");

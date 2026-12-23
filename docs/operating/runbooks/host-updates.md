@@ -223,8 +223,23 @@ the card is lost are not in it.
 
 `noo-hostd` on the controller has an operation, `gpu-recover`, that puts the
 recorded `nvidia-exporter` and `ollama-embed` back on the GPU without a whole
-start. It runs when a command file asks for it. The gateway writes that file
-once the card answers; to ask yourself, from the install directory:
+start. The gateway asks for it by itself once the card answers
+([below](#how-the-gateway-moves-them-back)). To ask now:
+
+```sh
+noo stack gpu-recover
+```
+
+It asks at once: unlike the gateway, it does not wait for a chat or an embed
+that the embedder is answering. It waits for the end, prints what became of each
+service, and exits 0 only when nothing is left without the GPU (or nothing was
+recorded). When `noo-hostd` does not run, or is older than the operation, it says
+so and asks for nothing. When a recovery is running already, it follows that one.
+Ctrl-C stops the wait, not the recovery. A wait that ends without an answer
+removes a command that `noo-hostd` has not taken, and otherwise names the result
+file. The `GPU recovery` row of `noo cluster verify --controller` shows how the
+recorded services stand. Without `noo`, write the command file yourself, from the
+install directory:
 
 ```sh
 f=.noo-host-spool/gpu-recover-$(date +%s)
@@ -351,8 +366,22 @@ A GPU fault at container start (the CDI error `error getting device handle
 for index '0': Unknown Error`, an `nvidia-container-cli` or NVML error) holds
 only the services that need the GPU. The launcher names each one ("… is
 held: the GPU did not answer when it started"), starts everything else (the
-gateway, the database, monitoring, the embed doors) and exits 75, which
-`noo upgrade --stack` reports as "stack up except <service>". The CPU
+gateway, the database, monitoring, the embed doors) and exits 75. A roll
+(`noo upgrade --stack`, `--all`) goes on after such a start, as it does when the
+driver lost the card: the image pin is set, the nodes follow, and instead of a
+clean success it warns "stack now on <tag>, without the GPU" with each service
+and the reason, again at the end of the run (`--json`: a line with
+`gpu_degraded`; `--quiet`: that one warning on stderr, beside what the launcher
+itself writes there). When the launcher's record cannot
+be read, it warns that it cannot tell which services run without the GPU. The
+roll's other checks still apply. Any other service that stays down stops the
+roll. An add-on that this start refused is stopped and named also when the
+launcher exits 75. `noo onboard` from released images goes on in the same way.
+When the driver cannot read its card, onboarding goes on without it and keeps the
+hardware tier it saved before (Tier 3 on a new box). After the reboot
+`noo stack start` puts the embedder and the exporter back on the GPU; only a full
+`noo onboard` sets the tier, the GPU model and the VRAM, and offers models for
+them. The CPU
 embedder (profile `embed-cpu`, when enabled) takes the embeddings
 meanwhile; the gateway already treats it as a peer endpoint.
 
@@ -414,9 +443,12 @@ then `noo stack start` starts the held services.
   `lost`. Check the container too: the file is what the last launcher run saw.
   The reboot is the person's; after it, `noo stack start` puts the embedder
   back on the GPU.
-- **`gpu-recover`** (noo-hostd, controller only) does that for the recorded
-  `nvidia-exporter` and `ollama-embed` alone, by a command file in
-  `.noo-host-spool` (above; it takes no `args`). The final
+- **`noo stack gpu-recover`** (controller only) does that for the recorded
+  `nvidia-exporter` and `ollama-embed` alone, once the card answers. The
+  gateway does it by itself (next item); this asks now. `--json`
+  gives `outcome`, `complete` (true: exit 0), `services`, `summary`, `warnings`
+  and `next`. It asks `noo-hostd` for the operation `gpu-recover` with a command
+  file in `.noo-host-spool` (above; it takes no `args`). The final
   `<name>.result.json` has `status` `done` or `failed` and
   `gpu_recover`: `outcome`, `card` (`ok`, `busy`, `lost`, `none`), `reason`,
   and `services`, each with `service`, `outcome`, `reason` and, for an
@@ -453,11 +485,24 @@ then `noo stack start` starts the held services.
   component looks is under `NOO_NVIDIA_SMI_PATHS` in the
   [environment reference](../../reference/env.md).
 - **A GPU that did not answer at start** holds only the GPU services: the
-  launcher exits 75, `noo upgrade --stack` reports "stack up except
-  <service>", and verify's `GPU services` row stays FAIL. A host reboot
-  (the person's) clears a driver fault. After it, run what the message
-  named: `noo upgrade --stack` when the hold came from an upgrade (its pin
-  has already moved), else `noo stack start`.
+  launcher exits 75 and verify's `GPU services` row stays FAIL. A roll goes on
+  with a warning and exits 0; read `gpu_degraded` in its `--json` lines
+  (`services` with `service` and `reason`, `unknown` with why the services are
+  not all known, else null, `warnings`, `next`). A host reboot
+  (the person's) clears a driver fault. After it, `noo stack start`, or
+  `noo stack gpu-recover` for the recorded services alone.
+- **verify's `GPU recovery` row** is what the gateway reports about the recorded
+  services: WARN while one waits, is being moved, cannot be moved or is kept on
+  CPU by `NOO_COMPOSE_GPU=0`, with the `why` above in words, FAIL when the tries
+  are used up or a move of the embedder has no known end (10 minutes, or the
+  embedder failed). For "the card did not answer when it was measured"
+  (`card_not_measured`), check where the node agent looks for `nvidia-smi`:
+  `NOO_NVIDIA_SMI_PATHS` in the
+  [environment reference](../../reference/env.md). It also warns
+  when the gateway knows of no service and the launcher's record names one.
+  "cannot tell" means that the gateway does not report it, or has not looked for
+  7 minutes, while the record names a service; it is not an OK. With
+  no report and nothing recorded there is no row.
 - **The tailnet bind:** with `NOO_BIND_MODE=tailnet`, `noo doctor exposure`
   must not report `boot_safe: false` (`null` means the sysctl was not read);
   on `false`, its one-line sysctl fix is the person's to apply.

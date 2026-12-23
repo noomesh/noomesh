@@ -97,17 +97,27 @@ pub enum GpuDetect {
     /// `nvidia-smi` did not answer within the deadline: a driver is there, the
     /// model and VRAM are unknown.
     Busy,
+    /// A driver is there and cannot read its card
+    /// ([`crate::host_exec::card_lost`]).
+    Lost,
     None,
 }
 
 /// GPU model + VRAM (GB) via `nvidia-smi`, mirroring `_detect_gpu`, under the
 /// 5 s deadline. Silent: the caller prints the one busy line.
 pub fn detect_gpu() -> GpuDetect {
-    use crate::host_exec::{nvidia_smi_within, SmiAnswer, SMI_DEADLINE};
-    match nvidia_smi_within(SMI_DEADLINE, &["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]) {
+    use crate::host_exec::{nvidia_smi_within, SMI_DEADLINE};
+    detected(&nvidia_smi_within(SMI_DEADLINE, &["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]), crate::host_exec::card_lost)
+}
+
+/// What one answer to the GPU query says; `lost` tells whether the driver can
+/// read its card, and is asked only when there is an answer. Pure.
+fn detected(answer: &crate::host_exec::SmiAnswer, lost: impl Fn() -> bool) -> GpuDetect {
+    use crate::host_exec::SmiAnswer;
+    match answer {
         SmiAnswer::Busy => GpuDetect::Busy,
         SmiAnswer::Absent => GpuDetect::None,
-        SmiAnswer::Done(out) if !out.status.success() => GpuDetect::None,
+        SmiAnswer::Done(_) if lost() => GpuDetect::Lost,
         SmiAnswer::Done(out) => match parse_gpu_line(&String::from_utf8_lossy(&out.stdout)) {
             Some((m, v)) => GpuDetect::Found(m, v),
             None => GpuDetect::None,
@@ -157,9 +167,30 @@ pub fn tier_when_busy(current: u8) -> u8 {
     if current == 0 { 3 } else { current }
 }
 
+/// The tier chosen before this answer: this run's, else the one an earlier
+/// run saved (`NODE_TIER`), else 0. Pure.
+pub fn chosen_tier(this_run: u8, saved: &str) -> u8 {
+    if this_run != 0 { this_run } else { saved.trim().parse().ok().filter(|t| (1..=3).contains(t)).unwrap_or(0) }
+}
+
+/// How a tier that was kept without asking the card is set right.
+const SET_AGAIN: &str = "run noo onboard again, in full, to set the tier, GPU model and VRAM and to choose a model for them";
+
 /// The busy line for the GPU query sites.
 pub fn gpu_busy_line(tier: u8) -> String {
-    crate::host_exec::busy_line(&format!("model and VRAM unknown, keeping Tier {tier}"))
+    crate::host_exec::busy_line(&format!("model and VRAM unknown, keeping Tier {tier}. When it answers, {SET_AGAIN}"))
+}
+
+/// The line for a card its driver cannot read: the launcher's words, what
+/// setup does about it, and what brings each part back.
+pub fn gpu_lost_line(tier: u8) -> String {
+    format!(
+        "{}: setup goes on without it at Tier {tier}, and a service that wants it runs on CPU or is left out. \
+         Reboot to get the GPU back. Then noo stack start puts the embedder and the GPU exporter back on it and changes nothing else; \
+         {SET_AGAIN}. \
+         If this box has no NVIDIA card, remove the NVIDIA driver instead",
+        crate::host_exec::GPU_LOST
+    )
 }
 
 /// Tier from VRAM, matching `step_prerequisites`: ≥10 GB → 1, ≥4 → 2, else 3.
@@ -242,11 +273,42 @@ mod tests {
     }
 
     #[test]
+    fn a_card_the_driver_cannot_read_is_lost_and_no_driver_is_no_gpu() {
+        use crate::host_exec::SmiAnswer;
+        use std::os::unix::process::ExitStatusExt as _;
+        let done = |code: i32, out: &str| {
+            SmiAnswer::Done(std::process::Output { status: std::process::ExitStatus::from_raw(code << 8), stdout: out.into(), stderr: Vec::new() })
+        };
+        assert_eq!(detected(&done(255, ""), || true), GpuDetect::Lost);
+        assert_eq!(detected(&SmiAnswer::Absent, || panic!("not asked")), GpuDetect::None);
+        assert_eq!(detected(&SmiAnswer::Busy, || panic!("not asked")), GpuDetect::Busy);
+        assert!(matches!(detected(&done(0, "NVIDIA RTX 4090, 24564\n"), || false), GpuDetect::Found(..)));
+        // A card that does not report its memory is not a lost one.
+        assert_eq!(detected(&done(0, "NVIDIA RTX 4090, [Unknown Error]\n"), || false), GpuDetect::None);
+    }
+
+    #[test]
+    fn a_saved_tier_is_kept_when_the_card_does_not_answer() {
+        assert_eq!(chosen_tier(0, "1"), 1, "a re-run keeps what the first run saved");
+        assert_eq!(chosen_tier(2, "1"), 2, "this run's answer is newer");
+        for none in ["", "0", "7", "x"] {
+            assert_eq!(chosen_tier(0, none), 0, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn the_lost_line_says_what_a_start_does_not_bring_back() {
+        let l = gpu_lost_line(1);
+        assert!(l.contains("Tier 1") && l.contains("changes nothing else") && l.contains("noo onboard again, in full"), "{l}");
+    }
+
+    #[test]
     fn a_busy_gpu_keeps_the_chosen_tier_and_never_guesses_vram() {
         assert_eq!(tier_when_busy(1), 1);
         assert_eq!(tier_when_busy(2), 2);
         assert_eq!(tier_when_busy(0), 3);
         let l = gpu_busy_line(1);
-        assert!(l.contains("did not answer within 5 s") && l.contains("VRAM unknown") && l.ends_with("keeping Tier 1"), "{l}");
+        assert!(l.contains("did not answer within 5 s") && l.contains("VRAM unknown") && l.contains("keeping Tier 1."), "{l}");
+        assert!(l.contains("noo onboard again, in full"), "how to correct it: {l}");
     }
 }

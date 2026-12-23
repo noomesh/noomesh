@@ -221,6 +221,7 @@ pub const USAGE: &[(&[&str], &str, &str)] = &[
     (&["stack", "stop"], "[--volumes [-y|--yes]]", "Stop the stack; --volumes deletes the database and every volume, after a typed confirm"),
     (&["stack", "rebuild"], "[<service>...] [-q|--quick] [--no-cache] [--profile <p>] [--gateway-engine <e>] [--node-engine <e>] [-b|--background]", "Rebuild stack images in the foreground, or queue it for noo-hostd with --background"),
     (&["stack", "rebuild-status"], "[--follow]", "Show the latest background stack-rebuild result and log"),
+    (&["stack", "gpu-recover"], "", "Put the embedder and the GPU exporter back on the GPU after it was lost"),
     (&["stack", "monitoring", "status"], "", "Show whether Grafana, Loki and Tempo run (full or lean) and where that is set"),
     (&["stack", "monitoring", "on"], "", "Run Grafana, Loki and Tempo again, on their kept data; recreates gateway and worker"),
     (&["stack", "monitoring", "off"], "", "Stop and remove Grafana, Loki and Tempo; their data is kept; recreates gateway and worker"),

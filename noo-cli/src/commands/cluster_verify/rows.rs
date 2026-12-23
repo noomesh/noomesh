@@ -760,6 +760,17 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "gpu_recovery",
+        name: "GPU recovery",
+        scope: Scope::Controller,
+        verdicts: &[Verdict::Warn, Verdict::Fail],
+        meaning: "Whether every service the launcher recorded without the GPU (`.noo-gpu-degraded`) is back on it, as the gateway reports. Warns while one waits, is being moved, cannot be moved or is kept on the CPU by `NOO_COMPOSE_GPU=0`; fails when the tries are used up or a move of the embedder has no known end. It also warns when the gateway knows of none and the record names one. When the gateway does not say, or has not looked for some minutes, the row warns that it cannot tell if the record names a service, and is left out if it names none.",
+        clears: "The gateway, once the GPU answers and nothing is in the way; `noo stack gpu-recover` asks now. A driver that lost its card needs a reboot of the host, then `noo stack start`.",
+        findings: &[],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "gpu_services",
         name: "GPU services",
         scope: Scope::Controller,
