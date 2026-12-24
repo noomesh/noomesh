@@ -27,7 +27,9 @@
 use serde_json::{json, Value};
 
 use crate::args::{ArgError, Args};
-use crate::http::{get_json, post_json, post_json_operator, put_json};
+use crate::http::{
+    detail_of, get_json, post_json, post_json_operator, put_json, remote_error_message, request_answer, request_status,
+};
 use crate::output::{fail, ExitCode};
 use crate::ui::{self, Col, Glyph};
 use crate::{Globals, Unhandled};
@@ -110,7 +112,15 @@ fn prompt_secret(label: &str) -> String {
 ///   non-TTY w/o flag    → error instead of blocking on a pipe;
 ///   TTY                 → getpass-style double prompt, echo off, must match.
 /// The password itself is never echoed or printed anywhere.
-fn read_password(g: &Globals, password_stdin: bool, prompt: &str, confirm: &str, username: &str) -> String {
+/// `stdin_hint` says what `--password-stdin` takes for this command.
+fn read_password(
+    g: &Globals,
+    password_stdin: bool,
+    prompt: &str,
+    confirm: &str,
+    username: &str,
+    stdin_hint: &str,
+) -> String {
     use std::io::BufRead as _;
     if password_stdin {
         let mut line = String::new();
@@ -125,7 +135,7 @@ fn read_password(g: &Globals, password_stdin: bool, prompt: &str, confirm: &str,
             ExitCode::Generic,
             "password_required",
             "refusing to prompt for a password in --json mode",
-            Some("pipe it via --password-stdin (one line)"),
+            Some(stdin_hint),
         );
     }
     if unsafe { libc::isatty(0) } != 1 {
@@ -134,7 +144,7 @@ fn read_password(g: &Globals, password_stdin: bool, prompt: &str, confirm: &str,
             ExitCode::Generic,
             "password_required",
             "stdin is not a TTY — cannot prompt for a password",
-            Some("pipe it via --password-stdin (one line)"),
+            Some(stdin_hint),
         );
     }
     let password = prompt_secret(prompt);
@@ -238,7 +248,14 @@ pub fn security_user_create(g: &Globals, args: &[String]) -> Result<i32, Unhandl
         // `noo security users set-scopes <user> read write`.
         scopes = vec!["read".into()];
     }
-    let password = read_password(g, password_stdin, "Password: ", "Confirm password: ", &username);
+    let password = read_password(
+        g,
+        password_stdin,
+        "Password: ",
+        "Confirm password: ",
+        &username,
+        "pipe it via --password-stdin (one line)",
+    );
     let body = post_json(
         g,
         "/api/security/users",
@@ -612,7 +629,8 @@ pub fn security_user_links(g: &Globals, args: &[String]) -> Result<i32, Unhandle
 
 /// `noo security user set-password USERNAME [--password-stdin]`
 /// PUT /api/security/users/{u}/password. Prompt path matches Python's
-/// getpass ("New password:"/"Confirm:"); the flag is the agent path.
+/// getpass ("New password:"/"Confirm:"); the flag is the agent path. Your own
+/// password also takes the current one ([`read_current_password`]).
 /// `USERNAME [--password-stdin]` → (username, password_stdin).
 pub(crate) fn parse_set_password(args: &[String]) -> Result<(String, bool), Unhandled> {
     crate::args::refuse_lone_dash(args)?;
@@ -624,16 +642,65 @@ pub(crate) fn parse_set_password_with(a: &mut Args) -> Result<(String, bool), Ar
     Ok((a.one("<username>")?, password_stdin))
 }
 
+/// Did the gateway refuse a password change because the account is the
+/// caller's own and the current password was not sent? Read from the answer's
+/// `code`, so the CLI does not guess whose account it is.
+fn wants_current_password(status: u16, text: &str) -> bool {
+    status == 400
+        && serde_json::from_str::<Value>(text).is_ok_and(|v| v["code"].as_str() == Some("current_password_required"))
+}
+
+/// Your current password: the SECOND line of stdin under `--password-stdin`
+/// (the new one is the first), else one prompt. Asked only after
+/// [`wants_current_password`], so the change of another account's password
+/// reads one line and prompts for nothing more.
+fn read_current_password(g: &Globals, password_stdin: bool) -> String {
+    use std::io::BufRead as _;
+    let current = if password_stdin {
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        line.trim_end_matches(['\n', '\r']).to_string()
+    } else {
+        // `read_password` prompted for the new one, so this is a terminal.
+        prompt_secret("Your current password: ")
+    };
+    if current.is_empty() {
+        fail(
+            g.json,
+            ExitCode::Generic,
+            "current_password_required",
+            "changing your own password needs your current one",
+            Some("with --password-stdin send two lines: the new password, then the current one"),
+        );
+    }
+    current
+}
+
 pub fn security_user_set_password(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let (username, password_stdin) = parse_set_password(args)?;
-    let password = read_password(g, password_stdin, "New password: ", "Confirm: ", &username);
-    let body = put_json(
+    let password = read_password(
         g,
-        &format!("/api/security/users/{username}/password"),
-        &json!({"password": password}),
-        true,
-        TIMEOUT,
+        password_stdin,
+        "New password: ",
+        "Confirm: ",
+        &username,
+        "pipe it via --password-stdin (one line; for your own password a second line: the current one)",
     );
+    let path = format!("/api/security/users/{username}/password");
+    let mut change = json!({"password": password});
+    let mut answer = request_status(g, "PUT", &path, Some(&change), true, TIMEOUT);
+    if answer.as_ref().is_err_and(|(status, text)| wants_current_password(*status, text)) {
+        change["current_password"] = Value::String(read_current_password(g, password_stdin));
+        // A 403 here is about the password, not the sign-in: the gateway's own
+        // sentence, and no advice to sign in again.
+        answer = request_answer(g, "PUT", &path, Some(&change), true, TIMEOUT);
+        if let Err((403, text)) = &answer {
+            fail(g.json, ExitCode::AuthFailed, "forbidden", &detail_of(403, text), None);
+        }
+    }
+    let body = answer.unwrap_or_else(|(status, text)| {
+        fail(g.json, ExitCode::RemoteError, "remote_error", &remote_error_message(status, &path, &text), None)
+    });
     if g.json {
         println!("{body}");
     } else {
@@ -657,9 +724,10 @@ pub(crate) fn parse_admin_password_reset_with(a: &mut Args) -> Result<(bool, boo
 }
 
 /// The reset's question, after the account. The last part is for an install
-/// where nobody is named: there every enabled admin counts until this names one.
+/// where no enabled admin is named (a flag on any other account counts for
+/// nothing): there every enabled admin counts until this names one.
 const RESET_CONSEQUENCES: &str = "(the current one stops working; the account is re-enabled and unlocked, or recreated as admin if it is missing, \
-and is made a super admin; if no account is named a super admin yet, the other admins stop counting as super admins until one names them)";
+and is made a super admin; if no enabled admin is named a super admin yet, the other admins stop counting as super admins until one names them)";
 
 /// What the reset did to the super admins, in one line. `has_flag` is whether
 /// the database has the flag (`None`: it could not be asked). Pure.
@@ -3802,7 +3870,7 @@ mod admin_password_reset_tests {
         assert!(at("host_access::reset_admin(") < at("super_admin_after_reset(&username, db.has_super_admin_flag())"), "and after it");
         let q = super::RESET_CONSEQUENCES;
         assert!(q.contains("is made a super admin"), "{q}");
-        assert!(q.contains("if no account is named a super admin yet, the other admins stop counting"), "{q}");
+        assert!(q.contains("if no enabled admin is named a super admin yet, the other admins stop counting"), "{q}");
     }
 
     /// Without the flag in the database, or with no answer, the line does not
@@ -3936,8 +4004,20 @@ mod password_policy_tests {
             let s = src.find(sig).unwrap_or_else(|| panic!("{sig}"));
             let r = &src[s..];
             let e = r[sig.len()..].find("\npub fn ").map(|i| i + sig.len()).unwrap_or(r.len());
-            assert!(r[..e].contains("&username)"), "{sig} must pass the username to the policy");
+            assert!(r[..e].contains("&username,"), "{sig} must pass the username to the policy");
         }
+    }
+
+    /// Only the gateway's own code asks for the current password: not another
+    /// 400, and not the words in a message.
+    #[test]
+    fn the_current_password_is_asked_for_on_the_gateways_code_only() {
+        use super::wants_current_password;
+        let asked = r#"{"error":"changing your own password needs your current one","code":"current_password_required"}"#;
+        assert!(wants_current_password(400, asked));
+        assert!(!wants_current_password(403, asked));
+        assert!(!wants_current_password(400, r#"{"error":"current_password_required"}"#));
+        assert!(!wants_current_password(400, "current_password_required"));
     }
 
     #[test]

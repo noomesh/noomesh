@@ -69,8 +69,8 @@ reset does not call the gateway, deliberately: it must work when the gateway
 cannot be reached or the password is lost.
 
 The account is a super admin afterwards. Nobody else's flag changes: if no
-super admin was named before, every admin counted as one, and now only this
-account does.
+enabled admin was named a super admin before, every admin counted as one, and
+now only this account does.
 
 ### Super admins
 
@@ -84,8 +84,8 @@ passwords count toward the login lockout.
 
 - A super admin is managed only by a super admin: an admin without the flag
   cannot change the account, change the service keys bound to it, exchange a
-  key for a token of it, approve a proposal about it, or revoke its operator
-  certificates.
+  key for a token of it, change its token allowance, approve a proposal about
+  it, or revoke its operator certificates.
 - The last super admin stays: it cannot be unflagged, disabled, demoted or
   erased. Name another one first.
 - The first admin of a new install is a super admin. An admin made later is
@@ -131,8 +131,11 @@ noo security user link alice telegram 123456789 --name "Alice"
 password, not containing the username; the CLI and the gateway enforce the
 same rule on `create` and `set-password`, so `--password-stdin` is checked
 too, and existing accounts keep logging in; only a new or changed password
-is checked) and prints `user 'alice' created with
-scopes read, write` (`read` alone when `--scope` is omitted: new accounts are read-only, and `read` + `write` is the Operator tier). `team
+is checked). Your own password also takes the current one: `set-password`
+prompts for it, or reads it as the second line of `--password-stdin` (the new
+password is the first). A wrong current password exits 4 with the gateway's
+sentence and counts toward the login lockout. Another account's needs only
+the new one. `create` prints `user 'alice' created with scopes read, write` (`read` alone when `--scope` is omitted: new accounts are read-only, and `read` + `write` is the Operator tier). `team
 create` makes the team and its `team:ops` KB role; `grant-role` adds it
 (`alice KB roles: team:ops`; everyone already has `user:<name>`,
 `company` and `system`). `link` maps a channel identity (a Telegram chat
@@ -653,7 +656,7 @@ hardware (decision 2026-10-26).
 | `noo security user link` | `<username> <channel> <channel_user_id> [--name <display>]` | Link a channel identity to a user account |
 | `noo security user unlink` | `<channel> <channel_user_id>` | Remove a channel identity link |
 | `noo security user links` | `<username>` | List the channel identities linked to a user |
-| `noo security user set-password` | `<username> [--password-stdin]` | Set a user's password (prompts unless --password-stdin) |
+| `noo security user set-password` | `<username> [--password-stdin]` | Set a user's password (prompts unless --password-stdin); your own needs the current one |
 | `noo security admin-password reset` | `[--stdout] [--yes]` | On the controller, no login: reset the admin, end its sessions, show the new password once |
 | `noo security user set-scopes` | `<username> --scope <scope>...` | Replace a user's auth scopes with the given set (admin-only) |
 | `noo security user super-admin` | `<username> on\|off --reason <text> [--password-stdin] [-y\|--yes]` | Name or remove a super admin; re-enter your own password (super admin only) |

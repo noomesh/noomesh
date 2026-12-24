@@ -107,7 +107,7 @@ pub const USAGE: &[(&[&str], &str, &str)] = &[
     (&["security", "user", "link"], "<username> <channel> <channel_user_id> [--name <display>]", "Link a channel identity to a user account"),
     (&["security", "user", "unlink"], "<channel> <channel_user_id>", "Remove a channel identity link"),
     (&["security", "user", "links"], "<username>", "List the channel identities linked to a user"),
-    (&["security", "user", "set-password"], "<username> [--password-stdin]", "Set a user's password (prompts unless --password-stdin)"),
+    (&["security", "user", "set-password"], "<username> [--password-stdin]", "Set a user's password (prompts unless --password-stdin); your own needs the current one"),
     (&["security", "admin-password", "reset"], "[--stdout] [--yes]", "On the controller, no login: reset the admin, end its sessions, show the new password once"),
     (&["security", "user", "set-scopes"], "<username> --scope <scope>...", "Replace a user's auth scopes with the given set (admin-only)"),
     (&["security", "user", "super-admin"], "<username> on|off --reason <text> [--password-stdin] [-y|--yes]", "Name or remove a super admin; re-enter your own password (super admin only)"),

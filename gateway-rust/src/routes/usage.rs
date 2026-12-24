@@ -15,8 +15,8 @@
 //! summed into one another — node, cloud, and per harness kind — plus the
 //! allowance and what is left of it, and a `cost_usd` per column from the
 //! per-model price map (`usage::COST_SETTING`; reported, never enforced).
-//! The allowance is set by an Admin (`PUT`, `noo security user allowance`);
-//! a person may read their own.
+//! The allowance is set by an Admin (`PUT`, `noo security user allowance`),
+//! a super admin's only by a super admin; a person may read their own.
 //!
 //! Defaults: window=month (the current calendar month), group=node. Rows are
 //! sums per group value, ordered by total tokens descending; a NULL node_id
@@ -241,6 +241,7 @@ async fn allowance_put(
     if req.tokens < 0 {
         return Err(AppError::BadRequest("tokens must be zero or more".into()));
     }
+    super::users::require_super_admin_for(&state.db, by.role, &by.sub, &username).await?;
     let n = sqlx::query(
         "INSERT INTO noo_token_allowances (user_uuid, period, limit_tokens, updated_by, updated_at)          SELECT u.user_uuid, $2, $3, $4, now() FROM noo_users u WHERE u.username = $1          ON CONFLICT (user_uuid) DO UPDATE SET period = EXCLUDED.period, limit_tokens = EXCLUDED.limit_tokens,              updated_by = EXCLUDED.updated_by, updated_at = now()",
     )
@@ -269,6 +270,7 @@ async fn allowance_put(
 /// DELETE /api/users/{username}/allowance — remove a person's allowance: no standing cap (Admin).
 async fn allowance_delete(State(state): State<Arc<AppState>>, requester: Option<axum::Extension<RequesterCtx>>, axum::extract::Path(username): axum::extract::Path<String>) -> AppResult {
     let Some(by) = is_admin(&requester) else { return Err(AppError::Forbidden("removing an allowance is Admin-only".into())) };
+    super::users::require_super_admin_for(&state.db, by.role, &by.sub, &username).await?;
     let n = sqlx::query("DELETE FROM noo_token_allowances WHERE user_uuid = (SELECT u.user_uuid FROM noo_users u WHERE u.username = $1)")
         .bind(&username)
         .execute(&state.db)
@@ -709,5 +711,52 @@ mod tests {
         assert_eq!(parse_month("26-08"), None);
         assert_eq!(parse_month("month"), None);
         assert_eq!(parse_month("1999-01"), None);
+    }
+
+    /// A super admin's allowance is a super admin's to set and remove, as every
+    /// other change to that account is. Real schema; skips without a DSN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_super_admins_allowance_is_changed_only_by_a_super_admin() {
+        use super::{allowance_delete, allowance_put, AllowanceReq};
+        use crate::auth::{RequesterCtx, Role};
+        use crate::routes::AppError;
+        use axum::{extract::{Path, State}, Extension, Json};
+
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_allowance").await else { return };
+        for (name, flagged) in [("alice", true), ("bob", false), ("carol", true)] {
+            crate::repo::users::create(&db, name, "x", &serde_json::json!(["read", "write", "admin"]), None).await.unwrap();
+            crate::repo::addon_access::set_super_admin(&db, name, flagged).await.unwrap();
+        }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = std::sync::Arc::new(
+            crate::state::AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"),
+        );
+        let signed_in = |name: &str| {
+            Some(Extension(RequesterCtx {
+                sub: name.into(),
+                scopes: Role::Admin.legacy_scopes().iter().map(|s| s.to_string()).collect(),
+                role: Role::Admin,
+                harness: None,
+                act: None,
+            }))
+        };
+        let put = |by: &str, whose: &str, tokens: i64| {
+            allowance_put(State(state.clone()), signed_in(by), Path(whose.to_string()), Json(AllowanceReq { tokens, period: None }))
+        };
+        let delete = |by: &str, whose: &str| allowance_delete(State(state.clone()), signed_in(by), Path(whose.to_string()));
+        let managed_only = |e: &AppError| matches!(e, AppError::Forbidden(m) if m.contains("only by a super admin"));
+
+        let e = put("bob", "alice", 5).await.unwrap_err();
+        assert!(managed_only(&e), "{e}");
+        assert!(crate::task_budget::allowance_use(&db, "alice").await.unwrap().is_none(), "nothing was set");
+        assert_eq!(put("carol", "alice", 100).await.expect("a super admin").0["allowance"]["limit"], 100);
+        let e = delete("bob", "alice").await.unwrap_err();
+        assert!(managed_only(&e), "{e}");
+        assert_eq!(crate::task_budget::allowance_use(&db, "alice").await.unwrap().expect("still set").limit, 100);
+        assert_eq!(delete("alice", "alice").await.expect("its own account").0["removed"], true);
+        // An account without the flag is any admin's to manage.
+        assert_eq!(put("bob", "bob", 7).await.expect("an admin").0["allowance"]["limit"], 7);
+        assert_eq!(delete("bob", "bob").await.expect("an admin").0["removed"], true);
     }
 }
