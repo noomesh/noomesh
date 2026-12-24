@@ -1940,8 +1940,10 @@ async fn check_own_password(db: &sqlx::PgPool, username: &str, password: &str) -
         return Ok(OwnPassword::Wrong);
     };
     // `lookup_user_db` folds a lockout into `disabled`. Read before bcrypt: a
-    // locked account's password is not judged, right or wrong.
+    // locked account's password is not judged, right or wrong. The refusal is
+    // audited as the login's is.
     if user.disabled {
+        audit_auth(db, crate::audit::AuditKind::AuthFailure, username, "account_locked", None).await;
         let until = crate::repo::users::login_row(db, username).await?.and_then(|row| row.5);
         return Ok(OwnPassword::Locked(lockout_secs_left(until, jiff::Timestamp::now())));
     }
@@ -2006,6 +2008,9 @@ mod own_password_tests {
         crate::repo::users::lock_for_test(&db, "alice", 5).await;
         let locked = check_own_password(&db, "alice", "the right one").await.unwrap();
         assert!(matches!(locked, OwnPassword::Locked(secs) if (200..=301).contains(&secs)), "{locked:?}");
+        let audited = crate::repo::audit::list(&db, None, Some("auth_failure"), Some("alice"), None, 100).await.unwrap();
+        assert_eq!(audited.iter().filter(|r| r.6 == "account_locked").count(), 1, "the refusal while locked is in the audit log");
+        assert_eq!(audited.iter().filter(|r| r.6 == "bad_password").count(), LOCKOUT_STRIKES as usize, "and is not a wrong password");
         let login = super::lookup_user_db(&db, "alice").await.unwrap().expect("alice");
         assert!(login.disabled, "the login is locked by the same strikes");
         assert_eq!(check_own_password(&db, "nobody", "a guess").await.unwrap(), OwnPassword::Wrong);

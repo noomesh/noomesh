@@ -358,11 +358,21 @@ fn check_new_password(password: &str, username: &str) -> Result<(), AppError> {
 #[derive(Deserialize)]
 struct PasswordBody {
     password: String,
+    /// The account's current password. Needed when the caller changes their
+    /// own; not read for another account.
+    #[serde(default)]
+    current_password: Option<String>,
 }
+
+/// The code of the answer to a change of one's own password that does not
+/// carry the current one. `noo security user set-password` asks for it then.
+const CURRENT_PASSWORD_REQUIRED: &str = "current_password_required";
 
 /// PUT /api/security/users/{username}/password
 ///
-/// Workflow-gated — see `security_users_mutation_guard`.
+/// Workflow-gated — see `security_users_mutation_guard`. A caller of any role
+/// changes their OWN password with the current one: a wrong one counts as a
+/// failed login ([`super::core::require_own_password`]), a missing one does not.
 async fn user_set_password(
     State(state): State<Arc<AppState>>,
     Path(username): Path<String>,
@@ -375,6 +385,20 @@ async fn user_set_password(
     // also clears `locked_until`, so it is the lockout bypass too.
     require_may_manage(&state.db, &ctx, &username).await?;
     check_new_password(&body.password, username.trim())?;
+    // An admin's connection (`paula/laptop`) changing its own account is asked
+    // too. A lower tier's connection does not get here: `require_may_manage`
+    // compares the full caller name, so only `opal` itself manages `opal`.
+    let account = crate::auth::account_of(&by);
+    if account == username.trim() {
+        let current = body.current_password.as_deref().unwrap_or_default();
+        if current.is_empty() {
+            return Err(AppError::BadRequestCode {
+                code: CURRENT_PASSWORD_REQUIRED,
+                msg: "changing your own password needs your current one in `current_password`; a `noo` that does not ask for it needs updating".into(),
+            });
+        }
+        super::core::require_own_password(&state, account, current, "the current password is not right").await?;
+    }
     let hashed = hash_password(&body.password)?;
     let result = crate::repo::users::set_password(&state.db, &username, &hashed).await?;
 
@@ -6483,6 +6507,77 @@ mod super_admin_guard_tests {
         set_super_admin(&db, "bob", true).await.unwrap();
         erase_account(&db, "alice", false, false).await.expect("one of two may go");
         assert_eq!(super_admins(&db).await.unwrap(), ["bob"]);
+    }
+
+    /// One's own password is changed with the current one, whatever the role;
+    /// somebody else's needs none. A missing one is not a wrong guess, a wrong
+    /// one is, and a locked account is refused with the right one too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changing_your_own_password_takes_the_current_one() {
+        use super::{user_set_password, PasswordBody, CURRENT_PASSWORD_REQUIRED};
+        /// The stored hash, and the failed logins counted since the last good one.
+        async fn login(db: &PgPool, name: &str) -> (String, i32) {
+            let row = crate::repo::users::login_row(db, name).await.unwrap().expect("the account");
+            (row.1, row.4.unwrap_or(0))
+        }
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("own_password_change").await else { return };
+        let hash = bcrypt::hash("the current one", 4).unwrap();
+        for (name, scopes) in [("opal", json!(["read", "write"])), ("paula", json!(["read", "write", "admin"]))] {
+            crate::repo::users::create(&db, name, &hash, &scopes, None).await.unwrap();
+        }
+        let state = gateway(&db).await;
+        let set = |by: &str, role: Role, whose: &str, current: Option<&str>, new: &str| {
+            let body = PasswordBody { password: new.into(), current_password: current.map(str::to_string) };
+            user_set_password(State(state.clone()), Path(whose.to_string()), signed_in(by, role), Json(body))
+        };
+
+        for (name, role) in [("opal", Role::Operator), ("paula", Role::Admin)] {
+            for missing in [None, Some("")] {
+                let e = set(name, role, name, missing, "a-brand-new-phrase").await.unwrap_err();
+                assert!(matches!(&e, AppError::BadRequestCode { code, .. } if *code == CURRENT_PASSWORD_REQUIRED), "{name}: {e}");
+            }
+            assert_eq!(login(&db, name).await.1, 0, "{name}: nothing was guessed");
+            let e = set(name, role, name, Some("a guess"), "a-brand-new-phrase").await.unwrap_err();
+            assert!(matches!(&e, AppError::Forbidden(_)), "{name}: {e}");
+            assert_eq!(login(&db, name).await, (hash.clone(), 1), "{name}: unchanged, and counted as a failed login");
+            let _ = set(name, role, name, Some("the current one"), "a-brand-new-phrase").await.expect("the current one");
+            assert!(bcrypt::verify("a-brand-new-phrase", &login(&db, name).await.0).unwrap(), "{name}");
+        }
+        // An admin's connection is asked as its account is.
+        let e = set("paula/laptop", Role::Admin, "paula", None, "another-new-phrase").await.unwrap_err();
+        assert!(matches!(&e, AppError::BadRequestCode { code, .. } if *code == CURRENT_PASSWORD_REQUIRED), "{e}");
+        // An Operator's connection does not manage the account, with the
+        // current password or without it.
+        for current in [None, Some("a-brand-new-phrase")] {
+            let e = set("opal/laptop", Role::Operator, "opal", current, "another-new-phrase").await.unwrap_err();
+            assert!(matches!(&e, AppError::Forbidden(m) if m.contains("may only manage accounts below that tier")), "{e}");
+        }
+        assert!(bcrypt::verify("a-brand-new-phrase", &login(&db, "opal").await.0).unwrap(), "unchanged");
+        // Somebody else's account: no password to re-enter.
+        let _ = set("paula", Role::Admin, "opal", None, "set-by-an-admin-now").await.expect("an admin resets it");
+        assert!(bcrypt::verify("set-by-an-admin-now", &login(&db, "opal").await.0).unwrap());
+        crate::repo::users::lock_for_test(&db, "opal", 5).await;
+        let e = set("opal", Role::Operator, "opal", Some("set-by-an-admin-now"), "another-new-phrase").await.unwrap_err();
+        assert!(matches!(&e, AppError::TooManyRequests { .. }), "{e}");
+    }
+
+    /// The current password is checked before the new one is hashed or stored,
+    /// and by the check the super-admin change uses.
+    #[test]
+    fn the_current_password_is_checked_before_the_new_one_is_stored() {
+        let own = crate::test_src::own_code(include_str!("users.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn user_set_password(");
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("lost {s}"));
+        let order = [
+            at("require_may_manage(&state.db, &ctx, &username).await?;"),
+            at("if account == username.trim() {"),
+            at("if current.is_empty() {"),
+            at("super::core::require_own_password(&state, account, current, "),
+            at("hash_password(&body.password)?"),
+            at("users::set_password("),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
     }
 
     /// Two removals at once leave one: each reads the set under the lock, in

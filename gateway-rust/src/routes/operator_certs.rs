@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | `POST /api/security/operator-certs/register` | the operator leaf being registered + the Admin login of the account it names | records the leaf's thumbprint in `noo_operator_certs` |
 //! | `POST /api/security/operator-token` | a registered operator leaf + the Admin login of its account | mints an Admin token BOUND to that leaf (`cnf`, 5 min) |
-//! | `POST /api/security/operator-certs/revoke` | the posture-write rule (operator leaf + bound token; nothing else); a super admin's: only a super admin | marks rows revoked |
+//! | `POST /api/security/operator-certs/revoke` | the posture-write rule (operator leaf + bound token; nothing else); a super admin's: only a super admin, or its owner | marks rows revoked |
 //!
 //! and [`posture_admission`], which the posture write routes call.
 

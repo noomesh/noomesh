@@ -1949,6 +1949,78 @@ fn security_set_password_stdin_puts_to_gateway() {
         reqs[0]
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("assword updated for 'alice'"));
+    assert!(!reqs[0].contains("current_password"), "another account's password takes no current one:\n{}", reqs[0]);
+}
+
+/// The gateway's answer to a change of one's own password without the current one.
+fn current_password_required() -> String {
+    http_response(
+        400,
+        "Bad Request",
+        "application/json",
+        r#"{"error":"changing your own password needs your current one in `current_password`; a `noo` that does not ask for it needs updating","code":"current_password_required"}"#,
+    )
+}
+
+#[test]
+fn security_set_password_sends_the_current_one_when_the_gateway_asks() {
+    let mock = Mock::start_seq(vec![current_password_required(), ok_json(r#"{"status":"ok"}"#)]);
+    let out = run_with_stdin(
+        &["--gateway", &gw(mock.port), "security", "user", "set-password", "alice", "--password-stdin"],
+        "supersecretpw\nthe-current-one\n",
+    );
+    let reqs = mock.requests();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(reqs.len(), 2);
+    let body = |r: &str| serde_json::from_str::<serde_json::Value>(r.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body(&reqs[0]), serde_json::json!({"password": "supersecretpw"}));
+    assert_eq!(body(&reqs[1]), serde_json::json!({"password": "supersecretpw", "current_password": "the-current-one"}));
+}
+
+#[test]
+fn security_set_password_without_the_current_one_says_what_to_send() {
+    let mock = Mock::start_seq(vec![current_password_required()]);
+    let out = run_with_stdin(
+        &["--json", "--gateway", &gw(mock.port), "security", "user", "set-password", "alice", "--password-stdin"],
+        "supersecretpw\n",
+    );
+    assert_eq!(mock.requests().len(), 1, "nothing is sent without it");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("current_password_required") && stderr.contains("two lines"), "stderr was: {stderr}");
+}
+
+/// Where it cannot prompt, the hint says what `--password-stdin` takes.
+#[test]
+fn security_set_password_hint_names_the_second_line() {
+    let out = run(&["--json", "--gateway", &gw(closed_port()), "security", "user", "set-password", "alice"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("password_required") && stderr.contains("a second line: the current one"), "stderr was: {stderr}");
+}
+
+/// A wrong current password shows the gateway's sentence under exit 4, and is
+/// sent once. The sign-in is good, so nothing is said about it.
+#[test]
+fn security_set_password_with_a_wrong_current_one_shows_the_gateways_sentence() {
+    for json in [false, true] {
+        let wrong = r#"{"error":"the current password is not right"}"#;
+        let mock = Mock::start_seq(vec![
+            current_password_required(),
+            http_response(403, "Forbidden", "application/json", wrong),
+        ]);
+        let gateway = gw(mock.port);
+        let mut args = vec!["--gateway", &gateway, "security", "user", "set-password", "alice", "--password-stdin"];
+        if json {
+            args.insert(0, "--json");
+        }
+        let out = run_with_stdin(&args, "supersecretpw\nnot-the-current-one\n");
+        assert_eq!(mock.requests().len(), 2, "sent once with the current one");
+        assert_eq!(out.status.code(), Some(4));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("he current password is not right"), "stderr was: {stderr}");
+        assert!(!stderr.contains("rejected credentials") && !stderr.contains("auth login"), "stderr was: {stderr}");
+    }
 }
 
 #[test]
