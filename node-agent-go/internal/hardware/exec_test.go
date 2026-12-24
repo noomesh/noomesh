@@ -62,6 +62,42 @@ func TestResolveNvidiaSmi(t *testing.T) {
 	}
 }
 
+// Which file of the built-in places is taken: the first one that is regular
+// and executable, in the order of the list.
+func TestResolveNvidiaSmiPlaces(t *testing.T) {
+	const wsl, usr, local, opt = "/usr/lib/wsl/lib/nvidia-smi", "/usr/bin/nvidia-smi",
+		"/usr/local/bin/nvidia-smi", "/opt/nvidia/bin/nvidia-smi"
+	for _, c := range []struct {
+		name  string
+		files map[string]os.FileMode
+		want  string
+	}{
+		{"all four: the first", map[string]os.FileMode{wsl: 0o755, usr: 0o755, local: 0o755, opt: 0o755}, wsl},
+		{"the last three: the second", map[string]os.FileMode{usr: 0o755, local: 0o755, opt: 0o755}, usr},
+		{"the last two: the third", map[string]os.FileMode{local: 0o755, opt: 0o755}, local},
+		{"only the last", map[string]os.FileMode{opt: 0o755}, opt},
+		{"no execute bit: the next place", map[string]os.FileMode{wsl: 0o644, local: 0o755}, local},
+		{"no execute bit anywhere: the bare name", map[string]os.FileMode{wsl: 0o644, usr: 0o600}, "nvidia-smi"},
+		{"a directory: the next place", map[string]os.FileMode{wsl: os.ModeDir | 0o755, opt: 0o755}, opt},
+		{"one execute bit is enough", map[string]os.FileMode{usr: 0o654}, usr},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := resolveNvidiaSmi(
+				func(string) (string, error) { return "", errors.New("not in PATH") },
+				func(p string) (os.FileInfo, error) {
+					if mode, ok := c.files[p]; ok {
+						return fakeFileInfo{mode: mode}, nil
+					}
+					return nil, os.ErrNotExist
+				},
+			)
+			if got != c.want {
+				t.Fatalf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 // A deadline miss must be errors.Is-distinguishable from an affirmative
 // failure: busyness (nvidia-smi too slow on a saturated GPU) must never be
 // classified as "no GPU" — that classification caches sticky and pages the
