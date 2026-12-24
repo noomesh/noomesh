@@ -447,6 +447,11 @@ then `noo stack start` starts the held services.
   and `checked_at` (unix seconds of the look). It is `null` until the
   first look after a gateway start. On `gave_up`, read `last` and
   report it; on `unfinished_move`, check that `ollama-embed` runs.
+  `card_not_measured` on a host whose launcher sees the card means the node agent
+  cannot find `nvidia-smi` when the node's `gpu_contention` has `unmeasured`
+  `no-nvidia` (`probe-timeout` there: it did not answer in time); where each
+  component looks is under `NOO_NVIDIA_SMI_PATHS` in the
+  [environment reference](../../reference/env.md).
 - **A GPU that did not answer at start** holds only the GPU services: the
   launcher exits 75, `noo upgrade --stack` reports "stack up except
   <service>", and verify's `GPU services` row stays FAIL. A host reboot
