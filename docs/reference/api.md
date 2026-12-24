@@ -1368,8 +1368,8 @@ A client with no loop of its own (a CLI harness, your own MCP client) reaches ta
 
 | Listener | Path | Auth | Purpose |
 |---|---|---|---|
-| `:8080` | `POST /mcp/operator` | an `mcp:operator` service key bound to an account that holds the admin role (re-checked on every call) — mandatory, and the only credential (the shared `NOO_MCP_TOKEN` was retired on 2026-09-30; the plain-HTTP `/mcp` listener on 3100 was removed in stack-v0.2.41) | the operator door: the full tool manifest (`gateway-rust/mcp-tools-local.json`, 124 tools, plus any add-on fragment named by `NOO_MCP_EXTRA_MANIFEST`), for a machine acting as the operator |
-| `:8080` | `POST /mcp/user` | a key that names a user (`POST /api/security/service-keys/self` mints your own, optionally `{"name": "laptop"}` for one key per client, at most 20 active per account; `noo mcp external-setup` prints the recipe); the call runs under that user's own JWT | the external door, opened by `NOO_MCP_EXTERNAL_ENABLED` (off: `404`); serves the curated user manifest (`gateway-rust/mcp-tools.json`, 37 tools) plus the seven task tools (below). The key needs the `mcp` scope and must be bound to a user (`403` otherwise) |
+| `:8080` | `POST /mcp/operator` | an `mcp:operator` service key bound to an account that holds the admin role (re-checked on every call) — mandatory, and the only credential (the shared `NOO_MCP_TOKEN` was retired on 2026-09-30; the plain-HTTP `/mcp` listener on 3100 was removed in stack-v0.2.41) | the operator door: the full tool manifest ([`gateway-rust/mcp-tools-local.json`](../../gateway-rust/mcp-tools-local.json), plus any add-on fragment named by `NOO_MCP_EXTRA_MANIFEST`), for a machine acting as the operator |
+| `:8080` | `POST /mcp/user` | a key that names a user (`POST /api/security/service-keys/self` mints your own, optionally `{"name": "laptop"}` for one key per client, at most 20 active per account; `noo mcp external-setup` prints the recipe); the call runs under that user's own JWT | the external door, opened by `NOO_MCP_EXTERNAL_ENABLED` (off: `404`); serves the curated user manifest ([`gateway-rust/mcp-tools.json`](../../gateway-rust/mcp-tools.json)) plus the seven task tools (below). The key needs the `mcp` scope and must be bound to a user (`403` otherwise) |
 
 Both speak streamable-HTTP JSON-RPC (`POST` only: `GET` and `DELETE` are
 `405`, except `GET /mcp/user?file=<id>`, the download of a returned file below; a request body over 256 KiB is refused).
@@ -1384,9 +1384,10 @@ belongs to another account) is the same `404` with the same body. A GET with no
 `file` parameter is still `405`. Identity is re-resolved from
 the key on every call, so a revoked or narrowed key stops at once. They do
 **not** serve the same registry: the user door (`/mcp/user`) embeds
-`gateway-rust/mcp-tools.json` (37 tools), and the operator door
-(`/mcp/operator`) embeds `gateway-rust/mcp-tools-local.json` (129 tools) — a strict superset that
-also includes every tool in the user manifest. Both files are generated
+[`gateway-rust/mcp-tools.json`](../../gateway-rust/mcp-tools.json), and the operator door
+(`/mcp/operator`) embeds [`gateway-rust/mcp-tools-local.json`](../../gateway-rust/mcp-tools-local.json) — a strict superset that
+also includes every tool in the user manifest. Each file lists by name the
+tools it holds; `tools/list` on a door is what that install serves. Both files are generated
 from `src/noomesh/mcp/tool_defs/` by `scripts/build-mcp-manifest.py` and
 embedded at compile time. Set-up:
 [channels/mcp-your-client.md](../channels/mcp-your-client.md).

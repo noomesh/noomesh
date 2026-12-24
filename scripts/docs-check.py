@@ -29,7 +29,8 @@ Checks:
       and a deliberately-retired verb may be named (see RETIRED)
   (e) docs/ contains none of the forbidden strings: `src/noo_mesh`,
       a `pai <command>` invocation, `fu[0-9]{2}`, `followup [0-9]`,
-      `last_updated:` front-matter
+      `last_updated:` front-matter, a tool count written beside a
+      generated MCP manifest (gateway-rust/mcp-tools*.json)
 
 Exit 1 on any failure except (c). Every finding prints file:line.
 """
@@ -92,6 +93,8 @@ FORBIDDEN = [
     (re.compile(r"\bfu[0-9]{2}\b"), "fu<NN> followup reference"),
     (re.compile(r"\bfollowup [0-9]"), "followup <N> reference"),
     (re.compile(r"^last_updated:", re.M), "last_updated: front-matter"),
+    (re.compile(r"mcp-tools(?:-local)?\.json[^|]{0,40}?\b[0-9]+ tools\b"),
+     "a tool count beside a generated MCP manifest (link the manifest; it is the list)"),
 ]
 
 
