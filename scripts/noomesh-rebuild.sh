@@ -313,7 +313,7 @@ NO_CACHE=""
 
 # The file list has ONE home.
 . "$(dirname "$0")/lib-compose.sh"
-. "$(dirname "$0")/lib-stuck-container.sh"   # _noo_bounded, for compose_gpu_notice
+. "$(dirname "$0")/lib-stuck-container.sh"   # _noo_bounded, for compose_gpu_notice; noo_docker_has_nvidia
 _compose_gpu_probe   # in THIS shell, so every later question reuses the answer
 COMPOSE_FILES="$(compose_file_args .)"
 # Composed add-on overlays read NOO_ADDON_IMAGE_<NAME> (no tag fallback):
@@ -522,6 +522,21 @@ for _svc in "${BUILD_SERVICES[@]}"; do
     fi
 done
 
+# Does Docker have the NVIDIA runtime? Step 3 needs the answer; it is asked
+# here, before the headroom step below removes a container, so a Docker that
+# does not answer stops the rebuild with every container as it was. Nothing is
+# built yet, so there is nothing for the EXIT trap to clean up, and its docker
+# calls have no bound.
+_nvidia_rc=0
+if [ "$START_STACK" = true ] && [ "$DIST_ACTIVE" != 1 ]; then
+    noo_docker_has_nvidia || _nvidia_rc=$?
+    if [ "$_nvidia_rc" -eq 2 ]; then
+        ui_close_failed "Docker did not say which runtimes it has: nothing was built or recreated"
+        trap - EXIT
+        exit 1
+    fi
+fi
+
 # Build custom images
 if [ ${#BUILD_SERVICES[@]} -gt 0 ]; then
     # Free build headroom by removing local inference backends BEFORE building
@@ -689,7 +704,7 @@ if [ "$START_STACK" = true ]; then
     compose_active_services $COMPOSE_FILES $PROFILE_ARGS
     GPU_WANTED_SVCS="$COMPOSE_OUT"
     _skip_exporter=""
-    if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia; then
+    if [ "$_nvidia_rc" -ne 0 ]; then
         _skip_exporter="no nvidia container runtime"
     elif compose_gpu_lost; then
         _skip_exporter="the GPU cannot be read"

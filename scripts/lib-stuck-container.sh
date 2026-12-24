@@ -154,6 +154,51 @@ _noo_bounded() {
     return "$rc"
 }
 
+# noo_docker_has_nvidia — does Docker have the NVIDIA container runtime?
+# 0 = yes, 1 = no (or `docker info` failed), 2 = not known, said here; the
+# caller stops on 2. Not known: no answer within NOO_DOCKER_REPROBE_SECS and
+# then, asked once more, within three times that (`docker info` is slow on a
+# loaded host); `docker info` ended by a signal; or no temp dir to bound the
+# call with.
+# An interrupt stops the launcher. An INT to its process group ends this shell
+# while it reads $(...). When only the call was ended (130 or 143: the subshell
+# that waits, or `docker info` itself), this shell sends itself the INT, so the
+# launcher ends the same way.
+noo_docker_has_nvidia() {
+    local rt rc secs="$NOO_DOCKER_REPROBE_SECS" longer=$((NOO_DOCKER_REPROBE_SECS * 3))
+    while :; do
+        rc=0
+        rt="$(_noo_bounded "$secs" docker info --format '{{json .Runtimes}}' 2>/dev/null)" || rc=$?
+        [ "$rc" -eq 124 ] && [ "$secs" -ne "$longer" ] || break
+        echo "  Docker is slow to answer \`docker info\`; waiting up to $longer s more" >&2
+        secs="$longer"
+    done
+    case "$rc" in
+        124) ui_failed "Docker did not answer \`docker info\` within ${NOO_DOCKER_REPROBE_SECS} s, nor within $longer s more. Try again once Docker answers (systemctl status docker)."; return 2 ;;
+        125) ui_failed "No temp dir (TMPDIR=${TMPDIR:-/tmp}) to ask Docker for its runtimes with."; return 2 ;;
+        130|143) kill -INT "$$" ;;
+    esac
+    if [ "$rc" -ge 128 ]; then
+        ui_failed "\`docker info\` was ended by a signal (exit $rc)."
+        return 2
+    fi
+    case "$rt" in *nvidia*) return 0 ;; esac
+    return 1
+}
+
+# noo_cleanup_keeping_75 cmd args... — run a cleanup that follows the `up`.
+# After an `up` that left a container out ($_up_rc is 75) a cleanup that fails
+# is said and does not take the place of that exit, which names what is held.
+# After any other `up` its failure is the caller's: under `set -e` it stops the
+# launcher, elsewhere the caller takes the status.
+noo_cleanup_keeping_75() {
+    if [ "${_up_rc:-0}" -eq "$NOO_EXIT_STACK_PARTIAL" ]; then
+        "$@" || echo "WARNING: $1 did not finish (exit $?)" >&2
+    else
+        "$@"
+    fi
+}
+
 # What stops working while a service is down, in the operator's words.
 _noo_service_role() {
     case "$1" in

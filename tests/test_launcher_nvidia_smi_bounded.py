@@ -21,6 +21,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO_ROOT / "scripts"
 
@@ -138,6 +140,22 @@ def test_busy_prints_one_line_and_does_not_claim_the_gpu_is_lost(tmp_path):
     assert lines == [f"  the GPU did not answer nvidia-smi within {PROD_DEADLINE} s (busy: on WSL2 a Windows "
                      "program is likely using it); the GPU overlay is kept"], r
     assert r.stdout.strip() == "LOST=", "busy is not lost: lib-stuck-container must not say 'lost, above'"
+
+
+@pytest.mark.parametrize("strict", ["", "set -e; "])
+def test_no_temp_dir_is_not_a_lost_gpu(tmp_path, strict):
+    root = tmp_path / "root"
+    root.mkdir()
+    for f in ("docker-compose.cluster.yml", "docker-compose.gpu-embed.yml"):
+        (root / f).write_text("services: {}\n")
+    gone = tmp_path / "no-such-dir"
+    r, _ = _run(tmp_path, SMI_OK, f'{strict}TMPDIR={gone}; _compose_gpu_probe; compose_gpu_notice; compose_file_list {root}; '
+                                  'echo "$_NOO_GPU_STATE LOST=${NOO_GPU_LOST:-}"')
+    assert r.stdout.splitlines()[-1] == "busy LOST=", r
+    assert str(root / "docker-compose.gpu-embed.yml") in r.stdout.splitlines(), r
+    notices = [ln for ln in r.stderr.splitlines() if "GPU" in ln]
+    assert notices == [f"  the GPU was not asked: no temp dir for nvidia-smi's answer (TMPDIR={gone}); "
+                       "the GPU overlay is kept"], r
 
 
 def test_busy_keeps_the_gpu_overlay_in_the_file_list(tmp_path):

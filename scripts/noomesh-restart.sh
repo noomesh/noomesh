@@ -339,7 +339,10 @@ if [ ${#SERVICES[@]} -eq 0 ]; then
         ACTIVE_SVCS="$COMPOSE_OUT"
         GPU_SCALE=""
         GPU_WANTED_SVCS="$ACTIVE_SVCS"   # what the GPU record is judged on
-        if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia; then
+        _nvidia_rc=0
+        noo_docker_has_nvidia || _nvidia_rc=$?
+        [ "$_nvidia_rc" -ne 2 ] || { ui_close_failed "Docker did not say which runtimes it has: nothing was restarted"; exit 1; }
+        if [ "$_nvidia_rc" -ne 0 ]; then
             if printf '%s\n' "$ACTIVE_SVCS" | grep -qx nvidia-exporter; then
                 GPU_SCALE="--scale nvidia-exporter=0"
                 ACTIVE_SVCS="$(printf '%s\n' "$ACTIVE_SVCS" | grep -vx nvidia-exporter)"
@@ -390,7 +393,14 @@ if [ ${#SERVICES[@]} -eq 0 ]; then
         NOO_CREATED_GUARD_SERVICES="$(printf '%s\n' "$ACTIVE_SVCS" | tr '\n' ' ')" \
             noo_created_guard $(noo_stack_ps_ids)
         # A lean install's Grafana, Loki or Tempo left from a full start goes.
-        monitoring_remove_when_lean "$ACTIVE_SVCS"
+        # One that returns a failure keeps the exit of a restart that left a
+        # container out, and stops any other one (lib-stuck-container.sh). The
+        # function returns 0 also when docker cannot remove one (it says WARN).
+        noo_cleanup_keeping_75 monitoring_remove_when_lean "$ACTIVE_SVCS" || {
+            _rc=$?
+            ui_close_failed "a leftover monitoring container could not be cleaned up (exit $_rc); the services were restarted"
+            exit "$_rc"
+        }
         # Exit 75 comes AFTER the add-on stop and its refused-add-on report below.
         [ "${_up_rc:-0}" -eq "$NOO_EXIT_STACK_PARTIAL" ] && _partial_names="${NOO_ISOLATED_SERVICES:-a held service}${NOO_EXCLUDED_SERVICES:+ $NOO_EXCLUDED_SERVICES}"
     else

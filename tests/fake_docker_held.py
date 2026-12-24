@@ -14,7 +14,8 @@ does not answer: started with a GPU request, they fail as Docker does, stay
 Created and fail the call. $FAKE_UP_FAILS names services whose `up` fails for
 another reason; $FAKE_NO_SERVICES makes `config --services` fail;
 $FAKE_ENV_UNREADABLE names services whose `inspect` of the environment fails;
-$FAKE_INFO_HANGS makes `docker info` hang. A call that names the hung
+$FAKE_INFO_HANGS makes `docker info` hang, $FAKE_INFO_SECS makes it take that
+long, $FAKE_INFO_SIGNAL ends it by that signal. A call that names the hung
 container, or a compose call that would touch it, sleeps 60 s (the real one
 never returns); a `docker ps` hangs when $FAKE_PS_HANGS is set. Nothing real
 is touched.
@@ -258,6 +259,9 @@ def main():
     if cmd == "info":
         if os.environ.get("FAKE_INFO_HANGS"):
             hang()
+        time.sleep(float(os.environ.get("FAKE_INFO_SECS", "0")))
+        if os.environ.get("FAKE_INFO_SIGNAL"):
+            os.kill(os.getpid(), int(os.environ["FAKE_INFO_SIGNAL"]))
         # FAKE_RUNTIMES='{"nvidia": {}}' is a host with the NVIDIA container runtime
         print(S.get("runtimes") or os.environ.get("FAKE_RUNTIMES") or "{}"); return
     if cmd == "image" and args[1:2] == ["inspect"]:

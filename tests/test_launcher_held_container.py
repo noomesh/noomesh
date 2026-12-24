@@ -117,7 +117,7 @@ esac
         self.log = tmp / "docker.log"
         self.rundir = private_rundir()
 
-    def run(self, script: str, *args: str, env: dict | None = None):
+    def env(self, extra: dict | None = None) -> dict:
         e = {
             "PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.tmp), "NOO_NVIDIA_SMI_PATHS": "",
             "FAKE_STATE": str(self.state_path), "FAKE_LOG": str(self.log),
@@ -126,13 +126,18 @@ esac
             "NOO_CREATED_GUARD_WAIT": "1", "NO_COLOR": "1", "LC_ALL": "C",
             "NOO_SECRET_RUNDIR": self.rundir,
         }
-        e.update(env or {})
+        e.update(extra or {})
+        return e
+
+    def calls(self) -> list[str]:
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def run(self, script: str, *args: str, env: dict | None = None):
         t0 = time.time()
-        p = subprocess.run(["bash", f"scripts/{script}", *args], cwd=self.work, env=e, capture_output=True, text=True,
+        p = subprocess.run(["bash", f"scripts/{script}", *args], cwd=self.work, env=self.env(env), capture_output=True, text=True,
                            timeout=DEADLINE + 20, stdin=subprocess.DEVNULL)
         took = time.time() - t0
-        calls = self.log.read_text().splitlines() if self.log.exists() else []
-        return p, calls, took
+        return p, self.calls(), took
 
     def state(self):
         return json.loads(self.state_path.read_text())

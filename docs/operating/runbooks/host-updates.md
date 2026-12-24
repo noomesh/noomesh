@@ -373,10 +373,12 @@ clean success it warns "stack now on <tag>, without the GPU" with each service
 and the reason, again at the end of the run (`--json`: a line with
 `gpu_degraded`; `--quiet`: that one warning on stderr, beside what the launcher
 itself writes there). When the launcher's record cannot
-be read, it warns that it cannot tell which services run without the GPU. The
-roll's other checks still apply. Any other service that stays down stops the
-roll. An add-on that this start refused is stopped and named also when the
-launcher exits 75. `noo onboard` from released images goes on in the same way.
+be read, it warns that it cannot tell which services run without the GPU. After
+the node table it names each node of the roll whose own driver lost the GPU, as
+that node's heartbeat says, or said before the roll (`--json`: a line with
+`gpu_lost_nodes`); this does not change the exit code. The roll's other checks
+still apply. Any other service that stays down stops the roll. An add-on that
+this start refused is stopped and named also when the launcher exits 75. `noo onboard` from released images goes on in the same way.
 When the driver cannot read its card, onboarding goes on without it and keeps the
 hardware tier it saved before (Tier 3 on a new box). After the reboot
 `noo stack start` puts the embedder and the exporter back on the GPU; only a full
@@ -396,7 +398,11 @@ more with 30 s; `NOO_DOCKER_PROBE_SECS`, `NOO_DOCKER_REPROBE_SECS`), six at a
 time. A container that does not answer either time is named once, with what
 stops working without it; the likely cause is a process that did not exit,
 and only a reboot of the host removes it. If Docker will not even list the
-containers, nothing is started and the launcher exits 1.
+containers, nothing is started and the launcher exits 1. A whole start,
+`noo stack restart --force` and a rebuild that starts the stack also ask
+`docker info` for the NVIDIA runtime. With no answer within the longer bound the
+launcher says so and asks once more with three times that bound (90 s by
+default); with no answer then either it exits 1 with every container as it was.
 
 From then on no call the launcher makes names that container: the snapshot,
 the re-own steps, the removals of retired or switched-off services and the
