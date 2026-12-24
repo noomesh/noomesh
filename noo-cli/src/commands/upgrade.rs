@@ -3459,9 +3459,11 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
             let mut failed: Vec<String> = Vec::new();
             let mut pending: Vec<super::provision::PendingApply> = Vec::new();
             ui::blank();
+            let before = [(me.clone(), super::provision::live_node_record(g, &me))];
             upgrade_self_node(g, &me, &mut failed, &mut pending);
             let waited = if pending.is_empty() { Vec::new() } else { wait_and_settle_nodes(g, &pending, Some(&me), &mut failed) };
             print_node_outcomes(g, &node_outcome_rows(std::slice::from_ref(&me), &[], &waited, &failed));
+            print_node_reports(g, std::slice::from_ref(&me), roll_started, &before);
             return Ok(if failed.is_empty() { 0 } else { 1 });
         }
         ui::guide(&[("noo cluster bootstrap-token create --node <name>", "mints the paste that enrolls a first node")]);
@@ -3496,6 +3498,8 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
         names.iter().map(|n| (n.clone(), super::provision::live_node_record(g, n))).collect()
     };
     let records = read_records();
+    // What each node reported before the roll, for the GPU line at the end.
+    let mut before = records.clone();
     // Right after the gateway (re)starts every node's record is stale, so a
     // stale heartbeat only means "offline" once the gateway has been up long
     // enough to have heard one (v0.2.95 roll: host6 skipped, online a minute
@@ -3531,6 +3535,9 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
     // hit stops the phase here (unless --allow-unserved): this node and every
     // later one are held, the staged ones are waited for as usual.
     let me = local_agent_node(&names);
+    if let Some(me) = &me {
+        before.push((me.clone(), super::provision::live_node_record(g, me)));
+    }
     let mut stagger = super::roll_stagger::Stagger::start(g, &names, me.as_deref(), allow_unserved);
     let rail_order: Vec<String> = stagger.order.iter().filter(|n| Some(n.as_str()) != me.as_deref()).cloned().collect();
     let mut stopped: Option<String> = None;
@@ -3619,7 +3626,7 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
     for line in &stagger.notes {
         ui::say(&ui::status_line(Glyph::Warn, line));
     }
-    print_drain_bound_hits(g, &order, roll_started);
+    print_node_reports(g, &order, roll_started, &before);
     // A node whose first staging failed is already in `failed`; waiting
     // for it to apply a bundle it never got would only burn the budget.
     let waiting: Vec<String> = leafless.into_iter()
@@ -3964,16 +3971,22 @@ pub(crate) fn print_node_outcomes(g: &Globals, rows: &[NodeOutcome]) {
     }
 }
 
+/// What the nodes of this roll reported, after the table: a stop that hit its
+/// drain bound, a GPU the driver lost. One read of the gateway's node records
+/// serves both; when it fails, the records read `before` the roll still count.
+fn print_node_reports(g: &Globals, order: &[String], since_unix: u64, before: &[(String, Option<serde_json::Value>)]) {
+    let after = crate::http::get_json_try(g, "/api/cluster/nodes", true, 10).unwrap_or(serde_json::Value::Null);
+    print_drain_bound_hits(g, &after, order, since_unix);
+    print_gpu_lost_nodes(g, &gpu_lost_nodes(before, &after, order, since_unix));
+}
+
 /// A node agent whose stop during this roll hit its drain bound cut answers
 /// a caller was still reading (node-agent-go stopdrain, 30 s): one line per
 /// such node, after the table. Read from the gateway's node records
 /// (`last_stop`, kept from the agent's first beat after its restart); a
 /// node whose beat has not arrived yet, or an older agent, says nothing.
-fn print_drain_bound_hits(g: &Globals, order: &[String], since_unix: u64) {
-    let Ok(nodes) = crate::http::get_json_try(g, "/api/cluster/nodes", true, 10) else {
-        return;
-    };
-    let lines = drain_bound_hits(&nodes, order, since_unix);
+fn print_drain_bound_hits(g: &Globals, nodes: &serde_json::Value, order: &[String], since_unix: u64) {
+    let lines = drain_bound_hits(nodes, order, since_unix);
     if lines.is_empty() {
         return;
     }
@@ -4003,6 +4016,81 @@ pub(crate) fn drain_bound_hits(nodes: &serde_json::Value, order: &[String], sinc
             Some(format!(
                 "{name}: its agent's stop cut {cut} streaming answer(s) at the 30 s drain bound (oldest {oldest} s old); those callers saw the answer end early"
             ))
+        })
+        .collect()
+}
+
+/// A node of the roll whose agent reported that the NVIDIA driver lost the GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GpuLost {
+    node: String,
+    /// What nvidia-smi said.
+    detail: String,
+    /// The report is from before the roll, and none since the roll began says it.
+    before_roll: bool,
+}
+
+impl GpuLost {
+    fn line(&self) -> String {
+        let GpuLost { node, detail, .. } = self;
+        if self.before_roll {
+            format!("{node}: before this roll it reported that the NVIDIA driver had lost the GPU (nvidia-smi: {detail}); check it: noo cluster verify {node}")
+        } else {
+            format!("{node}: the NVIDIA driver lost the GPU (nvidia-smi: {detail}); its GPU backends cannot start until {node} is rebooted")
+        }
+    }
+}
+
+/// One line per node of [`gpu_lost_nodes`]. It does not change the roll's exit
+/// code.
+fn print_gpu_lost_nodes(g: &Globals, lost: &[GpuLost]) {
+    if lost.is_empty() {
+        return;
+    }
+    if g.json {
+        println!("{}", serde_json::json!({
+            "gpu_lost_nodes": lost.iter()
+                .map(|l| serde_json::json!({"node": l.node, "detail": l.detail, "before_roll": l.before_roll}))
+                .collect::<Vec<_>>(),
+        }));
+        return;
+    }
+    for l in lost {
+        ui::say(&ui::sub(&ui::status_line(Glyph::Warn, &l.line())));
+    }
+}
+
+/// The nodes whose driver lost the GPU, by the `gpu_contention` of their
+/// heartbeats, pure. `after` is /api/cluster/nodes at the end of the roll and
+/// counts for a node heard since `since_unix`. A restarted agent's first beat
+/// can come before its first look at the GPU and says nothing of it, so a node
+/// is named for its record from `before` the roll as well, and as such.
+pub(crate) fn gpu_lost_nodes(
+    before: &[(String, Option<serde_json::Value>)],
+    after: &serde_json::Value,
+    order: &[String],
+    since_unix: u64,
+) -> Vec<GpuLost> {
+    let lost = |n: &serde_json::Value| -> Option<String> {
+        let gc = &n["gpu_contention"];
+        if gc["unmeasured"].as_str() != Some("driver-lost") {
+            return None;
+        }
+        Some(gc["unmeasured_detail"].as_str().filter(|d| !d.is_empty()).unwrap_or("no detail").to_string())
+    };
+    let list = after.get("nodes").unwrap_or(after).as_array().cloned().unwrap_or_default();
+    order
+        .iter()
+        .filter_map(|name| {
+            let since = list.iter()
+                .find(|n| n["id"].as_str() == Some(name.as_str()))
+                .filter(|n| super::cluster_verify::heard_since(n, since_unix as i64))
+                .and_then(lost);
+            if let Some(detail) = since {
+                return Some(GpuLost { node: name.clone(), detail, before_roll: false });
+            }
+            let old = before.iter().find(|(n, _)| n == name).and_then(|(_, r)| r.as_ref())?;
+            lost(old).map(|detail| GpuLost { node: name.clone(), detail, before_roll: true })
         })
         .collect()
 }
@@ -9325,9 +9413,108 @@ mod drain_report_tests {
         let code = include_str!("upgrade.rs");
         let body = crate::test_src::fn_body(code, "fn upgrade_nodes(");
         let table = body.find("print_node_outcomes(g, &node_outcome_rows(&order, &skipped, &waited, &failed));").expect("the table");
-        let report = body.find("print_drain_bound_hits(g, &order, roll_started);").expect("the drain report");
+        let report = body.find("print_node_reports(g, &order, roll_started, &before);").expect("the drain report");
         assert!(table < report, "after the table");
         assert!(body.find("let roll_started").expect("the roll's start") < table);
+    }
+}
+
+/// The roll's report of the nodes whose driver lost the GPU.
+#[cfg(test)]
+mod gpu_lost_nodes_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const HEARD: &str = "1970-01-01T00:33:20Z"; // 2000
+    const SINCE: u64 = 1000;
+
+    fn node(id: &str, heard: &str, gc: Value) -> Value {
+        json!({"id": id, "last_heartbeat": heard, "gpu_contention": gc})
+    }
+
+    fn lost_gc() -> Value {
+        json!({"state": "free", "method": "not-measured", "unmeasured": "driver-lost",
+               "unmeasured_detail": "Unable to determine the device handle"})
+    }
+
+    fn gone(node: &str, detail: &str, before_roll: bool) -> GpuLost {
+        GpuLost { node: node.into(), detail: detail.into(), before_roll }
+    }
+
+    /// Only a node of this roll, heard since it began, whose driver lost the
+    /// card: not a slow probe, a node without a report, or an old record.
+    #[test]
+    fn a_node_whose_driver_lost_the_gpu_is_named_with_the_reason() {
+        let after = json!({"nodes": [
+            node("node_a", HEARD, lost_gc()),
+            node("node_b", HEARD, json!({"state": "free", "method": "nvidia-smi"})),
+            node("node_c", HEARD, json!({"method": "not-measured", "unmeasured": "probe-timeout"})),
+            node("node_d", "1970-01-01T00:15:00Z", lost_gc()), // 900
+            json!({"id": "node_e", "last_heartbeat": HEARD}),
+            node("node_f", HEARD, json!({"unmeasured": "driver-lost"})),
+            node("elsewhere", HEARD, lost_gc()),
+        ]});
+        let order: Vec<String> = ["node_a", "node_b", "node_c", "node_d", "node_e", "node_f"].iter().map(|s| s.to_string()).collect();
+        let want = vec![
+            gone("node_a", "Unable to determine the device handle", false),
+            gone("node_f", "no detail", false),
+        ];
+        assert_eq!(gpu_lost_nodes(&[], &after, &order, SINCE), want);
+        // The bare-array shape of /api/cluster/nodes reads the same.
+        assert_eq!(gpu_lost_nodes(&[], &after["nodes"], &order, SINCE), want);
+    }
+
+    /// The first beat of a restarted agent says nothing of the GPU yet: the
+    /// record from before the roll names the node, and the line says so.
+    #[test]
+    fn a_node_that_has_not_looked_again_is_named_for_its_report_before_the_roll() {
+        let order = vec!["node_a".to_string(), "node_b".to_string()];
+        let before = vec![
+            ("node_a".to_string(), Some(node("node_a", "1970-01-01T00:15:00Z", lost_gc()))),
+            ("node_b".to_string(), None),
+        ];
+        let after = json!({"nodes": [
+            node("node_a", HEARD, json!({"state": "free", "method": "not-measured"})),
+            node("node_b", HEARD, json!({"state": "free", "method": "not-measured"})),
+        ]});
+        let want = vec![gone("node_a", "Unable to determine the device handle", true)];
+        assert_eq!(gpu_lost_nodes(&before, &after, &order, SINCE), want);
+        // The records at the end could not be read.
+        assert_eq!(gpu_lost_nodes(&before, &Value::Null, &order, SINCE), want);
+        assert!(want[0].line().starts_with("node_a: before this roll it reported"), "{}", want[0].line());
+        assert!(!want[0].line().contains("cannot start"), "a report from before the roll says nothing of now");
+    }
+
+    #[test]
+    fn a_report_since_the_roll_began_goes_before_the_older_one() {
+        let order = vec!["node_a".to_string()];
+        let before = vec![("node_a".to_string(), Some(node("node_a", HEARD, json!({"unmeasured": "driver-lost"}))))];
+        let after = json!({"nodes": [node("node_a", HEARD, lost_gc())]});
+        let got = gpu_lost_nodes(&before, &after, &order, SINCE);
+        assert_eq!(got, vec![gone("node_a", "Unable to determine the device handle", false)]);
+        assert!(got[0].line().contains("cannot start until node_a is rebooted"), "{}", got[0].line());
+    }
+
+    /// Both ends of the stage print it after their table, from records read
+    /// before anything is staged.
+    #[test]
+    fn both_paths_of_the_nodes_stage_print_it_after_the_table() {
+        let code = include_str!("upgrade.rs");
+        let body = crate::test_src::fn_body(code, "fn upgrade_nodes(");
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} not in upgrade_nodes"));
+        let own_before = at("let before = [(me.clone(), super::provision::live_node_record(g, &me))];");
+        let own_stage = at("upgrade_self_node(g, &me, &mut failed, &mut pending);");
+        let own_table = at("print_node_outcomes(g, &node_outcome_rows(std::slice::from_ref(&me), &[], &waited, &failed));");
+        let own_report = at("print_node_reports(g, std::slice::from_ref(&me), roll_started, &before);");
+        assert!(own_before < own_stage && own_stage < own_table && own_table < own_report);
+        let all_before = at("let mut before = records.clone();");
+        let all_stage = at("provision_one(g, n, &[\"--stage-only\"])");
+        let all_table = at("print_node_outcomes(g, &node_outcome_rows(&order, &skipped, &waited, &failed));");
+        let all_report = at("print_node_reports(g, &order, roll_started, &before);");
+        assert!(all_before < all_stage && all_stage < all_table && all_table < all_report);
+        let reports = crate::test_src::fn_body(code, "fn print_node_reports(");
+        assert!(reports.contains("print_drain_bound_hits(g, &after, order, since_unix);"));
+        assert!(reports.contains("print_gpu_lost_nodes(g, &gpu_lost_nodes(before, &after, order, since_unix));"));
     }
 }
 

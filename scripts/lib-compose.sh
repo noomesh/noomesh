@@ -121,7 +121,8 @@ _noo_nvidia_smi_bounded() {
 # What the NVIDIA GPU is doing: "ok" (answers a per-device query), "lost"
 # (the driver is installed and cannot read the card: i277e, Xid 79/154, "GPU
 # has fallen off the bus"), "busy" (the driver is there and the GPU did not
-# answer within the deadline: on WSL2, a Windows program using it), or "none"
+# answer within the deadline: on WSL2, a Windows program using it; or it could
+# not be asked, for want of a temp dir: _NOO_GPU_NOT_ASKED=1), or "none"
 # (no NVIDIA driver). `nvidia-smi -L` alone
 # is not enough: it can list the card while the device-handle call the
 # container runtime makes fails. The query asks only for the index, which every
@@ -136,6 +137,7 @@ _noo_nvidia_smi_bounded() {
 # CURRENT shell first (the launchers do, before compose_file_args). The
 # NOO_COMPOSE_GPU override is read first and never cached.
 _NOO_GPU_STATE=""
+_NOO_GPU_NOT_ASKED=""
 
 _compose_gpu_state() {
     case "${NOO_COMPOSE_GPU:-}" in
@@ -165,6 +167,10 @@ _compose_gpu_ask_card() {
         fi
         if [ "$_noo_gpu_rc" -eq 124 ]; then
             _NOO_GPU_STATE=busy
+        elif [ "$_noo_gpu_rc" -eq 125 ]; then
+            # nvidia-smi was not run, so nothing says the card is lost.
+            _NOO_GPU_STATE=busy
+            _NOO_GPU_NOT_ASKED=1
         elif [ "$_noo_gpu_rc" -eq 0 ] \
             && ! printf '%s\n' "$_noo_gpu_q" | grep -qiE 'unknown error|unable to determine'; then
             _NOO_GPU_STATE=ok
@@ -240,6 +246,10 @@ compose_gpu_notice() {
                 echo "  nvidia-smi was not found, although Docker has the NVIDIA runtime: an embedder container (ollama-embed) created now runs on CPU; to create it for the GPU: NOO_COMPOSE_GPU=1 noo stack start" >&2
             fi ;;
         busy)
+            if [ -n "$_NOO_GPU_NOT_ASKED" ]; then
+                echo "  the GPU was not asked: no temp dir for nvidia-smi's answer (TMPDIR=${TMPDIR:-/tmp}); the GPU overlay is kept" >&2
+                return 0
+            fi
             echo "  the GPU did not answer nvidia-smi within 5 s (busy: on WSL2 a Windows program is likely using it); the GPU overlay is kept" >&2 ;;
     esac
     return 0
