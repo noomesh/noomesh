@@ -675,6 +675,13 @@ jobs:
         sudo -n /tmp/nodelocal.test -test.run '^TestTheAgentsUidReadsARootOwnedFile$' -test.v 2>&1 | tee "$log"
         grep -E '^--- PASS: TestTheAgentsUidReadsARootOwnedFile' "$log" \
           || { echo "::error::the node-local non-owner read did not report PASS"; exit 1; }
+        # Root makes the host spool for the install's owner: the same way.
+        go test -c -o /tmp/hostd.test ./internal/hostd/
+        chmod 755 /tmp/hostd.test
+        log="$RUNNER_TEMP/hostd-root.log"
+        sudo -n /tmp/hostd.test -test.run '^TestRootMakesTheSpoolForTheInstallsOwner$' -test.v 2>&1 | tee "$log"
+        grep -E '^--- PASS: TestRootMakesTheSpoolForTheInstallsOwner' "$log" \
+          || { echo "::error::the host spool's owner test did not report PASS"; exit 1; }
 
     # node-mac is a real darwin node: the darwin agent and its test files must
     # build. Cross-compiled on Linux; `-exec /bin/true` compiles each test

@@ -323,7 +323,7 @@ pub(crate) fn write_keep_file(root: &Path) -> Result<PathBuf, String> {
     let v = keep_file(&inp, &now)?;
     let p = keep_path(root);
     if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        crate::host_spool::create_dir(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     let tmp = p.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default()).map_err(|e| format!("{}: {e}", tmp.display()))?;

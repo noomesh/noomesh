@@ -434,7 +434,8 @@ pub fn hostd_owns_spool(systemd: bool, hostd_unit: bool) -> bool {
 /// would create the bind source root-owned. Create each MISSING
 /// `.noo-host-spool` bind source here, as the invoking user, and return what
 /// was created. A no-op when hostd owns it ([`hostd_owns_spool`]) and for
-/// every other source (those keep their refusal).
+/// every other source (those keep their refusal). [`settle_hostd_spool`] then
+/// gives it its group and mode.
 pub fn ensure_hostd_spool(cfg: &Value, services: &[String], no_deps: bool, hostd_owns: bool) -> Vec<String> {
     let mut made = Vec::new();
     if hostd_owns {
@@ -451,12 +452,89 @@ pub fn ensure_hostd_spool(cfg: &Value, services: &[String], no_deps: bool, hostd
             if basename(source) != ".noo-host-spool" || Path::new(source).exists() || made.iter().any(|m| m == source) {
                 continue;
             }
-            if std::fs::create_dir_all(source).is_ok() {
+            if crate::host_spool::create_dir(Path::new(source)).is_ok() {
                 made.push(source.to_string());
             }
         }
     }
     made
+}
+
+/// The first numeric group compose adds to `svc`.
+fn group_added(cfg: &Value, svc: &str) -> Option<u32> {
+    let groups = cfg["services"][svc]["group_add"].as_array()?;
+    groups.iter().find_map(|g| g.as_str().map_or_else(|| g.as_u64().and_then(|n| u32::try_from(n).ok()), |s| s.trim().parse().ok()))
+}
+
+/// Why a start of these services is refused for its `NOO_HOST_GID`: it
+/// includes the gateway, which cannot be given the group this config has for
+/// it. One line, with
+/// "error" in it: noo-hostd keeps a failed launcher's last such line as the
+/// cause (`gpuWhy` in node-agent-go/internal/hostd/gpu_recover.go).
+pub(crate) fn gateway_refusal(cfg: &Value, services: &[String], no_deps: bool, root: &Path) -> Option<String> {
+    if !selected(cfg, services, no_deps).contains("gateway") {
+        return None;
+    }
+    let groups = cfg["services"]["gateway"]["group_add"].as_array().into_iter().flatten();
+    let groups: Vec<String> = groups.map(|g| g.as_str().map_or_else(|| g.to_string(), str::to_string)).collect();
+    let why = crate::host_spool::refused_as_rendered(root, &groups)?;
+    Some(format!("REFUSED, configuration error: {why}. Nothing was recreated\n"))
+}
+
+/// The services that bind the host spool of the install at `root` and are not
+/// in `starting`: they keep the group they were made with.
+fn others_on_spool(cfg: &Value, starting: &BTreeSet<String>, root: &Path) -> Vec<String> {
+    let on_spool = |svc: &Value| {
+        svc["volumes"].as_array().into_iter().flatten().any(|v| {
+            v.get("type").and_then(Value::as_str) == Some("bind")
+                && v.get("source").and_then(Value::as_str).is_some_and(|s| crate::host_spool::is_spool_of(Path::new(s.trim_end_matches('/')), root))
+        })
+    };
+    let all = cfg["services"].as_object().into_iter().flatten();
+    all.filter(|(name, svc)| !starting.contains(*name) && on_spool(svc)).map(|(name, _)| name.clone()).collect()
+}
+
+/// Give the host spool of the install at `root` the group compose gives the
+/// services that mount it, whoever made it; no other directory is changed.
+/// Returns what was changed, and what was not and why: a line each, never a
+/// refusal, as the stack runs without host commands. After a change of group,
+/// one line names the services this start leaves on the group before it.
+///
+/// Only in a start that includes the gateway: it is then made again with the
+/// group the directory gets. In any other start the running gateway keeps the
+/// group it was made with, so the directory keeps its own.
+pub fn settle_hostd_spool(cfg: &Value, services: &[String], no_deps: bool, root: &Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut said = Vec::new();
+    let starting = selected(cfg, services, no_deps);
+    if !starting.contains("gateway") {
+        return said;
+    }
+    let group = || std::fs::metadata(root.join(crate::host_spool::DIR)).ok().map(|m| m.gid());
+    let before = group();
+    for svc in &starting {
+        for v in cfg["services"][svc]["volumes"].as_array().into_iter().flatten() {
+            let Some(source) = v.get("source").and_then(Value::as_str).map(|s| s.trim_end_matches('/')) else { continue };
+            if v.get("type").and_then(Value::as_str) != Some("bind") || !crate::host_spool::is_spool_of(Path::new(source), root) {
+                continue;
+            }
+            let gid = group_added(cfg, svc);
+            let withheld = gid.and_then(|gid| crate::host_spool::withheld(root, &[gid]));
+            let line = match crate::host_spool::settle_dir(Path::new(source), gid, withheld.as_ref()) {
+                crate::host_spool::Settled::Right => continue,
+                crate::host_spool::Settled::Changed(line) => line,
+                crate::host_spool::Settled::Kept(why) | crate::host_spool::Settled::Blocked(why) => format!("WARNING: {why}"),
+            };
+            if !said.contains(&line) {
+                said.push(line);
+            }
+        }
+    }
+    let others = others_on_spool(cfg, &starting, root);
+    if group() != before && !others.is_empty() {
+        said.push(format!("also writing the host spool: {}, which gets its new group at `noo stack start`", others.join(", ")));
+    }
+    said
 }
 
 /// Bind sources the LAUNCHER owns and fills: the add-on bundle declaration
@@ -584,9 +662,25 @@ pub fn run(args: &[String]) -> Result<i32, ()> {
             return Ok(65);
         }
     };
-    let (code, text) = launch_check(&cfg, &services, no_deps, &skip, data_root.as_deref(), systemd_present(), hostd_unit_present());
+    let (code, text) = launch(&cfg, &services, no_deps, &skip, data_root.as_deref(), &crate::envfile::repo_root());
     eprint!("{text}");
     Ok(code)
+}
+
+/// [`gateway_refusal`], then [`launch_check`] on this host, and then, for a
+/// start that goes on, the group and mode of the host spool of the install at
+/// `root`.
+fn launch(cfg: &Value, services: &[String], no_deps: bool, skip: &[String], data_root: Option<&str>, root: &Path) -> (i32, String) {
+    if let Some(text) = gateway_refusal(cfg, services, no_deps, root) {
+        return (EXIT_REFUSED, text);
+    }
+    let (code, mut text) = launch_check(cfg, services, no_deps, skip, data_root, systemd_present(), hostd_unit_present());
+    if code == 0 {
+        for line in settle_hostd_spool(cfg, services, no_deps, root) {
+            text.push_str(&format!("{line}\n"));
+        }
+    }
+    (code, text)
 }
 
 /// The launch check over a parsed config: exit code and what to print.
@@ -1077,5 +1171,178 @@ mod tests {
         assert!(spool.is_dir(), "the spool is the user's directory; the launcher makes it when hostd is absent");
         assert!(text.contains("noo-hostd is not installed here") && text.contains("noo onboard --only services"), "{text}");
         assert_eq!(launch_check(&cfg, &[], false, &[], Some(&root), true, false), (0, String::new()), "idempotent");
+    }
+
+    #[test]
+    fn the_added_group_is_read_as_compose_renders_it() {
+        let cfg = json!({"services": {"a": {"group_add": ["1001"]}, "b": {"group_add": ["video", 7]}, "c": {}}});
+        assert_eq!(["a", "b", "c", "d"].map(|s| group_added(&cfg, s)), [Some(1001), Some(7), None, None]);
+    }
+
+    /// An install whose spool hostd made: the launch brings it into shape,
+    /// says so once, and leaves every other source alone, one with the same
+    /// name in another directory included.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_launch_settles_the_installs_own_spool_and_nothing_else() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = scratch("launch-spool-settle");
+        let spool = d.join(".noo-host-spool");
+        let other = d.join("configs");
+        let namesake = d.join("elsewhere/.noo-host-spool");
+        for p in [&spool, &other, &namesake] {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+        // Named in .env, so whoever else is in the group does not matter.
+        let gid = match owner_of(&spool).1 {
+            0 => 4242,
+            gid => gid,
+        };
+        std::fs::write(d.join(".env"), format!("NOO_HOST_GID={gid}\n")).unwrap();
+        let cfg = json!({"services": {"gateway": {"group_add": [gid.to_string()], "volumes": [
+            {"type": "bind", "source": spool.to_string_lossy(), "target": "/spool", "bind": {}},
+            {"type": "bind", "source": namesake.to_string_lossy(), "target": "/other-spool", "bind": {}},
+            {"type": "bind", "source": other.to_string_lossy(), "target": "/etc/cfg", "bind": {}}
+        ]}}});
+        let root = d.to_string_lossy().to_string();
+        let (code, text) = launch(&cfg, &[], false, &[], Some(&root), &d);
+        assert_eq!((code, mode(&spool), mode(&other), mode(&namesake)), (0, 0o2775, 0o755, 0o755), "{text}");
+        assert!(text.contains("the gateway can write it"), "{text}");
+        assert_eq!(launch(&cfg, &[], false, &[], Some(&root), &d), (0, String::new()), "silent when it is right");
+        // A start the check refuses changes nothing.
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir(&other).unwrap();
+        let (code, text) = launch(&cfg, &[], false, &[], Some(&root), &d);
+        assert_eq!((code, mode(&spool)), (EXIT_REFUSED, 0o755), "{text}");
+    }
+
+    /// Another service mounts the spool too. Started alone, it leaves the
+    /// directory to the group the running gateway has; the gateway's own start
+    /// settles it.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_start_without_the_gateway_leaves_the_spool_as_it_is() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = scratch("launch-spool-other");
+        let spool = d.join(".noo-host-spool");
+        std::fs::create_dir(&spool).unwrap();
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let gid = match owner_of(&spool).1 {
+            0 => 4242,
+            gid => gid,
+        };
+        std::fs::write(d.join(".env"), format!("NOO_HOST_GID={gid}\n")).unwrap();
+        let svc = json!({"group_add": [gid.to_string()], "volumes": [
+            {"type": "bind", "source": spool.to_string_lossy(), "target": "/spool", "bind": {}}
+        ]});
+        let cfg = json!({"services": {"gateway": svc.clone(), "other": svc}});
+        let mode = || std::fs::metadata(&spool).unwrap().mode() & 0o7777;
+        assert!(settle_hostd_spool(&cfg, &["other".to_string()], true, &d).is_empty());
+        assert_eq!(mode(), 0o775);
+        assert!(!settle_hostd_spool(&cfg, &["gateway".to_string()], true, &d).is_empty());
+        assert_eq!(mode(), 0o2775);
+    }
+
+    /// A start of the gateway with a `NOO_HOST_GID` it cannot be given stops
+    /// here, before `up`, and its last line has the cause; one of another
+    /// service goes on.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_host_gid_the_gateway_cannot_be_given_stops_its_own_start_only() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = scratch("launch-spool-refused");
+        let spool = d.join(".noo-host-spool");
+        std::fs::create_dir(&spool).unwrap();
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = d.to_string_lossy().to_string();
+        let start = |set: &str, services: &[&str], no_deps| {
+            let svc = json!({"group_add": [set], "volumes": [
+                {"type": "bind", "source": spool.to_string_lossy(), "target": "/spool", "bind": {}}
+            ]});
+            let cfg = json!({"services": {"gateway": svc.clone(), "other": svc, "above": {"depends_on": ["gateway"]}}});
+            let services: Vec<String> = services.iter().map(|s| s.to_string()).collect();
+            launch(&cfg, &services, no_deps, &[], Some(&root), &d)
+        };
+        // All of them, the gateway alone, and one that brings it in.
+        let gateway: [(&[&str], bool); 3] = [(&[], false), (&["gateway"], true), (&["above"], false)];
+        for set in ["0", "staff"] {
+            std::fs::write(d.join(".env"), format!("NOO_HOST_GID={set}\n")).unwrap();
+            for (services, no_deps) in gateway {
+                let (code, text) = start(set, services, no_deps);
+                assert_eq!(code, EXIT_REFUSED, "{services:?}");
+                let last = text.lines().last().unwrap();
+                assert!(last.contains(&format!("NOO_HOST_GID={set} ")) && last.contains("error"), "{text}");
+            }
+            for service in ["other", "above"] {
+                assert_eq!(start(set, &[service], true), (0, String::new()), "{service}");
+            }
+            assert_eq!(std::fs::metadata(&spool).unwrap().mode() & 0o7777, 0o755);
+        }
+    }
+
+    /// The other services on the spool, by its own path in this install.
+    #[test]
+    fn the_services_a_start_leaves_on_the_spool_are_named() {
+        let d = scratch("spool-others");
+        let bind = |p: PathBuf| json!({"volumes": [{"type": "bind", "source": p.to_string_lossy(), "target": "/spool"}]});
+        let cfg = json!({"services": {
+            "gateway": bind(d.join(".noo-host-spool")),
+            "other": bind(d.join(".noo-host-spool")),
+            "elsewhere": bind(d.join("sub/.noo-host-spool")),
+            "none": {}
+        }});
+        let of = |services: &[&str]| others_on_spool(&cfg, &services.iter().map(|s| s.to_string()).collect(), &d);
+        assert_eq!(of(&["gateway"]), ["other"]);
+        assert!(of(&["gateway", "other"]).is_empty());
+    }
+
+    /// The gateway's group has no line in `/etc/group`, and `.env` does not
+    /// name it: group write is not added, and the start says what to set.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_launch_does_not_open_the_spool_to_a_group_nobody_named() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = scratch("launch-spool-withheld");
+        let spool = d.join(".noo-host-spool");
+        std::fs::create_dir(&spool).unwrap();
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(d.join(".env"), "A=1\n").unwrap();
+        let before = owner_of(&spool);
+        let cfg = json!({"services": {"gateway": {"group_add": ["3999999999"], "volumes": [
+            {"type": "bind", "source": spool.to_string_lossy(), "target": "/spool", "bind": {}}
+        ]}}});
+        let said = settle_hostd_spool(&cfg, &[], false, &d).join("\n");
+        assert!(said.starts_with("WARNING: ") && said.contains("is not opened to it") && said.contains("set NOO_HOST_GID in "), "{said}");
+        assert_eq!((owner_of(&spool), std::fs::metadata(&spool).unwrap().mode() & 0o7777), (before, 0o755));
+    }
+
+    /// The spool starts writable by its owner alone under a umask that would
+    /// leave group write. The umask is the whole process's, so it is set in a
+    /// child: this same test, run alone.
+    #[test]
+    fn a_created_spool_starts_as_its_owners_alone_whatever_the_umask() {
+        use std::os::unix::fs::MetadataExt;
+        const CHILD: &str = "NOO_TEST_SPOOL_UMASK_DIR";
+        if let Some(d) = std::env::var_os(CHILD) {
+            // SAFETY: umask has no preconditions, and this process runs one test.
+            unsafe { libc::umask(0) };
+            let spool = Path::new(&d).join(".noo-host-spool");
+            let cfg = json!({"services": {"gateway": {"volumes": [
+                {"type": "bind", "source": spool.to_string_lossy(), "target": "/spool", "bind": {}}
+            ]}}});
+            assert_eq!(ensure_hostd_spool(&cfg, &[], false, false).len(), 1);
+            assert_eq!(std::fs::metadata(&spool).unwrap().mode() & 0o7777, 0o755);
+            return;
+        }
+        let d = scratch("spool-umask");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "commands::bind_sources::tests::a_created_spool_starts_as_its_owners_alone_whatever_the_umask"])
+            .env(CHILD, &d)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
     }
 }

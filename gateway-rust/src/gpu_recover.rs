@@ -249,6 +249,8 @@ pub struct Memory {
     move_since: Option<i64>,
     /// The gateway's last command, by name.
     asked: Option<String>,
+    /// Why the last command could not be written.
+    not_queued: Option<String>,
     /// The last result, for the status of a look that reads none.
     last: Value,
     /// Why the spool could not be read, as logged.
@@ -315,7 +317,7 @@ impl Why {
             Why::ChatOpen => Some("a chat is being answered on the controller's node"),
             Why::EmbedsInUse => Some("the embedder is in use and no other embed target answers"),
             Why::NoOtherTarget => Some("the embedder was used a moment ago and no other embed target answers"),
-            Why::NotQueued => Some("the request could not be written for the host helper"),
+            Why::NotQueued => Some("the request could not be written for the host helper (`noo cluster verify --controller` says why)"),
             _ => None,
         }
     }
@@ -893,6 +895,7 @@ fn status_of(seen: &Seen, mem: &Memory, next: Next, answers: Option<bool>, set: 
     json!({
         "state": state,
         "why": why.map(Why::as_str),
+        "why_detail": mem.not_queued.as_ref().filter(|_| why == Some(Why::NotQueued)),
         "retry_at": retry_at,
         "waiting_since": mem.waiting_since,
         "move_unresolved_since": seen.pending,
@@ -1039,8 +1042,9 @@ trait World: Sync {
     async fn embedder_embeds(&self) -> Option<bool>;
     /// Is this standing alert announced and not closed?
     async fn is_open(&self, kind: &str) -> bool;
-    /// Ask for a recovery. Returns the command's name.
-    async fn ask(&self) -> Option<String>;
+    /// Ask for a recovery. Returns the command's name; `Err` says why it was
+    /// not written.
+    async fn ask(&self) -> Result<String, String>;
     /// Take back a command the helper has not picked up. False = it has.
     async fn withdraw(&self, name: &str) -> bool;
     async fn tell(&self, what: Say);
@@ -1184,7 +1188,9 @@ async fn look_on<W: World>(w: &W, mem: &mut Memory, set: &GpuRecoveryConfig) -> 
     let moving = move_state(&seen, mem, move_open, answers);
 
     if next == Next::Ask {
-        mem.asked = w.ask().await;
+        let asked = w.ask().await;
+        mem.not_queued = asked.as_ref().err().cloned();
+        mem.asked = asked.ok();
         next = if mem.asked.is_some() {
             tracing::info!(good_readings = card.good, "gpu_recover_asked");
             Next::Wait(Why::Running)
@@ -1296,10 +1302,10 @@ impl World for Gateway<'_> {
         crate::operator_alert::condition_open(self.state, kind, "cluster").await
     }
 
-    async fn ask(&self) -> Option<String> {
-        let path = crate::routes::admin::host_spool_write_command(OP, "stack", &[], ASKED_BY).await?;
-        let file = Path::new(&path).file_name()?.to_str()?;
-        stem_of(file).map(str::to_string)
+    async fn ask(&self) -> Result<String, String> {
+        let path = crate::routes::admin::host_spool_queue(OP, "stack", &[], ASKED_BY).await?;
+        let file = Path::new(&path).file_name().and_then(|f| f.to_str());
+        file.and_then(stem_of).map(str::to_string).ok_or_else(|| format!("{path} is not a command file"))
     }
 
     /// The helper picks a command up by renaming it, and passes over one that
@@ -2062,6 +2068,8 @@ mod tests {
         facts: Option<GpuFacts>,
         past: Mutex<Vec<Past>>,
         unreadable: bool,
+        /// The spool cannot be written.
+        denied: bool,
         saved: Mutex<i64>,
         /// Redis is not connected yet.
         no_redis: bool,
@@ -2122,9 +2130,12 @@ mod tests {
             let told = self.told.lock().unwrap();
             told.iter().rev().find(|s| matches!(s, Say::Unresolved | Say::Dropped | Say::Resolved)).is_some_and(|s| *s != Say::Resolved)
         }
-        async fn ask(&self) -> Option<String> {
+        async fn ask(&self) -> Result<String, String> {
+            if self.denied {
+                return Err("Permission denied".into());
+            }
             self.past.lock().unwrap().push(Past { name: "asked".into(), at: self.now, ours_queued: true, done: None });
-            Some("asked".into())
+            Ok("asked".into())
         }
         async fn withdraw(&self, name: &str) -> bool {
             if !self.claimed {
@@ -2185,6 +2196,16 @@ mod tests {
         assert_eq!(w.beat(&mut m, Card::Good).await, "none");
         assert!(w.told(|s| matches!(s, Say::NotDegraded(t) if t.starts_with("GPU is back: moved"))));
         assert!(m.settled);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_written_names_the_cause_until_it_can() {
+        let (mut w, mut m) = (Fake { card: good(T0), denied: true, ..Fake::new() }, Memory::default());
+        let v = look_on(&w, &mut m, &set()).await;
+        assert_eq!((&v["why"], &v["why_detail"]), (&json!("not_queued"), &json!("Permission denied")));
+        w.denied = false;
+        let v = look_on(&w, &mut m, &set()).await;
+        assert_eq!((&v["state"], &v["why_detail"]), (&json!("running"), &Value::Null));
     }
 
     #[tokio::test]
