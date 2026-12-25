@@ -147,12 +147,12 @@ services:
       nofile:
         soft: 65536
         hard: 524288
-    # The gateway runs as uid 65532 (nonroot), but ./.noo-host-spool is owned by
-    # the host operator (uid/gid 1000). With no shared group the gateway cannot
-    # write command files, so every host-spool action — notably the 6-hourly
-    # database_backup — fails with EACCES. Add the host gid as a supplementary
-    # group; the spool dir is group-writable (2775). Override NOO_HOST_GID if
-    # the operator account isn't gid 1000.
+    # The gateway runs as uid 65532 (nonroot) and writes its host commands
+    # (the 6-hourly database_backup among them) into ./.noo-host-spool, which
+    # the host operator owns. The operator's group is added here and the
+    # directory is 2775 with that group. The noo CLI keeps the two the same: it
+    # writes NOO_HOST_GID into .env when the operator's gid is not 1000, and
+    # gives the directory this group at every start (noo-cli/src/host_spool.rs).
     group_add:
       - "${NOO_HOST_GID:-1000}"
     # Container hardening: cap_drop ALL, no-new-privileges and a READ-ONLY

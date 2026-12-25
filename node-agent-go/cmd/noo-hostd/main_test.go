@@ -6,6 +6,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -74,5 +75,64 @@ func TestDrainWaitsForAGPURecovery(t *testing.T) {
 	}
 	if !r.OK || r.Status != "done" || r.GPURecover == nil || r.GPURecover.Outcome != hostd.GPUStillLost {
 		t.Fatalf("not a final result: %+v", r)
+	}
+}
+
+// The controller spool is made for the gateway as well; a worker's is root's
+// alone. An existing spool the gateway cannot write is said in the log, which
+// is not written through a link.
+func TestTheEngineMakesTheSpoolOfItsMode(t *testing.T) {
+	root := t.TempDir()
+	for mode, shared := range map[string]bool{hostd.ModeWorker: false, hostd.ModeController: runtime.GOOS != "darwin"} {
+		spool := filepath.Join(root, mode)
+		_, done, err := newEngine(mode, root, spool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+		fi, err := os.Stat(spool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode()&os.ModeSetgid != 0 && fi.Mode().Perm()&0o020 != 0; got != shared {
+			t.Errorf("%s: mode %v", mode, fi.Mode())
+		}
+	}
+}
+
+func TestAnUnwritableSpoolIsSaidInTheLogAndNoLinkIsFollowed(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("the group does not count there")
+	}
+	root := t.TempDir()
+	spool := filepath.Join(root, "spool")
+	if err := os.Mkdir(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	start := func() {
+		_, done, err := newEngine(hostd.ModeController, root, spool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+	}
+	start()
+	log := filepath.Join(spool, "hostd.log")
+	if b, err := os.ReadFile(log); err != nil || !strings.Contains(string(b), "noo stack start") {
+		t.Fatalf("log %q, err %v", b, err)
+	}
+	target := filepath.Join(root, "target")
+	if err := os.Rename(log, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(target, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, log); err != nil {
+		t.Fatal(err)
+	}
+	start()
+	if b, err := os.ReadFile(target); err != nil || len(b) != 0 {
+		t.Fatalf("written through the link: %q, err %v", b, err)
 	}
 }

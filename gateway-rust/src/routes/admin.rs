@@ -3008,20 +3008,37 @@ pub(crate) fn host_spool_dir() -> String {
     std::env::var("NOO_HOST_SPOOL_DIR").unwrap_or_else(|_| "/var/run/noo-spool".into())
 }
 
+/// Why the last write to the spool failed; `None` after one that did not. For
+/// the log only.
+static SPOOL_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Keep the outcome of a spool write. True = a failure that is not the one
+/// before it again: callers that retry on every look are logged once.
+fn note_spool_write(last: &std::sync::Mutex<Option<String>>, failure: Option<String>) -> bool {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    let new = failure.is_some() && *last != failure;
+    *last = failure;
+    new
+}
+
+/// [`host_spool_queue`] for callers that only ask whether it was written.
+pub(crate) async fn host_spool_write_command(op: &str, service: &str, args: &[String], requested_by: &str) -> Option<String> {
+    host_spool_queue(op, service, args, requested_by).await.ok()
+}
+
 /// Write a spool command file atomically, mirroring
 /// `host_spool.write_command`: payload schema
 /// `{op, service, health_check, rollback, args, requested_by, ts}`, filename
 /// `<time_ns>-<8 hex>.cmd.json` (nanos prefix keeps lexical sort
 /// chronological — the operations listing depends on it), temp-file +
 /// same-dir rename so the watcher never observes a half-written file.
-/// Returns the final path on success, None on any failure (never errors —
-/// a failed spool write must not crash the caller).
-pub(crate) async fn host_spool_write_command(
+/// Returns the final path on success, and on failure the cause.
+pub(crate) async fn host_spool_queue(
     op: &str,
     service: &str,
     args: &[String],
     requested_by: &str,
-) -> Option<String> {
+) -> Result<String, String> {
     let spool_dir = host_spool_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3056,19 +3073,22 @@ pub(crate) async fn host_spool_write_command(
     };
     match write.await {
         Ok(()) => {
+            note_spool_write(&SPOOL_FAILURE, None);
             tracing::info!(
                 op = %op, service = %service, requested_by = %requested_by,
                 path = %final_path.display(), "host_spool_command_written"
             );
-            Some(final_path.to_string_lossy().into_owned())
+            Ok(final_path.to_string_lossy().into_owned())
         }
         Err(e) => {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            tracing::warn!(
-                op = %op, service = %service, spool_dir = %spool_dir,
-                error = %e, "host_spool_command_write_failed"
-            );
-            None
+            if note_spool_write(&SPOOL_FAILURE, Some(e.to_string())) {
+                tracing::warn!(
+                    op = %op, service = %service, spool_dir = %spool_dir,
+                    error = %e, "host_spool_command_write_failed"
+                );
+            }
+            Err(e.to_string())
         }
     }
 }
@@ -5804,5 +5824,22 @@ mod pki_status_live_nodes_tests {
         let admin = crate::test_src::own_code(include_str!("admin.rs"));
         let cancel = crate::test_src::fn_body(&admin, "async fn cancel_job(");
         assert!(cancel.contains("job_finished().notify_waiters()"), "cancel wakes the waits");
+    }
+}
+
+#[cfg(test)]
+mod spool_failure_tests {
+    use super::note_spool_write;
+
+    #[test]
+    fn a_repeated_failure_is_logged_once_until_it_changes_or_ends() {
+        let last = std::sync::Mutex::new(None);
+        let denied = || Some("Permission denied".to_string());
+        assert!(note_spool_write(&last, denied()));
+        assert!(!note_spool_write(&last, denied()), "the same one again");
+        assert!(note_spool_write(&last, Some("No space left on device".into())), "another one");
+        assert_eq!(last.lock().unwrap().as_deref(), Some("No space left on device"), "the one it is now");
+        assert!(!note_spool_write(&last, None), "a success is no failure");
+        assert!(note_spool_write(&last, Some("No space left on device".into())), "after a success it is new");
     }
 }

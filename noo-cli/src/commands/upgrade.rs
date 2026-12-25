@@ -1418,6 +1418,9 @@ fn reconcile_addon_nats_principals(g: &Globals, root: &std::path::Path) {
 ///   step 1 (this release's trellion overlay) and step 2 (the add-on
 ///   pins, so a licensed add-on's bundle is the one being rolled to),
 ///   before the launcher recreates the add-ons with their password.
+/// - host_spool::settle_env (2.67)
+///   2.67. `NOO_HOST_GID`, the group the gateway writes the host spool with.
+///   The launcher's bind check then gives the directory that group.
 /// - start_stage_release_images (2.7)
 ///   2.7. Stage the release's node images on the artifact rail, while the
 ///   old gateway still serves: it is controller-only work (registry pull +
@@ -1481,6 +1484,7 @@ fn upgrade_stack(g: &Globals, tag_override: Option<&str>, force: bool, skip_gw_k
     sync_gateway_pki_view(g);
     crate::commands::voice_models::stage_if_on(g);
     reconcile_addon_nats_principals(g, &roll.root);
+    crate::host_spool::settle_env(&roll.root);
 
     reconcile_cpu_only_slots(g, &roll.root);
 
@@ -6919,6 +6923,15 @@ mod tests {
             assert!(mint < at(later), "the audit key must be minted before `{later}`");
         }
         assert!(super::phase_src::body("mint_audit_key").contains("reconcile_audit_key(root)"), "the phase mints the audit key");
+    }
+
+    /// The group is in `.env` before the launcher renders the compose config.
+    #[test]
+    fn the_host_spool_group_is_written_before_the_launch() {
+        let list = super::phase_src::list();
+        let at = |needle: &str| list.find(needle).unwrap_or_else(|| panic!("{needle} not in the phase list"));
+        let settle = at("host_spool::settle_env(&roll.root)");
+        assert!(at("move_pin(") < settle && settle < at("launch_stack("));
     }
 
     #[test]

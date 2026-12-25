@@ -493,12 +493,22 @@ gateway cannot write, or hostd cannot read what it wrote, you see
 this.
 
 ```sh
-docker exec noo-gateway id            # expect groups=…,1000 (NOO_HOST_GID)
-ls -ld ~/.noo/.noo-host-spool         # expect drwxrwsr-x (2775)
+noo cluster verify --controller       # the `host spool` row judges it
+noo stack start                       # gives the spool the gateway's group and mode 2775
 ```
 
-The compose file gives the gateway `group_add: ["${NOO_HOST_GID:-1000}"]`;
-the spool must be `2775` and command files `0640`.
+The compose file gives the gateway `group_add: ["${NOO_HOST_GID:-1000}"]`.
+`noo stack start` and `noo upgrade` write `NOO_HOST_GID` into `.env` when the
+install owner's primary group is not `1000` (a value you set yourself stays),
+and give the spool that group and mode `2775` (`drwxrwsr-x`); command files are
+`0644`. On macOS the group does not matter and nothing is changed. When another
+account owns the spool, the start prints the `sudo chown` line to run once.
+To look by hand:
+
+```sh
+docker inspect -f '{{.HostConfig.GroupAdd}}' noo-gateway
+ls -ldn ~/.noo/.noo-host-spool        # the same number in the group column
+```
 
 ### Scheduled backups fail while manual runs succeed
 
