@@ -103,6 +103,27 @@ job shows in the dashboard under Self-Regulation → Host Operations.
 `rebuild-status` prints `stack rebuild <status> at <ts> · rc <n>` and
 the last lines of the log.
 
+### Put services back on the GPU
+
+```sh
+noo stack gpu-recover
+```
+
+When the NVIDIA driver loses the card, or the GPU does not answer at a start,
+the stack runs without it: the embedder on CPU or held, the GPU exporter left
+out. Once the card answers again, the gateway puts those two back on it by itself,
+when no chat or embed is in the way
+([how it decides](../operating/runbooks/host-updates.md#how-the-gateway-moves-them-back)).
+`gpu-recover` asks noo-hostd for it now, without a whole start and without
+looking at chats, waits for the end, and says what became of
+each: back on the GPU, still without it, not touched, on CPU again, or failed. It
+exits 0 only when nothing is left without the GPU, or nothing was recorded. It
+runs on the controller only and changes nothing while the card does not answer;
+a driver that lost its card needs a reboot of the host, and then `noo stack
+start`. `NOO_COMPOSE_GPU=0` keeps the embedder on CPU, so it is not recovered:
+the command warns and exits 1. See
+[host updates](../operating/runbooks/host-updates.md).
+
 ### Clean up, or start over
 
 ```sh
@@ -259,6 +280,7 @@ skipped unless `--integration`. See [testing.md](../development/developer-guide.
 | `noo stack stop` | `[--volumes [-y\|--yes]]` | Stop the stack; --volumes deletes the database and every volume, after a typed confirm |
 | `noo stack rebuild` | `[<service>...] [-q\|--quick] [--no-cache] [--profile <p>] [--gateway-engine <e>] [--node-engine <e>] [-b\|--background]` | Rebuild stack images in the foreground, or queue it for noo-hostd with --background |
 | `noo stack rebuild-status` | `[--follow]` | Show the latest background stack-rebuild result and log |
+| `noo stack gpu-recover` | — | Put the embedder and the GPU exporter back on the GPU after it was lost |
 | `noo stack monitoring status` | — | Show whether Grafana, Loki and Tempo run (full or lean) and where that is set |
 | `noo stack monitoring on` | — | Run Grafana, Loki and Tempo again, on their kept data; recreates gateway and worker |
 | `noo stack monitoring off` | — | Stop and remove Grafana, Loki and Tempo; their data is kept; recreates gateway and worker |

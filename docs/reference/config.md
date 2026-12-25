@@ -247,6 +247,31 @@ look after a start waits 90 s. Those mirror what `noo cluster verify` and the
 seat's own 60-second heartbeat decide, so the alert and the verify row cannot
 disagree. See [Monitoring](../operating/monitoring.md#alert-rules).
 
+### `gpu_recovery` — moving GPU services back (gateway)
+
+When a start left `nvidia-exporter` or `ollama-embed` on the controller without
+the GPU, the gateway asks `noo-hostd` to move them back once the card answers
+([how it decides](../operating/runbooks/host-updates.md#how-the-gateway-moves-them-back)).
+These settings say how sure it must be and how often it tries. A value is clamped
+to its bounds where it is read. They are read once at start, so a change needs
+`noo stack restart gateway`.
+
+```bash
+noo config set gpu_recovery '{"good_readings": 10}'
+noo stack restart gateway
+```
+
+| Key | Default | Bounds | Purpose |
+|---|---|---|---|
+| `interval_secs` | `60` | 10 to 300 | how often the state is looked at besides each heartbeat of the controller's node, which wakes the check at once; the loop's liveness check (`GET /api/agent/loops`) scales with it |
+| `good_readings` | `4` | 1 to 20 | how many heartbeats in a row must report a card that answers and is not lent or yielded (a node sends one every 30 s by default) |
+| `embed_idle_secs` | `60` | 10 to 3600 | when no other embed target answers: how long the embedder must have had no embed request from the gateway before its container is replaced |
+| `retry_after_secs` | `60` | 10 to 3600 | the wait after the first try that did not work; 5 times this after the second and 15 times after each later one |
+| `max_tries` | `3` | 1 to 10 | how many tries in a row may fail before the gateway stops and sends `gpu_services.not_moved`; twice as many in 24 hours also stop it, even when the card was lost in between |
+
+To keep the embedder on CPU on purpose, set `NOO_COMPOSE_GPU: 0` under
+`compose_env:` instead.
+
 ### `heartbeat` — cron scheduler (gateway)
 
 | Key | Env | Default | Purpose |

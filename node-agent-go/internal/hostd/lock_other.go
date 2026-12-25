@@ -5,7 +5,10 @@
 
 package hostd
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // acquireComposeLock is a no-op on platforms without flock.
 //
@@ -15,4 +18,8 @@ import "context"
 // not because unlocked compose operations are acceptable there.
 func acquireComposeLock(_ context.Context) (func(), error) {
 	return func() {}, nil
+}
+
+func acquireComposeLockWithin(ctx context.Context, _ time.Duration) (func(), error) {
+	return acquireComposeLock(ctx)
 }

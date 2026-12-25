@@ -3167,6 +3167,8 @@ async fn mesh_stack_rebuild(
 /// (restarts, backups, cert rotations, stack rebuilds). For the newest stack
 /// rebuild that actually ran, a log tail is attached so the dashboard can
 /// show live progress. Feeds the dashboard Host Operations panel.
+/// `gpu_recovery` is what the gateway last decided about moving GPU services
+/// back to the card (`crate::gpu_recover::status`).
 async fn mesh_operations() -> AppJson {
     let spool_dir = host_spool_dir();
 
@@ -3233,6 +3235,7 @@ async fn mesh_operations() -> AppJson {
         "pending_commands": pending,
         "rebuild_running": running > 0,
         "rebuild_log_tail": rebuild_log_tail,
+        "gpu_recovery": crate::gpu_recover::status(),
     }))
 }
 

@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_launcher_held_container import private_rundir
+
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "scripts" / "lib-reown.sh"
 START = ROOT / "scripts" / "noomesh-start.sh"
@@ -198,9 +200,11 @@ def _launch_tree(tmp: Path) -> tuple[Path, dict[str, str], Path]:
     env = {
         "PATH": f"{bindir}:{os.environ['PATH']}",
         "HOME": str(tmp),
+        "NOO_NVIDIA_SMI_PATHS": "",
         "DOCKER_CONFIG": str(tmp / ".docker"),  # no login: pull-free
         "LOGF": str(tmp / "log"),
         "NOO_CLI_BIN": str(bindir / "noo"),
+        "NOO_SECRET_RUNDIR": private_rundir(),
         "NOO_IMAGE_TAG": TAG,
         "NOO_REOWN_CMD": str(bindir / "reown"),
     }

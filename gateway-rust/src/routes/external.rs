@@ -1001,6 +1001,7 @@ async fn classify_one(
         crate::chat_context::stamp_opt(&mut body, num_ctx);
     }
 
+    let _call = coordinator::classes::OpenCall::open(&backend.url, &backend.backend_type);
     for attempt in 0..2 {
         let mut span =
             crate::request_trace::backend_span(&backend.backend_type, &backend.model, url, crate::request_trace::SpanEnd::Body);

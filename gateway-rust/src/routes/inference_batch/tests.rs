@@ -442,6 +442,7 @@ async fn a_key_bound_to_an_account_owns_its_batches_as_that_account() {
         user_scopes: Vec::new(),
         user_role: None,
         key_id: Some(Uuid::new_v4()),
+        account_disabled: false,
     };
     let bound_a = consumer("bound-a", Some(first.sub.as_str()));
     let bound_b = consumer("bound-b", Some(first.sub.as_str()));

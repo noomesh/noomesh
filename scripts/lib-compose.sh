@@ -22,7 +22,7 @@
 #   1. docker-compose.cluster.yml         the base — the minimal install
 #   2. docker-compose.gpu-embed.yml       when present AND a GPU is visible
 #                                         (NOO_COMPOSE_GPU=1|0 overrides the
-#                                         probe, for tests and headless boxes)
+#                                         probe: docs/reference/env.md)
 #   3. docker-compose.override.yml        when present
 #   4. every enabled add-on overlay       addon_compose_overlay_args (lib-addons)
 #   5. the dist overlay                   LAST, so pinned image refs win —
@@ -44,6 +44,20 @@ fi
 [ -n "${_NOO_LIB_ADDONS_LOADED:-}" ] || . "$_lib_compose_dir/lib-addons.sh"
 [ -n "${_NOO_LIB_DIST_LOADED:-}" ]   || . "$_lib_compose_dir/lib-dist.sh"
 
+# Where nvidia-smi is: PATH, else the places the node agent looks in
+# (node-agent-go/internal/hardware/exec.go resolveNvidiaSmi). A launcher run
+# by a service has the distribution's PATH, which on WSL2 lacks the one
+# directory the Windows driver puts it in. NOO_NVIDIA_SMI_PATHS replaces the
+# list (space-separated; empty = PATH only; docs/reference/env.md). Fails when
+# it is nowhere.
+_noo_nvidia_smi_path() {
+    command -v nvidia-smi 2>/dev/null && return 0
+    for _nsp in ${NOO_NVIDIA_SMI_PATHS-/usr/lib/wsl/lib/nvidia-smi /usr/bin/nvidia-smi /usr/local/bin/nvidia-smi /opt/nvidia/bin/nvidia-smi}; do
+        if [ -f "$_nsp" ] && [ -x "$_nsp" ]; then printf '%s\n' "$_nsp"; return 0; fi
+    done
+    return 1
+}
+
 # nvidia-smi with a deadline that HOLDS. On a WSL2 node whose GPU a Windows
 # program is using, one nvidia-smi call blocked 11 minutes, stuck
 # uninterruptibly in the dxg driver; `timeout 5 nvidia-smi` itself returned
@@ -53,11 +67,18 @@ fi
 #   default: every production caller passes 5)
 # The probe runs in the BACKGROUND in a subshell cut off from our stdin,
 # stdout and stderr (a caller inside $(...) must not be held open by a stuck
-# child), writing its output to a file and its exit status to another. We poll
-# for the status file. Finished: print the output, return nvidia-smi's own
+# child) and from fd 9 (the compose lock, lib-compose-lock.sh, which a stuck
+# child would keep), writing its output to a file and its exit status to
+# another. We poll for the status file. Finished: print the output, return nvidia-smi's own
 # status. Past the deadline: send TERM then KILL (it may not die; fine), do
 # NOT wait, do not read a pipe the child holds, remove the temp dir (the child
 # may keep the unlinked files) and return 124 = "stuck". POSIX sh.
+#
+# Callers run under `set -e`, and a failing nvidia-smi is an answer, not an
+# error: every command here that may fail has its status taken with `||`. The
+# background subshell inherits -e too, and must live to write the status file
+# or a failure in 10 ms would read as "no answer" at the deadline. Under
+# `set -e` take the status as `rc=0; _noo_nvidia_smi_bounded ... || rc=$?`.
 _noo_nvidia_smi_bounded() {
     case "${1:-}" in
         ''|*[!0-9]*) echo "_noo_nvidia_smi_bounded: the first argument is the deadline in seconds" >&2; return 2 ;;
@@ -65,13 +86,15 @@ _noo_nvidia_smi_bounded() {
     _nsb_secs="$1"; shift
     [ "${1:-}" = "--" ] && shift
     _nsb_dir="$(mktemp -d "${TMPDIR:-/tmp}/noo-smi.XXXXXX" 2>/dev/null)" || return 125
+    _nsb_bin="$(_noo_nvidia_smi_path)" || _nsb_bin=nvidia-smi
     (
-        nvidia-smi "$@" >"$_nsb_dir/out" 2>&1 </dev/null &
+        "$_nsb_bin" "$@" >"$_nsb_dir/out" 2>&1 </dev/null &
         _nsb_child=$!
         echo "$_nsb_child" >"$_nsb_dir/pid"
-        wait "$_nsb_child"
-        echo "$?" >"$_nsb_dir/rc.tmp" && mv "$_nsb_dir/rc.tmp" "$_nsb_dir/rc"
-    ) >/dev/null 2>&1 </dev/null &
+        _nsb_rc=0
+        wait "$_nsb_child" || _nsb_rc=$?
+        echo "$_nsb_rc" >"$_nsb_dir/rc.tmp" && mv "$_nsb_dir/rc.tmp" "$_nsb_dir/rc"
+    ) >/dev/null 2>&1 </dev/null 9>&- &
     _nsb_sub=$!
     # Not "disown": dash has none, and a bash job-table entry is harmless.
     _nsb_ticks=$((_nsb_secs * 10))
@@ -81,31 +104,32 @@ _noo_nvidia_smi_bounded() {
     done
     if [ -f "$_nsb_dir/rc" ]; then
         _nsb_rc="$(cat "$_nsb_dir/rc")"
-        cat "$_nsb_dir/out" 2>/dev/null
-        rm -rf "$_nsb_dir"
-        wait "$_nsb_sub" 2>/dev/null
+        cat "$_nsb_dir/out" 2>/dev/null || :
+        rm -rf "$_nsb_dir" || :
+        wait "$_nsb_sub" 2>/dev/null || :
         return "$_nsb_rc"
     fi
-    _nsb_child="$(cat "$_nsb_dir/pid" 2>/dev/null)"
+    _nsb_child="$(cat "$_nsb_dir/pid" 2>/dev/null)" || _nsb_child=""
     for _nsb_sig in TERM KILL; do
-        [ -n "$_nsb_child" ] && kill "-$_nsb_sig" "$_nsb_child" 2>/dev/null
-        kill "-$_nsb_sig" "$_nsb_sub" 2>/dev/null
+        [ -z "$_nsb_child" ] || kill "-$_nsb_sig" "$_nsb_child" 2>/dev/null || :
+        kill "-$_nsb_sig" "$_nsb_sub" 2>/dev/null || :
     done
-    rm -rf "$_nsb_dir"
+    rm -rf "$_nsb_dir" || :
     return 124
 }
 
 # What the NVIDIA GPU is doing: "ok" (answers a per-device query), "lost"
 # (the driver is installed and cannot read the card: i277e, Xid 79/154, "GPU
 # has fallen off the bus"), "busy" (the driver is there and the GPU did not
-# answer within the deadline: on WSL2, a Windows program using it), or "none"
+# answer within the deadline: on WSL2, a Windows program using it; or it could
+# not be asked, for want of a temp dir: _NOO_GPU_NOT_ASKED=1), or "none"
 # (no NVIDIA driver). `nvidia-smi -L` alone
 # is not enough: it can list the card while the device-handle call the
 # container runtime makes fails. The query asks only for the index, which every
 # GPU answers: memory.total is "[N/A]" on a unified-memory GPU (GB10, Jetson),
 # and that GPU is not lost. A card with no driver installed is "none": a box
 # set up without the NVIDIA stack, not a fault. NOO_COMPOSE_GPU=1|0 overrides
-# (tests, headless boxes); 0 reads "none", the operator's choice of CPU.
+# (docs/reference/env.md); 0 reads "none", the operator's choice of CPU.
 #
 # The answer is cached in _NOO_GPU_STATE for the life of the process, so a
 # launcher run costs at most one deadline when the GPU is busy. A cache set
@@ -113,6 +137,7 @@ _noo_nvidia_smi_bounded() {
 # CURRENT shell first (the launchers do, before compose_file_args). The
 # NOO_COMPOSE_GPU override is read first and never cached.
 _NOO_GPU_STATE=""
+_NOO_GPU_NOT_ASKED=""
 
 _compose_gpu_state() {
     case "${NOO_COMPOSE_GPU:-}" in
@@ -123,20 +148,29 @@ _compose_gpu_state() {
     echo "$_NOO_GPU_STATE"
 }
 
-# Fill _NOO_GPU_STATE (once) in the calling shell. No output.
+# Fill _NOO_GPU_STATE (once) in the calling shell. No output. Always returns
+# 0: a launcher under `set -e` calls it as a plain command.
 _compose_gpu_probe() {
     case "${NOO_COMPOSE_GPU:-}" in 1|0) return 0 ;; esac
+    _compose_gpu_ask_card
+}
+
+# The same, whatever NOO_COMPOSE_GPU says.
+_compose_gpu_ask_card() {
     [ -n "$_NOO_GPU_STATE" ] && return 0
-    if command -v nvidia-smi >/dev/null 2>&1; then
+    if _noo_nvidia_smi_path >/dev/null; then
         _noo_gpu_secs=5
-        _noo_nvidia_smi_bounded "$_noo_gpu_secs" -L >/dev/null 2>&1
-        _noo_gpu_rc=$?
+        _noo_gpu_rc=0
+        _noo_nvidia_smi_bounded "$_noo_gpu_secs" -L >/dev/null 2>&1 || _noo_gpu_rc=$?
         if [ "$_noo_gpu_rc" -eq 0 ]; then
-            _noo_gpu_q="$(_noo_nvidia_smi_bounded "$_noo_gpu_secs" --query-gpu=index --format=csv,noheader 2>&1)"
-            _noo_gpu_rc=$?
+            _noo_gpu_q="$(_noo_nvidia_smi_bounded "$_noo_gpu_secs" --query-gpu=index --format=csv,noheader 2>&1)" || _noo_gpu_rc=$?
         fi
         if [ "$_noo_gpu_rc" -eq 124 ]; then
             _NOO_GPU_STATE=busy
+        elif [ "$_noo_gpu_rc" -eq 125 ]; then
+            # nvidia-smi was not run, so nothing says the card is lost.
+            _NOO_GPU_STATE=busy
+            _NOO_GPU_NOT_ASKED=1
         elif [ "$_noo_gpu_rc" -eq 0 ] \
             && ! printf '%s\n' "$_noo_gpu_q" | grep -qiE 'unknown error|unable to determine'; then
             _NOO_GPU_STATE=ok
@@ -159,11 +193,34 @@ _compose_gpu_visible() {
     esac
 }
 
-# One line when the driver lost the GPU, naming the cause and the choice; one
-# line when the GPU is busy. For lost, the overlay is then NOT requested
-# (_compose_gpu_visible is false), so the
-# embedder starts on CPU and the core never waits on a device that cannot
-# answer. Silent otherwise. Launchers call it once, after the file list.
+# The card itself cannot be read. The launchers then leave nvidia-exporter out:
+# it can only fail. Asked of the card also with NOO_COMPOSE_GPU=0, which puts
+# the embedder on CPU and says nothing about the card: other services may be
+# using it, and the exporter reports on them. NOO_COMPOSE_GPU=1 insists on it.
+compose_gpu_lost() {
+    [ "${NOO_COMPOSE_GPU:-}" != 1 ] || return 1
+    _compose_gpu_ask_card
+    [ "$_NOO_GPU_STATE" = lost ]
+}
+
+# This run puts ollama-embed on CPU on purpose: a person's choice, or a lost
+# card. A container of it made with a GPU request is then recreated, never
+# restarted as it is.
+compose_embedder_on_cpu() {
+    [ "${NOO_COMPOSE_GPU:-}" = 0 ] || compose_gpu_lost
+}
+
+# compose_gpu_notice <compose args> [-- SERVICE...] — one line when the driver
+# lost the GPU, naming the cause and the choice; one when the GPU is busy; one
+# when nvidia-smi is nowhere while Docker has the NVIDIA runtime. Silent
+# otherwise. Without the overlay the base file gives the embedder
+# NVIDIA_VISIBLE_DEVICES=void, so it starts on CPU and the core never waits on
+# a device that cannot answer. The embedder and the exporter are named only by a
+# run that has them: the services named after `--`, else what compose lists for
+# <compose args>, whichever profile brings them. A run of named services leaves
+# nothing out, so it does not say so.
+# Launchers call it once, when the file list and the profiles are complete, with
+# lib-stuck-container.sh (_noo_bounded) loaded.
 # NOO_GPU_LOST=1 tells lib-stuck-container.sh the cause is already said, so a
 # GPU backend held on the same start names itself without repeating it.
 compose_gpu_notice() {
@@ -171,10 +228,47 @@ compose_gpu_notice() {
     case "$(_compose_gpu_state)" in
         lost)
             NOO_GPU_LOST=1; export NOO_GPU_LOST
-            echo "  the NVIDIA driver lost the GPU (nvidia-smi cannot read it): the embedder starts on CPU; reboot to get the GPU back" >&2 ;;
+            _compose_gpu_services "$@"
+            case "$_cgn_embed$_cgn_exporter" in
+                11) _cgn_what="the embedder starts on CPU and the GPU exporter is left out" ;;
+                10) _cgn_what="the embedder starts on CPU" ;;
+                01) _cgn_what="no service can use it, and the GPU exporter is left out" ;;
+                *)  _cgn_what="no service can use it" ;;
+            esac
+            [ -n "$_cgn_svcs" ] || _cgn_what="a service that wants it runs on CPU or is left out"
+            _cgn_back="then run noo stack start"
+            [ "$_cgn_embed" = 0 ] || _cgn_back="then noo stack start puts the embedder on it again"
+            echo "  the NVIDIA driver lost the GPU (nvidia-smi cannot read it): $_cgn_what; reboot to get the GPU back, $_cgn_back" >&2 ;;
+        none)
+            if [ "${NOO_COMPOSE_GPU:-}" != 0 ] \
+                && _noo_bounded "${NOO_DOCKER_PROBE_SECS:-10}" docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia \
+                && _compose_gpu_services "$@" && [ "$_cgn_embed" = 1 ]; then
+                echo "  nvidia-smi was not found, although Docker has the NVIDIA runtime: an embedder container (ollama-embed) created now runs on CPU; to create it for the GPU: NOO_COMPOSE_GPU=1 noo stack start" >&2
+            fi ;;
         busy)
+            if [ -n "$_NOO_GPU_NOT_ASKED" ]; then
+                echo "  the GPU was not asked: no temp dir for nvidia-smi's answer (TMPDIR=${TMPDIR:-/tmp}); the GPU overlay is kept" >&2
+                return 0
+            fi
             echo "  the GPU did not answer nvidia-smi within 5 s (busy: on WSL2 a Windows program is likely using it); the GPU overlay is kept" >&2 ;;
     esac
+    return 0
+}
+
+# What the notice asks about this run: _cgn_svcs, its services (empty when
+# compose cannot list them), _cgn_embed=1 when ollama-embed is one of them,
+# _cgn_exporter=1 when it is a whole run with nvidia-exporter to leave out.
+_compose_gpu_services() {
+    _cgn_args=""; _cgn_embed=0; _cgn_exporter=0
+    while [ $# -gt 0 ] && [ "$1" != "--" ]; do _cgn_args="$_cgn_args $1"; shift; done
+    [ $# -eq 0 ] || shift
+    _cgn_named=$#; _cgn_svcs="$*"
+    if [ "$_cgn_named" -eq 0 ]; then
+        # shellcheck disable=SC2086
+        _cgn_svcs="$(docker compose $_cgn_args config --services 2>/dev/null | tr '\n' ' ')" || _cgn_svcs=""
+        case " $_cgn_svcs " in *" nvidia-exporter "*) _cgn_exporter=1 ;; esac
+    fi
+    case " $_cgn_svcs " in *" ollama-embed "*) _cgn_embed=1 ;; esac
     return 0
 }
 
@@ -340,6 +434,108 @@ compose_record_active() {
         && mv -f "$_cra_tmp" "$_cra_dir/$STACK_SERVICES_FILE" 2>/dev/null \
         || { rm -f "$_cra_tmp" 2>/dev/null; echo "! could not record this stack's services in $STACK_SERVICES_FILE: verify cannot tell a leftover container from a stale one" >&2; }
     return 0
+}
+
+# ── Services running without the GPU they want ────────────────────────────
+#
+# GPU_DEGRADED_FILE (`.noo-gpu-degraded` in the install root, mode 0644). The
+# exact format, for whatever reads it:
+#
+#   <service> <reason> <time>\n
+#
+#   - one line per service, three fields, ONE space between them; no header,
+#     no comment, no blank line; a service appears at most once;
+#   - <service> is the COMPOSE service name (ollama-embed), not the container's;
+#   - <reason> is `lost` (the driver cannot read its card, so this start ran
+#     ollama-embed on CPU and left nvidia-exporter out) or `held` (the
+#     container was asked to start with the GPU and the GPU did not answer:
+#     lib-stuck-container.sh; it is not running);
+#   - <time> is unix seconds, when the service was first recorded with that
+#     reason. A later start that finds the same reason keeps it.
+#
+# The file is what the launchers last saw, not what runs now: a container can
+# be started, stopped or recreated without a launcher, a write can fail, and a
+# start that could not bring the stack up adds lines and removes none. A reader
+# checks the container (and, for `lost`, its NVIDIA_VISIBLE_DEVICES) before it
+# acts on a line, and does not read a missing file as proof that everything
+# has its GPU. The file is never left empty.
+#
+# Not covered: the GPU tier services (vllm, ollama, llamacpp) that drop out of
+# the profile set while the card cannot be read. They are recorded only when
+# `held`. A person's choice of CPU (NOO_COMPOSE_GPU=0) concerns ollama-embed: it
+# is not recorded then, and a start removes its line, for there is nothing to
+# recover from. Every other service is recorded as without that choice.
+GPU_DEGRADED_FILE=".noo-gpu-degraded"
+
+# compose_record_gpu DIR all|named|restart RC "SERVICES" — bring the record up
+# to date after an `up`. SERVICES is what the run was asked for,
+# nvidia-exporter included when only the lost GPU kept it out. RC is the
+# `up`'s status.
+#   added    on `lost`, ollama-embed and (not for `named`, which leaves nothing
+#            out) nvidia-exporter when in SERVICES; every service in
+#            NOO_GPU_HELD_SERVICES. Never ollama-embed with NOO_COMPOSE_GPU=0.
+#   removed  only when the `up` brought its services up (0 or 75): the lines of
+#            SERVICES, and with `all` (the whole stack) every other line too,
+#            for a service the stack no longer runs. A service the run left out
+#            (noo_service_is_left_out) keeps its line.
+# Written to a temp file and moved into place; always returns 0: a record that
+# cannot be written is said, and the start goes on.
+compose_record_gpu() {
+    _crg_file="${1:-.}/$GPU_DEGRADED_FILE"; _crg_tmp="$_crg_file.tmp.$$"
+    _crg_svcs=" $(printf '%s' "$4" | tr '\n' ' ') "
+    _crg_keep=" ${NOO_ISOLATED_SERVICES:-} ${NOO_EXCLUDED_SERVICES:-} "
+    _crg_new=""; _crg_drop=""; _crg_chosen=""
+    [ "${NOO_COMPOSE_GPU:-}" != 0 ] || _crg_chosen=ollama-embed
+    if compose_gpu_lost; then
+        _crg_lost="ollama-embed nvidia-exporter"
+        [ "$2" != named ] || _crg_lost=ollama-embed
+        for _crg_s in $_crg_lost; do
+            [ "$_crg_s" != "$_crg_chosen" ] || continue
+            case "$_crg_svcs" in *" $_crg_s "*) ;; *) continue ;; esac
+            # Docker does not answer for it: a reboot's business, not the GPU's.
+            case "$_crg_keep" in *" $_crg_s "*) continue ;; esac
+            _crg_new="$_crg_new$_crg_s lost;"
+        done
+    fi
+    for _crg_s in ${NOO_GPU_HELD_SERVICES:-}; do
+        [ "$_crg_s" = "$_crg_chosen" ] || _crg_new="$_crg_new$_crg_s held;"
+    done
+    if [ "$3" = 0 ] || [ "$3" = "${NOO_EXIT_STACK_PARTIAL:-75}" ]; then
+        _crg_drop="$_crg_svcs"
+        # An empty list with `all` is a compose that could not answer, not an empty stack.
+        case "$2:$_crg_svcs" in all:*[!\ ]*) _crg_drop="*" ;; esac
+    fi
+    _crg_old="$_crg_file"; [ -r "$_crg_old" ] || _crg_old=/dev/null
+    if [ ! -d "$_crg_file" ] && awk -v new="$_crg_new" -v drop="$_crg_drop" -v keep="$_crg_keep" -v now="$(date +%s)" '
+            BEGIN {
+                n = split(new, a, ";")
+                for (i = 1; i <= n; i++) if (split(a[i], p, " ") == 2) {
+                    if (!(p[1] in why)) order[++m] = p[1]
+                    why[p[1]] = p[2]; since[p[1]] = now
+                }
+            }
+            NF != 3 || $3 !~ /^[0-9]+$/ { next }
+            $1 in why { if ($2 == why[$1]) since[$1] = $3; next }
+            !index(keep, " " $1 " ") && (drop == "*" || index(drop, " " $1 " ")) { next }
+            { print $1, $2, $3 }
+            END { for (i = 1; i <= m; i++) print order[i], why[order[i]], since[order[i]] }
+        ' "$_crg_old" 2>/dev/null > "$_crg_tmp"; then
+        if [ ! -s "$_crg_tmp" ]; then
+            rm -f "$_crg_tmp" "$_crg_file" 2>/dev/null && return 0
+        elif chmod 0644 "$_crg_tmp" 2>/dev/null && mv -f "$_crg_tmp" "$_crg_file" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    rm -f "$_crg_tmp" 2>/dev/null || :
+    echo "! could not update $GPU_DEGRADED_FILE: the services running without the GPU are not recorded" >&2
+    return 0
+}
+
+# compose_gpu_recorded DIR lost|held — the services recorded with that reason,
+# one per line.
+compose_gpu_recorded() {
+    [ -f "${1:-.}/$GPU_DEGRADED_FILE" ] || return 0
+    awk -v why="$2" 'NF == 3 && $2 == why { print $1 }' "${1:-.}/$GPU_DEGRADED_FILE" 2>/dev/null || :
 }
 
 # compose_report_out_of_profile DIR "$ACTIVE_SVCS" — say each RUNNING

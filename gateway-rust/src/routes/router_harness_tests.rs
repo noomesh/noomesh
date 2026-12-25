@@ -527,6 +527,68 @@ async fn assert_addon_front_door(c: &Client) -> Vec<String> {
             out.push(format!("addon front door: {method} {path} with the add-on's token should be 403, got {}", r.status));
         }
     }
+    // The routes that run a chat turn ask the token for its key's `chat`. One
+    // that holds it goes on to the handler, which answers an empty body itself.
+    let chat = crate::auth::mint_addon_jwt("svc:rhaddon", &["chat".to_string()], 600, JWT_SECRET, None).expect("mint");
+    let lacks_chat = json!({"error": {"message": "service key lacks 'chat' scope", "type": "forbidden"}});
+    let coordinator = json!({"socket": "/ws/coordinator"});
+    for (path, body) in [
+        ("/api/inference", json!({})),
+        ("/api/tasks", json!({})),
+        ("/api/jobs/submit", json!({})),
+        ("/api/ws-ticket", coordinator.clone()),
+    ] {
+        let r = c.post_json(path, &tok, &body).await;
+        if r.status != 403 || r.body != lacks_chat {
+            out.push(format!("addon front door: POST {path} without `chat` should be 403 naming the scope, got {} — {:?}", r.status, r.text));
+        }
+        let r = c.post_json(path, &chat, &body).await;
+        if r.status == 401 || r.status == 403 {
+            out.push(format!("addon front door: POST {path} with `chat` was refused {} — {:?}", r.status, r.text));
+        }
+    }
+    for (what, token, body) in [
+        ("a coordinator ticket with `chat`", &chat, coordinator),
+        ("a collab ticket without `chat`", &tok, json!({"socket": "/ws/collab"})),
+    ] {
+        let r = c.post_json("/api/ws-ticket", token, &body).await;
+        if r.status != 200 || !r.body["ticket"].is_string() {
+            out.push(format!("addon front door: {what} should be minted, got {} — {:?}", r.status, r.text));
+        }
+    }
+    out
+}
+
+/// A service key bound to a disabled account is refused 403 by the auth layer
+/// at the inference surface, the add-on exchange and a direct-key route. A key
+/// bound to an enabled account, or to nobody, passes the same doors.
+async fn assert_disabled_account_keys(c: &Client, db: &sqlx::PgPool) -> Vec<String> {
+    use super::users::key_name_tests::stored_key;
+    let mut out = Vec::new();
+    let scopes = ["chat", crate::auth::ADDON_SCOPE, crate::auth::VOICE_TRANSCRIBE_SCOPE];
+    for user in ["harness-key-on", "harness-key-off"] {
+        crate::ops::tests::account(db, user, Role::User).await;
+    }
+    let on = stored_key(db, "harness-on-bot", &scopes, Some("harness-key-on")).await;
+    let off = stored_key(db, "harness-off-bot", &scopes, Some("harness-key-off")).await;
+    let machine = stored_key(db, "harness-machine-bot", &scopes, None).await;
+    crate::repo::users::set_disabled(db, "harness-key-off", true).await.expect("disable");
+    crate::service_keys::invalidate_cache();
+    let refusal = json!({"error": {"message": "this key is bound to a disabled account, so it is refused", "type": "forbidden"}});
+    for (method, path) in [("GET", "/v1/models"), ("POST", "/api/addon/token"), ("POST", "/api/voice/transcribe")] {
+        let r = c.call(method, path, Some(&off)).await;
+        if r.status != 403 || r.body != refusal {
+            out.push(format!("disabled account: {method} {path} with its key should be 403, got {} — {:?}", r.status, r.text));
+        }
+    }
+    for (whose, key) in [("an enabled account's key", &on), ("a key bound to nobody", &machine)] {
+        for (method, path) in [("GET", "/v1/models"), ("POST", "/api/addon/token")] {
+            let r = c.call(method, path, Some(key)).await;
+            if r.status == 401 || r.status == 403 {
+                out.push(format!("disabled account: {method} {path} with {whose} was refused {} — {:?}", r.status, r.text));
+            }
+        }
+    }
     out
 }
 
@@ -884,6 +946,7 @@ async fn the_real_router_holds_authz_redis_and_measured_contracts() {
         failures.extend(assert_bus_down(&c, &admin).await);
         failures.extend(assert_session_origin(&c).await);
         failures.extend(assert_addon_front_door(&c).await);
+        failures.extend(assert_disabled_account_keys(&c, &db.pool).await);
         failures.extend(assert_one_401(&c, &state).await);
     }
 

@@ -111,6 +111,7 @@ mod role_capability;
 mod backup_completion;
 mod backup_overdue;
 mod placement_stuck;
+mod gpu_recover;
 mod self_node;
 mod node_name_claim;
 mod redact;
@@ -821,6 +822,9 @@ async fn main() -> Result<()> {
     // heartbeat carried the state, and only `noo cluster verify` read it.
     seat_watch::spawn(state.clone());
     placement_stuck::spawn(state.clone());
+    // Services the launcher left without the GPU: asks the host helper to move
+    // them back once the card answers, and tells the operator.
+    gpu_recover::spawn(state.clone());
 
     // The operator MCP door has no listener of its own. Until stack-v0.2.40
     // it also ran as plain HTTP on NOO_MCP_HOST:NOO_MCP_PORT, published on

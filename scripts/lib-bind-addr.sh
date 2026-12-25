@@ -117,6 +117,8 @@ resolve_bind_addr() {
         echo "ERROR: NOO_BIND_MODE is not set (not in the environment, not in .env) — refusing to start rather than bind every cluster-plane port on every interface." >&2
         echo "       Set one of: NOO_BIND_MODE=tailnet (this node's Tailscale IP only, recommended) | local (127.0.0.1, this machine only) | all (0.0.0.0, every interface — a decision, not a default)." >&2
         echo "       'noo onboard' writes it; or add the line to .env by hand, then confirm with: noo doctor exposure" >&2
+        # shellcheck disable=SC2034  # read by noomesh-start.sh's EXIT trap
+        NOO_EXIT_SAID=1
         return 1
     fi
 

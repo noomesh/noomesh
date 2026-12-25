@@ -4,7 +4,36 @@
 
 # Start Noomesh cluster services
 
-set -e
+# -E: a failing command inside a function runs the ERR trap below too.
+set -eE
+
+# ── A launcher that stops says why ─────────────────────────────────────
+# An explicit `exit N` follows a line that gives the reason. A command that
+# fails under `set -e` gives none, so the ERR trap notes it and the EXIT trap
+# prints one line: the status, where, and the command as written (its
+# variables are not expanded, so no value is printed). A function that prints
+# its own reason and then returns non-zero to a plain call sets
+# NOO_EXIT_SAID=1. The exit status is never changed: the CLI reads it (75 =
+# up except the named services, lib-stuck-container.sh).
+NOO_EXIT_SAID=""
+_noo_stop_at=""
+_noo_note_failure() {  # <file> <line> <command>
+    case $- in *e*) ;; *) return 0 ;; esac
+    _noo_stop_at="${1##*/} line $2"
+    # The launcher's own line, when the command is inside a function.
+    local top=$((${#FUNCNAME[@]} - 1))
+    if [ "$top" -gt 1 ]; then
+        _noo_stop_at="$_noo_stop_at (from ${BASH_SOURCE[$top]##*/} line ${BASH_LINENO[$((top - 1))]})"
+    fi
+    _noo_stop_at="$_noo_stop_at: ${3%%$'\n'*}"
+}
+_noo_say_stop() {  # <exit status>
+    if [ "$1" -ne 0 ] && [ -n "$_noo_stop_at" ] && [ -z "$NOO_EXIT_SAID" ]; then
+        echo "ERROR: the launcher stopped (exit $1) at $_noo_stop_at" >&2 || :
+    fi
+}
+trap '_noo_note_failure "${BASH_SOURCE[0]}" "$LINENO" "$BASH_COMMAND"' ERR
+trap '_noo_say_stop "$?"' EXIT
 
 # Single-flight across every compose-mutating entry point (an earlier change —
 # the 2026-07-31 outage was two recreate paths interleaving).
@@ -767,7 +796,8 @@ sudo chgrp 65532 noomesh.yaml && sudo chmod 660 noomesh.yaml" >&2
 . "$(dirname "$0")/lib-compose.sh"
 _compose_gpu_probe   # in THIS shell, so the notice below reuses the answer
 COMPOSE_FILES="$(compose_file_args .)"
-compose_gpu_notice
+# shellcheck disable=SC2086
+compose_gpu_notice $COMPOSE_FILES ${PROFILE_ARGS:-} -- ${SERVICES[@]+"${SERVICES[@]}"}
 # Every add-on service compose renders must run exactly its verified pin,
 # whether or not this start pulls (empty render = refusal). Dist only.
 if [ -n "${DIST_TAG:-}" ]; then
@@ -945,7 +975,13 @@ require_compose_v2 || exit 1
     compose_active_services $COMPOSE_FILES $PROFILE_ARGS
     ACTIVE_SVCS="$COMPOSE_OUT"
     GPU_SCALE=""
-    if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q nvidia; then
+    # What the GPU record is judged on: the exporter stays in it when only the
+    # GPU's state keeps it out (lib-compose.sh compose_record_gpu).
+    GPU_WANTED_SVCS="$ACTIVE_SVCS"
+    _nvidia_rc=0
+    noo_docker_has_nvidia || _nvidia_rc=$?
+    [ "$_nvidia_rc" -ne 2 ] || { ui_close_failed "Docker did not say which runtimes it has: nothing was started"; exit 1; }
+    if [ "$_nvidia_rc" -ne 0 ]; then
         if printf '%s\n' "$ACTIVE_SVCS" | grep -qx nvidia-exporter; then
             GPU_SCALE="--scale nvidia-exporter=0"
             # Out of the guard's set too: a Created exporter from an earlier
@@ -953,6 +989,15 @@ require_compose_v2 || exit 1
             ACTIVE_SVCS="$(printf '%s\n' "$ACTIVE_SVCS" | grep -vx nvidia-exporter)"
         fi
         echo "  (no nvidia container runtime — skipping noo-nvidia-exporter)"
+        GPU_WANTED_SVCS="$ACTIVE_SVCS"
+    elif compose_gpu_lost; then
+        # The exporter could only fail. Out of $ACTIVE_SVCS, so nothing below
+        # waits for it.
+        if printf '%s\n' "$ACTIVE_SVCS" | grep -qx nvidia-exporter; then
+            GPU_SCALE="--scale nvidia-exporter=0"
+            ACTIVE_SVCS="$(printf '%s\n' "$ACTIVE_SVCS" | grep -vx nvidia-exporter)"
+            echo "  (the GPU cannot be read — skipping noo-nvidia-exporter)"
+        fi
     fi
 
     # The containerised node-agent CANNOT WORK: an earlier change removed
@@ -1040,8 +1085,9 @@ require_compose_v2 || exit 1
     # fingerprinted. It wraps noo_compose_up_isolating_stuck: an unkillable
     # leftover container (lib-stuck-container.sh) must not abort the whole
     # `up`: everything else is started and the launcher exits
-    # $NOO_EXIT_STACK_PARTIAL (75) after the guard below has run.
+    # $NOO_EXIT_STACK_PARTIAL (75) after the guard and the add-on stops below.
     start_inputs_full_up $BUILD_FLAG $GPU_SCALE $AGENT_SCALE $ADDON_HOLD_SCALE || _up_rc=$?
+    compose_record_gpu . all "${_up_rc:-0}" "$GPU_WANTED_SVCS" || :
     if [ "${_up_rc:-0}" -ne 0 ] && [ "${_up_rc:-0}" -ne "$NOO_EXIT_STACK_PARTIAL" ]; then exit "$_up_rc"; fi
     # Report, never reap: a container no compose file of this install declares
     # (186b). Exit status unchanged; `--remove-orphans` is not passed to any `up`.
@@ -1056,22 +1102,34 @@ require_compose_v2 || exit 1
     # while running the `standalone` profile) is removed, not `docker
     # start`-ed as if it were the wedge this guard exists for.
     NOO_CREATED_GUARD_SERVICES="$ACTIVE_SVCS" noo_created_guard $(noo_stack_ps_ids)
-    [ "${_up_rc:-0}" -eq "$NOO_EXIT_STACK_PARTIAL" ] && exit "$NOO_EXIT_STACK_PARTIAL"
 
+    # A cleanup below that fails keeps the exit of a start that left a
+    # container out, and stops any other one (lib-stuck-container.sh).
     # Opt-out enforcement: stop a leftover trellion from a previous
     # enabled run — `up` above ignores unselected profiles entirely.
     if [ "${TRELLION_STOP_ON_OFF:-}" = "1" ]; then
-        addons_compose_stop_intended "trellion is off" $COMPOSE_FILES -f "$(addons_trellion_overlay)" -- trellion
+        noo_cleanup_keeping_75 addons_compose_stop_intended "trellion is off" $COMPOSE_FILES -f "$(addons_trellion_overlay)" -- trellion
     fi
     # A lean install's Grafana, Loki or Tempo container from an earlier full
     # start (or an older noo's roll) is removed; `up` ignores it otherwise.
-    monitoring_remove_when_lean "$ACTIVE_SVCS"
+    noo_cleanup_keeping_75 monitoring_remove_when_lean "$ACTIVE_SVCS"
     # Add-ons refused this start (require_addon_pins): a container left from
     # an earlier start must not keep running. Only services an add-on OWNS
     # are stopped; a core service found stopped afterwards fails the start.
     addons_stop_leftovers addons_stop_refused || exit 1
     if [ "${VOICE_STOP_ON_OFF:-}" = "1" ]; then
-        addons_compose_stop_intended "voice is off" $COMPOSE_FILES -f "$(addons_voice_overlay)" -- whisper piper
+        noo_cleanup_keeping_75 addons_compose_stop_intended "voice is off" $COMPOSE_FILES -f "$(addons_voice_overlay)" -- whisper piper
+    fi
+    # Exit 75 comes AFTER the add-on stops, and names a refused add-on as a
+    # whole start does: `noo upgrade` goes on from a start that only the GPU
+    # held. Before the model pull below, whose `docker exec` could wait on a
+    # held container.
+    if [ "${_up_rc:-0}" -eq "$NOO_EXIT_STACK_PARTIAL" ]; then
+        if [ -n "${NOO_ADDONS_REFUSED:-}" ]; then
+            ui_close_warned "Services started WITHOUT add-on(s) ${NOO_ADDONS_REFUSED//,/, }: refused, NOT running"
+            addons_report_refused
+        fi
+        exit "$NOO_EXIT_STACK_PARTIAL"
     fi
 else
     # Specific services requested — auto-detect profiles
@@ -1146,6 +1204,7 @@ else
     # The same `noo.inputs` labels as a full start, so naming a service does
     # not drop its label (and recreate it again on the next full start).
     start_inputs_named_up "${SERVICES[@]}"
+    compose_record_gpu . named 0 "${SERVICES[*]}" || :
     NOO_CREATED_GUARD_SERVICES="${SERVICES[*]}" noo_created_guard $(noo_stack_ps_ids "${SERVICES[@]}")
     [ -n "$_dropped" ] && exit "$NOO_EXIT_STACK_PARTIAL"
 fi

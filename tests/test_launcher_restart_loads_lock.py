@@ -24,6 +24,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tests.test_launcher_held_container import private_rundir
+
 ROOT = Path(__file__).resolve().parent.parent
 TAG = "v0.6.5-rc.1"
 
@@ -99,10 +101,12 @@ def _install(tmp: Path, lock: str | None) -> tuple[Path, dict[str, str]]:
         "NOO_BIND_MODE=local\nNOO_SECRETS_BACKEND=sops\n")
     env = {
         "PATH": f"{bindir}:{os.environ['PATH']}",
+        "NOO_NVIDIA_SMI_PATHS": "",
         "HOME": str(tmp),
         "LOGF": str(tmp / "log"),
         "ENVDUMP": str(tmp / "env-at-up"),
         "NOO_CLI_BIN": str(bindir / "noo"),
+        "NOO_SECRET_RUNDIR": private_rundir(),
     }
     return work, env
 

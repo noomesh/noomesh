@@ -43,11 +43,13 @@ mod tempo;
 mod gguf_vouch;
 mod warmup;
 pub(crate) mod restart_loops;
-mod gpu_held;
+pub(crate) mod gpu_held;
+mod gpu_recovery;
 mod hf_hub;
 mod network_mount;
 mod key_bindings;
 mod mcp_tool_lists;
+mod super_admins;
 pub(crate) mod rows;
 
 /// One invariant, judged.
@@ -5562,8 +5564,10 @@ pub(crate) fn cpu_only_ollama_slots_row(cpu_only: bool, env_readable: bool, valu
 /// compose prefers the environment over .env, so it is read first. The
 /// files are read only on a CPU-only box.
 pub(crate) fn ollama_slots_setting_here(root: &std::path::Path) -> (bool, bool, Option<String>) {
-    let cpu_only = crate::host_exec::classify_gpu(&crate::host_exec::nvidia_smi_within(crate::host_exec::SMI_DEADLINE, &[]))
-        == crate::host_exec::GpuProbe::Missing;
+    let answer = crate::host_exec::nvidia_smi_within(crate::host_exec::SMI_DEADLINE, &[]);
+    // A card its driver cannot read comes back after a reboot: not a box
+    // without a GPU.
+    let cpu_only = crate::host_exec::classify_gpu(&answer) == crate::host_exec::GpuProbe::Missing && !crate::host_exec::card_lost();
     if !cpu_only {
         return (false, false, None);
     }
@@ -10939,6 +10943,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         );
         // i1096: the keys that act as an admin, or mint agent tokens.
         checks.push(key_bindings::row((kc, &keys, &ke), (uc, &users, &ue)));
+        checks.push(super_admins::row((uc, &users, &ue)));
         checks.push(system_credentials_check(crate::commands::systems::store_missing_credentials()));
         checks.extend(gguf_vouch::model_store_readable_row());
         // Is there a recent backup, and is it anywhere but this machine? 2026-10-24:
@@ -11366,6 +11371,9 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // A GPU service the launcher held because the GPU did not answer at
         // start (i277e): the core runs without it, this row keeps it named.
         checks.push(gpu_held::gpu_held_row());
+        // What the gateway says about putting the services the launcher
+        // recorded without the GPU back on it.
+        checks.extend(gpu_recovery::gpu_recovery_row(g));
         // A gateway that cannot reach a crash-looping redis is redis's
         // problem: point the `gateway redis` remedy at redis, not a gateway
         // restart (0.6.5-rc.1 rehearsal).

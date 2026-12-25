@@ -7,7 +7,15 @@ State lives in the JSON file named by $FAKE_STATE: containers (id, name,
 service, project, status), the one id Docker does not answer for ("hung"), the
 services whose compose call would touch it ("touch_hang": the held service and
 the services linked to it), the rendered compose config and service list.
-Every call is appended to $FAKE_LOG as one line. A call that names the hung
+Every call is appended to $FAKE_LOG as one line. A container remembers whether
+it was made for the GPU ("visible": `all`, the default, or `void` when `up`
+had no docker-compose.gpu-embed.yml). $FAKE_GPU_BAD names services whose GPU
+does not answer: started with a GPU request, they fail as Docker does, stay
+Created and fail the call. $FAKE_UP_FAILS names services whose `up` fails for
+another reason; $FAKE_NO_SERVICES makes `config --services` fail;
+$FAKE_ENV_UNREADABLE names services whose `inspect` of the environment fails;
+$FAKE_INFO_HANGS makes `docker info` hang, $FAKE_INFO_SECS makes it take that
+long, $FAKE_INFO_SIGNAL ends it by that signal. A call that names the hung
 container, or a compose call that would touch it, sleeps 60 s (the real one
 never returns); a `docker ps` hangs when $FAKE_PS_HANGS is set. Nothing real
 is touched.
@@ -27,6 +35,9 @@ with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(" ".join(args) + "\n")
 S = json.load(open(os.environ["FAKE_STATE"]))
 PROJECT = os.environ.get("COMPOSE_PROJECT_NAME") or "noomesh"
+GPU_BAD = os.environ.get("FAKE_GPU_BAD", "").split()
+UP_FAILS = os.environ.get("FAKE_UP_FAILS", "").split()
+GPU_ERR = "failed to inject CDI devices: error getting device handle for index '0': Unknown Error"
 
 
 def save():
@@ -62,6 +73,9 @@ def fmt(c, f):
         ('{{index .Config.Labels "com.docker.compose.project"}}', c["project"]),
         ('{{.Label "com.docker.compose.service"}}', c["service"]),
         ('{{.Label "com.docker.compose.project"}}', c["project"]),
+        ('{{ index .Config.Labels "com.docker.compose.service" }}', c["service"]),
+        ('{{.State.Error}}', c.get("error", "")),
+        ('{{range .Config.Env}}{{println .}}{{end}}', "PATH=/bin\nNVIDIA_VISIBLE_DEVICES=%s\n" % c.get("visible", "all")),
         ('{{.Created}}', "2026-11-25T00:00:00Z"),
     ]
     for k, v in pairs:
@@ -132,6 +146,8 @@ def compose(a):
         print("Docker Compose version v2.30.0"); return
     if verb == "config":
         if "--services" in rest:
+            if os.environ.get("FAKE_NO_SERVICES"):
+                sys.exit(1)
             print("\n".join(S["services"]))
         else:
             print(S["cfg"])
@@ -150,6 +166,7 @@ def compose(a):
                 print(c["id"])
         return
     if verb in ("up", "restart", "stop", "start", "rm"):
+        failed = ""
         targets = svcs or [s for s in S["services"]]
         if verb == "up" and "--no-deps" not in flags:
             deps = set()
@@ -168,13 +185,24 @@ def compose(a):
                     S["containers"].append(cs[0])
                 for c in cs:
                     c["status"] = "created" if s in S.get("up_leaves_created", []) else "running"
+                    c["error"] = ""
+                    if s == "ollama-embed":
+                        c["visible"] = "all" if any("gpu-embed" in x for x in a[:i]) else "void"
+                    if s in UP_FAILS:
+                        c["status"], failed = "exited", "Error response from daemon: no"
             elif verb in ("restart", "start"):
                 for c in cs:
                     c["status"] = "running"
             elif verb == "stop":
                 for c in cs:
                     c["status"] = "exited"
+            for c in cs:
+                if verb != "stop" and s in GPU_BAD and c.get("visible", "all") == "all":
+                    c["status"], c["error"], failed = "created", GPU_ERR, GPU_ERR
         save()
+        if failed:
+            sys.stderr.write(failed + "\n")
+            sys.exit(1)
         sys.exit(int(os.environ.get("FAKE_UP_RC", "0")) if verb == "up" else 0)
 
 
@@ -204,6 +232,9 @@ def main():
                 time.sleep(float(os.environ.get("FAKE_SLOW_SECS", "0")))
             if c is None:
                 sys.stderr.write("Error: No such object: %s\n" % r); sys.exit(1)
+            if ".Config.Env" in (f or "") and c["service"] in os.environ.get("FAKE_ENV_UNREADABLE", "").split():
+                sys.stderr.write("Error response from daemon: no\n")
+                sys.exit(1)
             print(fmt(c, f) if f else json.dumps(c))
         return
     if cmd in ("start", "stop", "rm", "logs", "restart", "kill"):
@@ -226,7 +257,13 @@ def main():
     if cmd == "volume" and args[1:2] == ["ls"]:
         print("\n".join(S.get("volumes", []))); return
     if cmd == "info":
-        print("{}"); return
+        if os.environ.get("FAKE_INFO_HANGS"):
+            hang()
+        time.sleep(float(os.environ.get("FAKE_INFO_SECS", "0")))
+        if os.environ.get("FAKE_INFO_SIGNAL"):
+            os.kill(os.getpid(), int(os.environ["FAKE_INFO_SIGNAL"]))
+        # FAKE_RUNTIMES='{"nvidia": {}}' is a host with the NVIDIA container runtime
+        print(S.get("runtimes") or os.environ.get("FAKE_RUNTIMES") or "{}"); return
     if cmd == "image" and args[1:2] == ["inspect"]:
         sys.exit(1)
     return

@@ -522,6 +522,7 @@ async fn token(
     if kind == SubjectKind::Account {
         crate::auth::may_manage(issuer_role, &issuer_user, subject_role, subject)
             .map_err(AppError::Forbidden)?;
+        super::users::require_super_admin_for(&state.db, issuer_role, &issuer_user, subject).await?;
     }
 
     // Barriers 5 and 6: the lower of the two tiers, capped at Operator.
@@ -776,6 +777,40 @@ mod tests {
             "may_manage must stay inside the Account arm — a connection that inherited it \
              would be an authorization change disguised as a list edit"
         );
+        let arm = head.split("if kind == SubjectKind::Account {").nth(1).and_then(|r| r.split("\n    }").next()).expect("the Account arm");
+        assert!(arm.contains("auth::may_manage(issuer_role, &issuer_user, subject_role, subject)"), "{arm}");
+        assert!(
+            arm.contains("require_super_admin_for(&state.db, issuer_role, &issuer_user, subject).await?;"),
+            "a key mints for a super admin only when its account is one"
+        );
+    }
+
+    /// The exchange itself: a key bound to an admin does not mint for a super
+    /// admin; one bound to a super admin gets past the rule. Real schema;
+    /// skips without a DSN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_exchange_mints_for_a_super_admin_only_to_a_super_admins_key() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_exchange").await else { return };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        for (name, flagged) in [("alice", true), ("bob", false), ("carol", true)] {
+            crate::repo::users::create(&db, name, "x", &json!(["read", "write", "admin"]), None).await.expect("create");
+            crate::repo::addon_access::set_super_admin(&db, name, flagged).await.expect("flag");
+        }
+        let exchange = |issuer: &str| {
+            let mut key = Consumer::all("provisioner");
+            key.user = Some(issuer.to_string());
+            key.user_role = Some(Role::Admin);
+            let body = ExchangeBody { grant_type: None, subject_token: Some("alice".into()), subject_token_type: None, expires_in: None };
+            token(State(state.clone()), Extension(key), None, None, Json(body))
+        };
+        let refused = |got: &AppResult| matches!(got, Err(AppError::Forbidden(m)) if m.contains("only by a super admin"));
+        let got = exchange("bob").await;
+        assert!(refused(&got), "{got:?}");
+        // Without a signing secret the mint itself answers `Unavailable`.
+        let got = exchange("carol").await;
+        assert!(matches!(got, Ok(_) | Err(AppError::Unavailable(_))), "{got:?}");
     }
 
     /// Pins that the handler actually CALLS the validator. Without this,
@@ -997,6 +1032,7 @@ mod tests {
             user_scopes: vec![],
             user_role: None,
             key_id: None,
+            account_disabled: false,
         };
         let (uid, _actor) =
             crate::routes::inference::bind_identity(None, None, Some(&machine), Some("alice"), "v1");
