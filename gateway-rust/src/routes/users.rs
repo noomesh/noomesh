@@ -6547,6 +6547,12 @@ mod super_admin_guard_tests {
         // An admin's connection is asked as its account is.
         let e = set("paula/laptop", Role::Admin, "paula", None, "another-new-phrase").await.unwrap_err();
         assert!(matches!(&e, AppError::BadRequestCode { code, .. } if *code == CURRENT_PASSWORD_REQUIRED), "{e}");
+        // Its wrong guess is a failed login of the account.
+        let (before, strikes) = login(&db, "paula").await;
+        assert_eq!(strikes, 0, "the new password started a new count");
+        let e = set("paula/laptop", Role::Admin, "paula", Some("a guess"), "another-new-phrase").await.unwrap_err();
+        assert!(matches!(&e, AppError::Forbidden(m) if m.contains("the current password is not right")), "{e}");
+        assert_eq!(login(&db, "paula").await, (before, 1), "paula: unchanged, and counted on the account");
         // An Operator's connection does not manage the account, with the
         // current password or without it.
         for current in [None, Some("a-brand-new-phrase")] {
@@ -6560,6 +6566,28 @@ mod super_admin_guard_tests {
         crate::repo::users::lock_for_test(&db, "opal", 5).await;
         let e = set("opal", Role::Operator, "opal", Some("set-by-an-admin-now"), "another-new-phrase").await.unwrap_err();
         assert!(matches!(&e, AppError::TooManyRequests { .. }), "{e}");
+    }
+
+    /// A change of one's own password spends the login's bucket: once it is
+    /// spent, the right current password is answered 429 and the stored one
+    /// stays. No other test re-enters `quinn`'s password.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spent_login_bucket_keeps_the_password_as_it_is() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("own_password_spent").await else { return };
+        let hash = bcrypt::hash("the current one", 4).unwrap();
+        crate::repo::users::create(&db, "quinn", &hash, &json!(["read", "write", "admin"]), None).await.unwrap();
+        let state = gateway(&db).await;
+        // The login's ten attempts a minute for one username.
+        for n in 1..=10 {
+            let within = crate::routes::core::require_own_password(&state, "quinn", "the current one", "wrong").await;
+            assert!(within.is_ok(), "attempt {n} is within the limit");
+        }
+        let body = super::PasswordBody { password: "a-brand-new-phrase".into(), current_password: Some("the current one".into()) };
+        let e = super::user_set_password(State(state.clone()), Path("quinn".to_string()), signed_in("quinn", Role::Admin), Json(body)).await.unwrap_err();
+        assert!(matches!(&e, AppError::TooManyRequests { .. }), "{e}");
+        let row = crate::repo::users::login_row(&db, "quinn").await.unwrap().expect("the account");
+        assert_eq!(row.1, hash, "the password is not changed");
     }
 
     /// The current password is checked before the new one is hashed or stored,
@@ -7109,12 +7137,12 @@ mod operator_status_route_tests {
 /// A service key's name is one form everywhere: listed, checked and acted on
 /// as stored.
 #[cfg(test)]
-pub(super) mod key_name_tests {
+pub(crate) mod key_name_tests {
     use super::*;
     use crate::auth::Role;
 
     /// Store a key of `consumer` holding `scopes`, bound to `user`; the raw key.
-    pub(in crate::routes) async fn stored_key(db: &sqlx::PgPool, consumer: &str, scopes: &[&str], user: Option<&str>) -> String {
+    pub(crate) async fn stored_key(db: &sqlx::PgPool, consumer: &str, scopes: &[&str], user: Option<&str>) -> String {
         let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
         insert_key(db, consumer, &scopes, &None, None, &user.map(str::to_string)).await.expect("store")
     }

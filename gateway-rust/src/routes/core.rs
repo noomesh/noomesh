@@ -1957,8 +1957,9 @@ async fn check_own_password(db: &sqlx::PgPool, username: &str, password: &str) -
 #[cfg(test)]
 mod own_password_tests {
     use super::{
-        after_wrong_password, check_own_password, lockout_secs_left, own_password_answer, seed_bootstrap_admin,
-        OwnPassword, StrikeOutcome, UserRecord, LOCKOUT_STRIKES,
+        after_wrong_password, check_own_password, lockout_secs_left, login_rate_refusal, own_password_answer,
+        require_own_password, seed_bootstrap_admin, OwnPassword, StrikeOutcome, UserRecord, LOCKOUT_STRIKES,
+        LOGIN_USER_LIMIT, LOGIN_WINDOW_SECS,
     };
     use crate::repo::addon_access::{flagged_accounts, super_admins};
     use axum::response::IntoResponse as _;
@@ -2014,6 +2015,33 @@ mod own_password_tests {
         let login = super::lookup_user_db(&db, "alice").await.unwrap().expect("alice");
         assert!(login.disabled, "the login is locked by the same strikes");
         assert_eq!(check_own_password(&db, "nobody", "a guess").await.unwrap(), OwnPassword::Wrong);
+    }
+
+    /// Logins and the own-password check spend one bucket per username: once
+    /// the logins have spent it, the right password is answered 429 too. The
+    /// state has no Redis, so the bucket is the process-local one; no other
+    /// test signs `wanda` in. Real schema; skips without a DSN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_login_bucket_that_is_spent_refuses_the_right_password() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("own_password_bucket").await else { return };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = crate::state::AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state");
+        let hash = bcrypt::hash("the right one", 4).unwrap();
+        crate::repo::users::create(&db, "wanda", &hash, &serde_json::json!(["read"]), None).await.unwrap();
+
+        assert!(require_own_password(&state, "wanda", "the right one", "wrong").await.is_ok(), "the bucket has room");
+        for n in 2..=LOGIN_USER_LIMIT {
+            assert!(login_rate_refusal(&state, "wanda", None).await.is_none(), "login {n} is within the limit");
+        }
+        let e = require_own_password(&state, "wanda", "the right one", "wrong").await.unwrap_err();
+        assert!(
+            matches!(&e, crate::routes::AppError::TooManyRequests { retry_after_secs, .. } if *retry_after_secs == LOGIN_WINDOW_SECS as u64),
+            "{e}"
+        );
+        assert_eq!(e.into_response().status(), 429);
+        let login = super::lookup_user_db(&db, "wanda").await.unwrap().expect("wanda");
+        assert!(!login.disabled, "the bucket answered, not a lockout");
     }
 
     /// The first admin is a super admin by name, so an admin made later is
