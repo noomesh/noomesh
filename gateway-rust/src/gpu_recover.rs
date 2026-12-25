@@ -1882,10 +1882,16 @@ mod tests {
     }
 
     /// The real funnel's schedule: a standing alert repeats on every look and
-    /// leaves once. The text names services and no evidence.
+    /// leaves once. The text names services and no evidence, neither the
+    /// recovery's own nor what the launcher said about one service.
     #[test]
     fn the_standing_alerts_leave_once_and_keep_the_evidence_in_the_log() {
-        let last = Outcome { outcome: "failed".into(), reason: "raw stderr".into(), services: vec![] };
+        const LAUNCHER: &str = "the launcher exited 1: \u{1b}[31mno device\u{7} in /srv/example/stack";
+        let last = Outcome {
+            outcome: "failed".into(),
+            reason: "raw stderr".into(),
+            services: vec![moved(EMBEDDER, "failed", LAUNCHER, 0)],
+        };
         let l = [line(EMBEDDER, T0)];
         for a in [
             degraded_alert(&l, None),
@@ -1902,8 +1908,12 @@ mod tests {
             assert_eq!(persisting_step(Some(st), &a, T0 + 30, false).0, Step::Quiet);
             let text = crate::egress::system(&a, "ref-1").into_string();
             assert!(!text.contains("raw stderr") && !text.contains("[internal]"), "{text}");
+            for raw in ["the launcher exited", "\u{1b}", "\u{7}", "/srv/example"] {
+                assert!(!a.summary.contains(raw) && !text.contains(raw), "{raw:?} in {:?}", a.summary);
+            }
         }
-        assert!(not_moved_alert(3, false, &last).detail.contains("raw stderr"));
+        let logged = not_moved_alert(3, false, &last).detail;
+        assert!(logged.contains("raw stderr") && logged.contains(LAUNCHER), "{logged:?}");
         assert_ne!(not_moved_alert(6, true, &last).summary, not_moved_alert(6, false, &last).summary);
         let fell = Outcome { outcome: "fell_back".into(), ..last };
         assert!(not_moved_alert(3, false, &fell).summary.contains("runs on CPU again"));
@@ -2364,6 +2374,25 @@ mod tests {
     }
 
     // ── wiring ──
+
+    /// Another node's card says nothing about the controller's: its beat is
+    /// not counted and starts no look. On this one-threaded runtime nothing
+    /// else runs before the test ends, and a look would hold the state.
+    #[tokio::test]
+    async fn a_beat_from_another_node_neither_counts_nor_starts_a_look() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let db = crate::ops::tests::dead_pool();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db).await.expect("state"));
+        let card = || *CARD.lock().unwrap_or_else(|e| e.into_inner());
+        let lost = json!({"gpu_contention": {"state": "free", "method": "not-measured", "unmeasured": "driver-lost"}});
+        assert_eq!(card_reading(&lost), Card::Lost, "a beat that would count");
+        assert_ne!(own_node().as_deref(), Some("node_b"));
+
+        let (seen, holders) = (card(), Arc::strong_count(&state));
+        on_beat(&state, "node_b", &lost);
+        assert_eq!(card(), seen, "another node's card was counted");
+        assert_eq!(Arc::strong_count(&state), holders, "a look was started");
+    }
 
     #[test]
     fn the_nodes_heartbeat_wakes_the_look_and_the_loop_has_the_set_period() {

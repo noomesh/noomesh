@@ -496,4 +496,44 @@ mod tests {
             assert!(body[lock + 1..].contains(held), "{held} runs under the lock");
         }
     }
+
+    /// Through the route: the only super admin keeps the flag, also when they
+    /// ask for it themselves with the right password. With two, one may go.
+    /// Real schema; skips without a DSN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_last_super_admin_stays_through_the_route() {
+        use crate::repo::addon_access::{flagged_accounts, set_super_admin};
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("super_admin_route").await else { return };
+        let hash = bcrypt::hash("the right one", 4).unwrap();
+        for name in ["erin", "frank"] {
+            crate::repo::users::create(&db, name, &hash, &json!(["read", "write", "admin"]), None).await.unwrap();
+        }
+        set_super_admin(&db, "erin", true).await.unwrap();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        let erin_gives_it_up = || {
+            let erin = crate::auth::RequesterCtx {
+                sub: "erin".into(),
+                scopes: vec!["read".into(), "write".into(), "admin".into()],
+                role: Role::Admin,
+                harness: None,
+                act: None,
+            };
+            let body = SuperAdminBody { on: false, reason: "handing over".into(), password: "the right one".into() };
+            super_admin_set(State(state.clone()), crate::authz::Admin(erin), Path("erin".to_string()), Json(body))
+        };
+
+        let refused = erin_gives_it_up().await;
+        addon_access::unload_for_test();
+        let e = refused.expect_err("the only super admin stays");
+        assert!(matches!(&e, AppError::Conflict(m) if m.contains("erin is the last super admin")), "{e}");
+        assert_eq!(flagged_accounts(&db).await.unwrap(), ["erin"], "the refusal changed nothing");
+
+        set_super_admin(&db, "frank", true).await.unwrap();
+        let done = erin_gives_it_up().await;
+        addon_access::unload_for_test();
+        assert_eq!(done.expect("one of two may go").0, json!({"account": "erin", "super_admin": false, "was": true}));
+        assert_eq!(flagged_accounts(&db).await.unwrap(), ["frank"]);
+    }
 }
