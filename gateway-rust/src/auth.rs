@@ -7472,3 +7472,110 @@ mod unauthenticated_tests {
         assert!(!ctor.contains("format!"), "{ctor}");
     }
 }
+
+/// The real middleware in front of a probe handler, over a real socket and a
+/// migrated scratch database: which add-on token and which service key reach
+/// the handler. Skips without a DSN.
+#[cfg(test)]
+mod middleware_door_tests {
+    use super::*;
+    use crate::routes::users::key_name_tests::stored_key;
+    use reqwest::Method;
+    use serde_json::{json, Value};
+
+    /// Not a secret: signs the tokens this module mints and verifies.
+    const JWT_SECRET: &str = "middleware-door-signing-key-not-a-secret-0001";
+
+    /// Sets the signing key for one test and puts the environment back.
+    struct SigningKeyEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl SigningKeyEnv {
+        fn set() -> Self {
+            let before = ["NOO_JWT_SECRET", "NOO_JWT_SECRET_FILE"].map(|k| (k, std::env::var_os(k))).to_vec();
+            std::env::remove_var("NOO_JWT_SECRET_FILE");
+            std::env::set_var("NOO_JWT_SECRET", JWT_SECRET);
+            Self(before)
+        }
+    }
+
+    impl Drop for SigningKeyEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// What the probe handler answers: the middleware let the request through.
+    fn reached() -> (u16, Value) {
+        (200, json!({"reached": true}))
+    }
+
+    /// `require_any_auth` in front of the probe, on every path; its base URL.
+    async fn door(db: &sqlx::PgPool) -> String {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        let app = axum::Router::new()
+            .fallback(|| async { axum::Json(reached().1) })
+            .layer(axum::middleware::from_fn_with_state(state, require_any_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        base
+    }
+
+    /// Status and JSON body (null when the body is not JSON).
+    async fn ask(base: &str, method: Method, path: &str, bearer: &str) -> (u16, Value) {
+        let http = reqwest::Client::builder().no_proxy().build().expect("client");
+        let r = http.request(method, format!("{base}{path}")).bearer_auth(bearer).send().await.expect("an answer");
+        let status = r.status().as_u16();
+        let bytes = r.bytes().await.expect("body");
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// An add-on's token runs inference only with its key's `chat`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_addon_token_reaches_the_inference_route_only_with_chat() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("door_addon_chat").await else { return };
+        let _env = SigningKeyEnv::set();
+        let base = door(&db).await;
+        let token = |scope: &str| mint_addon_jwt("svc:rhaddon", &[scope.to_string()], 600, JWT_SECRET, None).expect("mint");
+
+        let refusal = json!({"error": {"message": "service key lacks 'chat' scope", "type": "forbidden"}});
+        let without = ask(&base, Method::POST, "/api/inference", &token("embeddings")).await;
+        assert_eq!(without, (403, refusal), "a token without `chat` is refused, naming the scope");
+        let with = ask(&base, Method::POST, "/api/inference", &token("chat")).await;
+        assert_eq!(with, reached(), "a token with `chat` reaches the handler");
+    }
+
+    /// One key, bound to one account, at `method path`: it reaches the handler
+    /// while the account is enabled and is refused while it is disabled.
+    async fn a_key_follows_its_account(test: &str, method: Method, path: &str) {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch(test).await else { return };
+        crate::ops::tests::account(&db, "bob", Role::User).await;
+        let key = stored_key(&db, "bob-bot", &["chat", ADDON_SCOPE], Some("bob")).await;
+        let base = door(&db).await;
+        let refusal = json!({"error": {"message": "this key is bound to a disabled account, so it is refused", "type": "forbidden"}});
+        for (disabled, want) in [(false, reached()), (true, (403, refusal)), (false, reached())] {
+            assert_eq!(crate::repo::users::set_disabled(&db, "bob", disabled).await.expect("set"), 1);
+            service_keys::invalidate_cache();
+            let got = ask(&base, method.clone(), path, &key).await;
+            assert_eq!(got, want, "{method} {path} with the account disabled={disabled}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_of_a_disabled_account_is_refused_at_the_exchange_door() {
+        a_key_follows_its_account("door_exchange", Method::POST, ADDON_TOKEN_PATH).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_of_a_disabled_account_is_refused_on_the_inference_surface() {
+        a_key_follows_its_account("door_inference", Method::GET, "/v1/models").await;
+    }
+}

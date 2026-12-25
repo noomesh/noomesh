@@ -1977,6 +1977,28 @@ fn security_set_password_sends_the_current_one_when_the_gateway_asks() {
     assert_eq!(body(&reqs[1]), serde_json::json!({"password": "supersecretpw", "current_password": "the-current-one"}));
 }
 
+/// `--json` prints the gateway's answer and neither password.
+#[test]
+fn security_set_password_json_output_carries_no_password() {
+    let mock = Mock::start_seq(vec![current_password_required(), ok_json(r#"{"status":"ok"}"#)]);
+    let out = run_with_stdin(
+        &["--json", "--gateway", &gw(mock.port), "security", "user", "set-password", "alice", "--password-stdin"],
+        "supersecretpw\nthe-current-one\n",
+    );
+    let reqs = mock.requests();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1].contains("supersecretpw") && reqs[1].contains("the-current-one"), "both were sent:\n{}", reqs[1]);
+    for (stream, text) in [("stdout", &stdout), ("stderr", &stderr)] {
+        for password in ["supersecretpw", "the-current-one"] {
+            assert!(!text.contains(password), "{stream} carries a password: {text}");
+        }
+    }
+    let answer: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is one JSON value");
+    assert_eq!(answer, serde_json::json!({"status": "ok"}), "the gateway's answer, as it came");
+}
+
 #[test]
 fn security_set_password_without_the_current_one_says_what_to_send() {
     let mock = Mock::start_seq(vec![current_password_required()]);
