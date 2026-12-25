@@ -8,6 +8,7 @@ package hostd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
 )
 
 const (
@@ -470,6 +472,147 @@ func TestGPURecoverLeavesAStoppedStackAlone(t *testing.T) {
 	}
 }
 
+// The launcher's list of the last whole start names no embedder: it is not
+// started. The exporter is moved all the same, because a start without the GPU
+// leaves it off that list.
+func TestGPURecoverSkipsAnEmbedderTheStackDoesNotHave(t *testing.T) {
+	e, h := gpuEngine(t, embedLost+exporterLost)
+	if err := os.WriteFile(filepath.Join(e.Root, ".noo-stack-services"), []byte("# project noomesh\ngateway\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, g := recoverGPU(t, e)
+	wantOutcomes(t, g, GPURecovered, "nvidia-exporter recovered", "ollama-embed skipped")
+	wantRestarts(t, h, "gpu nvidia-exporter")
+	wantRecord(t, e, embedLost)
+	if !r.OK || h.embedder != onCPU || g.Services[1].Reason != "not a service of this stack" {
+		t.Fatalf("%+v, embedder %q", r, h.embedder)
+	}
+}
+
+const otherEmbedder = "id-other-embedder"
+
+// sharedDocker is a gpuHost whose Docker also runs the compose project "other",
+// with an embedder of its own. As in Docker, a container is listed when it has
+// every label that was asked for, the newest first.
+type sharedDocker struct {
+	*gpuHost
+	other string // the inspect answer of the other project's embedder
+	asked int    // how often it was inspected
+}
+
+func (d *sharedDocker) Capture(ctx context.Context, dir string, name string, args ...string) (int, string) {
+	if name == "docker" && args[0] == "inspect" && args[len(args)-1] == otherEmbedder {
+		d.asked++
+		return 0, d.other
+	}
+	rc, out := d.gpuHost.Capture(ctx, dir, name, args...)
+	if name != "docker" || args[0] != "ps" || rc != 0 {
+		return rc, out
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "label=") && a != "label=com.docker.compose.project=other" &&
+			a != "label=com.docker.compose.service="+gpuEmbedder {
+			return rc, out
+		}
+	}
+	return rc, strings.TrimSpace(otherEmbedder + "\n" + out)
+}
+
+// Another compose project on the same Docker has a service of the same name.
+func TestGPURecoverLooksAtItsOwnComposeProjectOnly(t *testing.T) {
+	// Its embedder runs with the GPU. That says nothing about this one.
+	e, h := gpuEngine(t, embedLost)
+	d := &sharedDocker{gpuHost: h, other: onGPU}
+	e.Runner = d
+	_, g := recoverGPU(t, e)
+	wantRestarts(t, h, "gpu ollama-embed")
+	wantOutcomes(t, g, GPURecovered, "ollama-embed recovered")
+	if h.embedder != onGPU || d.asked != 0 {
+		t.Fatalf("embedder %q, the other project's was inspected %d times", h.embedder, d.asked)
+	}
+
+	// Its embedder runs on CPU and this stack has none: there is none to move.
+	e, h = gpuEngine(t, embedLost)
+	h.embedder = ""
+	d = &sharedDocker{gpuHost: h, other: onCPU}
+	e.Runner = d
+	_, g = recoverGPU(t, e)
+	wantRestarts(t, h)
+	wantOutcomes(t, g, GPUSkipped, "ollama-embed skipped")
+	wantRecord(t, e, embedLost)
+	if d.asked != 0 {
+		t.Fatalf("the other project's embedder was inspected %d times", d.asked)
+	}
+}
+
+func TestGPURecoverLeavesAStoppedStackAloneWhileAnotherProjectRuns(t *testing.T) {
+	e, h := gpuEngine(t, embedLost+exporterLost)
+	h.stackDown, h.embedder = true, ""
+	e.Runner = &sharedDocker{gpuHost: h, other: onGPU}
+	_, g := recoverGPU(t, e)
+	wantRestarts(t, h)
+	wantOutcomes(t, g, GPUSkipped, "nvidia-exporter skipped", "ollama-embed skipped")
+	wantRecord(t, e, embedLost+exporterLost)
+	for _, s := range g.Services {
+		if !strings.Contains(s.Reason, "the stack is not running") {
+			t.Fatalf("%+v", s)
+		}
+	}
+}
+
+// The last line the operation reads counts; one more is said and not acted on.
+func TestGPURecoverReadsABoundedNumberOfLines(t *testing.T) {
+	var others strings.Builder
+	var skipped []string
+	for i := range maxGPURecordLines - 1 {
+		fmt.Fprintf(&others, "svc-%d lost 1700000000\n", i)
+		skipped = append(skipped, fmt.Sprintf("svc-%d skipped", i))
+	}
+	e, h := gpuEngine(t, others.String()+embedLost)
+	_, g := recoverGPU(t, e)
+	wantOutcomes(t, g, GPURecovered, append(skipped, "ollama-embed recovered")...)
+	wantRestarts(t, h, "gpu ollama-embed")
+
+	record := others.String() + "svc-last lost 1700000000\n" + embedLost
+	e, h = gpuEngine(t, record)
+	_, g = recoverGPU(t, e)
+	wantOutcomes(t, g, GPUSkipped, append(skipped, "svc-last skipped", "? skipped")...)
+	if len(h.everything) != 0 || !strings.Contains(g.Services[maxGPURecordLines].Reason, "more lines than") {
+		t.Fatalf("ran %v, %+v", h.everything, g.Services[maxGPURecordLines])
+	}
+	wantRecord(t, e, record)
+}
+
+// loudLauncher is a gpuHost whose launcher says this when a start fails.
+type loudLauncher struct {
+	*gpuHost
+	says string
+}
+
+func (l *loudLauncher) Run(ctx context.Context, dir string, env []string, name string, args ...string) (int, string) {
+	rc, stderr := l.gpuHost.Run(ctx, dir, env, name, args...)
+	if rc != 0 {
+		stderr = l.says
+	}
+	return rc, stderr
+}
+
+// The result and the log go to a terminal: what the launcher printed reaches
+// them without its control characters.
+func TestGPURecoverReportsPrintableTextOnly(t *testing.T) {
+	e, h := gpuEngine(t, embedLost)
+	h.gpuFails[gpuEmbedder] = true
+	e.Runner = &loudLauncher{gpuHost: h, says: "\x1b[31mError:\x07 no device\r found\x1b[0m\n"}
+	r, g := recoverGPU(t, e)
+	wantOutcomes(t, g, GPUFellBack, "ollama-embed fell_back")
+	if got, want := g.Services[0].Reason, "the launcher exited 1: [31mError: no device found[0m"; got != want {
+		t.Fatalf("reason %q, want %q", got, want)
+	}
+	if strings.ContainsFunc(r.Stderr, unicode.IsControl) {
+		t.Fatalf("control characters in %q", r.Stderr)
+	}
+}
+
 // Docker's silence is not "it does not run".
 func TestGPURecoverChangesNothingWhileDockerDoesNotAnswer(t *testing.T) {
 	// A short silence after the move is waited out.
@@ -594,6 +737,47 @@ func TestTheRecoveryLockNeedsNoWriteAccess(t *testing.T) {
 	}
 	if _, err := e.gpuClaim(); err == nil {
 		t.Fatal("a link was followed")
+	}
+}
+
+// Whatever else is at the lock's name is refused, at once and for root too.
+func TestTheRecoveryLockIsARegularFileOfTheSpool(t *testing.T) {
+	for name, tc := range map[string]struct {
+		plant func(p string) error
+		want  error
+	}{
+		"a link to a regular file": {func(p string) error {
+			target := filepath.Join(filepath.Dir(p), "another-file")
+			if err := os.WriteFile(target, nil, 0o644); err != nil {
+				return err
+			}
+			return os.Symlink(target, p)
+		}, syscall.ELOOP},
+		"a directory": {func(p string) error { return os.Mkdir(p, 0o755) }, errNotRegular},
+		"a fifo":      {func(p string) error { return syscall.Mkfifo(p, 0o644) }, errNotRegular},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := gpuEngine(t, "")
+			if err := tc.plant(filepath.Join(e.Spool, gpuLockFile)); err != nil {
+				t.Fatal(err)
+			}
+			claimed := make(chan error, 1)
+			go func() {
+				release, err := e.gpuClaim()
+				if err == nil {
+					release()
+				}
+				claimed <- err
+			}()
+			select {
+			case err := <-claimed:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("the claim answered %v, want %v", err, tc.want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the claim did not end")
+			}
+		})
 	}
 }
 

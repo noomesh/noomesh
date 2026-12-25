@@ -283,6 +283,13 @@ pub async fn reload(db: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// Back to "not loaded yet", which the unit tests count on: for a test whose
+/// write loaded its own database's settings.
+#[cfg(test)]
+pub(crate) fn unload_for_test() {
+    *SNAPSHOT.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Load now and every [`REFRESH_SECS`]. Until the first load succeeds, every
 /// feature of a features manifest is refused (fail closed); after that a
 /// failed re-read keeps the last settings and says so once.
@@ -575,8 +582,8 @@ mod tests {
     }
 
     /// Before the settings are loaded, a features route is refused to every
-    /// account and every role (fail closed). Nothing in the unit tests loads
-    /// them, so this holds for the whole test binary.
+    /// account and every role (fail closed). A unit test that loads them puts
+    /// that back (`unload_for_test`), so this holds for the whole test binary.
     #[test]
     fn a_feature_is_refused_until_the_settings_are_loaded() {
         let m = manifest(json!({

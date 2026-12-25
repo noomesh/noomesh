@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -95,6 +96,33 @@ func TestResolveNvidiaSmiPlaces(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// The places are fixed: the launcher's NOO_NVIDIA_SMI_PATHS adds none here,
+// whether it names an executable file or the directory it is in. Only the
+// test's own directory is looked at on disk, so a real nvidia-smi on the
+// machine is not found.
+func TestResolveNvidiaSmiTakesNoPlaceFromTheEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "nvidia-smi")
+	if err := os.WriteFile(file, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{file, dir, dir + " " + file} {
+		t.Setenv("NOO_NVIDIA_SMI_PATHS", value)
+		got := resolveNvidiaSmi(
+			func(string) (string, error) { return "", errors.New("not in PATH") },
+			func(p string) (os.FileInfo, error) {
+				if p == dir || filepath.Dir(p) == dir {
+					return os.Stat(p)
+				}
+				return nil, os.ErrNotExist
+			},
+		)
+		if got != "nvidia-smi" {
+			t.Fatalf("NOO_NVIDIA_SMI_PATHS=%q: got %q", value, got)
+		}
 	}
 }
 
