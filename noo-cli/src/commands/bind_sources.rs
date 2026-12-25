@@ -434,7 +434,8 @@ pub fn hostd_owns_spool(systemd: bool, hostd_unit: bool) -> bool {
 /// would create the bind source root-owned. Create each MISSING
 /// `.noo-host-spool` bind source here, as the invoking user, and return what
 /// was created. A no-op when hostd owns it ([`hostd_owns_spool`]) and for
-/// every other source (those keep their refusal).
+/// every other source (those keep their refusal). It is made with the
+/// gateway's group and mode 2775 (`crate::host_spool`).
 pub fn ensure_hostd_spool(cfg: &Value, services: &[String], no_deps: bool, hostd_owns: bool) -> Vec<String> {
     let mut made = Vec::new();
     if hostd_owns {
@@ -452,11 +453,44 @@ pub fn ensure_hostd_spool(cfg: &Value, services: &[String], no_deps: bool, hostd
                 continue;
             }
             if std::fs::create_dir_all(source).is_ok() {
+                // Said by [`settle_hostd_spool`] when it cannot be done.
+                let _ = crate::host_spool::settle_dir(Path::new(source), group_added(cfg, &svc));
                 made.push(source.to_string());
             }
         }
     }
     made
+}
+
+/// The first numeric group compose adds to `svc`.
+fn group_added(cfg: &Value, svc: &str) -> Option<u32> {
+    let groups = cfg["services"][svc]["group_add"].as_array()?;
+    groups.iter().find_map(|g| g.as_str().map_or_else(|| g.as_u64().and_then(|n| u32::try_from(n).ok()), |s| s.trim().parse().ok()))
+}
+
+/// Give each host spool these services mount the group compose gives them,
+/// whoever made it. Returns what was changed, and what this user may not
+/// change: a line each, never a refusal, as the stack runs without host
+/// commands.
+pub fn settle_hostd_spool(cfg: &Value, services: &[String], no_deps: bool) -> Vec<String> {
+    let mut said = Vec::new();
+    for svc in selected(cfg, services, no_deps) {
+        for v in cfg["services"][&svc]["volumes"].as_array().into_iter().flatten() {
+            let Some(source) = v.get("source").and_then(Value::as_str).map(|s| s.trim_end_matches('/')) else { continue };
+            if v.get("type").and_then(Value::as_str) != Some("bind") || basename(source) != crate::host_spool::DIR {
+                continue;
+            }
+            let line = match crate::host_spool::settle_dir(Path::new(source), group_added(cfg, &svc)) {
+                crate::host_spool::Settled::Right => continue,
+                crate::host_spool::Settled::Changed(line) => line,
+                crate::host_spool::Settled::Blocked(why) => format!("WARNING: {why}"),
+            };
+            if !said.contains(&line) {
+                said.push(line);
+            }
+        }
+    }
+    said
 }
 
 /// Bind sources the LAUNCHER owns and fills: the add-on bundle declaration
@@ -610,6 +644,9 @@ fn launch_check(
     };
     for made in ensure_hostd_spool(cfg, services, no_deps, hostd_owns_spool(systemd, hostd_unit)) {
         text.push_str(&format!("created the host executor spool {made} ({why})\n"));
+    }
+    for line in settle_hostd_spool(cfg, services, no_deps) {
+        text.push_str(&format!("{line}\n"));
     }
     for made in ensure_launcher_dirs(cfg, services, no_deps) {
         text.push_str(&format!("created {made} (the add-on declarations directory; the launcher fills it)\n"));
@@ -1077,5 +1114,41 @@ mod tests {
         assert!(spool.is_dir(), "the spool is the user's directory; the launcher makes it when hostd is absent");
         assert!(text.contains("noo-hostd is not installed here") && text.contains("noo onboard --only services"), "{text}");
         assert_eq!(launch_check(&cfg, &[], false, &[], Some(&root), true, false), (0, String::new()), "idempotent");
+    }
+
+    #[test]
+    fn the_added_group_is_read_as_compose_renders_it() {
+        let cfg = json!({"services": {"a": {"group_add": ["1001"]}, "b": {"group_add": ["video", 7]}, "c": {}}});
+        assert_eq!(["a", "b", "c", "d"].map(|s| group_added(&cfg, s)), [Some(1001), Some(7), None, None]);
+    }
+
+    /// An install whose spool hostd made: the launch brings it into shape,
+    /// says so once, and leaves every other source alone.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn launch_check_settles_an_existing_spool_that_hostd_owns() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = scratch("launch-spool-settle");
+        let spool = d.join(".noo-host-spool");
+        let other = d.join("configs");
+        for p in [&spool, &other] {
+            std::fs::create_dir(p).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+        let gid = owner_of(&spool).1.to_string();
+        let cfg = json!({"services": {"gateway": {"group_add": [gid], "volumes": [
+            {"type": "bind", "source": spool.to_string_lossy(), "target": "/spool", "bind": {}},
+            {"type": "bind", "source": other.to_string_lossy(), "target": "/etc/cfg", "bind": {}}
+        ]}}});
+        let root = d.to_string_lossy().to_string();
+        let (code, text) = launch_check(&cfg, &[], false, &[], Some(&root), true, true);
+        assert_eq!((code, mode(&spool), mode(&other)), (0, 0o2775, 0o755), "{text}");
+        assert!(text.contains("the gateway can write it"), "{text}");
+        assert_eq!(launch_check(&cfg, &[], false, &[], Some(&root), true, true), (0, String::new()), "silent when it is right");
+        // One the launcher makes itself is right at once.
+        std::fs::remove_dir(&spool).unwrap();
+        assert_eq!(ensure_hostd_spool(&cfg, &[], false, false).len(), 1);
+        assert_eq!(mode(&spool), 0o2775);
     }
 }

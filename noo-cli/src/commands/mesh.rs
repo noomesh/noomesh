@@ -79,6 +79,9 @@ fn run_script(g: &Globals, name: &str, args: &[String], json_action: Option<&str
                 eprintln!("warning: gateway certificate view (pki/public/): {why} — then: noo security pki fix-modes");
             }
         }
+        // The group the gateway writes the host spool with, before the
+        // launcher renders the compose config.
+        crate::host_spool::settle_env(&root);
     }
 
     // Postgres role leaves (i132). This release's pg_hba requires a client

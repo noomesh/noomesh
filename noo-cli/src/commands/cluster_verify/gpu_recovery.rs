@@ -47,7 +47,7 @@ fn waits_for(why: &str) -> &str {
         "chat_open" => "a chat is being answered",
         "embeds_in_use" => "embeddings are in use and nothing else embeds",
         "no_other_embed_target" => "the embedder was just used and nothing else embeds",
-        "not_queued" => "the command could not be written for the host helper",
+        "not_queued" => "the command could not be written for the host helper; the host spool row says why",
         "" => "no reason given",
         other => other,
     }
@@ -108,7 +108,8 @@ fn judge_reported(r: &Value) -> Option<Check> {
             if why == "unfinished_move" {
                 return Some(warn(NAME, "a move of ollama-embed to the GPU is being finished", None));
             }
-            warn(NAME, format!("{who}: without the GPU, waiting ({})", waits_for(why)), remedy_for(why).map(str::to_string))
+            let cause = r["why_detail"].as_str().map(|d| format!(": {d}")).unwrap_or_default();
+            warn(NAME, format!("{who}: without the GPU, waiting ({}{cause})", waits_for(why)), remedy_for(why).map(str::to_string))
         }
         "off" => warn(
             NAME,
@@ -223,6 +224,13 @@ mod tests {
             let r = state("waiting", json!(why)).remedy.unwrap_or_default();
             assert!(r.starts_with("`noo stack gpu-recover`") && r.contains("does not wait for chats or embeds"), "{why}: {r}");
         }
+    }
+
+    #[test]
+    fn a_request_that_could_not_be_written_names_the_cause() {
+        let r = json!({"state": "waiting", "why": "not_queued", "why_detail": "Permission denied (os error 13)", "checked_at": NOW});
+        let c = judge(Some(&r), recorded(), NOW).expect("a row");
+        assert!(c.detail.contains("the host spool row says why: Permission denied (os error 13)"), "{}", c.detail);
     }
 
     #[test]

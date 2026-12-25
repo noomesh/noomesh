@@ -206,6 +206,8 @@ fn launcher_env(ctx: &Ctx, cmd: &mut Command) {
 /// the config could not be rendered (then `up` reports compose's own error).
 fn bind_sources_refusal(ctx: &Ctx, args: &[&str]) -> Option<String> {
     let (render, services, no_deps) = up_selection(args)?;
+    // Before the render, which reads NOO_HOST_GID.
+    crate::host_spool::settle_env(&ctx.repo_root);
     let (code, out) = run_compose(ctx, &render);
     if code != 0 {
         return None;
@@ -217,6 +219,9 @@ fn bind_sources_refusal(ctx: &Ctx, args: &[&str]) -> Option<String> {
     // No systemd = no hostd to create the host spool: make it here, as the
     // user, rather than refuse (and rather than let Docker make it root-owned).
     crate::commands::bind_sources::ensure_hostd_spool(&cfg, &services, no_deps, crate::commands::bind_sources::systemd_present());
+    for line in crate::commands::bind_sources::settle_hostd_spool(&cfg, &services, no_deps) {
+        ctx.info(&line);
+    }
     // The add-on declarations directories the launcher fills (i163): empty
     // is normal, so make them as the user rather than refuse.
     crate::commands::bind_sources::ensure_launcher_dirs(&cfg, &services, no_deps);
@@ -1064,6 +1069,7 @@ pub fn run_script_reporting(ctx: &Ctx, script: &str, args: &[&str], report: Opti
         ctx.dry(&format!("bash scripts/{script} {}", args.join(" ")));
         return 0;
     }
+    crate::host_spool::settle_env(&ctx.repo_root);
     let mut cmd = Command::new("bash");
     cmd.arg(ctx.repo_root.join("scripts").join(script))
         .args(args)

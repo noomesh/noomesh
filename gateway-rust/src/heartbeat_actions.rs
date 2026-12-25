@@ -2842,19 +2842,19 @@ async fn action_usage_rollup(
 /// for 17 days (see #247) — and returning `Ok` for a queued backup without
 /// `pending` would record success for work nobody has confirmed.
 async fn action_database_backup(_config: &Value) -> Result<NativeOutcome, String> {
-    let path = crate::routes::admin::host_spool_write_command(
+    let path = crate::routes::admin::host_spool_queue(
         "backup",
         "noo-postgres",
         &[],
         "database_backup",
     )
     .await
-    .ok_or_else(|| {
-        "Database backup FAILED to queue — the spool dir is unavailable or not \
-         writable by the gateway. Check that .noo-host-spool is writable by the \
-         gateway's uid and that noo-hostd is running \
-         (systemctl --user status noo-hostd)."
-            .to_string()
+    .map_err(|why| {
+        format!(
+            "Database backup FAILED to queue — the gateway cannot write the host spool ({why}). \
+             On the controller, `noo stack start` gives .noo-host-spool the gateway's group; \
+             the host spool row of `noo cluster verify --controller` judges it."
+        )
     })?;
 
     let cmd_path = std::path::PathBuf::from(&path);
@@ -5974,6 +5974,8 @@ mod database_backup_tests {
             err.contains("FAILED to queue"),
             "error must name the queue failure, got: {err}"
         );
+        // ENOTDIR here: the cause is the system's own words.
+        assert!(err.contains("(os error ") && err.contains("noo stack start"), "error must name the cause and the command, got: {err}");
     }
 }
 

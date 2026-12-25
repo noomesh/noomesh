@@ -87,6 +87,7 @@ mod hint_lint;
 mod lock_holder;
 mod host_access;
 mod host_exec;
+mod host_spool;
 mod password_policy;
 mod http;
 pub(crate) mod onboard;

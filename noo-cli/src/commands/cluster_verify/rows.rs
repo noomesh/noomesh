@@ -903,6 +903,17 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "host_spool",
+        name: "host spool",
+        scope: Scope::Controller,
+        verdicts: &[Verdict::Fail],
+        meaning: "Whether the running gateway can write `.noo-host-spool`, where it queues the host commands noo-hostd runs (backups, restarts, moving a GPU service back): the directory's owner, group and mode against the group compose gave the gateway (`NOO_HOST_GID`). Left out on macOS, and when the gateway container is not there to be read.",
+        clears: "`noo stack start`, as the install's owner: it gives the directory the gateway's group and mode 2775. When another account owns the directory, run the printed `chown` first.",
+        findings: &[],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "host_telemetry",
         name: "host telemetry",
         scope: Scope::Node,
