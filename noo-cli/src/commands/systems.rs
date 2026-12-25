@@ -235,6 +235,11 @@ pub(crate) fn launch_refusal(missing: &[(String, Vec<String>)]) -> String {
 /// store) — or, on the plaintext backend, the `.env` beside the file — for
 /// each enabled system's credentials.
 ///
+/// It is the launchers' first check, so it also warns of a `NOO_HOST_GID` the
+/// gateway cannot be given (`host_spool::warned_in_script`). It does not refuse for
+/// that: the run may be of another service, noo-hostd's recovery of one
+/// included. `bind_sources::launch` refuses it for a start of the gateway.
+///
 /// 0 = every enabled system has them (or there is no manifest);
 /// [`EXIT_REFUSED`] = one line per system on stderr; 65 = the file does not
 /// parse (the launcher warns and lets `up` speak).
@@ -247,6 +252,9 @@ pub fn launch_check(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Some(why) = file.parent().and_then(crate::host_spool::warned_in_script) {
+        eprintln!("WARNING: {why}");
+    }
     let Ok(text) = std::fs::read_to_string(&file) else {
         return 0; // no config, no manifest: nothing declares a system
     };
@@ -818,6 +826,23 @@ mod launch_check_tests {
         assert_eq!(run(&p), 0, "an add-on that is off needs nothing");
         let p = scratch("complete", &config(true), "NOO_T1261_EVOLVE_DB=x\nNOO_T1261_EVOLVE_DDL=\"y\"\n");
         assert_eq!(run(&p), 0);
+    }
+
+    /// The run may be of another service: it goes on. The words are
+    /// `host_spool::warned_here`'s own test; that they are printed is read.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_host_gid_the_gateway_cannot_be_given_warns_and_the_run_goes_on() {
+        for (tag, set) in [("gid-zero", "0"), ("gid-name", "staff"), ("gid-number", "1001")] {
+            let p = scratch(tag, &config(false), &format!("NOO_HOST_GID={set}\n"));
+            assert_eq!(run(&p), 0, "{set}");
+        }
+        let p = scratch("gid-and-credential", &config(true), "NOO_HOST_GID=0\n");
+        assert_eq!(run(&p), EXIT_REFUSED, "the check's own question is still asked");
+        let own = crate::test_src::own_code(include_str!("systems.rs"));
+        let body = crate::test_src::fn_body(&own, "pub fn launch_check(");
+        let warn = body.split("and_then(crate::host_spool::warned_in_script) {").nth(1).expect("the check asks");
+        assert!(warn.trim_start().starts_with("eprintln!(\"WARNING: {why}\");"), "{body}");
     }
 
     #[test]

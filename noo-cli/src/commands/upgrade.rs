@@ -28,7 +28,8 @@
 //!   1. `standalone_root`, `resolve_target_tag` — which install, which tag.
 //!   2. refusals, nothing written: `refuse_below_secrets_floor`,
 //!      `refuse_install_without_core_secrets`, `refuse_plaintext_install`,
-//!      `refuse_unrequested_downgrade`, then `announce_roll`.
+//!      `refuse_unusable_host_gid`, `refuse_unrequested_downgrade`, then
+//!      `announce_roll`.
 //!   3. `preflight_db_compat` (the target must run on the DB it will meet),
 //!      `preflight_service_keys`, `refuse_unlocked_dist_roll`,
 //!      `addon_preflight` — still nothing moves.
@@ -1418,6 +1419,9 @@ fn reconcile_addon_nats_principals(g: &Globals, root: &std::path::Path) {
 ///   step 1 (this release's trellion overlay) and step 2 (the add-on
 ///   pins, so a licensed add-on's bundle is the one being rolled to),
 ///   before the launcher recreates the add-ons with their password.
+/// - host_spool::settle_env (2.67)
+///   2.67. `NOO_HOST_GID`, the group the gateway writes the host spool with.
+///   The launcher's bind check then gives the directory that group.
 /// - start_stage_release_images (2.7)
 ///   2.7. Stage the release's node images on the artifact rail, while the
 ///   old gateway still serves: it is controller-only work (registry pull +
@@ -1442,6 +1446,7 @@ fn upgrade_stack(g: &Globals, tag_override: Option<&str>, force: bool, skip_gw_k
     refuse_below_secrets_floor(g, &tag);
     refuse_install_without_core_secrets(g, &root);
     refuse_plaintext_install(g, &root);
+    refuse_unusable_host_gid(g, &root);
     let prev = pinned_tag(&root);
     let force_recreate = roll_forces_recreate(recreate, &prev, &tag);
     let roll = Roll { prev, root, tag, force_recreate };
@@ -1481,6 +1486,7 @@ fn upgrade_stack(g: &Globals, tag_override: Option<&str>, force: bool, skip_gw_k
     sync_gateway_pki_view(g);
     crate::commands::voice_models::stage_if_on(g);
     reconcile_addon_nats_principals(g, &roll.root);
+    crate::host_spool::settle_env(&roll.root);
 
     reconcile_cpu_only_slots(g, &roll.root);
 
@@ -1745,6 +1751,15 @@ fn refuse_plaintext_install(g: &Globals, root: &std::path::Path) {
         fail(g.json, ExitCode::Generic, "plaintext_secrets",
             &format!("{why} — refusing to roll a stack whose secrets are not all encrypted at rest; nothing was changed"),
             Some(crate::commands::plaintext_env::REMEDY));
+    }
+}
+
+/// Refusal: a `NOO_HOST_GID` the gateway cannot be given. The launcher refuses
+/// it as well, but only once the slice and the pin have moved.
+fn refuse_unusable_host_gid(g: &Globals, root: &std::path::Path) {
+    if let Some(why) = crate::host_spool::refused_here(root) {
+        // The CLI itself may be the new one already.
+        fail(g.json, ExitCode::Generic, "host_gid_invalid", &format!("{why} — the stack was not changed"), None);
     }
 }
 
@@ -6919,6 +6934,29 @@ mod tests {
             assert!(mint < at(later), "the audit key must be minted before `{later}`");
         }
         assert!(super::phase_src::body("mint_audit_key").contains("reconcile_audit_key(root)"), "the phase mints the audit key");
+    }
+
+    /// The group is in `.env` before the launcher renders the compose config.
+    #[test]
+    fn the_host_spool_group_is_written_before_the_launch() {
+        let list = super::phase_src::list();
+        let at = |needle: &str| list.find(needle).unwrap_or_else(|| panic!("{needle} not in the phase list"));
+        let settle = at("host_spool::settle_env(&roll.root)");
+        assert!(at("move_pin(") < settle && settle < at("launch_stack("));
+    }
+
+    /// A `NOO_HOST_GID` that cannot be used stops the roll before its first
+    /// write (`fail` ends the process, so the order is read, not run).
+    #[test]
+    fn an_unusable_host_gid_is_refused_before_anything_in_the_roll_moves() {
+        let list = super::phase_src::list();
+        let at = |needle: &str| list.find(needle).unwrap_or_else(|| panic!("{needle} not in the phase list"));
+        let refusal = at("refuse_unusable_host_gid(g, &root)");
+        for later in ["mint_audit_key(", "refresh_deploy_slice(", "move_pin(", "launch_stack("] {
+            assert!(refusal < at(later), "the refusal must come before `{later}`");
+        }
+        let body = super::phase_src::body("refuse_unusable_host_gid");
+        assert!(body.contains("host_spool::refused_here(root)") && body.contains("fail(") && body.contains("the stack was not changed"), "{body}");
     }
 
     #[test]

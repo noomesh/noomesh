@@ -24,11 +24,13 @@ does not change that. Nothing here makes a link that works without a key.
    ```
 
 2. Let the gateway's user write to it. The gateway runs as uid `65532`, with the
-   host group `NOO_HOST_GID` (default `1000`) added. Either owner works:
+   host group `NOO_HOST_GID` added (in the install's `.env`; `1000` when it is not
+   there). Either owner works:
 
    ```bash
    sudo chown 65532:65532 /mnt/store/mcp-files && sudo chmod 700 /mnt/store/mcp-files
    # or, where the share does not let you chown: a group the gateway has
+   # (your NOO_HOST_GID in place of 1000)
    sudo chgrp 1000 /mnt/store/mcp-files && sudo chmod 770 /mnt/store/mcp-files
    ```
 

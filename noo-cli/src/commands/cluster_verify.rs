@@ -46,6 +46,7 @@ pub(crate) mod restart_loops;
 pub(crate) mod gpu_held;
 mod gpu_recovery;
 mod hf_hub;
+mod host_spool;
 mod network_mount;
 mod key_bindings;
 mod mcp_tool_lists;
@@ -10976,6 +10977,9 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         checks.push(noo_data_bound_row(&crate::envfile::repo_root()));
         checks.push(netns_restore_row_here(&crate::envfile::repo_root()));
         if let Some(row) = hostd_at_boot_row_here() {
+            checks.push(row);
+        }
+        if let Some(row) = host_spool::row_here() {
             checks.push(row);
         }
         // i802: advisory only, on a CPU-only controller.
