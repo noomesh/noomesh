@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/ctrlenv"
@@ -77,6 +78,14 @@ type Engine struct {
 	fetch fetchRearm
 	// bootFact is the cached boot-restore fact (bootmarker.go).
 	bootFact bootFactCache
+
+	// gpuBusy is set while a GPU recovery runs (one at a time); gpuJobs waits
+	// for it (gpu_recover.go).
+	gpuBusy atomic.Bool
+	gpuJobs sync.WaitGroup
+	// gpuRecordWarn is the last thing the heartbeat logged about a record it
+	// could not read.
+	gpuRecordWarn string
 }
 
 func (e *Engine) logf(format string, args ...any) {
@@ -123,6 +132,7 @@ var ops = map[string]Op{
 	"rotate":        {Name: "rotate", Run: opRotate},
 	"db-resync":     {Name: "db-resync", Run: opDBResync},
 	"disk-reclaim":  {Name: "disk-reclaim", Run: opDiskReclaim},
+	"gpu-recover":   {Name: "gpu-recover", Detached: true, Run: opGPURecover},
 	"stack-rebuild": {Name: "stack-rebuild", Detached: true, Run: opStackRebuild},
 }
 

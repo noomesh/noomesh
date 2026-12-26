@@ -70,6 +70,8 @@ type Named struct {
 var NAMED = []Named{
 	{"internal/config/config.go", "HEARTBEAT_INTERVAL", 30, Protocol, "how often a node reports in; the gateway's liveness window is built on it"},
 	{"internal/heartbeat/heartbeat.go", "kickFloor", 2, Debounce, "the least gap between a beat and the next kicked beat, so a burst of kicks is one beat"},
+	{"internal/hostd/exec.go", "groupGrace", 10, Protocol, "how long a launcher's process group has between TERM and KILL at its deadline; nothing polls, the wait ends when the group lets go of its output"},
+	{"internal/hostd/gpu_recover.go", "gpuReplayEvery", 300, Resync, "tries again to end an embedder move whose end is not known (Docker did not answer, which no event ends); does nothing while there is none"},
 	{"internal/reconcile/agent_leftovers.go", "leftoverGrace", 600, Protocol, "the default of node_timing.leftover_grace_secs: how long a leftover backend container stays superseded before the agent removes it; verify prints this period for a node that reports none"},
 	{"internal/reconcile/ollama_verify.go", "ollamaVerifyEvery", 600, Resync, "re-checks a placed model that no event reports changing"},
 	{"internal/reconcile/reconcile.go", "defaultInterval", 300, Resync, "the reconcile tick that catches a nudge or desired-state change that was lost"},

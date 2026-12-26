@@ -187,3 +187,63 @@ except Exception:
     done
     return 0
 }
+
+# ── An embedder made for the GPU, in a run that puts it on CPU ────────────
+#
+# A plain restart starts a container as it was made. An embedder made with a
+# GPU request cannot start that way when the driver lost its card, and a
+# person who chose CPU (NOO_COMPOSE_GPU=0) does not want it to, so it is
+# recreated instead (noomesh-restart.sh restart_recreate_on_cpu).
+_EMBED=ollama-embed
+_EMBED_DOOR=stunnel-ollama-embed   # ollama-embed joins its network namespace and restarts with it
+
+# restart_container_of SERVICE <compose args> — its container's id; empty when
+# it has none or the run left it out (a `ps` that meets a held container never
+# returns).
+restart_container_of() {
+    local _s="$1"
+    shift
+    noo_service_is_left_out "$_s" && return 0
+    docker compose "$@" ps -aq "$_s" 2>/dev/null | head -1
+}
+
+# restart_embedder_needs_cpu <compose args> — true when this run puts the
+# embedder on CPU and its container, made for the GPU, is there to replace. One
+# already made for CPU restarts like any other.
+restart_embedder_needs_cpu() {
+    local id env
+    compose_embedder_on_cpu || return 1
+    id="$(restart_container_of "$_EMBED" "$@")"
+    [ -n "$id" ] || return 1
+    env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null)"
+    ! printf '%s\n' "$env" | grep -qx 'NVIDIA_VISIBLE_DEVICES=void'
+}
+
+# restart_embedder_on_gpu <compose args> — 0 when the embedder runs and was made
+# for the GPU, 1 when not, 2 when Docker does not answer.
+restart_embedder_on_gpu() {
+    local id env
+    id="$(docker compose "$@" ps -q --status running "$_EMBED" 2>/dev/null)" || return 2
+    id="${id%%$'\n'*}"
+    [ -n "$id" ] || return 1
+    env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null)" || return 2
+    ! printf '%s\n' "$env" | grep -qx 'NVIDIA_VISIBLE_DEVICES=void'
+}
+
+# restart_clear_recorded <compose args> — after a plain restart, a recorded
+# service that runs loses its line when running means it has the GPU: one that
+# was `held` (the container got the GPU it was made with), and nvidia-exporter,
+# which has no CPU form, when the card is not lost. ollama-embed keeps a `lost`
+# line: a plain restart keeps its CPU container.
+restart_clear_recorded() {
+    local s names
+    names="$(compose_gpu_recorded . held)"
+    if compose_gpu_recorded . lost | grep -qx nvidia-exporter && ! compose_gpu_lost; then
+        names="$names nvidia-exporter"
+    fi
+    for s in $names; do
+        noo_service_is_left_out "$s" && continue
+        [ -z "$(restart_not_running "$@" -- "$s")" ] || continue
+        compose_record_gpu . named 0 "$s" || :
+    done
+}

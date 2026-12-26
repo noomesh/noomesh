@@ -756,7 +756,7 @@ class ModelCatalog:
 
         Args:
             backends: Which backends to refresh (default: all)
-            use_llm: If True, use the coordinator LLM to analyze model cards
+            use_llm: If True, ask the cluster LLM (one completion) to analyze model cards
             gateway_url: Gateway URL for LLM calls (if use_llm=True)
 
         Returns:
@@ -790,9 +790,7 @@ class ModelCatalog:
     async def _llm_enrich_batch(
         self, models: list[dict], gateway_url: str,
     ) -> list[dict]:
-        """Use the coordinator LLM to analyze top models and refine metadata."""
-        import httpx
-
+        """Use one chat completion to analyze top models and refine metadata."""
         # Only analyze top 10 by downloads (LLM calls are expensive)
         top = sorted(models, key=lambda m: m.get("downloads", 0), reverse=True)[:10]
         model_summaries = "\n".join(
@@ -814,36 +812,27 @@ Respond as JSON array: [{{"id": "...", "tool_parser": "...", "tool_calling": tru
 Only return the JSON array, no other text."""
 
         try:
-            from .cluster_auth import internal_gateway_headers
-            from ..gateway.deps import ssl_verify
+            # One completion, no tools: the gateway's inference surface, where
+            # this container's service key is the credential.
+            from ..pipeline.llm import llm_call
 
-            # Verify the cluster CA chain (ssl_verify checks the CA but skips
-            # hostname matching for LAN-IP / Docker-name SANs). NEVER verify=False:
-            # this request carries an internal gateway credential and was
-            # previously MITM-able.
-            async with httpx.AsyncClient(timeout=30, verify=ssl_verify()) as client:
-                resp = await client.post(
-                    f"{gateway_url}/api/inference",
-                    json={"prompt": prompt, "max_iterations": 1},
-                    headers=internal_gateway_headers("model_catalog"),
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    response_text = data.get("response", "")
-                    # Try to parse JSON from the response
-                    import re as _re
-                    json_match = _re.search(r'\[.*\]', response_text, _re.DOTALL)
-                    if json_match:
-                        enrichments = json.loads(json_match.group())
-                        enrich_map = {e["id"]: e for e in enrichments if "id" in e}
-                        for m in models:
-                            if m["id"] in enrich_map:
-                                e = enrich_map[m["id"]]
-                                if "tool_parser" in e:
-                                    m["tool_parser"] = e["tool_parser"]
-                                m["tool_calling"] = e.get("tool_calling", True)
-                                m["reasoning"] = e.get("reasoning", False)
-                                m["agentic_quality"] = e.get("agentic_quality", "fair")
+            response_text = await llm_call(
+                prompt, max_tokens=2048, timeout=30, gateway_url=gateway_url,
+            )
+            # Try to parse JSON from the response
+            import re as _re
+            json_match = _re.search(r'\[.*\]', response_text, _re.DOTALL)
+            if json_match:
+                enrichments = json.loads(json_match.group())
+                enrich_map = {e["id"]: e for e in enrichments if "id" in e}
+                for m in models:
+                    if m["id"] in enrich_map:
+                        e = enrich_map[m["id"]]
+                        if "tool_parser" in e:
+                            m["tool_parser"] = e["tool_parser"]
+                        m["tool_calling"] = e.get("tool_calling", True)
+                        m["reasoning"] = e.get("reasoning", False)
+                        m["agentic_quality"] = e.get("agentic_quality", "fair")
         except Exception:
             pass  # LLM enrichment is best-effort
 

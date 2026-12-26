@@ -215,7 +215,11 @@ them, and the nodes keep their bus link. The roll says what it did:
 everything`, after the launcher's own `recreated <service>: its inputs
 changed (…)` lines. A re-apply of the tag already running
 (`noo upgrade --stack --tag <current>`) works the same way and recreates
-nothing when nothing changed. `--recreate` (with `--stack` or `--all`)
+nothing when nothing changed. A stack that comes up without its GPU (the driver
+lost the card, or the GPU did not answer) does not stop the roll: it ends with a
+warning that names the services and the reason, not with a clean success, and
+`--json` prints a line with `gpu_degraded`; `noo stack gpu-recover` puts them
+back once the GPU answers. `--recreate` (with `--stack` or `--all`)
 recreates every container; a container started by noo 0.6.28 or earlier
 carries no input label, so the first roll from it recreates everything
 once. The flag is new in 0.6.30: an older `noo` refuses it as an unknown

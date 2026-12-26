@@ -35,17 +35,25 @@ var (
 	nvidiaSmiPath string
 )
 
+// nvidiaSmiPlaces are the files tried, in order, when nvidia-smi is not on
+// PATH. The launcher's built-in list (scripts/lib-compose.sh
+// _noo_nvidia_smi_path) is the same, in the same order
+// (tests/test_nvidia_smi_places_contract.py).
+var nvidiaSmiPlaces = []string{
+	"/usr/lib/wsl/lib/nvidia-smi", // WSL2 — never on the systemd PATH
+	"/usr/bin/nvidia-smi",
+	"/usr/local/bin/nvidia-smi",
+	"/opt/nvidia/bin/nvidia-smi",
+}
+
+// resolveNvidiaSmi takes the first place that is a regular file with an
+// execute bit, as the launcher does.
 func resolveNvidiaSmi(lookPath func(string) (string, error), stat func(string) (os.FileInfo, error)) string {
 	if p, err := lookPath("nvidia-smi"); err == nil {
 		return p
 	}
-	for _, p := range []string{
-		"/usr/lib/wsl/lib/nvidia-smi", // WSL2 — never on the systemd PATH
-		"/usr/bin/nvidia-smi",
-		"/usr/local/bin/nvidia-smi",
-		"/opt/nvidia/bin/nvidia-smi",
-	} {
-		if st, err := stat(p); err == nil && st.Mode().IsRegular() {
+	for _, p := range nvidiaSmiPlaces {
+		if st, err := stat(p); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
 			return p
 		}
 	}

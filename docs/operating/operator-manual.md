@@ -34,7 +34,7 @@ and the wizard is `noo onboard`. Adding machines is `noo enroll` (see `noo --hel
 | `loki` | `noo-loki` | — | the log store; every node's agent (the controller's own host agent included) ships container and journal lines through the gateway's ingest route — no container holds the Docker socket |
 | `tempo` | `noo-tempo` | — | the request-trace store (i359): the gateway sends a span per request over mTLS; Grafana reads it through the gateway, operators only. 30 days |
 | `node-exporter` | `noo-node-exporter` | `9100` | host metrics |
-| `nvidia-exporter` | `noo-nvidia-exporter` | `9400` | GPU metrics; scaled to 0 automatically when the host has no NVIDIA runtime |
+| `nvidia-exporter` | `noo-nvidia-exporter` | `9400` | GPU metrics; scaled to 0 automatically when the host has no NVIDIA runtime or when the driver has lost its card |
 | `node-agent` | — | — | not in the `controller` profile (only the `node-agent-compose` profile): the controller's own agent runs on the host as a systemd service (`noo onboard --only services` installs it), never as a container |
 
 Monitoring is part of the `controller` **and** the `standalone` profile:
@@ -736,6 +736,7 @@ Crash recovery: check Docker is up, `noo doctor docker`, then
 | `noo stack restart [--profile <p>] [--force] [<service>...]` | compose restart; `--force` recreates (`--no-deps` when services are named) |
 | `noo stack rebuild [<service>...] [--quick] [--no-cache] [--profile <p>] [--background]` | `scripts/noomesh-rebuild.sh`, or spool it to noo-hostd (`--background`) |
 | `noo stack rebuild-status [--follow]` | the newest background rebuild result and log |
+| `noo stack gpu-recover` | asks noo-hostd to put the recorded embedder and GPU exporter back on the GPU, and waits for the end |
 | `noo stack status` | `docker ps -a` filtered to `noo-` |
 | `noo stack logs [<service>...] [--follow] [--tail <n>]` | `docker logs` for one service, compose logs for several |
 | `noo stack clean [--volumes] [--images] [--all] [--deep] [--cache] [--hf-cache] [-y]` | `scripts/noomesh-clean.sh` |

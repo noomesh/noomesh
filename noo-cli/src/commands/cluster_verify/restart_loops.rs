@@ -222,6 +222,11 @@ pub(crate) struct Baseline(pub(crate) std::collections::HashMap<String, (String,
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct IntendedStops(pub(crate) Vec<(String, String)>);
 
+/// The reason [`IntendedStops`] holds for a container the launcher left out
+/// because the GPU did not answer when it started (its `NOO_STUCK_REPORT`
+/// file, not the stops file).
+pub(crate) const HELD_BY_GPU: &str = "the GPU did not answer when it started";
+
 /// A recorded Id this short is never matched as a prefix (`docker ps -q`
 /// prints 12 characters; anything shorter could match an unrelated Id).
 const MIN_ID_PREFIX: usize = 12;
@@ -380,12 +385,16 @@ pub(crate) fn scan(docker: DockerRun, prefix: &str, now_unix: i64, gate: Option<
                 suspects += 1;
             }
         } else if let Some(t) = since {
+            let intended = gate.zip(facts.as_ref()).and_then(|((_, base), f)| base.1.reason(&f.id));
+            if intended == Some(HELD_BY_GPU) {
+                notes.push(format!("{c} is held ({HELD_BY_GPU}), not a crash of the roll"));
+                continue;
+            }
             match ended(&st, facts.as_ref(), t) {
                 Ended::Clean => {}
                 Ended::Crashed(code) => {
                     // The launcher stopped it on purpose: its last exit code
                     // is the loop's, not a crash of the roll.
-                    let intended = gate.zip(facts.as_ref()).and_then(|((_, base), f)| base.1.reason(&f.id));
                     if let Some(why) = intended {
                         notes.push(format!("{c} was stopped by the launcher ({why}); its last exit was {code}, not a crash of the roll"));
                     } else {
@@ -833,6 +842,31 @@ mod tests {
             base.1 = IntendedStops::parse(rec);
             let (v, _) = gate_loops(&fake_facts(&inspect, &facts, &logs), "noo", since, &base, &|| NOW, &mut no_sleep()).unwrap();
             assert_eq!(v.first().and_then(|l| l.crashed), Some(1), "{rec:?}: {v:?}");
+        }
+    }
+
+    /// A container held by the GPU may read "exited 128 during the roll" or
+    /// "created": either way it is one line that says so, never a refusal and
+    /// never the advice to remove it. Another container's crash still refuses.
+    #[test]
+    fn a_container_held_by_the_gpu_is_a_line_not_a_crash() {
+        let since = NOW - 300;
+        let full = "a1b2c3d4e5f6a7b8c9d0";
+        let inspect = HashMap::from([
+            ("noo-ollama-embed", state_exit(false, NOW - 120, 0, false, 128)),
+            ("noo-worker", state_exit(false, NOW - 120, 0, false, 1)),
+        ]);
+        let logs = HashMap::new();
+        let mut base = Baseline::default();
+        base.1.0.push((full.to_string(), HELD_BY_GPU.to_string()));
+        for finished in [rfc3339(NOW - 100), "0001-01-01T00:00:00Z".to_string()] {
+            let facts = HashMap::from([
+                ("noo-ollama-embed", format!("{full}|0|{finished}|false")),
+                ("noo-worker", format!("id-w|0|{}|false", rfc3339(NOW - 100))),
+            ]);
+            let (v, _, notes) = scan(&fake_facts(&inspect, &facts, &logs), "noo", NOW, Some((since, &base))).unwrap();
+            assert_eq!(v.iter().map(|l| l.container.as_str()).collect::<Vec<_>>(), ["noo-worker"]);
+            assert_eq!(notes, ["noo-ollama-embed is held (the GPU did not answer when it started), not a crash of the roll"]);
         }
     }
 

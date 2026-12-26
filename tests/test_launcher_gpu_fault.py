@@ -51,7 +51,7 @@ case "$*" in
   "inspect -f {{ index .Config.Labels"*|"inspect --format {{ index .Config.Labels"*) svc_of "${@: -1}" ;;
   "inspect -f {{.State.Status}} {{.State.Error}} "*)
     s="$(svc_of "$4")"; st="$(status_of "$s")"
-    case " $FAKE_GPU_BAD " in *" $s "*) [ "$st" = created ] && { echo "created $GPU_ERR"; exit 0; } ;; esac
+    case " $FAKE_GPU_BAD $FAKE_STALE " in *" $s "*) [ "$st" = created ] && { echo "created $GPU_ERR"; exit 0; } ;; esac
     echo "${st:-running} " ;;
   "inspect -f {{.State.Error}} "*) echo "$GPU_ERR" ;;
   "inspect --format {{.State.Status}} "*) status_of "$(svc_of "$4")" ;;
@@ -59,7 +59,8 @@ case "$*" in
   *" up "*)
     # Services named after the flags, or every service when none is.
     want="$(printf '%s\n' "$@" | awk 'f && !/^-/ && prev !~ /^--scale$/ {print} {prev=$0} $0=="up"{f=1}')"
-    [ -n "$want" ] || want="$(awk '{print $1}' "$STATE")"
+    # A leftover of another profile, or one scaled to 0, is not brought up.
+    [ -n "$want" ] || want="$(awk '{print $1}' "$STATE" | while read -r w; do case " $FAKE_STALE " in *" $w "*) ;; *) echo "$w" ;; esac; done)"
     rc=0
     for s in $want; do
       case " $FAKE_GPU_BAD " in *" $s "*)
@@ -76,7 +77,9 @@ ALL = ["postgres", "redis", "gateway", "grafana", "stunnel-ollama-embed", "ollam
        "ollama-embed-cpu", "nvidia-exporter"]
 
 
-def _run(tmp_path: Path, gpu_bad: str, guard: bool = False):
+def _run(tmp_path: Path, gpu_bad: str, guard: bool = False, stale=(), active=None, flags=""):
+    """`stale`: services with a leftover container (Created, with a GPU error)
+    that this run does not start; `active`: the launcher's own service set."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     d = bin_dir / "docker"
@@ -85,7 +88,7 @@ def _run(tmp_path: Path, gpu_bad: str, guard: bool = False):
     log = tmp_path / "docker.log"
     report = tmp_path / "report"
     state = tmp_path / "state"
-    state.write_text("".join(f"{s} created\n" for s in ALL))
+    state.write_text("".join(f"{s} created\n" for s in dict.fromkeys([*stale, *ALL])))
     guard_line = (
         'NOO_CREATED_GUARD_WAIT=0 NOO_CREATED_GUARD_SERVICES="' + " ".join(ALL) + '" '
         "noo_created_guard $(docker compose -f a.yml ps -aq)"
@@ -95,10 +98,11 @@ def _run(tmp_path: Path, gpu_bad: str, guard: bool = False):
         . {SCRIPTS}/lib-ui.sh
         . {SCRIPTS}/lib-stuck-container.sh
         . {SCRIPTS}/lib-created-guard.sh
-        noo_compose_up_isolating_stuck compose -f a.yml --profile controller up -d --force-recreate --scale node-agent=0
+        noo_compose_up_isolating_stuck compose -f a.yml --profile controller up -d --force-recreate --scale node-agent=0 {flags}
         rc=$?
         {guard_line}
         echo "RC=$rc HELD=[$NOO_ISOLATED_SERVICES]"
+        echo "GPUHELD=[$NOO_GPU_HELD_SERVICES]"
     """)
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
@@ -109,6 +113,8 @@ def _run(tmp_path: Path, gpu_bad: str, guard: bool = False):
         "NOO_STUCK_REPORT": str(report),
         "NO_COLOR": "1",
         "LC_ALL": "C",
+        "FAKE_STALE": " ".join(stale),
+        "NOO_STACK_ACTIVE_SERVICES": "\n".join(active or ()),
     }
     p = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
     m = re.search(r"RC=(\d+) HELD=\[([^\]]*)\]", p.stdout)
@@ -152,6 +158,26 @@ def test_the_created_guard_leaves_a_held_service_alone(tmp_path):
     assert rc == 75 and held == ["ollama-embed"], p.stdout + p.stderr
     assert not any(c.startswith("STARTED") and "ollama-embed" in c and "cpu" not in c for c in calls), calls
     assert not any(c.startswith("start ") and c.endswith("cid-ollama-embed") for c in calls), calls
+
+
+def test_only_a_service_this_run_started_is_blamed_for_the_gpu(tmp_path):
+    # vllm: a leftover of a profile this run does not have.
+    p, rc, held, _, report, calls = _run(tmp_path, "ollama-embed", stale=["vllm"])
+    out = p.stdout + p.stderr
+    assert rc == 75 and held == ["ollama-embed"], out
+    assert "GPUHELD=[ollama-embed]" in p.stdout, out
+    assert "noo-vllm" not in out and "vllm" not in report.read_text(), (out, report.read_text())
+    assert not [c for c in calls if re.search(r"\b(up|start|restart|rm)\b.*\bvllm\b", c)], calls
+
+
+def test_an_exporter_the_launcher_left_out_is_not_blamed(tmp_path):
+    active = [s for s in ALL if s != "nvidia-exporter"]
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    for d, kw in (("a", {"active": active}), ("b", {"flags": "--scale nvidia-exporter=0"})):
+        p, rc, held, _, report, _ = _run(tmp_path / d, "ollama-embed", stale=["nvidia-exporter"], **kw)
+        assert rc == 75 and held == ["ollama-embed"], (kw, p.stdout + p.stderr)
+        assert "nvidia-exporter" not in report.read_text(), kw
 
 
 def test_a_clean_up_holds_nothing(tmp_path):
@@ -231,7 +257,7 @@ def _probe(tmp_path, smi=None, lspci=None, fn="_compose_gpu_state"):
         src = subprocess.run(["bash", "-c", f"command -v {t}"], capture_output=True, text=True).stdout.strip()
         if src.startswith("/") and not (tools / t).is_symlink():
             (tools / t).symlink_to(src)
-    env = {"PATH": f"{bindir}:{tools}", "HOME": str(tmp_path)}
+    env = {"PATH": f"{bindir}:{tools}", "HOME": str(tmp_path), "NOO_NVIDIA_SMI_PATHS": ""}
     r = subprocess.run(
         ["/bin/bash", "-c", f". {SCRIPTS}/lib-compose.sh && {fn}"],
         capture_output=True, text=True, env=env, cwd=str(tmp_path),
@@ -247,6 +273,12 @@ SMI_UNIFIED = 'case "$*" in -L) echo "GPU 0: NVIDIA GB10";; *query-gpu=index*) e
 LSPCI_NVIDIA = 'echo "01:00.0 VGA compatible controller: NVIDIA Corporation GA106M [GeForce RTX 3060 Mobile]"'
 
 
+def _listing(services: str) -> str:
+    """A `docker` whose compose lists `services` for the notice's own args."""
+    return (f'docker() {{ case "$*" in "compose -f base "*"config --services") printf "%s\\n" {services};; '
+            '*) return 1;; esac; }; ')
+
+
 def test_a_working_gpu_is_ok_and_prints_no_notice(tmp_path):
     for smi in (SMI_OK, SMI_UNIFIED):
         assert _probe(tmp_path, smi=smi).stdout.strip() == "ok", smi
@@ -257,9 +289,30 @@ def test_a_working_gpu_is_ok_and_prints_no_notice(tmp_path):
 def test_a_driver_that_lost_the_gpu_is_lost_and_the_notice_names_cause_and_choice(tmp_path):
     for smi in (SMI_LOST, SMI_LISTS_BUT_NO_HANDLE):
         assert _probe(tmp_path, smi=smi).stdout.strip() == "lost", smi
-    r = _probe(tmp_path, smi=SMI_LOST, fn="compose_gpu_notice")
-    assert "the NVIDIA driver lost the GPU (nvidia-smi cannot read it): the embedder starts on CPU; reboot to get the GPU back" in r.stderr, r.stderr
+    r = _probe(tmp_path, smi=SMI_LOST, fn=_listing("gateway ollama-embed nvidia-exporter") + "compose_gpu_notice -f base --profile any")
+    assert "the NVIDIA driver lost the GPU (nvidia-smi cannot read it): the embedder starts on CPU and the GPU exporter is left out; reboot to get the GPU back, then noo stack start puts the embedder on it again" in r.stderr, r.stderr
     assert len(r.stderr.strip().splitlines()) == 1
+
+
+def test_the_notice_says_only_what_this_run_does(tmp_path):
+    """The services compose lists decide for a whole run, whatever its profile
+    is called; a run of named services leaves nothing out."""
+    whole = "gateway ollama-embed nvidia-exporter"
+    for listed, args, embed, exporter in (
+        (whole, "--profile controller --profile standalone", True, True),
+        ("gateway nvidia-exporter", "--profile standalone --", False, True),
+        ("gateway ollama-embed", "--profile any --", True, False),
+        (whole, "--profile standalone -- loki", False, False),
+        (whole, "-- loki ollama-embed", True, False),
+    ):
+        err = _probe(tmp_path, smi=SMI_LOST, fn=_listing(listed) + f"compose_gpu_notice -f base {args}").stderr
+        assert "lost the GPU" in err and "reboot" in err, (args, err)
+        assert ("the embedder" in err) == embed and ("exporter is left out" in err) == exporter, (args, err)
+
+
+def test_the_notice_of_a_run_compose_cannot_list_names_no_service(tmp_path):
+    err = _probe(tmp_path, smi=SMI_LOST, fn="set -eE; docker() { return 1; }; compose_gpu_notice -f base").stderr
+    assert "a service that wants it runs on CPU or is left out; reboot" in err and "embedder" not in err, err
 
 
 def test_no_nvidia_driver_is_none_with_or_without_a_card(tmp_path):
@@ -276,11 +329,14 @@ def test_the_overlay_is_requested_only_of_a_gpu_that_answers(tmp_path):
         assert _probe(tmp_path, smi=smi, fn="_compose_gpu_visible").returncode == want, smi
 
 
-def test_both_launchers_print_the_notice_after_the_file_list():
-    for name in ("noomesh-start.sh", "noomesh-restart.sh"):
+def test_every_launcher_prints_the_notice_once_files_and_profiles_are_complete():
+    for name in ("noomesh-start.sh", "noomesh-restart.sh", "noomesh-rebuild.sh"):
         body = (SCRIPTS / name).read_text()
-        i = body.index('COMPOSE_FILES="$(compose_file_args .)"')
-        assert "compose_gpu_notice" in body[i : i + 120], name
+        (at,) = [m.start() for m in re.finditer(r"compose_gpu_notice \$COMPOSE_FILES \$\{?PROFILE_ARGS", body)]
+        assert body.rindex('COMPOSE_FILES="$(') < at, name
+        # The monitoring profile is the last one a whole run adds.
+        assert body.index("$(monitoring_profile_args)") < at, name
+        assert "lib-stuck-container.sh" in body[:at], f"{name}: the notice needs _noo_bounded"
 
 
 def test_a_lost_gpu_is_said_once_and_a_held_backend_points_at_it(tmp_path):

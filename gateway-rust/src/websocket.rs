@@ -99,12 +99,18 @@ pub fn verify_ws_ticket(params: &WsParams, socket: &str, jwt_secret: &str) -> Re
     Ok(claims)
 }
 
+/// The service-key scope a console socket's inference needs from an exchanged
+/// add-on token: `/ws/coordinator` runs chat turns, `/ws/collab` only relays.
+fn socket_inference_scope(socket: &str) -> Option<&'static str> {
+    (socket == "/ws/coordinator").then_some("chat")
+}
+
 #[derive(Debug, Deserialize)]
 pub struct WsTicketBody {
     pub socket: String,
 }
 
-/// POST /api/ws-ticket — `{socket}`: a single-use ticket for opening one of the console's sockets (`/ws/coordinator`, `/ws/collab`) from a browser, which cannot send an Authorization header on a WebSocket. Send the access token as `Authorization: Bearer`; open `<socket>?ticket=<ticket>` within 30 seconds. The ticket is bound to this person and this socket and is consumed by the first handshake that presents it. A delegated or harness credential cannot mint one.
+/// POST /api/ws-ticket — `{socket}`: a single-use ticket for opening one of the console's sockets (`/ws/coordinator`, `/ws/collab`) from a browser, which cannot send an Authorization header on a WebSocket. Send the access token as `Authorization: Bearer`; open `<socket>?ticket=<ticket>` within 30 seconds. The ticket is bound to this person and this socket and is consumed by the first handshake that presents it. A delegated or harness credential cannot mint one. An add-on's exchanged token needs its key's `chat` scope for `/ws/coordinator` (403 without it).
 pub async fn ws_ticket(
     headers: axum::http::HeaderMap,
     ctx: Option<axum::Extension<auth::RequesterCtx>>,
@@ -121,6 +127,9 @@ pub async fn ws_ticket(
     }
     if !TICKET_SOCKETS.contains(&body.socket.as_str()) {
         return refuse(StatusCode::BAD_REQUEST, format!("socket must be one of {TICKET_SOCKETS:?}"));
+    }
+    if let Some(scope) = auth::addon_token_lacks(&r.sub, &r.scopes, socket_inference_scope(&body.socket)) {
+        return auth::direct_key_forbidden(scope);
     }
     let Some(token) = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -1297,6 +1306,30 @@ mod ws_ticket_tests {
         assert!(handler.contains("mint_ws_ticket_checked(claims"), "the route must mint through the check");
         assert!(!handler.contains(" mint_ws_ticket("), "the route must not call the unchecked mint");
         assert!(handler.contains("Err(why) => return refuse(StatusCode::UNAUTHORIZED, why)"));
+    }
+
+    /// The status the ticket route answers `sub` holding `scope` for `socket`.
+    /// No bearer is sent, so a caller past the scope check gets its 401.
+    async fn ticket_status(sub: &str, scope: &str, socket: &str) -> axum::http::StatusCode {
+        let ctx = auth::RequesterCtx {
+            sub: sub.into(),
+            scopes: vec![scope.into()],
+            role: auth::Role::User,
+            harness: None,
+            act: None,
+        };
+        let body = axum::Json(WsTicketBody { socket: socket.into() });
+        ws_ticket(axum::http::HeaderMap::new(), Some(axum::Extension(ctx)), body).await.status()
+    }
+
+    #[tokio::test]
+    async fn a_chat_socket_ticket_needs_chat_from_an_addon_token() {
+        use axum::http::StatusCode;
+        let addon = "addon:svc:rhaddon";
+        assert_eq!(ticket_status(addon, "embeddings", "/ws/coordinator").await, StatusCode::FORBIDDEN);
+        assert_eq!(ticket_status(addon, "chat", "/ws/coordinator").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(ticket_status(addon, "embeddings", "/ws/collab").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(ticket_status("alice", "read", "/ws/coordinator").await, StatusCode::UNAUTHORIZED);
     }
 
     /// i515c: a JWT in a console socket URL is refused, with the way to do it

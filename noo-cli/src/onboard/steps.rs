@@ -573,7 +573,8 @@ pub fn prerequisites(ctx: &mut Ctx) -> bool {
     }
 
     ctx.progress("Detecting GPU...");
-    let mut gpu_busy = false;
+    let mut driver_there = false;
+    let chosen = util::chosen_tier(ctx.state.tier, &ctx.read_env("NODE_TIER"));
     match util::detect_gpu() {
         util::GpuDetect::Found(model, vram) => {
             ctx.state.gpu_model = model.clone();
@@ -583,9 +584,16 @@ pub fn prerequisites(ctx: &mut Ctx) -> bool {
             ctx.success(&format!("GPU: {model} ({vram:.0} GB) — Tier {}", ctx.state.tier));
         }
         util::GpuDetect::Busy => {
-            gpu_busy = true;
-            ctx.state.tier = util::tier_when_busy(ctx.state.tier);
+            driver_there = true;
+            ctx.state.tier = util::tier_when_busy(chosen);
             ctx.warn(&util::gpu_busy_line(ctx.state.tier));
+        }
+        // Not `cpu_only`: that seeds settings for a box without a GPU, which
+        // this one is again after a reboot.
+        util::GpuDetect::Lost => {
+            driver_there = true;
+            ctx.state.tier = util::tier_when_busy(chosen);
+            ctx.warn(&util::gpu_lost_line(ctx.state.tier));
         }
         util::GpuDetect::None => {
             ctx.state.tier = 3;
@@ -601,8 +609,9 @@ pub fn prerequisites(ctx: &mut Ctx) -> bool {
     // GPU-less runtime check downstream reads as "no GPU". Same recipe as
     // the node-side prep-host.sh, offered with the same consent posture as
     // the other installers.
-    // A busy answer above already said the driver is there: no second wait.
-    let have_driver = gpu_busy
+    // A busy or lost card above already said the driver is there: not asked
+    // again.
+    let have_driver = driver_there
         || crate::host_exec::classify_gpu(&crate::host_exec::nvidia_smi_within(crate::host_exec::SMI_DEADLINE, &[]))
             == crate::host_exec::GpuProbe::Present;
     let runtime_ready = Command::new("docker")
@@ -5878,8 +5887,10 @@ pub fn services(ctx: &mut Ctx) {
             script_args.push("--profile");
             script_args.push("standalone");
         }
-        let mut code = sh::run_script_streamed(ctx, "noomesh-start.sh", &script_args);
-        if code != 0 {
+        // A start that left out only services the GPU did not answer for is a
+        // stack that is up: nothing to repair, and the containers it made stay.
+        let mut held = start_judged(ctx, &script_args);
+        if held.is_none() {
             // Fix-and-retry IN PLACE (2026-09-01: a stale-volume failure
             // here cascaded "skipped" through the model step, the self-
             // agent, and the embedder — leaving a scavenger hunt where a
@@ -5902,14 +5913,15 @@ pub fn services(ctx: &mut Ctx) {
                     .status();
                 fix_volume_mismatches(ctx);
             }
-            code = sh::run_script_streamed(ctx, "noomesh-start.sh", &script_args);
+            held = start_judged(ctx, &script_args);
         }
-        if code != 0 {
+        let Some(held) = held else {
             ctx.error("Failed to start services from released images (after one repair retry)");
             ctx.state.hard_failures.push("services: the stack did not start from released images (see the launcher output above)".into());
             services_after_failure(ctx, true);
             return;
-        }
+        };
+        warn_held(ctx, &held);
         ctx.progress("Waiting for gateway on :8080...");
         if sh::wait_for_http(ctx, &health_url, 45) {
             ctx.success("Gateway responding on :8080");
@@ -7368,6 +7380,7 @@ pub fn first_model(ctx: &mut Ctx) {
     // detected and the recommendations said "Tier 0" (2026-09-01). The
     // detection is one nvidia-smi call — just run it when state is empty.
     if ctx.state.tier == 0 {
+        let chosen = util::chosen_tier(0, &ctx.read_env("NODE_TIER"));
         match util::detect_gpu() {
             util::GpuDetect::Found(gpu, vram) => {
                 ctx.state.gpu_model = gpu;
@@ -7376,8 +7389,12 @@ pub fn first_model(ctx: &mut Ctx) {
                 ctx.state.tier = util::tier_for_vram(vram);
             }
             util::GpuDetect::Busy => {
-                ctx.state.tier = util::tier_when_busy(ctx.state.tier);
+                ctx.state.tier = util::tier_when_busy(chosen);
                 ctx.warn(&util::gpu_busy_line(ctx.state.tier));
+            }
+            util::GpuDetect::Lost => {
+                ctx.state.tier = util::tier_when_busy(chosen);
+                ctx.warn(&util::gpu_lost_line(ctx.state.tier));
             }
             util::GpuDetect::None => ctx.state.tier = 3, // CPU-only, never 0
         }
@@ -9244,9 +9261,9 @@ pub fn addons(ctx: &mut Ctx) {
         args.push("--profile");
         args.push("standalone");
     }
-    let code = sh::run_script_streamed(ctx, "noomesh-start.sh", &args);
-    if code == 0 {
+    if let Some(held) = start_judged(ctx, &args) {
         ctx.success("Add-ons applied.");
+        warn_held(ctx, &held);
     } else {
         ctx.warn("Stack launcher returned non-zero — run `noo stack start` and check `noo stack status`.");
     }
@@ -9840,6 +9857,28 @@ pub fn provision_service_keys(ctx: &mut Ctx) {
     }
 }
 
+/// Run the start launcher and judge its end with its own report of what it
+/// left out, in a fresh 0700 directory (the launcher appends to the file).
+/// `Some`: the stack is up, with the services the GPU holds; `None`: it is not.
+fn start_judged(ctx: &Ctx, args: &[&str]) -> Option<Vec<crate::commands::gpu_recover::Hold>> {
+    let dir = crate::private_tmp::Dir::new("noo-launch-stuck").ok();
+    let report = dir.as_ref().map(|d| d.path().join("stuck"));
+    let code = sh::run_script_reporting(ctx, "noomesh-start.sh", args, report.as_deref());
+    let text = report.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    crate::commands::gpu_recover::launcher_settled(Some(code), &text)
+}
+
+/// Name the services a start left out because the GPU did not answer.
+fn warn_held(ctx: &Ctx, held: &[crate::commands::gpu_recover::Hold]) {
+    if held.is_empty() {
+        return;
+    }
+    ctx.warn(&format!(
+        "The stack is up without the GPU: {}. Reboot this host if the GPU does not come back, then run noo stack start",
+        crate::commands::gpu_recover::words(&crate::commands::gpu_recover::degraded_after(Vec::new(), held))
+    ));
+}
+
 /// Onboard's last start, after its last write: the same plain start
 /// `noo stack start` runs (no arguments: the launcher reads the install mode
 /// and profile from the install), which recreates exactly the containers
@@ -9870,13 +9909,13 @@ pub fn converge_stack(ctx: &Ctx) {
     }
     ctx.progress("Bringing the stack in line with what onboard wrote (recreates only the containers whose secrets or config changed since they started)...");
     let before = compose_container_ids(ctx);
-    let code = sh::run_script_streamed(ctx, "noomesh-start.sh", &[]);
-    if code != 0 {
+    let Some(held) = start_judged(ctx, &[]) else {
         ctx.warn("The stack could not be brought in line with what onboard wrote — run: noo stack start (it recreates only what changed)");
         return;
-    }
+    };
     let (recreated, created) = recreated_by(&before, &compose_container_ids(ctx));
     ctx.success(&converge_line(&recreated, &created));
+    warn_held(ctx, &held);
     // The closing verify asks the gateway next.
     if recreated.iter().chain(created.iter()).any(|s| s == "gateway")
         && !sh::wait_for_http(ctx, "https://localhost:8080/health", 120)
@@ -10016,11 +10055,12 @@ mod converge_tests {
     fn the_last_start_is_the_plain_start_of_a_labelling_launcher() {
         let own = crate::test_src::own_code(include_str!("steps.rs"));
         let body = crate::test_src::fn_body(&own, "pub fn converge_stack(");
-        assert!(body.contains(r#"sh::run_script_streamed(ctx, "noomesh-start.sh", &[])"#), "{body}");
+        assert!(body.contains("start_judged(ctx, &[])"), "{body}");
+        assert!(body.contains("warn_held(ctx, &held);"), "a start the GPU held is in line, and says what is down: {body}");
         assert!(!body.contains("--recreate") && !body.contains("--core-only") && !body.contains("--force"), "{body}");
         let gate = body.find("if !sh::launcher_takes_recreate(").expect("the labelling-launcher gate");
         let started = body.find("if !ctx.state.services_started {").expect("the started gate");
-        let run = body.find("run_script_streamed(").unwrap();
+        let run = body.find("start_judged(").unwrap();
         assert!(gate < run && started < run, "{body}");
         assert!(body.contains("ctx.success(&converge_line(&recreated, &created));"), "the wizard names what moved");
     }
@@ -10937,7 +10977,7 @@ mod dist_stack_lock_tests {
         let src = include_str!("steps.rs");
         let body = &src[src.find("pub fn services(ctx: &mut Ctx)").expect("services step")..];
         let pin = body.find("if !pin_dist_stack_lock(ctx)").expect("the dist branch pins the lock");
-        let launch = body.find("run_script_streamed(ctx, \"noomesh-start.sh\", &script_args)").expect("the dist launch");
+        let launch = body.find("start_judged(ctx, &script_args)").expect("the dist launch");
         assert!(pin < launch, "stack.lock must be verified and written before the launcher starts anything");
     }
 
@@ -10954,10 +10994,26 @@ mod dist_stack_lock_tests {
         let check = services
             .find("if sh::launcher_takes_recreate(&ctx.repo_root.join(\"scripts/noomesh-start.sh\")) {\n            script_args.push(\"--recreate\");")
             .expect("the Service Setup start asks for --recreate");
-        let launches: Vec<usize> = services.match_indices("run_script_streamed(ctx, \"noomesh-start.sh\", &script_args)").map(|(i, _)| i).collect();
+        let launches: Vec<usize> = services.match_indices("start_judged(ctx, &script_args)").map(|(i, _)| i).collect();
         assert_eq!(launches.len(), 2, "the first launch and its repair retry");
         assert!(launches.iter().all(|&l| check < l));
         assert!(!src.contains("NOO_START_RECREATE"), "no environment switch");
+    }
+
+    /// A start that left out only services the GPU did not answer for is
+    /// not repaired: the repair removes the containers that were created and
+    /// not started, which are exactly the held ones.
+    #[test]
+    fn a_start_held_only_by_the_gpu_is_not_repaired() {
+        let src = crate::test_src::own_code(include_str!("steps.rs"));
+        let services = crate::test_src::fn_body(&src, "pub fn services(ctx: &mut Ctx)");
+        let judged = services.find("let mut held = start_judged(").expect("the launch is judged with its report");
+        let guard = services.find("if held.is_none() {").expect("the repair is only for a start that did not settle");
+        let sweep = services.find("--filter status=created").expect("the repair's sweep");
+        assert!(judged < guard && guard < sweep);
+        let start = crate::test_src::fn_body(&src, "fn start_judged(");
+        assert!(start.contains("private_tmp::Dir::new("), "every launch gets a report of its own: the launcher appends");
+        assert!(start.contains("launcher_settled(Some(code), &text)"), "{start}");
     }
 }
 

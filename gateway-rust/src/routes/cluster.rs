@@ -1313,6 +1313,10 @@ async fn node_heartbeat(
         }
         crate::wait::node_changed().notify_waiters();
     }
+    // The controller's own node reports its card: look at GPU recovery now.
+    // From the heartbeat as sent: `data` keeps the last value of a field that
+    // this one omits.
+    crate::gpu_recover::on_beat(&state, &node_id, &body);
 
     // Mirror to noo_cluster_nodes Postgres (audit/analytics).
     // Restored 2026-04-29 — Python `cluster/node_store.py` was the original

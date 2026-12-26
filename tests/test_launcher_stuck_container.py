@@ -18,9 +18,13 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import textwrap
+import time
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO_ROOT / "scripts"
@@ -128,3 +132,45 @@ def test_both_launchers_use_it_and_the_rust_code_agrees():
 
 # The third shape (a container Docker does not answer for at all, 2026-11-25) is
 # tested end to end in tests/test_launcher_held_container.py.
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="reads /proc")
+@pytest.mark.parametrize("stubborn", [False, True])
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_an_interrupted_launcher_ends_the_docker_call_it_waits_for(tmp_path, sig, stubborn):
+    # Ctrl+C reaches the launcher's group; the bounded call has a session of its
+    # own and no longer holds the compose lock, so it must not go on alone.
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/bash\n" + ("trap '' TERM INT\n" if stubborn else "")
+                      + f'echo "$$" > {tmp_path}/pid.tmp && mv {tmp_path}/pid.tmp {tmp_path}/pid\nwhile :; do sleep 0.2; done\n')
+    docker.chmod(0o755)
+    tmp = tmp_path / "t"
+    tmp.mkdir()
+    p = subprocess.Popen(
+        ["bash", "-c", f". {SCRIPTS}/lib-stuck-container.sh; _noo_bounded 120 docker compose stop redis; echo WENT_ON"],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "TMPDIR": str(tmp)}, stdout=subprocess.PIPE, text=True, start_new_session=True,
+        # bash cannot trap a signal it was started with as ignored, as a job in the background is
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+
+    def alive(pid: str) -> bool:
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    end = time.monotonic() + 60
+    while not (tmp_path / "pid").exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    pid = (tmp_path / "pid").read_text().strip()
+    assert alive(pid)
+    try:
+        os.killpg(p.pid, sig)
+        out, _ = p.communicate(timeout=60)
+        while alive(pid) and time.monotonic() < end + 60:
+            time.sleep(0.05)
+        assert not alive(pid), "the docker call goes on without its launcher"
+    finally:
+        if alive(pid):
+            os.kill(int(pid), signal.SIGKILL)
+    assert p.returncode == 143 and "WENT_ON" not in out
+    assert list(tmp.iterdir()) == []

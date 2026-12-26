@@ -100,19 +100,20 @@ where
         .map(|r| r.rows_affected())
 }
 
-/// The enabled accounts that are super admins, sorted. While NO enabled
-/// account carries the flag, every enabled admin is one: migration 104 flags
-/// the admins an upgraded install already has, but a fresh install creates
-/// its admin after the migration ran, and the two must not differ.
+/// The super admins, sorted: the enabled admins that carry the flag. The flag
+/// counts on nothing else, so one left on an account that is disabled or no
+/// longer an admin neither acts nor stands in the way. While NO enabled admin
+/// carries it, every enabled admin is one: an install where nobody was named
+/// keeps somebody who can name the first.
 pub async fn super_admins<'e, E>(db: E) -> Result<Vec<String>, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
     sqlx::query_scalar::<_, String>(
         "SELECT username FROM noo_users \
-         WHERE NOT COALESCE(disabled, false) \
-           AND (super_admin OR (role = 'admin' AND NOT EXISTS \
-                (SELECT 1 FROM noo_users f WHERE f.super_admin AND NOT COALESCE(f.disabled, false)))) \
+         WHERE role = 'admin' AND NOT COALESCE(disabled, false) \
+           AND (super_admin OR NOT EXISTS \
+                (SELECT 1 FROM noo_users f WHERE f.super_admin AND f.role = 'admin' AND NOT COALESCE(f.disabled, false))) \
          ORDER BY username",
     )
     .fetch_all(db)
@@ -120,10 +121,10 @@ where
 }
 
 /// Write the implicit set down before the first explicit change: while no
-/// enabled account is flagged, flag every enabled admin (what
+/// enabled admin is flagged, flag every enabled admin (what
 /// [`super_admins`] already reports). Without it, naming one super admin on
 /// a fresh install would silently demote every other admin, the caller
-/// included. A no-op once any account is flagged.
+/// included. A no-op once any enabled admin is flagged.
 pub async fn flag_implicit_super_admins<'e, E>(db: E) -> Result<u64, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
@@ -131,11 +132,45 @@ where
     sqlx::query(
         "UPDATE noo_users SET super_admin = true \
          WHERE role = 'admin' AND NOT COALESCE(disabled, false) \
-           AND NOT EXISTS (SELECT 1 FROM noo_users f WHERE f.super_admin AND NOT COALESCE(f.disabled, false))",
+           AND NOT EXISTS (SELECT 1 FROM noo_users f WHERE f.super_admin AND f.role = 'admin' AND NOT COALESCE(f.disabled, false))",
     )
     .execute(db)
     .await
     .map(|r| r.rows_affected())
+}
+
+/// Every account that carries the flag, whatever its role and state, sorted.
+pub async fn flagged_accounts<'e, E>(db: E) -> Result<Vec<String>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar::<_, String>("SELECT username FROM noo_users WHERE super_admin ORDER BY username")
+        .fetch_all(db)
+        .await
+}
+
+/// Does this account carry the flag? `false` when there is no such account.
+pub async fn is_flagged<'e, E>(db: E, username: &str) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM noo_users WHERE username = $1 AND super_admin)")
+        .bind(username)
+        .fetch_one(db)
+        .await
+}
+
+/// Hold the super-admin set for the rest of the transaction. Everything that
+/// can take a super admin away reads the set after this, in the transaction
+/// that writes, so of two removals at once the second sees the first.
+pub async fn lock_super_admins<'e, E>(db: E) -> Result<(), sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('noo:super_admins'))")
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// Set or clear one account's super-admin flag. Returns rows changed (0 when

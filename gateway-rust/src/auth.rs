@@ -614,7 +614,36 @@ pub(crate) fn addon_consumer(claims: &Claims, is_inference_surface: bool) -> Opt
         user_scopes: Vec::new(),
         user_role: None,
         key_id: None,
+        // The key's account was checked at the exchange.
+        account_disabled: false,
     })
+}
+
+/// The service-key scope an account route's inference kind needs, or `None`
+/// for a route that runs no inference. `/api/inference*` (turns, streams,
+/// batches), a submitted inference job and a created task all run chat turns.
+/// The embeddings, rerank and classify kinds have no account route: they are
+/// served on the inference surface, whose handlers ask for their scope.
+fn account_inference_scope(method: &axum::http::Method, path: &str) -> Option<&'static str> {
+    if path == "/api/inference" || path.starts_with("/api/inference/") {
+        return Some("chat");
+    }
+    if *method == axum::http::Method::POST && matches!(path, "/api/jobs/submit" | "/api/tasks") {
+        return Some("chat");
+    }
+    None
+}
+
+/// The scope an exchanged add-on token lacks for `needed`, if it lacks one.
+/// The token carries its key's scopes, so it is held to them wherever it runs
+/// inference. Any other subject (a person, a delegated token, whose subject is
+/// the person) is not a service key's token and gets `None`.
+pub(crate) fn addon_token_lacks<'a>(sub: &str, scopes: &[String], needed: Option<&'a str>) -> Option<&'a str> {
+    let needed = needed?;
+    if !sub.starts_with(ADDON_SUBJECT_PREFIX) {
+        return None;
+    }
+    (!scopes.iter().any(|s| s == needed)).then_some(needed)
 }
 
 /// The scopes an exchanged add-on token carries: everything its key holds
@@ -1713,7 +1742,7 @@ pub fn scoped_account(
 ///
 /// | caller | may manage |
 /// |---|---|
-/// | `Admin`    | everyone, including other Admins and itself |
+/// | `Admin`    | everyone, including other Admins and itself (a super admin: [`may_manage_super_admin`]) |
 /// | `Operator` | `User`-tier accounts, and itself |
 /// | `User`     | only itself (self-service password, self keys) |
 ///
@@ -1757,6 +1786,32 @@ pub fn may_manage(
          '{target_sub}' is {} — an admin must make this change",
         caller_role.as_str(),
         target_role.as_str(),
+    ))
+}
+
+/// The super-admin half of [`may_manage`]: a super admin is managed only by a
+/// super admin, or by itself (the self rule of [`may_manage`]).
+///
+/// `target_flagged` is the account's stored flag, whatever its role and
+/// whether or not it is enabled: a disabled account that still carries the
+/// flag is a super admin again once it is enabled, so its password and state
+/// are a super admin's to change. `caller_is_super` is the caller NOW
+/// (`addon_access::acts_as_super_admin`). Both halves must pass; this one
+/// never grants anything the tier rule refuses.
+pub fn may_manage_super_admin(
+    caller_is_super: bool,
+    caller_sub: &str,
+    target_flagged: bool,
+    target_sub: &str,
+) -> Result<(), String> {
+    if !target_flagged || caller_is_super {
+        return Ok(());
+    }
+    if caller_sub == target_sub && !caller_sub.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "'{target_sub}' is a super admin and is managed only by a super admin; '{caller_sub}' is not one"
     ))
 }
 
@@ -2576,7 +2631,8 @@ pub enum DirectKey {
     /// Not a service key: fall through to the 401 every other bearer gets.
     NotAKey,
     /// A service key without the scope: 403, same body as the inference
-    /// surface's `service key lacks '<scope>' scope`.
+    /// surface's `service key lacks '<scope>' scope`. Also a key bound to a
+    /// disabled account, with its own message.
     Forbidden(Response),
     /// A service key holding the scope.
     Admit(Consumer),
@@ -2586,6 +2642,9 @@ pub enum DirectKey {
 /// middleware).
 pub fn direct_key_admission(found: Option<Consumer>, required: &str) -> DirectKey {
     let Some(consumer) = found else { return DirectKey::NotAKey };
+    if let Some(refused) = service_keys::disabled_account_refusal(&consumer) {
+        return DirectKey::Forbidden(refused);
+    }
     if !consumer.has_scope(required) {
         tracing::warn!(consumer = %consumer.name, scope = %required, "service key refused: lacks the scope this route needs");
         return DirectKey::Forbidden(direct_key_forbidden(required));
@@ -2593,7 +2652,7 @@ pub fn direct_key_admission(found: Option<Consumer>, required: &str) -> DirectKe
     DirectKey::Admit(consumer)
 }
 
-fn direct_key_forbidden(scope: &str) -> Response {
+pub(crate) fn direct_key_forbidden(scope: &str) -> Response {
     use axum::response::IntoResponse;
     (
         StatusCode::FORBIDDEN,
@@ -3590,6 +3649,13 @@ pub async fn require_any_auth(
                 request.extensions_mut().insert(consumer);
                 return Ok(next.run(request).await);
             }
+            // An account route that runs inference asks an exchanged add-on
+            // token for the scope of its kind, as the inference surface asks
+            // the key. The tier gate below knows no kinds.
+            if let Some(scope) = addon_token_lacks(&claims.sub, &claims.scopes, account_inference_scope(request.method(), &path)) {
+                tracing::warn!(sub = %claims.sub, %scope, %path, "add-on token refused: lacks the scope this inference route needs");
+                return Ok(direct_key_forbidden(scope));
+            }
             // App-layer RBAC: User-tier callers see everything (GET) but can
             // only mutate the chat/query surface. Operator and above pass
             // (role claim or the legacy write/admin scopes — dual-accept).
@@ -3822,6 +3888,9 @@ pub async fn require_any_auth(
             if !consumer.has_scope(required) {
                 return Ok(unauthenticated());
             }
+            if let Some(refused) = service_keys::disabled_account_refusal(&consumer) {
+                return Ok(refused);
+            }
             if let Some(limit) = consumer.rpm_limit {
                 if let Some(redis) = state.redis.as_ref() {
                     if let Ok(crate::cache::RateResult::Limited { retry_after }) =
@@ -3877,6 +3946,10 @@ pub async fn require_any_auth(
             Err(unavailable) => return Ok(unavailable.into_response()),
         };
         if let Some(consumer) = found {
+            // Before the quota: a refused key is not charged.
+            if let Some(refused) = service_keys::disabled_account_refusal(&consumer) {
+                return Ok(refused);
+            }
             // Per-consumer quota: stop one named consumer from monopolising the
             // shared inference surface. Only named keys with an rpm_limit are
             // capped; internal callers (rpm_limit=None) are never throttled here.
@@ -4120,6 +4193,128 @@ mod tests {
         assert_eq!(consumer.scopes, vec!["chat".to_string(), "embeddings".to_string()]);
         assert!(!consumer.scopes.iter().any(|s| s == "rerank"), "the key's scopes, not Consumer::all");
         assert!(consumer.rpm_limit.is_none() && consumer.user.is_none());
+    }
+
+    /// What an exchanged add-on token lacks on an account route.
+    fn lacks(sub: &str, scopes: &[&str], method: axum::http::Method, path: &str) -> Option<&'static str> {
+        let c = addon_claims(sub, scopes);
+        super::addon_token_lacks(&c.sub, &c.scopes, super::account_inference_scope(&method, path))
+    }
+
+    const ADDON: &str = "addon:svc:rhaddon";
+
+    #[test]
+    fn an_addon_token_without_chat_is_refused_on_the_inference_routes() {
+        use axum::http::Method;
+        for (m, p) in [
+            (Method::POST, "/api/inference"),
+            (Method::POST, "/api/inference/chat"),
+            (Method::POST, "/api/inference/stream"),
+            (Method::POST, "/api/inference/batches"),
+            (Method::GET, "/api/inference/batches/x"),
+        ] {
+            assert_eq!(lacks(ADDON, &["embeddings", "rerank", "classify"], m.clone(), p), Some("chat"), "{m} {p}");
+        }
+    }
+
+    /// The answer the middleware gives such a token: status and whole body.
+    /// `router_harness_tests::assert_addon_front_door` reads it off the router.
+    #[tokio::test]
+    async fn the_missing_kind_is_a_403_naming_the_scope() {
+        let scope = lacks(ADDON, &["metrics"], axum::http::Method::POST, "/api/inference").expect("lacks one");
+        let r = super::direct_key_forbidden(scope);
+        assert_eq!(r.status(), axum::http::StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(r.into_body(), 64 * 1024).await.expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v, serde_json::json!({"error": {"message": "service key lacks 'chat' scope", "type": "forbidden"}}));
+    }
+
+    #[test]
+    fn an_addon_token_without_chat_submits_no_inference_job() {
+        assert_eq!(lacks(ADDON, &["embeddings"], axum::http::Method::POST, "/api/jobs/submit"), Some("chat"));
+    }
+
+    #[test]
+    fn an_addon_token_without_chat_starts_no_task() {
+        assert_eq!(lacks(ADDON, &["embeddings"], axum::http::Method::POST, "/api/tasks"), Some("chat"));
+    }
+
+    #[test]
+    fn an_addon_token_with_chat_reaches_the_inference_routes() {
+        use axum::http::Method;
+        for p in ["/api/inference", "/api/inference/chat", "/api/inference/stream", "/api/jobs/submit", "/api/tasks"] {
+            assert_eq!(lacks(ADDON, &["chat"], Method::POST, p), None, "{p}");
+            assert!(super::scope_allows(&addon_claims(ADDON, &["chat"]), &Method::POST, p), "{p}");
+        }
+    }
+
+    /// A person's session carries no service-key scopes and needs none; a
+    /// delegated token names the person, so it is the person's here.
+    #[test]
+    fn a_persons_session_needs_no_inference_scope() {
+        for p in ["/api/inference", "/api/inference/chat", "/api/inference/stream", "/api/jobs/submit", "/api/tasks"] {
+            assert_eq!(lacks("alice", &["read"], axum::http::Method::POST, p), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn a_route_that_runs_no_inference_asks_for_no_kind() {
+        use axum::http::Method;
+        for (m, p) in [
+            (Method::GET, "/api/tasks"),
+            (Method::GET, "/api/jobs/submit"),
+            (Method::POST, "/api/inferences"),
+            (Method::POST, "/api/metrics/increment"),
+        ] {
+            assert_eq!(lacks(ADDON, &["metrics"], m.clone(), p), None, "{m} {p}");
+        }
+    }
+
+    /// The kinds with no account route: the consumer an exchanged token is on
+    /// the inference surface holds exactly its key's kind.
+    fn holds_only(kind: &str) {
+        let c = super::addon_consumer(&addon_claims(ADDON, &[kind]), true).expect("a consumer");
+        for k in ["chat", "embeddings", "rerank", "classify"] {
+            assert_eq!(c.has_scope(k), k == kind, "a {kind} token on the {k} kind");
+        }
+    }
+
+    #[test]
+    fn an_embeddings_token_opens_embeddings_only() {
+        holds_only("embeddings");
+    }
+
+    #[test]
+    fn a_rerank_token_opens_rerank_only() {
+        holds_only("rerank");
+    }
+
+    #[test]
+    fn a_classify_token_opens_classify_only() {
+        holds_only("classify");
+    }
+
+    /// The middleware asks for the kind before the tier gate, and refuses a
+    /// key of a disabled account before its quota at both inline doors (the
+    /// direct-key door asks inside `direct_key_admission`).
+    #[test]
+    fn the_middleware_asks_both_questions() {
+        let own = crate::test_src::own_code(include_str!("auth.rs"));
+        let body = crate::test_src::fn_body(&own, "pub async fn require_any_auth(");
+        let kind = body
+            .find("addon_token_lacks(&claims.sub, &claims.scopes, account_inference_scope(request.method(), &path))")
+            .expect("the inference kind is not asked for");
+        assert!(body[kind..].contains("return Ok(direct_key_forbidden(scope));"));
+        let tier = body.find("if !scope_allows(&claims, request.method(), &path)").expect("the tier gate");
+        assert!(kind < tier, "the kind is asked before the tier gate");
+        let exchange = body.find("exchange_scope_for(&path, request.method())").expect("the exchange doors");
+        let direct = body.find("direct_key_scope_for(&path, request.method())").expect("the direct-key door");
+        for (door, part) in [("exchange", &body[exchange..direct]), ("inference", &body[direct..])] {
+            let asked = part.find("service_keys::disabled_account_refusal(&consumer)").unwrap_or_else(|| panic!("the {door} door"));
+            let served = part.rfind("request.extensions_mut().insert(consumer);").expect("the door admits");
+            let quota = part.rfind("check_consumer_quota(").expect("the door's quota");
+            assert!(asked < quota && quota < served, "{door}: refused before the quota");
+        }
     }
 
     #[test]
@@ -6552,6 +6747,31 @@ mod harness_rail_tests {
         );
     }
 
+    /// An admin without the flag manages other admins, never a super admin.
+    #[test]
+    fn an_admin_cannot_manage_a_super_admin() {
+        let e = may_manage_super_admin(false, "bob", true, "alice").unwrap_err();
+        assert!(e.contains("'alice' is a super admin") && e.contains("only by a super admin"), "{e}");
+    }
+
+    #[test]
+    fn a_super_admin_manages_a_super_admin() {
+        assert!(may_manage_super_admin(true, "bob", true, "alice").is_ok());
+    }
+
+    #[test]
+    fn an_account_without_the_flag_needs_no_super_admin() {
+        assert!(may_manage_super_admin(false, "bob", false, "alice").is_ok());
+    }
+
+    /// The flagged account keeps its self-service (its own password), and a
+    /// blank subject is nobody's self.
+    #[test]
+    fn a_flagged_account_manages_itself_and_a_blank_subject_does_not() {
+        assert!(may_manage_super_admin(false, "alice", true, "alice").is_ok());
+        assert!(may_manage_super_admin(false, "", true, "").is_err());
+    }
+
     /// The clamp is strictly stricter than the `is_operator` check it sits
     /// behind: anything it admits below Admin, the old gate admitted too.
     /// Pins the DIRECTION, so a future "simplification" fails here rather
@@ -7017,7 +7237,28 @@ mod voice_direct_key_tests {
             user_scopes: Vec::new(),
             user_role: None,
             key_id: None,
+            account_disabled: false,
         }
+    }
+
+    /// A key bound to a disabled account is refused here too, whatever scope
+    /// it holds.
+    #[test]
+    fn a_key_of_a_disabled_account_is_refused_with_the_scope() {
+        let found = Consumer { account_disabled: true, ..key(&["voice:transcribe"]) };
+        assert!(matches!(direct_key_admission(Some(found), "voice:transcribe"), DirectKey::Forbidden(_)));
+    }
+
+    /// A key that lacks the scope AND is bound to a disabled account is told
+    /// about the account: granting the scope would not open the door.
+    #[tokio::test]
+    async fn a_disabled_account_is_named_before_a_missing_scope() {
+        let found = Consumer { account_disabled: true, ..key(&["chat"]) };
+        let DirectKey::Forbidden(r) = direct_key_admission(Some(found), "voice:transcribe") else { panic!("refused") };
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(r.into_body(), 64 * 1024).await.expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(v["error"]["message"], "this key is bound to a disabled account, so it is refused");
     }
 
     const DETAILED: &str = "/api/voice/transcribe/detailed";
@@ -7229,5 +7470,112 @@ mod unauthenticated_tests {
         let ctor = crate::test_src::fn_body(&own, "pub fn unauthenticated()");
         assert!(ctor.contains("\"error\": UNAUTHENTICATED_MESSAGE,") && ctor.contains("\"code\": UNAUTHENTICATED_CODE,"));
         assert!(!ctor.contains("format!"), "{ctor}");
+    }
+}
+
+/// The real middleware in front of a probe handler, over a real socket and a
+/// migrated scratch database: which add-on token and which service key reach
+/// the handler. Skips without a DSN.
+#[cfg(test)]
+mod middleware_door_tests {
+    use super::*;
+    use crate::routes::users::key_name_tests::stored_key;
+    use reqwest::Method;
+    use serde_json::{json, Value};
+
+    /// Not a secret: signs the tokens this module mints and verifies.
+    const JWT_SECRET: &str = "middleware-door-signing-key-not-a-secret-0001";
+
+    /// Sets the signing key for one test and puts the environment back.
+    struct SigningKeyEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl SigningKeyEnv {
+        fn set() -> Self {
+            let before = ["NOO_JWT_SECRET", "NOO_JWT_SECRET_FILE"].map(|k| (k, std::env::var_os(k))).to_vec();
+            std::env::remove_var("NOO_JWT_SECRET_FILE");
+            std::env::set_var("NOO_JWT_SECRET", JWT_SECRET);
+            Self(before)
+        }
+    }
+
+    impl Drop for SigningKeyEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// What the probe handler answers: the middleware let the request through.
+    fn reached() -> (u16, Value) {
+        (200, json!({"reached": true}))
+    }
+
+    /// `require_any_auth` in front of the probe, on every path; its base URL.
+    async fn door(db: &sqlx::PgPool) -> String {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db.clone()).await.expect("state"));
+        let app = axum::Router::new()
+            .fallback(|| async { axum::Json(reached().1) })
+            .layer(axum::middleware::from_fn_with_state(state, require_any_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        base
+    }
+
+    /// Status and JSON body (null when the body is not JSON).
+    async fn ask(base: &str, method: Method, path: &str, bearer: &str) -> (u16, Value) {
+        let http = reqwest::Client::builder().no_proxy().build().expect("client");
+        let r = http.request(method, format!("{base}{path}")).bearer_auth(bearer).send().await.expect("an answer");
+        let status = r.status().as_u16();
+        let bytes = r.bytes().await.expect("body");
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// An add-on's token runs inference only with its key's `chat`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_addon_token_reaches_the_inference_route_only_with_chat() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("door_addon_chat").await else { return };
+        let _env = SigningKeyEnv::set();
+        let base = door(&db).await;
+        let token = |scope: &str| mint_addon_jwt("svc:rhaddon", &[scope.to_string()], 600, JWT_SECRET, None).expect("mint");
+
+        let refusal = json!({"error": {"message": "service key lacks 'chat' scope", "type": "forbidden"}});
+        let without = ask(&base, Method::POST, "/api/inference", &token("embeddings")).await;
+        assert_eq!(without, (403, refusal), "a token without `chat` is refused, naming the scope");
+        let with = ask(&base, Method::POST, "/api/inference", &token("chat")).await;
+        assert_eq!(with, reached(), "a token with `chat` reaches the handler");
+    }
+
+    /// One key, bound to one account, at `method path`: it reaches the handler
+    /// while the account is enabled and is refused while it is disabled.
+    async fn a_key_follows_its_account(test: &str, method: Method, path: &str) {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch(test).await else { return };
+        crate::ops::tests::account(&db, "bob", Role::User).await;
+        let key = stored_key(&db, "bob-bot", &["chat", ADDON_SCOPE], Some("bob")).await;
+        let base = door(&db).await;
+        let refusal = json!({"error": {"message": "this key is bound to a disabled account, so it is refused", "type": "forbidden"}});
+        for (disabled, want) in [(false, reached()), (true, (403, refusal)), (false, reached())] {
+            assert_eq!(crate::repo::users::set_disabled(&db, "bob", disabled).await.expect("set"), 1);
+            service_keys::invalidate_cache();
+            let got = ask(&base, method.clone(), path, &key).await;
+            assert_eq!(got, want, "{method} {path} with the account disabled={disabled}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_of_a_disabled_account_is_refused_at_the_exchange_door() {
+        a_key_follows_its_account("door_exchange", Method::POST, ADDON_TOKEN_PATH).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_of_a_disabled_account_is_refused_on_the_inference_surface() {
+        a_key_follows_its_account("door_inference", Method::GET, "/v1/models").await;
     }
 }

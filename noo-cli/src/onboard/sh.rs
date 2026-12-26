@@ -451,7 +451,7 @@ pub fn run_compose_streamed(ctx: &Ctx, args: &[&str]) -> i32 {
     // `up` (per-container churn) and `pull` (per-layer progress) are worth
     // collapsing; build progress stays live.
     if args.contains(&"up") || args.contains(&"pull") {
-        stream_status_summarised(ctx, cmd)
+        stream_status_summarised(ctx, cmd, None)
     } else {
         stream_status(ctx, cmd)
     }
@@ -777,6 +777,19 @@ pub fn failure_tail(ok: bool, tail: &[String], rerun: &str) -> Vec<String> {
     out
 }
 
+/// What the operator sees of a summarised launcher run: the mark of its
+/// summary lines, and the lines of a failure. `report` is what the launcher
+/// wrote to `NOO_STUCK_REPORT`: a stack that is up except services the GPU
+/// holds is a warning, not a failure. Pure.
+pub fn run_words(code: Option<i32>, report: &str, failed: usize, tail: &[String], rerun: &str) -> (crate::ui::Glyph, Vec<String>) {
+    use crate::ui::Glyph;
+    match crate::commands::gpu_recover::launcher_settled(code, report) {
+        Some(held) if !held.is_empty() => (Glyph::Warn, Vec::new()),
+        Some(_) => (if failed > 0 { Glyph::Err } else { Glyph::Ok }, Vec::new()),
+        None => (Glyph::Err, failure_tail(false, tail, rerun)),
+    }
+}
+
 /// Where a folded run's output goes ([`run_folded`]).
 pub trait FoldSink {
     /// A line the tally did not absorb: it reaches the operator verbatim, on
@@ -874,24 +887,26 @@ pub fn run_folded(mut cmd: Command, every: Duration, sink: &mut dyn FoldSink) ->
 /// [`stream_status`] for a compose-driving command: on the plain console,
 /// and without `--verbose`, the per-container lines collapse into one
 /// summary line. The TUI and `--verbose` keep the live stream unchanged.
-pub fn stream_status_summarised(ctx: &Ctx, cmd: Command) -> i32 {
+/// `report`: the file a launcher names what it left out in ([`run_words`]).
+pub fn stream_status_summarised(ctx: &Ctx, cmd: Command, report: Option<&std::path::Path>) -> i32 {
     if !ctx.ui.inherit_stdio() || ctx.g.verbose {
         return stream_status(ctx, cmd);
     }
     match run_summarised(cmd) {
         Ok((status, tally, tail)) => {
-            let code = status.code().unwrap_or(1);
+            let said = report.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+            let (mark, lines) = run_words(status.code(), &said, tally.failed(), &tail, "re-run with --verbose");
             for s in [tally.pull_summary(), tally.summary()].into_iter().flatten() {
-                if tally.failed() > 0 || code != 0 {
-                    ctx.error(&s);
-                } else {
-                    ctx.success(&s);
+                match mark {
+                    crate::ui::Glyph::Ok => ctx.success(&s),
+                    crate::ui::Glyph::Warn => ctx.warn(&s),
+                    _ => ctx.error(&s),
                 }
             }
-            for l in failure_tail(code == 0, &tail, "re-run with --verbose") {
+            for l in lines {
                 ctx.error(&l);
             }
-            code
+            status.code().unwrap_or(1)
         }
         Err(e) => {
             eprintln!("failed to spawn command: {e}");
@@ -1022,12 +1037,6 @@ pub fn ghcr_logged_in() -> bool {
         .unwrap_or(false)
 }
 
-/// Run a launcher script (`bash scripts/<name> <args>`) with live output.
-/// The services step's dist path delegates the WHOLE launch to
-/// noomesh-start.sh --dist so the dist logic (tag resolution, ghcr login
-/// check, compose overlay) lives in exactly one place. No [`launcher_env`]:
-/// the script IS the launcher and exports that env itself. Dry-run prints
-/// and returns 0.
 /// Does the launcher at `script` take `--recreate`? The CLI runs the
 /// launcher ON DISK, which can be older than this binary: a checkout
 /// (`repo_root` from the cwd), a standalone slice kept at the stack's release
@@ -1038,7 +1047,19 @@ pub(crate) fn launcher_takes_recreate(script: &std::path::Path) -> bool {
     std::fs::read_to_string(script).is_ok_and(|s| s.contains("\n        --recreate)"))
 }
 
+/// Run a launcher script (`bash scripts/<name> <args>`) with live output.
+/// The services step's dist path delegates the WHOLE launch to
+/// noomesh-start.sh --dist so the dist logic (tag resolution, ghcr login
+/// check, compose overlay) lives in exactly one place. No [`launcher_env`]:
+/// the script IS the launcher and exports that env itself. Dry-run prints
+/// and returns 0.
 pub fn run_script_streamed(ctx: &Ctx, script: &str, args: &[&str]) -> i32 {
+    run_script_reporting(ctx, script, args, None)
+}
+
+/// [`run_script_streamed`]; the launcher names the services it left out in
+/// `report` (`NOO_STUCK_REPORT`, scripts/lib-stuck-container.sh).
+pub fn run_script_reporting(ctx: &Ctx, script: &str, args: &[&str], report: Option<&std::path::Path>) -> i32 {
     if ctx.dry_run {
         ctx.dry(&format!("bash scripts/{script} {}", args.join(" ")));
         return 0;
@@ -1052,7 +1073,10 @@ pub fn run_script_streamed(ctx: &Ctx, script: &str, args: &[&str]) -> i32 {
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("NOO_CLI_BIN", exe);
     }
-    stream_status_summarised(ctx, cmd)
+    if let Some(r) = report {
+        cmd.env("NOO_STUCK_REPORT", r);
+    }
+    stream_status_summarised(ctx, cmd, report)
 }
 
 pub fn docker_image_exists(image: &str) -> bool {
@@ -1916,7 +1940,8 @@ mod compose_summary_tests {
 
 #[cfg(test)]
 mod failure_tail_tests {
-    use super::{failure_tail, run_summarised, SUMMARY_TAIL_LINES};
+    use super::{failure_tail, run_summarised, run_words, SUMMARY_TAIL_LINES};
+    use crate::ui::Glyph;
     use std::process::Command;
 
     fn fake(script: &str) -> Command {
@@ -1952,6 +1977,29 @@ mod failure_tail_tests {
         assert_eq!(out[0], "the command printed nothing before it failed");
         let (status, _, tail) = run_summarised(fake("echo fine")).unwrap();
         assert!(failure_tail(status.success(), &tail, "x").is_empty());
+    }
+
+    #[test]
+    fn a_start_held_only_by_the_gpu_is_a_warning_without_a_failure_tail() {
+        let tail = ["last line".to_string()];
+        assert_eq!(run_words(Some(75), "ollama-embed\nbbb gpu\n", 1, &tail, "x"), (Glyph::Warn, Vec::new()));
+    }
+
+    #[test]
+    fn every_other_exit_that_is_not_0_is_a_failure_with_its_tail() {
+        let tail = ["last line".to_string()];
+        let gpu = "ollama-embed\nbbb gpu\n";
+        for (code, report) in [(Some(75), ""), (Some(75), "redis\naaa\n"), (Some(75), "redis\naaa\nollama-embed\nbbb gpu\n"), (Some(1), gpu), (None, gpu)] {
+            let (mark, lines) = run_words(code, report, 0, &tail, "x");
+            assert_eq!(mark, Glyph::Err, "{code:?} {report:?}");
+            assert_eq!(lines, failure_tail(false, &tail, "x"), "{code:?} {report:?}");
+        }
+    }
+
+    #[test]
+    fn a_clean_exit_is_ok_unless_a_container_failed() {
+        assert_eq!(run_words(Some(0), "", 0, &[], "x"), (Glyph::Ok, Vec::new()));
+        assert_eq!(run_words(Some(0), "", 1, &[], "x"), (Glyph::Err, Vec::new()));
     }
 
     /// The ring is bounded: the LAST lines are kept.

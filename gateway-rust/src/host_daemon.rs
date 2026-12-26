@@ -183,9 +183,123 @@ pub async fn newest_backup() -> Option<chrono::DateTime<chrono::Utc>> {
     newest_backup_from(&tokio::fs::read(&path).await.ok()?)
 }
 
+/// One service the launcher left without the GPU (`gpu_degraded` in the
+/// heartbeat): `reason` is `lost` or `held`, `since` unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct GpuLine {
+    pub service: String,
+    pub reason: String,
+    pub since: i64,
+}
+
+/// What a live daemon that has `gpu-recover` says about the GPU services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuFacts {
+    /// When the daemon said it, unix seconds.
+    pub at: i64,
+    pub degraded: Vec<GpuLine>,
+    /// Since when a move of the embedder has not ended (0 = unknown); `None`
+    /// when there is none.
+    pub pending: Option<i64>,
+}
+
+/// The GPU facts in a heartbeat. `None` when it cannot be relied on: stale,
+/// unreadable, or of a daemon without the operation, which does not report
+/// them either. That is not the same as "nothing is degraded".
+pub fn gpu_facts_from(raw: &[u8], now: chrono::DateTime<chrono::Utc>) -> Option<GpuFacts> {
+    #[derive(Deserialize)]
+    struct Pending {
+        #[serde(default)]
+        since: i64,
+    }
+    #[derive(Deserialize)]
+    struct Beat {
+        #[serde(default)]
+        gpu_degraded: Vec<GpuLine>,
+        gpu_recover_pending: Option<Pending>,
+    }
+    let hb: Heartbeat = serde_json::from_slice(raw).ok()?;
+    if !classify(&hb, "gpu-recover", now).will_run() {
+        return None;
+    }
+    let beat: Beat = serde_json::from_slice(raw).ok()?;
+    let at = chrono::DateTime::parse_from_rfc3339(&hb.ts).ok()?.timestamp();
+    Some(GpuFacts { at, degraded: beat.gpu_degraded, pending: beat.gpu_recover_pending.map(|p| p.since) })
+}
+
+/// [`gpu_facts_from`] over the spool's heartbeat file.
+pub async fn gpu_facts() -> Option<GpuFacts> {
+    let path = std::path::Path::new(&spool_dir()).join("hostd.heartbeat.json");
+    gpu_facts_from(&read_small(&path, HEARTBEAT_BYTES).await.ok()?, chrono::Utc::now())
+}
+
+/// Larger than any heartbeat the daemon writes.
+const HEARTBEAT_BYTES: u64 = 1024 * 1024;
+
+/// Read a file of the spool, where a person can put anything: a regular file
+/// of at most `cap` bytes. A link is not followed, and a FIFO is refused
+/// instead of waited for.
+pub async fn read_small(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        let mut out = Vec::new();
+        file.take(cap + 1).read_to_end(&mut out)?;
+        if out.len() as u64 > cap {
+            return Err(std::io::Error::other("larger than expected"));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_small_regular_file_is_read() {
+        let dir = std::env::temp_dir().join(format!("read-small-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, "12345").unwrap();
+        assert_eq!(read_small(&file, 5).await.unwrap(), b"12345");
+        assert!(read_small(&file, 4).await.is_err(), "too large");
+        assert!(read_small(&dir, 5).await.is_err(), "a directory");
+        std::os::unix::fs::symlink(&file, dir.join("link")).unwrap();
+        assert!(read_small(&dir.join("link"), 5).await.is_err(), "a link");
+        let fifo = std::ffi::CString::new(dir.join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read_small(&dir.join("fifo"), 5)).await;
+        assert!(read.expect("a FIFO must not be waited for").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_facts_come_only_from_a_live_daemon_that_has_the_operation() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let beat = |ops: &str, rest: &str| format!(r#"{{"ts":"2026-12-23T10:00:00Z","interval_secs":15,"ops":[{ops}]{rest}}}"#);
+        let full = beat(
+            r#""gpu-recover""#,
+            r#","gpu_degraded":[{"service":"ollama-embed","reason":"lost","since":7}],"gpu_recover_pending":{"service":"ollama-embed","since":9}"#,
+        );
+        let f = gpu_facts_from(full.as_bytes(), at).expect("a live daemon with the operation");
+        assert_eq!(f.degraded, [GpuLine { service: "ollama-embed".into(), reason: "lost".into(), since: 7 }]);
+        assert_eq!(f.pending, Some(9));
+        assert_eq!(f.at, at.timestamp());
+        let none = gpu_facts_from(beat(r#""gpu-recover""#, "").as_bytes(), at).expect("nothing recorded is an answer");
+        assert!(none.degraded.is_empty() && none.pending.is_none());
+        assert_eq!(gpu_facts_from(beat(r#""backup""#, "").as_bytes(), at), None, "a daemon without the operation says nothing");
+        assert_eq!(gpu_facts_from(full.as_bytes(), at + chrono::Duration::minutes(5)), None, "a stale heartbeat says nothing");
+        assert_eq!(gpu_facts_from(b"{", at), None);
+    }
 
     fn hb(ts: &str, ops: &[&str]) -> Heartbeat {
         Heartbeat {

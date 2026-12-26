@@ -26,6 +26,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tests.test_launcher_held_container import HUNG, Install, private_rundir
+
 ROOT = Path(__file__).resolve().parent.parent
 TAG = "v0.6.11"
 PREV = "v0.6.10"
@@ -121,6 +123,7 @@ exit 0
 FAKE_NOO = """#!/bin/sh
 case "$1 $2 $3" in
   "config launch-render addons") printf 'rhold=1\\nother_addon=1\\n'; exit 0 ;;
+  "config launch-render monitoring") echo "${FAKE_MONITORING:-}"; exit 0 ;;
 esac
 case "$1 $2" in
   "addons launch-pins") echo "$*" >> "$NOOLOG"; printf '%s' "$FAKE_PINS"; exit 0 ;;
@@ -197,11 +200,13 @@ def _restart(tmp: Path, lock: str, pins: str = PINS, rhold_overlay: str = RHOLD_
     env = {
         "PATH": f"{bindir}:{os.environ['PATH']}",
         "HOME": str(tmp),
+        "NOO_NVIDIA_SMI_PATHS": "",
         "LOGF": str(tmp / "log"),
         "ENVDUMP": str(tmp / "env-at-up"),
         "UPARGS": str(tmp / "up-args"),
         "NOOLOG": str(tmp / "noo-log"),
         "NOO_CLI_BIN": str(bindir / "noo"),
+        "NOO_SECRET_RUNDIR": private_rundir(),
         "FAKE_PINS": pins,
         "RUNNING": str(tmp / "running"),
         "FAKE_SERVICES_NEED_PROFILE": "1" if need_profile else "",
@@ -294,6 +299,82 @@ def test_the_start_launcher_stops_refused_addons_and_says_what_did_not_start() -
         assert src.count("addons_stop_disabled") == 1, f"{name} handles a declared-off add-on once, before the up"
     assert 'ui_close_warned "Services started WITHOUT add-on(s)' in start
     assert "    addons_report_refused\n" in start
+
+
+# In front of the fake docker: a leftover Grafana container it cannot stop, and
+# a `compose ps` of the voice services that fails.
+CLEANUP_FAILS = """#!/bin/sh
+case " $* " in
+  " stop gf0000000088 "|" rm gf0000000088 "|*" ps -q whisper piper ") exit 1 ;;
+esac
+exec "${0%/*}/docker.fake" "$@"
+"""
+
+
+def _start_with_rhold_running(tmp: Path, *, gpu_bad: str = "", held: bool = False, cleanup_fails: bool = False):
+    """`noomesh-start.sh` on an install whose earlier start left rhold's
+    container, against the stateful fake docker; rhold's pin is refused now."""
+    left = {"id": "rh0000000099", "name": "noo-rhold", "service": "noo-rhold", "project": "noomesh", "status": "running"}
+    grafana = {"id": "gf0000000088", "name": "noo-grafana", "service": "grafana", "project": "noomesh", "status": "running"}
+    ins = Install(tmp, held=held, extra_containers=[left, grafana] if cleanup_fails else [left])
+    (ins.bin / "noo").write_text(FAKE_NOO)
+    # A card that answers, so the embedder is asked to start with the GPU.
+    (ins.bin / "nvidia-smi").write_text("#!/bin/sh\necho 0\n")
+    (ins.bin / "nvidia-smi").chmod(0o755)
+    if cleanup_fails:
+        (ins.bin / "docker").rename(ins.bin / "docker.fake")
+        (ins.bin / "docker").write_text(CLEANUP_FAILS)
+        (ins.bin / "docker").chmod(0o755)
+    (ins.work / "noomesh.yaml").write_text("compose_env: {}\naddons:\n  rhold: true\n")
+    (ins.work / "addons" / "rhold").mkdir(parents=True)
+    (ins.work / "addons" / "rhold" / "docker-compose.yml").write_text(RHOLD_OVERLAY)
+    (ins.work / "stack.lock").write_text(_lock())
+    (ins.work / ".env").write_text((ins.work / ".env").read_text() + f"NOO_INSTALL_MODE=dist\nNOO_IMAGE_TAG={TAG}\n")
+    p, calls, _ = ins.run("noomesh-start.sh", env={
+        "FAKE_PINS": PINS.splitlines()[0] + "\n", "NOOLOG": str(tmp / "noo-log"), "FAKE_GPU_BAD": gpu_bad,
+        "FAKE_MONITORING": "lean" if cleanup_fails else ""})
+    status = {c["name"]: c["status"] for c in ins.state()["containers"]}
+    return p, calls, status
+
+
+def test_a_start_held_by_the_gpu_still_stops_and_names_a_refused_addon(tmp_path: Path) -> None:
+    """`noo upgrade` goes on from this exit: what the start refused must be
+    stopped and said before it."""
+    p, calls, status = _start_with_rhold_running(tmp_path, gpu_bad="ollama-embed")
+    out = p.stdout + p.stderr
+    assert p.returncode == 75, out
+    assert (tmp_path / "report").read_text().splitlines() == ["ollama-embed", f"{HUNG} gpu"], out
+    assert status["noo-ollama-embed"] == "created", status
+    assert status["noo-rhold"] == "exited", (status, calls)
+    assert status["noo-gateway"] == "running", status
+    assert "Services started WITHOUT add-on(s) rhold: refused, NOT running" in out, out
+    assert "REFUSED add-on rhold:" in out.rsplit("Services started WITHOUT", 1)[1], "the reason is repeated at the end"
+
+
+def test_a_start_with_a_container_docker_does_not_answer_for_stops_a_refused_addon_too(tmp_path: Path) -> None:
+    p, calls, status = _start_with_rhold_running(tmp_path, held=True)
+    out = p.stdout + p.stderr
+    assert p.returncode == 75, out
+    assert status["noo-rhold"] == "exited", (status, calls)
+    assert "Services started WITHOUT add-on(s) rhold: refused, NOT running" in out, out
+
+
+def test_a_cleanup_that_fails_does_not_replace_the_exit_of_a_held_start(tmp_path: Path) -> None:
+    """75 with its report names what is held; a leftover that cannot be
+    removed is said beside it."""
+    p, calls, status = _start_with_rhold_running(tmp_path, held=True, cleanup_fails=True)
+    out = p.stdout + p.stderr
+    assert p.returncode == 75, out
+    assert (tmp_path / "report").read_text().splitlines()[0] == "ollama-embed", out
+    assert "could not remove the grafana container" in out, out
+    assert status["noo-rhold"] == "exited", (status, calls)
+
+
+def test_a_cleanup_that_fails_still_stops_a_start_that_held_nothing(tmp_path: Path) -> None:
+    p, _, _ = _start_with_rhold_running(tmp_path, cleanup_fails=True)
+    out = p.stdout + p.stderr
+    assert p.returncode not in (0, 75), out
+    assert "ERROR: the launcher stopped (exit 1) at lib-config.sh" in p.stderr, out
 
 
 def _running(tmp: Path) -> set[str]:

@@ -110,7 +110,8 @@ func usage() {
         supports. Non-zero exit when it is dead or stale.
 
   noo-hostd drain [--root DIR]
-        Process any pending commands once, then exit.
+        Process any pending commands once, then exit. A gpu-recover is waited
+        for.
 
   noo-hostd uninstall [--system]
 
@@ -271,6 +272,7 @@ func cmdDrain(argv []string) error {
 	}
 	defer closeLog()
 	e.ScanOnce(context.Background())
+	e.WaitGPURecover()
 	return nil
 }
 

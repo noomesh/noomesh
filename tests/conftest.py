@@ -55,6 +55,9 @@ def _path_without_host_nvidia_smi(path: str) -> str:
 
 
 os.environ["PATH"] = _path_without_host_nvidia_smi(os.environ.get("PATH", ""))
+# The launchers also look beside PATH (lib-compose.sh _noo_nvidia_smi_path):
+# empty = PATH only. A test that builds its own environment sets it there.
+os.environ["NOO_NVIDIA_SMI_PATHS"] = ""
 
 
 @pytest.fixture

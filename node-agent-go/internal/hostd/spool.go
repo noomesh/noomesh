@@ -94,7 +94,7 @@ type Rollback struct {
 
 // Result is written back beside the command as <name>.result.json.
 //
-// Status is "done" for ordinary ops. Detached ops (stack-rebuild) write
+// Status is "done" for ordinary ops. Detached ops (stack-rebuild, gpu-recover) write
 // "running" immediately and overwrite with "done"/"failed" when the detached
 // job finishes, so a caller polling the file can tell "still going" from
 // "finished successfully".
@@ -119,6 +119,9 @@ type Result struct {
 	// ("copied 3 artifact(s) to dir:/mnt/x", "FAILED: ...", "declined ...",
 	// "not configured ..."), so the run's text can state it. Only `backup`.
 	Offsite string `json:"offsite,omitempty"`
+	// GPURecover is what gpu-recover did, service by service. Only that op, and
+	// only in its final result.
+	GPURecover *GPURecoverResult `json:"gpu_recover,omitempty"`
 }
 
 // Heartbeat is published to <spool>/hostd.heartbeat.json on a fixed interval.
@@ -168,6 +171,14 @@ type Heartbeat struct {
 	// daemon last judged it (fetch_rearm.go). macOS worker only; absent
 	// elsewhere, before the first check, and on older daemons.
 	FetchJob *FetchJobFact `json:"fetch_job,omitempty"`
+	// GPUDegraded is the launcher's record of services running without the GPU
+	// they want (gpu_recover.go), read each beat. Controller mode only; absent
+	// when nothing is recorded and on older daemons, which also lack the
+	// gpu-recover op.
+	GPUDegraded []GPUDegraded `json:"gpu_degraded,omitempty"`
+	// GPURecoverPending is a gpu-recover move of the embedder that has not
+	// ended, read each beat. Controller mode only; absent when there is none.
+	GPURecoverPending *GPUPending `json:"gpu_recover_pending,omitempty"`
 }
 
 // HeartbeatFile is the fixed name callers look for. It is not a <name>.cmd

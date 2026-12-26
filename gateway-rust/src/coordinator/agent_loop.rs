@@ -2174,6 +2174,9 @@ async fn send_llm_with_fallback<R: HarnessRuntime, S: crate::websocket::TurnSink
         let mut span =
             crate::request_trace::backend_span(&backend.backend_type, &backend.model, &url, crate::request_trace::SpanEnd::Headers);
         let req = crate::request_trace::propagate(req, span.as_ref());
+        // Open until this attempt's headers; the caller opens it again for
+        // the body, on the backend that answered.
+        let _call = super::classes::OpenCall::open(&backend.url, &backend.backend_type);
         // The turn deadline, not the client's fixed backend timeout (#177).
         let mut restart: Option<std::time::Duration> = None;
         let failure = match req.json(&body).timeout(remaining).send().await {
@@ -2869,6 +2872,8 @@ async fn run_streaming_on_bound<R: HarnessRuntime, S: crate::websocket::TurnSink
                 break;
             }
         };
+        // Open until the answer is read (a `break` closes it too).
+        let call = super::classes::OpenCall::open(&backend.url, &backend.backend_type);
 
         // Read SSE stream, accumulate content + tool calls, stream tokens to WebSocket
         let mut full_content = String::new();
@@ -3149,6 +3154,7 @@ async fn run_streaming_on_bound<R: HarnessRuntime, S: crate::websocket::TurnSink
             }
             if stream_failed { break; }
         }
+        drop(call);
         if let Some(why) = unreadable_stream(events_read, &body_head, stream_cut.is_some() || hit_deadline || stream_failed) {
             // Fail loud (P3): a body with nothing readable in it is the
             // backend's error, not an empty answer to save and nudge (i411).
@@ -4159,6 +4165,8 @@ async fn run_inner_bound<R: HarnessRuntime>(
             }
         };
         let use_streaming = super::backend::wire_format(&backend) == "openai";
+        // Open until the answer is read (a `break` closes it too).
+        let mut call = super::classes::OpenCall::open(&backend.url, &backend.backend_type);
 
         let (assistant_msg, content, mut tool_calls) = if use_streaming {
             // The non-streaming loop: nothing of this answer has reached the
@@ -4183,6 +4191,7 @@ async fn run_inner_bound<R: HarnessRuntime>(
                         Ok(r) => r,
                         Err(e) => break Err(e),
                     };
+                    call = super::classes::OpenCall::open(&backend.url, &backend.backend_type);
                     continue;
                 }
                 break Ok(s);
@@ -4286,6 +4295,7 @@ async fn run_inner_bound<R: HarnessRuntime>(
             let calls = tools::parse_tool_calls(&message);
             (msg, content, calls)
         };
+        drop(call);
 
         usage.total_latency_ms += iter_start.elapsed().as_millis() as u64;
         super::note_loop_used(&backend.model, &backend.backend_type, usage.prompt_tokens, usage.completion_tokens);

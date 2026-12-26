@@ -75,13 +75,15 @@ async def llm_call(
     max_tokens: int = 1024,
     json_mode: bool = False,
     timeout: float = 120.0,
+    gateway_url: Optional[str] = None,
 ) -> Any:
     """One narrow completion. Returns str, or parsed JSON when json_mode.
 
     ``model`` picks the backend (e.g. the 26B on host8 for synthesis, the 12B
     on the controller for extraction); None uses the cluster default.
     ``json_mode`` requests structured output and returns the parsed object,
-    repairing loosely-formatted responses.
+    repairing loosely-formatted responses. ``gateway_url`` names the gateway;
+    None uses this container's own (``_gateway_url``).
     """
     from ..cluster.cluster_auth import internal_gateway_headers
 
@@ -109,7 +111,7 @@ async def llm_call(
     hc = default_http_context()
     async with httpx.AsyncClient(timeout=timeout, verify=hc.verify, cert=hc.cert) as client:
         r = await client.post(
-            f"{_gateway_url()}/v1/chat/completions",
+            f"{(gateway_url or _gateway_url()).rstrip('/')}/v1/chat/completions",
             json=body,
             headers=internal_gateway_headers("pipeline"),
         )

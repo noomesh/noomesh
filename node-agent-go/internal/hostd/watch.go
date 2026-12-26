@@ -52,9 +52,13 @@ func (e *Engine) Run(ctx context.Context, poll, heartbeat time.Duration) error {
 
 	e.writeHeartbeat(started, heartbeat)
 	// Reboot path for the RAM-backed secret files (boot.go).
-	if e.RestoreOnBoot {
-		go e.BootRestore(ctx)
-	}
+	// An embedder left between two containers is started after it.
+	go func() {
+		if e.RestoreOnBoot {
+			e.BootRestore(ctx)
+		}
+		e.gpuReplayLoop(ctx)
+	}()
 	hbTicker := time.NewTicker(heartbeat)
 	defer hbTicker.Stop()
 	pollTicker := time.NewTicker(poll)
@@ -95,6 +99,8 @@ func (e *Engine) writeHeartbeat(started string, interval time.Duration) {
 	hb.FetchJob = e.fetchJobFact()
 	if e.Mode != ModeWorker {
 		hb.Backup = CollectBackupFacts(BackupDir())
+		hb.GPUDegraded = e.gpuDegraded()
+		hb.GPURecoverPending = e.gpuPending()
 	}
 	if err := writeJSONAtomic(filepath.Join(e.Spool, HeartbeatFile), hb); err != nil {
 		// Log, do not exit. A spool that briefly cannot be written (the bind

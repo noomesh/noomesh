@@ -287,7 +287,7 @@ mod tests {
     const KEY: &[u8] = b"test-key";
 
     fn key(name: &str, user: Option<&str>) -> Consumer {
-        Consumer { name: name.into(), scopes: vec![], rpm_limit: None, user: user.map(str::to_string), user_scopes: vec![], user_role: None, key_id: None }
+        Consumer { name: name.into(), scopes: vec![], rpm_limit: None, user: user.map(str::to_string), user_scopes: vec![], user_role: None, key_id: None, account_disabled: false }
     }
 
     #[test]

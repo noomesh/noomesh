@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -59,6 +60,69 @@ func TestResolveNvidiaSmi(t *testing.T) {
 	// Nothing anywhere: bare name, so exec fails the way it always did.
 	if got = resolveNvidiaSmi(notFound, statNone); got != "nvidia-smi" {
 		t.Fatalf("no binary: got %q", got)
+	}
+}
+
+// Which file of the built-in places is taken: the first one that is regular
+// and executable, in the order of the list.
+func TestResolveNvidiaSmiPlaces(t *testing.T) {
+	const wsl, usr, local, opt = "/usr/lib/wsl/lib/nvidia-smi", "/usr/bin/nvidia-smi",
+		"/usr/local/bin/nvidia-smi", "/opt/nvidia/bin/nvidia-smi"
+	for _, c := range []struct {
+		name  string
+		files map[string]os.FileMode
+		want  string
+	}{
+		{"all four: the first", map[string]os.FileMode{wsl: 0o755, usr: 0o755, local: 0o755, opt: 0o755}, wsl},
+		{"the last three: the second", map[string]os.FileMode{usr: 0o755, local: 0o755, opt: 0o755}, usr},
+		{"the last two: the third", map[string]os.FileMode{local: 0o755, opt: 0o755}, local},
+		{"only the last", map[string]os.FileMode{opt: 0o755}, opt},
+		{"no execute bit: the next place", map[string]os.FileMode{wsl: 0o644, local: 0o755}, local},
+		{"no execute bit anywhere: the bare name", map[string]os.FileMode{wsl: 0o644, usr: 0o600}, "nvidia-smi"},
+		{"a directory: the next place", map[string]os.FileMode{wsl: os.ModeDir | 0o755, opt: 0o755}, opt},
+		{"one execute bit is enough", map[string]os.FileMode{usr: 0o654}, usr},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := resolveNvidiaSmi(
+				func(string) (string, error) { return "", errors.New("not in PATH") },
+				func(p string) (os.FileInfo, error) {
+					if mode, ok := c.files[p]; ok {
+						return fakeFileInfo{mode: mode}, nil
+					}
+					return nil, os.ErrNotExist
+				},
+			)
+			if got != c.want {
+				t.Fatalf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// The places are fixed: the launcher's NOO_NVIDIA_SMI_PATHS adds none here,
+// whether it names an executable file or the directory it is in. Only the
+// test's own directory is looked at on disk, so a real nvidia-smi on the
+// machine is not found.
+func TestResolveNvidiaSmiTakesNoPlaceFromTheEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "nvidia-smi")
+	if err := os.WriteFile(file, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{file, dir, dir + " " + file} {
+		t.Setenv("NOO_NVIDIA_SMI_PATHS", value)
+		got := resolveNvidiaSmi(
+			func(string) (string, error) { return "", errors.New("not in PATH") },
+			func(p string) (os.FileInfo, error) {
+				if p == dir || filepath.Dir(p) == dir {
+					return os.Stat(p)
+				}
+				return nil, os.ErrNotExist
+			},
+		)
+		if got != "nvidia-smi" {
+			t.Fatalf("NOO_NVIDIA_SMI_PATHS=%q: got %q", value, got)
+		}
 	}
 }
 

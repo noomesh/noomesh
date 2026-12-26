@@ -117,7 +117,6 @@ SKIP_PARTS = {"target", "node_modules", ".git", "__pycache__", "tests"}
 ALLOWED = {
     "packages/noo-gateway-client/src/noo_gateway/settings.py": "the REFUSAL: raises on verify=False",
     # Source that only DISCUSSES the idiom in comments:
-    "src/noomesh/cluster/model_catalog.py": "comment: NEVER verify=False",
     "src/noomesh/gateway/deps.py": "docstring recounting the removed check_hostname = False",
     "noo-cli/src/onboard/sh.rs": "comment quoting the old Python verify=False",
     "noo-cli/src/commands/security_local.rs": "comments quoting the old Python verify=False",

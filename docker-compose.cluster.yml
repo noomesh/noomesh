@@ -1906,6 +1906,13 @@ services:
       # on this same ollama also gets this many slots (KV x N): set
       # OLLAMA_EMBED_NUM_PARALLEL=1 on a box whose chat model is tight on VRAM.
       - OLLAMA_NUM_PARALLEL=${OLLAMA_EMBED_NUM_PARALLEL:-4}
+      # No GPU unless docker-compose.gpu-embed.yml is composed (it sets
+      # `all`). The image's own env asks for every GPU, which is a real
+      # request wherever nvidia is Docker's default runtime. `void`, not
+      # `none`: with `void` the NVIDIA runtime behaves as runc and never
+      # opens the driver, while `none` hides the devices but still sets up
+      # the driver's libraries, which a driver without its card cannot answer.
+      - NVIDIA_VISIBLE_DEVICES=void
     volumes:
       - ollama-embed-data:/home/nonroot/.ollama
     # In its door's network namespace (door generation 3): no network of

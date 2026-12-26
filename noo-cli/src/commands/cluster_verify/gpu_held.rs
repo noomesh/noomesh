@@ -73,6 +73,15 @@ pub(crate) fn scan(docker: DockerRun, prefix: &str) -> Result<(Vec<Held>, bool),
     Ok((held, cpu_embed_running))
 }
 
+/// Who embeds while `ollama-embed` is held.
+pub(crate) fn embed_note(cpu_embed_running: bool) -> &'static str {
+    if cpu_embed_running {
+        "the CPU embedder (ollama-embed-cpu) takes the embeddings meanwhile"
+    } else {
+        "no CPU embedder runs, so embeddings are on the mesh only (profile embed-cpu adds one)"
+    }
+}
+
 /// The `GPU services` row from one [`scan`].
 pub(crate) fn row(found: Result<(Vec<Held>, bool), String>, prefix: &str) -> Check {
     match found {
@@ -86,11 +95,8 @@ pub(crate) fn row(found: Result<(Vec<Held>, bool), String>, prefix: &str) -> Che
                 .join("; ");
             let embedder = v.iter().any(|h| matches!(service_of(&h.container, prefix), "ollama-embed" | "ollama"));
             if embedder {
-                detail.push_str(if cpu_embed {
-                    "; the CPU embedder (ollama-embed-cpu) takes the embeddings meanwhile"
-                } else {
-                    "; no CPU embedder runs, so embeddings are on the mesh only (profile embed-cpu adds one)"
-                });
+                detail.push_str("; ");
+                detail.push_str(embed_note(cpu_embed));
             }
             fail(NAME, detail, "reboot this host (a GPU driver fault clears with it), then `noo stack start`")
         }

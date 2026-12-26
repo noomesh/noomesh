@@ -547,6 +547,17 @@ where
     .map(|_| ())
 }
 
+/// Lock an account for `minutes` from now.
+#[cfg(test)]
+pub(crate) async fn lock_for_test(db: &sqlx::PgPool, username: &str, minutes: i32) {
+    sqlx::query("UPDATE noo_users SET locked_until = now() + make_interval(mins => $2) WHERE username = $1")
+        .bind(username)
+        .bind(minutes)
+        .execute(db)
+        .await
+        .expect("lock");
+}
+
 /// Reset the failure counter and lockout, stamp `last_login_at`.
 pub async fn record_successful_login<'e, E>(db: E, username: &str) -> Result<(), sqlx::Error>
 where

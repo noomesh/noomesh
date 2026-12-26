@@ -486,8 +486,8 @@ async fn native_inference_inner(
     }
     if unmet.is_some() || req.context == Some(false) {
         // Raw model call as this user. Auth lane is the
-        // route's own (a user-door JWT opens it); the `chat` consumer scope
-        // gates the `/v1/*` surface, not this one.
+        // route's own: a person's session opens it, and the auth layer asks an
+        // exchanged add-on token for its key's `chat` scope.
         let actor_sub = actor.as_ref().map(|Extension(a)| a.0.as_str());
         let (_, usage_actor) = bind_identity(
             actor_sub,
@@ -788,6 +788,7 @@ pub(crate) async fn chat_completion_on_node(
     // 240s: edge nodes are slow — host9 (gemma-4-E2B on a Pi) needs
     // ~40s for even one-word replies, so 60s failed any real prompt
     // with a misleading "backend unreachable" (reqwest timeout).
+    let _call = crate::coordinator::classes::OpenCall::open(base_url, backend_type);
     let mut span = crate::request_trace::backend_span(backend_type, model, &url, crate::request_trace::SpanEnd::Body);
     let req = crate::node_link::backend_request(reqwest::Method::POST, &url, backend_type)
         .json(&body)
@@ -1437,8 +1438,7 @@ fn default_stream_channel() -> String { "api".to_string() }
 /// It lives under `/api/inference` on purpose: every gate keyed on that
 /// prefix (`CHAT_QUERY_PREFIXES`, `USER_READ_PREFIXES`) applies unchanged,
 /// a kiosk key is refused (no inference path is on its list), and an add-on
-/// token is a consumer only on `/v1/` and `/api/external/`, so here it is
-/// its user, exactly as on `/api/inference`.
+/// token needs its key's `chat` scope, exactly as on `/api/inference`.
 pub(crate) const CHAT_STREAM_PATH: &str = "/api/inference/chat";
 
 #[derive(Debug, Deserialize)]
@@ -1749,6 +1749,7 @@ async fn native_inference_stream(
     // Add X-Noo-Backend hint for node-agent proxy URLs.
     let mut span =
         crate::request_trace::backend_span(&backend.backend_type, &backend.model, &url, crate::request_trace::SpanEnd::Stream);
+    let call = crate::coordinator::classes::OpenCall::open(&backend.url, &backend.backend_type);
     let req = crate::node_link::backend_stream(reqwest::Method::POST, &url, &backend.backend_type)
         .json(&body);
     let req = crate::request_trace::propagate(req, span.as_ref());
@@ -1775,8 +1776,8 @@ async fn native_inference_stream(
                 chat_counters: None,
             };
             let stream = crate::usage::tap_stream(resp.bytes_stream(), usage_ctx);
-            // The backend span ends with the stream it answered.
-            let body = Body::from_stream(crate::request_trace::hold_until_dropped(stream, span));
+            // The backend span, and the open call, end with the stream it answered.
+            let body = Body::from_stream(call.hold(crate::request_trace::hold_until_dropped(stream, span)));
 
             axum::response::Response::builder()
                 .status(200)
@@ -1833,6 +1834,7 @@ mod identity_tests {
             user_scopes: Vec::new(),
             user_role: None,
             key_id: None,
+            account_disabled: false,
         }
     }
 
@@ -1964,6 +1966,7 @@ mod responses_route_tests {
             user_scopes: Vec::new(),
             user_role: None,
             key_id: None,
+            account_disabled: false,
         };
         assert!(!c.has_scope("chat"));
         let resp = forbidden_v1("chat");

@@ -60,6 +60,9 @@
 
 NOO_EXIT_STACK_PARTIAL=75
 NOO_ISOLATED_SERVICES=""
+# The held services whose reason is the GPU (a subset of NOO_ISOLATED_SERVICES),
+# for the launcher's record (lib-compose.sh compose_record_gpu).
+NOO_GPU_HELD_SERVICES=""
 # Seconds one probe of one container may take before it is asked again, and
 # how long the second, longer probe waits (a slow Docker is not a stuck one).
 NOO_DOCKER_PROBE_SECS="${NOO_DOCKER_PROBE_SECS:-10}"
@@ -76,12 +79,32 @@ NOO_EXCLUDED_SERVICES=""   # services compose would touch the held one through
 NOO_PROBE_DONE=""          # 1 once noo_hold_hung ran for this launch
 _NOO_CFG_JSON=""
 
+# _noo_bounded_interrupted <dir> — INT/TERM while _noo_bounded waits: the child
+# has a session of its own, so the signal did not reach it. Its group gets TERM,
+# and KILL a second later; then the temp dir goes.
+_noo_bounded_interrupted() {
+    local d="$1" child="" i=0
+    trap '' INT TERM
+    # The pid is written right after the start: wait for it a moment.
+    while [ ! -s "$d/pid" ] && [ ! -f "$d/rc" ] && [ "$i" -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+    [ -f "$d/rc" ] || child="$(cat "$d/pid" 2>/dev/null)"
+    if [ -n "$child" ]; then
+        kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null
+        i=0
+        while kill -0 -- "-$child" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+        kill -KILL -- "-$child" 2>/dev/null
+        kill -KILL "$child" 2>/dev/null
+    fi
+    rm -rf "$d"
+}
+
 # _noo_bounded <secs> cmd args... — run cmd with a deadline that HOLDS (the
 # same shape as _noo_nvidia_smi_bounded in lib-compose.sh: the child runs in
 # the background with its output in files, nothing waits on it past the
 # deadline). Prints cmd's stdout, its stderr on stderr, and returns its
 # status; 124 = no answer in time (the child's whole group is sent KILL and
-# left; it may never die). The temp dir is removed on every path, and on
+# left; it may never die). INT/TERM while waiting end the child as well. It does not get fd 9, the compose lock: the
+# caller holds it, and a child left behind must not. The temp dir is removed on every path, and on
 # INT/TERM while waiting.
 _noo_bounded() {
     local secs="$1" d ticks rc child sub oldint oldterm
@@ -91,7 +114,7 @@ _noo_bounded() {
     d="$(mktemp -d "${TMPDIR:-/tmp}/noo-bounded.XXXXXX" 2>/dev/null)" || { echo "noo: no temp dir for a bounded call to docker (TMPDIR=${TMPDIR:-/tmp}); not running it unbounded" >&2; return 125; }
     oldint="$(trap -p INT)"; oldterm="$(trap -p TERM)"
     # shellcheck disable=SC2064
-    trap "rm -rf '$d'; exit 143" INT TERM
+    trap "_noo_bounded_interrupted '$d'; exit 143" INT TERM
     (
         if command -v setsid >/dev/null 2>&1; then
             setsid "$@" >"$d/out" 2>"$d/err" </dev/null &
@@ -102,7 +125,7 @@ _noo_bounded() {
         echo "$child" >"$d/pid"
         wait "$child"
         echo "$?" >"$d/rc.tmp" && mv "$d/rc.tmp" "$d/rc"
-    ) >/dev/null 2>&1 </dev/null &
+    ) >/dev/null 2>&1 </dev/null 9>&- &
     sub=$!
     ticks=$((secs * 10))
     while [ ! -f "$d/rc" ] && [ "$ticks" -gt 0 ]; do
@@ -129,6 +152,51 @@ _noo_bounded() {
     [ -n "$oldterm" ] && eval "$oldterm"
     [ "$rc" -eq 124 ] || wait "$sub" 2>/dev/null
     return "$rc"
+}
+
+# noo_docker_has_nvidia — does Docker have the NVIDIA container runtime?
+# 0 = yes, 1 = no (or `docker info` failed), 2 = not known, said here; the
+# caller stops on 2. Not known: no answer within NOO_DOCKER_REPROBE_SECS and
+# then, asked once more, within three times that (`docker info` is slow on a
+# loaded host); `docker info` ended by a signal; or no temp dir to bound the
+# call with.
+# An interrupt stops the launcher. An INT to its process group ends this shell
+# while it reads $(...). When only the call was ended (130 or 143: the subshell
+# that waits, or `docker info` itself), this shell sends itself the INT, so the
+# launcher ends the same way.
+noo_docker_has_nvidia() {
+    local rt rc secs="$NOO_DOCKER_REPROBE_SECS" longer=$((NOO_DOCKER_REPROBE_SECS * 3))
+    while :; do
+        rc=0
+        rt="$(_noo_bounded "$secs" docker info --format '{{json .Runtimes}}' 2>/dev/null)" || rc=$?
+        [ "$rc" -eq 124 ] && [ "$secs" -ne "$longer" ] || break
+        echo "  Docker is slow to answer \`docker info\`; waiting up to $longer s more" >&2
+        secs="$longer"
+    done
+    case "$rc" in
+        124) ui_failed "Docker did not answer \`docker info\` within ${NOO_DOCKER_REPROBE_SECS} s, nor within $longer s more. Try again once Docker answers (systemctl status docker)."; return 2 ;;
+        125) ui_failed "No temp dir (TMPDIR=${TMPDIR:-/tmp}) to ask Docker for its runtimes with."; return 2 ;;
+        130|143) kill -INT "$$" ;;
+    esac
+    if [ "$rc" -ge 128 ]; then
+        ui_failed "\`docker info\` was ended by a signal (exit $rc)."
+        return 2
+    fi
+    case "$rt" in *nvidia*) return 0 ;; esac
+    return 1
+}
+
+# noo_cleanup_keeping_75 cmd args... — run a cleanup that follows the `up`.
+# After an `up` that left a container out ($_up_rc is 75) a cleanup that fails
+# is said and does not take the place of that exit, which names what is held.
+# After any other `up` its failure is the caller's: under `set -e` it stops the
+# launcher, elsewhere the caller takes the status.
+noo_cleanup_keeping_75() {
+    if [ "${_up_rc:-0}" -eq "$NOO_EXIT_STACK_PARTIAL" ]; then
+        "$@" || echo "WARNING: $1 did not finish (exit $?)" >&2
+    else
+        "$@"
+    fi
 }
 
 # What stops working while a service is down, in the operator's words.
@@ -646,12 +714,19 @@ _stuck_failure_ids() {
     grep -oE 'cannot stop container: [0-9a-f]{12,64}' "$1" | awk '{print $NF}' | sort -u
 }
 
-# _gpu_failure_ids <docker compose args before `up`> — the project's
-# containers that never started because the GPU did not answer: still
-# Created, with a GPU device error in .State.Error. Empty when none is.
+# _gpu_failure_ids "<services>" <docker compose args before `up`> — the
+# containers of the services THIS run started that never started because the
+# GPU did not answer: still Created, with a GPU device error in .State.Error.
+# Empty when none is; an empty "<services>" judges every one. `compose ps`
+# also lists containers of services outside this run (another profile, scaled
+# to 0), and one of those can carry a GPU error from an earlier start: it says
+# nothing about this one.
 _gpu_failure_ids() {
-    local id st
+    local id st svc run=" $1 "
+    shift
     for id in $(docker "$@" ps -aq 2>/dev/null); do
+        svc="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.service" }}' "$id" 2>/dev/null)"
+        [ "$run" = "  " ] || case "$run" in *" $svc "*) ;; *) continue ;; esac
         st="$(docker inspect -f '{{.State.Status}} {{.State.Error}}' "$id" 2>/dev/null)"
         case "$st" in created\ *|exited\ *) ;; *) continue ;; esac
         printf '%s\n' "$st" | grep -qE "$_NOO_GPU_START_ERROR" && printf '%s\n' "$id"
@@ -665,6 +740,7 @@ _gpu_failure_ids() {
 noo_compose_up_isolating_stuck() {
     local errf rc
     [ "${NOO_PROBE_DONE:-}" = 1 ] || NOO_ISOLATED_SERVICES=""
+    NOO_GPU_HELD_SERVICES=""
     errf="$(mktemp)" || { docker "$@"; return $?; }
 
     # Split the args at `up`: base = compose + files + profiles.
@@ -681,7 +757,7 @@ noo_compose_up_isolating_stuck() {
     # One round per failure: a second GPU service (the exporter, a second
     # backend) can fail the retry the same way. Bounded: the services held
     # by name only grow.
-    local isolated="" round ids id gpu name svc why all
+    local isolated="" round ids id gpu name svc why all started="" out
     if [ "$seen_up" = 1 ]; then
         # Ask about every container first (the 2026-11-25 shape: no error to
         # read, Docker simply never answers about one of them). A caller that
@@ -721,7 +797,18 @@ noo_compose_up_isolating_stuck() {
         gpu=0
         ids="$(_stuck_failure_ids "$errf")"
         if [ -z "$ids" ] && grep -qE "$_NOO_GPU_START_ERROR" "$errf" 2>/dev/null; then
-            ids="$(_gpu_failure_ids "${base[@]}")"
+            # The services this run starts: the launcher's own set, else every
+            # one compose renders; minus those scaled to 0 and those held.
+            # A compose that cannot list them leaves no set to judge by: then
+            # every container of the project counts (an empty list).
+            started=""
+            out=" $(_noo_scaled_out "${upflags[@]}" | tr '\n' ' ') "
+            for svc in ${NOO_STACK_ACTIVE_SERVICES:-$(docker "${base[@]}" config --services 2>/dev/null)}; do
+                started="${started:- }"
+                case "$out $isolated " in *" $svc "*) continue ;; esac
+                started="$started $svc"
+            done
+            ids="$(_gpu_failure_ids "$started" "${base[@]}")"
             gpu=1
         fi
         [ -n "$ids" ] || { rm -f "$errf"; return "$rc"; }
@@ -743,6 +830,7 @@ noo_compose_up_isolating_stuck() {
                 ui_failed "${name:-$id} ($svc) is stuck: its process will not exit (kill -9 and docker restart cannot clear it); a reboot of this host clears it. Starting everything else."
             fi
             isolated="${isolated:+$isolated }$svc"
+            [ "$gpu" = 0 ] || NOO_GPU_HELD_SERVICES="${NOO_GPU_HELD_SERVICES:+$NOO_GPU_HELD_SERVICES }$svc"
             if [ -n "${NOO_STUCK_REPORT:-}" ]; then
                 if [ "$gpu" = 1 ]; then
                     printf '%s\n%s gpu\n' "$svc" "$id" >> "$NOO_STUCK_REPORT" 2>/dev/null || true

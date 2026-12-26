@@ -103,6 +103,7 @@ pub mod mcp_approvals;
 pub mod mcp_placements;
 pub mod node_model_set_retry;
 pub mod node_workload_placements;
+pub mod operator_certs;
 pub mod perspectives;
 pub mod prompt_skills;
 pub mod provision_bundles;
@@ -254,7 +255,7 @@ mod ratchet {
     ("routes/knowledge.rs", 5),
     ("routes/mcp_registry.rs", 11),
     ("routes/memory.rs", 28),
-    ("routes/operator_certs.rs", 3),
+    ("routes/operator_certs.rs", 2),
     ("routes/ops.rs", 1),
     ("routes/other.rs", 1),
     ("routes/ownership_scoping_tests.rs", 11),

@@ -9,6 +9,10 @@
 # 3060 idled (2026-09-01).
 services:
   ollama-embed:
+    # The base file says `void` (no GPU, whatever Docker's default runtime
+    # is); compose merges `environment` by variable name, so this wins.
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
     deploy:
       resources:
         reservations:

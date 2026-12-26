@@ -117,6 +117,7 @@ pub(super) async fn generate_running_summary(
     // Through the one door for backend calls: a node agent gets its
     // credential and the target node (i1174).
     let url = format!("{vllm_url}/v1/chat/completions");
+    let _call = super::classes::OpenCall::open(&vllm_url, "");
     let resp = match crate::node_link::backend_request(reqwest::Method::POST, &url, "").json(&body).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {

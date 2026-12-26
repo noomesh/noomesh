@@ -1546,6 +1546,24 @@ pub fn request_status(
     with_auth: bool,
     default_timeout: u64,
 ) -> Result<serde_json::Value, (u16, String)> {
+    request_answer(g, method, path, body, with_auth, default_timeout).map_err(|(status, text)| match status {
+        403 => auth_failed(g, status, path, Some(&text)),
+        _ => (status, text),
+    })
+}
+
+/// [`request_status`] for a route whose 403 is about what was sent, not about
+/// the sign-in (a wrong current password): the 403 comes back as
+/// `Err((403, body_text))` too, and the caller shows the gateway's sentence
+/// ([`detail_of`]) under exit 4. A 401 still exits here.
+pub(crate) fn request_answer(
+    g: &Globals,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    with_auth: bool,
+    default_timeout: u64,
+) -> Result<serde_json::Value, (u16, String)> {
     let base = crate::envfile::gateway_url(&g.gateway_override);
     let url = format!("{base}{path}");
     if g.verbose {
@@ -1599,7 +1617,7 @@ pub fn request_status(
                 None,
             )
         })),
-        401 | 403 => auth_failed(g, status, path, Some(&text)),
+        401 => auth_failed(g, status, path, Some(&text)),
         _ => Err((status, text)),
     }
 }

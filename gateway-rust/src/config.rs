@@ -86,6 +86,10 @@ pub struct AppConfig {
     /// start (`noo stack restart gateway` applies a change).
     #[serde(default)]
     pub alerts: AlertsConfig,
+    /// When the gateway asks for GPU services to be moved back to a card that
+    /// answers again (`crate::gpu_recover`). Read once at start.
+    #[serde(default)]
+    pub gpu_recovery: GpuRecoveryConfig,
     /// Systems that extend this database — the design's broker manifest.
     #[serde(default)]
     pub systems: std::collections::BTreeMap<String, SystemConfig>,
@@ -859,6 +863,76 @@ fn default_seat_display_debounce_secs() -> u64 { 300 }
 fn default_placement_stuck_interval_secs() -> u64 { 300 }
 fn default_placement_stuck_after_secs() -> u64 { 900 }
 
+/// `gpu_recovery` in noomesh.yaml: how sure the gateway must be that the
+/// controller's card is back before it asks the host helper to move the GPU
+/// services to it, and how often it tries (`crate::gpu_recover`). The
+/// accessors clamp; the fields keep what was written.
+#[derive(Debug, Deserialize, Clone)]
+pub struct GpuRecoveryConfig {
+    /// How often the state is looked at when no node report arrives.
+    #[serde(default = "default_gpu_recovery_interval_secs")]
+    pub interval_secs: u64,
+    /// Good card readings in a row before a move is asked for.
+    #[serde(default = "default_gpu_good_readings")]
+    pub good_readings: u32,
+    /// How long the embedder must have had no request, when no other embed
+    /// target answers.
+    #[serde(default = "default_gpu_embed_idle_secs")]
+    pub embed_idle_secs: u64,
+    /// The wait after the first try that did not work.
+    #[serde(default = "default_gpu_retry_after_secs")]
+    pub retry_after_secs: u64,
+    /// Tries in a row that did not work before the gateway stops and says so;
+    /// twice as many in a day stop it whatever was lost in between.
+    #[serde(default = "default_gpu_max_tries")]
+    pub max_tries: u32,
+}
+
+impl Default for GpuRecoveryConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: default_gpu_recovery_interval_secs(),
+            good_readings: default_gpu_good_readings(),
+            embed_idle_secs: default_gpu_embed_idle_secs(),
+            retry_after_secs: default_gpu_retry_after_secs(),
+            max_tries: default_gpu_max_tries(),
+        }
+    }
+}
+
+impl GpuRecoveryConfig {
+    /// 10..300.
+    pub fn interval_secs(&self) -> u64 {
+        self.interval_secs.clamp(10, 300)
+    }
+
+    /// 1..20.
+    pub fn good_readings(&self) -> u32 {
+        self.good_readings.clamp(1, 20)
+    }
+
+    /// 10..3600.
+    pub fn embed_idle_secs(&self) -> i64 {
+        self.embed_idle_secs.clamp(10, 3600) as i64
+    }
+
+    /// 10..3600.
+    pub fn retry_after_secs(&self) -> i64 {
+        self.retry_after_secs.clamp(10, 3600) as i64
+    }
+
+    /// 1..10.
+    pub fn max_tries(&self) -> u32 {
+        self.max_tries.clamp(1, 10)
+    }
+}
+
+fn default_gpu_recovery_interval_secs() -> u64 { 60 }
+fn default_gpu_good_readings() -> u32 { 4 }
+fn default_gpu_embed_idle_secs() -> u64 { 60 }
+fn default_gpu_retry_after_secs() -> u64 { 60 }
+fn default_gpu_max_tries() -> u32 { 3 }
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct CoordinatorConfig {
     #[serde(default = "default_system_prompt")]
@@ -1266,6 +1340,30 @@ mod alerts_config_tests {
         assert_eq!(high.seat_display_debounce_secs(), 1800);
         assert_eq!(high.placement_stuck_interval_secs(), 3600);
         assert_eq!(high.placement_stuck_after_secs(), 7200);
+    }
+
+    fn gpu(json: serde_json::Value) -> [i64; 5] {
+        let doc = serde_json::json!({ "gpu_recovery": json });
+        let y: serde_yaml::Value = serde_json::from_value(doc).expect("json to yaml value");
+        let text = serde_yaml::to_string(&y).expect("yaml text");
+        let g = serde_yaml::from_str::<AppConfig>(&text).expect("parses").gpu_recovery;
+        [g.interval_secs() as i64, g.good_readings() as i64, g.embed_idle_secs(), g.retry_after_secs(), g.max_tries() as i64]
+    }
+
+    #[test]
+    fn the_gpu_recovery_settings_have_defaults_and_bounds() {
+        let shipped = [60, 4, 60, 60, 3];
+        assert_eq!(gpu(serde_json::json!({})), shipped);
+        let d = AppConfig::default().gpu_recovery;
+        assert_eq!((d.interval_secs, d.good_readings, d.embed_idle_secs, d.retry_after_secs, d.max_tries), (60, 4, 60, 60, 3));
+        assert_eq!(gpu(serde_json::json!({"good_readings": 2})), [60, 2, 60, 60, 3], "one key leaves the rest alone");
+        let all = |n: u64| {
+            gpu(serde_json::json!({
+                "interval_secs": n, "good_readings": n, "embed_idle_secs": n, "retry_after_secs": n, "max_tries": n,
+            }))
+        };
+        assert_eq!(all(0), [10, 1, 10, 10, 1]);
+        assert_eq!(all(100_000), [300, 20, 3600, 3600, 10]);
     }
 
     #[test]

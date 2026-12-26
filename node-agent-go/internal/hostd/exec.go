@@ -74,8 +74,54 @@ func (ExecRunner) Capture(ctx context.Context, dir string, name string, args ...
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = io.Discard
-	err := cmd.Run()
+	// A child the command left behind may hold the pipe: it is given up after
+	// this long, at the deadline as well as after a normal end.
+	cmd.WaitDelay = 5 * time.Second
+	err := pipeAbandoned(name, cmd.Run())
 	return exitCode(err), strings.TrimSpace(outBuf.String())
+}
+
+// RunGroup is Run with the command in a process group of its own. When ctx
+// ends, the whole group is told to stop, and killed after a grace period: what
+// the command started does not outlive it (a child that made its own session
+// does). The group is not touched when the command ends by itself.
+func (ExecRunner) RunGroup(ctx context.Context, dir string, extraEnv []string, name string, args ...string) (int, string) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), extraEnv...)
+	var errBuf bytes.Buffer
+	cmd.Stdout = io.Discard
+	cmd.Stderr = &errBuf
+	ownGroup(cmd)
+	cmd.Cancel = func() error { return signalGroup(cmd, false) }
+	cmd.WaitDelay = groupGrace
+	err := cmd.Run()
+	if ctx.Err() != nil && cmd.Process != nil {
+		// Run returned when everything that writes to our stderr was gone, or
+		// after the grace period. What is left goes now.
+		_ = signalGroup(cmd, true)
+	} else {
+		err = pipeAbandoned(name, err)
+	}
+	stderr := strings.TrimSpace(errBuf.String())
+	if err != nil && stderr == "" {
+		stderr = err.Error()
+	}
+	return exitCode(err), stderr
+}
+
+// groupGrace is how long a process group has between "stop" and "kill". A
+// variable so that a test need not wait it out.
+var groupGrace = 10 * time.Second
+
+// pipeAbandoned turns "it succeeded, but a child kept its pipe open" into
+// success, and says so: the output is what had arrived.
+func pipeAbandoned(name string, err error) error {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		fmt.Fprintf(os.Stderr, "%s ended, but a process it started kept its output open; not waited for\n", name)
+		return nil
+	}
+	return err
 }
 
 // exitCode normalises the several ways os/exec reports failure into the single
