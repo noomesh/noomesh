@@ -119,6 +119,21 @@ class TestClusterCA:
         for r in ca_results:
             assert r["status"] == "skipped"
 
+    def test_rotate_all_leaves_a_birth_cert_alone(self):
+        self.ca.issue_node_cert("n1", "10.0.0.2", days=1)
+        node_dir = self.pki_dir / "nodes" / "n1"
+        birth = node_dir / "birth.crt"
+        birth.write_bytes((node_dir / "node.crt").read_bytes())
+        before = birth.read_bytes()
+
+        roles = {c["name"]: c["role"] for c in self.ca.get_expiring_certs(warn_days=30)}
+        assert roles == {"nodes/n1/birth.crt": "birth", "nodes/n1/node.crt": "node"}
+
+        results = self.ca.rotate_all_expiring(warn_days=30, new_days=90)
+        assert [(r["name"], r["status"]) for r in results] == [("nodes/n1/node.crt", "rotated")]
+        assert birth.read_bytes() == before
+        assert not (node_dir / "birth.key").exists()
+
     def test_default_lifetime_90_days(self):
         from cryptography import x509
 
@@ -258,6 +273,28 @@ class TestCertAutoRotateAction:
         ca = ClusterCA(pki_dir=pki_dir)
         ca.generate_ca()
         ca.issue_gateway_cert(days=365)
+
+        task.config["pki_dir"] = str(pki_dir)
+
+        with patch(
+            "noomesh.gateway.host_spool.write_command"
+        ) as mock_write:
+            result = await executor._cert_auto_rotate(task)
+
+        mock_write.assert_not_called()
+        assert "no leaf certificates expiring" in result.lower()
+
+    @pytest.mark.asyncio
+    async def test_an_expiring_birth_cert_does_not_queue(self, executor, task, tmp_path):
+        from noomesh.pki.ca import ClusterCA
+
+        pki_dir = tmp_path / "pki"
+        ca = ClusterCA(pki_dir=pki_dir)
+        ca.generate_ca()
+        ca.issue_node_cert("n1", "10.0.0.2", days=1)
+        node_dir = pki_dir / "nodes" / "n1"
+        (node_dir / "birth.crt").write_bytes((node_dir / "node.crt").read_bytes())
+        ca.issue_node_cert("n1", "10.0.0.2", days=365)
 
         task.config["pki_dir"] = str(pki_dir)
 

@@ -2843,8 +2843,10 @@ class HeartbeatActionExecutor:
             raise RuntimeError(f"Cert auto-rotate: error initialising CA: {e}") from e
 
         expiring = ca.get_expiring_certs(warn_days=warn_days)
-        # Filter out CA — rotate-all only touches leaves.
-        leaf_expiring = [c for c in expiring if not c["name"].endswith("ca.crt")]
+        # Filter out CA and birth certs — rotate-all only touches leaves.
+        leaf_expiring = [
+            c for c in expiring if c["role"] != "birth" and not c["name"].endswith("ca.crt")
+        ]
         if not leaf_expiring:
             return f"Cert auto-rotate: no leaf certificates expiring within {warn_days} days."
 

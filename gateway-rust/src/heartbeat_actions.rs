@@ -4213,9 +4213,10 @@ async fn cert_rotation_check_in(
 /// Python filtered on `not name.endswith("ca.crt")`. Kept byte-compatible
 /// rather than switching to the richer `role` field: widening the filter here
 /// would nominate the trust root for rotation, and a cert named `.../ca.crt`
-/// anywhere under the PKI dir is exactly what must never be queued.
+/// anywhere under the PKI dir is exactly what must never be queued. The role
+/// only narrows it: a node's birth certificate is not a leaf either.
 fn is_rotatable_leaf(c: &crate::cert_expiry::CertInfo) -> bool {
-    !c.name.ends_with("ca.crt")
+    !c.name.ends_with("ca.crt") && c.role != "birth"
 }
 
 async fn action_cert_auto_rotate(config: &Value) -> Result<String, String> {
@@ -4491,6 +4492,23 @@ mod cert_action_tests {
         let names: Vec<&str> = leaves.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["nodes/late/node.crt"]);
         assert_eq!(leaves[0].role, "node");
+    }
+
+    // A birth certificate inside the window is reported by the check and
+    // never selected by the auto-rotate pre-scan: alone, it queues nothing.
+    #[tokio::test]
+    async fn a_birth_certificate_is_reported_and_never_selected_for_rotation() {
+        use crate::cert_expiry::test_pki;
+        let pki = test_pki::started("hb-birth", 3650);
+        test_pki::write(&pki.live.join("nodes/early/birth.crt"), &test_pki::cert_pem("noo-birth-early", 5));
+        let cands = vec![pki.staged.to_string_lossy().into_owned()];
+        let out = cert_rotation_check_in(&json!({}), &cands, pki.mount()).await.expect("checked");
+        assert!(out.contains("nodes/early/birth.crt"), "got: {out}");
+        let now = jiff::Timestamp::now().as_second();
+        assert!(auto_rotate_leaves(&cands[0], pki.mount(), 30, now).expect("pre-scan").is_empty());
+        pki.enrol_late("late", 5);
+        let leaves = auto_rotate_leaves(&cands[0], pki.mount(), 30, now).expect("pre-scan");
+        assert_eq!(leaves.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["nodes/late/node.crt"]);
     }
 
     #[test]

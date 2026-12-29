@@ -41,14 +41,21 @@ pub struct CertInfo {
 
 /// Classify a cert by its location under `pki_dir`.
 ///
-/// Port of `_role_of`. `rotate-all` only touches leaves, so `ca`/`other` are
-/// the values callers filter on — getting this wrong would either skip a leaf
-/// that needs rotating or nominate the CA for rotation.
+/// `rotate-all` only touches leaves, so `ca`/`birth`/`other` are the values
+/// callers filter on — getting this wrong would either skip a leaf that needs
+/// rotating or nominate the CA for rotation. `birth` is
+/// `nodes/<node>/birth.crt` exactly: the node's own self-signed identity,
+/// which no rotation re-issues. Same rule as the CLI's (`noo-cli/src/pki.rs`
+/// `role_of`).
 pub fn role_of(pki_dir: &Path, cert_path: &Path) -> String {
     let rel = match cert_path.strip_prefix(pki_dir) {
         Ok(r) => r,
         Err(_) => return "other".to_string(),
     };
+    let parts: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
+    if matches!(parts.as_slice(), ["nodes", _, "birth.crt"]) {
+        return "birth".to_string();
+    }
     match rel.components().next().and_then(|c| c.as_os_str().to_str()) {
         Some("gateway") => "gateway".to_string(),
         Some("nodes") => "node".to_string(),
@@ -200,6 +207,16 @@ mod tests {
                 "{p} classified as rotatable leaf role {role}"
             );
         }
+    }
+
+    // A node's birth certificate is its own identity, not a leaf: only the
+    // file directly under the node's directory.
+    #[test]
+    fn only_a_nodes_own_birth_crt_has_the_birth_role() {
+        assert_eq!(role_of(&pki(), Path::new("/pki/nodes/ctrl/birth.crt")), "birth");
+        assert_eq!(role_of(&pki(), Path::new("/pki/nodes/ctrl/node.crt")), "node");
+        assert_eq!(role_of(&pki(), Path::new("/pki/nodes/ctrl/services/vllm/birth.crt")), "node");
+        assert_eq!(role_of(&pki(), Path::new("/pki/services/x/birth.crt")), "service");
     }
 
     #[test]
