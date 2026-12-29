@@ -195,6 +195,12 @@ var (
 // regular file no larger than max bytes; anything else is an error and is
 // never read. It also returns the file's modification time.
 func (d *spoolDir) readFile(name string, max int64) ([]byte, time.Time, error) {
+	return d.readJudged(name, max, nil)
+}
+
+// readJudged is readFile with a check of the open regular file (judge, when
+// not nil) before any of it is read. An error of judge is the answer.
+func (d *spoolDir) readJudged(name string, max int64, judge func(fd int) error) ([]byte, time.Time, error) {
 	// O_NONBLOCK so a planted FIFO cannot hang the open.
 	fd, err := unix.Openat(d.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -208,6 +214,11 @@ func (d *spoolDir) readFile(name string, max int64) ([]byte, time.Time, error) {
 	}
 	if !st.Mode().IsRegular() {
 		return nil, time.Time{}, d.perr("read", name, errNotRegular)
+	}
+	if judge != nil {
+		if err := judge(fd); err != nil {
+			return nil, time.Time{}, d.perr("read", name, err)
+		}
 	}
 	if st.Size() > max {
 		return nil, time.Time{}, d.perr("read", name, errTooLarge)

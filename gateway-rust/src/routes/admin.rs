@@ -3021,6 +3021,16 @@ fn note_spool_write(last: &std::sync::Mutex<Option<String>>, failure: Option<Str
     new
 }
 
+/// Write a new file for a request to noo-hostd. The helper takes no request
+/// that every account can write, so the mode does not come from the umask,
+/// which can only take bits away from this one.
+async fn write_request_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut f = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(path).await?;
+    f.write_all(bytes).await?;
+    f.flush().await
+}
+
 /// [`host_spool_queue`] for callers that only ask whether it was written.
 pub(crate) async fn host_spool_write_command(op: &str, service: &str, args: &[String], requested_by: &str) -> Option<String> {
     host_spool_queue(op, service, args, requested_by).await.ok()
@@ -3067,7 +3077,7 @@ pub(crate) async fn host_spool_queue(
 
     let write = async {
         tokio::fs::create_dir_all(&spool_dir).await?;
-        tokio::fs::write(&tmp_path, payload.to_string().as_bytes()).await?;
+        write_request_file(&tmp_path, payload.to_string().as_bytes()).await?;
         tokio::fs::rename(&tmp_path, &final_path).await?;
         Ok::<(), std::io::Error>(())
     };
@@ -5829,7 +5839,41 @@ mod pki_status_live_nodes_tests {
 
 #[cfg(test)]
 mod spool_failure_tests {
-    use super::note_spool_write;
+    use super::{note_spool_write, write_request_file};
+
+    /// The umask is the whole process's, so it is set in a child: this same
+    /// test, run alone.
+    #[tokio::test]
+    async fn a_request_file_is_not_writable_by_others_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "NOO_TEST_REQUEST_UMASK_DIR";
+        if let Some(d) = std::env::var_os(CHILD) {
+            // SAFETY: umask has no preconditions, and this process runs one test.
+            unsafe { libc::umask(0) };
+            let p = std::path::Path::new(&d).join("request");
+            write_request_file(&p, b"{}").await.unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777, 0o644);
+            assert_eq!(std::fs::read(&p).unwrap(), b"{}");
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("noo-request-umask-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&d).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "routes::admin::spool_failure_tests::a_request_file_is_not_writable_by_others_whatever_the_umask"])
+            .env(CHILD, &d)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_queued_request_is_written_with_that_mode() {
+        let own = crate::test_src::own_code(include_str!("admin.rs"));
+        let body = crate::test_src::fn_body(&own, "pub(crate) async fn host_spool_queue(");
+        assert!(body.contains("write_request_file(&tmp_path, ") && !body.contains("fs::write("), "{body}");
+    }
 
     #[test]
     fn a_repeated_failure_is_logged_once_until_it_changes_or_ends() {

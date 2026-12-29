@@ -4,6 +4,7 @@
 package hostd
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -45,6 +46,21 @@ func spoolReadFile(dir, name string, max int64) ([]byte, time.Time, error) {
 	}
 	defer d.Close()
 	return d.readFile(name, max)
+}
+
+// errOtherWriter is why a request, or the image keep file, is not used: its
+// writer is not one of the install's own (request_writer.go).
+var errOtherWriter = errors.New("its writer is not one this helper takes requests from")
+
+// spoolReadRequest is spoolReadFile for a file whose content the helper acts
+// on: it must also come from one of its writers in this mode.
+func spoolReadRequest(dir, name, mode string, writers writerSet, max int64) ([]byte, error) {
+	d, err := openSpoolDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return d.readRequest(name, mode, writers, max)
 }
 
 // spoolRename renames within dir.

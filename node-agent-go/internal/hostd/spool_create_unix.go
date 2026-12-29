@@ -31,7 +31,8 @@ const (
 // EnsureControllerSpool creates the controller's spool when it is missing:
 // owned by the owner of the install directory root, with the group the gateway
 // is given (NOO_HOST_GID in the install's .env, else that account's primary
-// group) and mode 2775. noo-cli/src/host_spool.rs holds the same rule.
+// group) and the mode spoolMode gives. noo-cli/src/host_spool.rs holds the
+// same rule.
 //
 // A primary group that others are in is not given write: the spool is then its
 // owner's alone, and note says what to set.
@@ -81,7 +82,9 @@ func EnsureControllerSpool(root, spool string) (note string, err error) {
 	shared := !chosen && sharedHere(gid, uid)
 	// A group the owner named is given as the owner, who must be in it.
 	left := chosen && os.Geteuid() == 0 && uid != 0
+	mode := spoolMode(uid, uid)
 	if os.Geteuid() != 0 {
+		mode = spoolMode(os.Geteuid(), uid)
 		uid = -1 // it is this user's already
 	}
 	if left {
@@ -102,10 +105,22 @@ func EnsureControllerSpool(root, spool string) (note string, err error) {
 	if err := unix.Fchown(d.fd, uid, gid); err != nil {
 		return spoolNote(spool, fmt.Sprintf("not given group %d: %v", gid, err)), nil
 	}
-	if err := unix.Fchmod(d.fd, 0o2775); err != nil {
+	if err := unix.Fchmod(d.fd, mode); err != nil {
 		return "", d.perr("chmod", ".", err)
 	}
 	return "", nil
+}
+
+// spoolMode is the mode of a spool that belongs to spoolUID, in an install
+// that belongs to installUID, whose account the helper runs as. The sticky bit
+// leaves a file to the account that wrote it and to the spool's owner. The
+// helper renames every writer's request to claim it, so the bit is there only
+// when the spool is the helper's own.
+func spoolMode(spoolUID, installUID int) uint32 {
+	if spoolUID != installUID {
+		return 0o2775
+	}
+	return 0o3775
 }
 
 // existingSpoolNote says what is not as it should be about the group and the
@@ -141,6 +156,10 @@ func spoolNote(spool, what string) string {
 	return fmt.Sprintf("spool %s: the gateway may not be able to write it (%s); `noo stack start` or `noo upgrade`, run as the install's owner, sets its group and mode, or says what to set", spool, what)
 }
 
+// installDirUID is the owner of the install directory. A variable so that tests
+// can give it another owner without being root.
+var installDirUID = func(st *unix.Stat_t) uint32 { return st.Uid }
+
 // spoolOwner is the owner of the install directory and the spool's group:
 // NOO_HOST_GID in the install's .env (chosen), else that account's primary
 // group. For a root-owned install it is the gateway's own group, so that the
@@ -151,7 +170,7 @@ func spoolOwner(root string) (uid, gid int, chosen bool, err error) {
 	if err := unix.Stat(root, &st); err != nil {
 		return 0, 0, false, &os.PathError{Op: "stat", Path: root, Err: err}
 	}
-	uid, gid = int(st.Uid), int(st.Gid)
+	uid, gid = int(installDirUID(&st)), int(st.Gid)
 	set, _, _ := strings.Cut(envFileValue(filepath.Join(root, ".env"), "NOO_HOST_GID"), " #")
 	if n, err := strconv.ParseUint(strings.Trim(set, " \t\"'"), 10, 31); err == nil && n != 0 {
 		return uid, int(n), true, nil

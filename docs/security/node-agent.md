@@ -2443,6 +2443,15 @@ short-lived helper container rather than through the agent itself, with the
 path validated against the declared roots and every externally-supplied value
 passed as a shell **argument**, never interpolated into a command line.
 
+`noo-hostd` takes a request only from the install's own writers, judged by the
+owner of the open file: on a node the spool directory's owner, the `noo-agent`
+account and root; on the controller the spool directory's owner, the gateway
+(uid 65532), root and the account `noo-hostd` runs as. The file must be a
+regular file with one name, not writable by every account. On the controller
+`restart` and `rebuild` act only on a container of the install's compose project
+or one the node agent started: the name is looked up in Docker's list of those,
+and another name runs nothing.
+
 The node agent is not a privileged container, and on a prepared node it is not
 root: on Linux it is a
 systemd host process running as `noo-agent` with `NoNewPrivileges=true` and

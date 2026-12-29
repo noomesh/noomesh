@@ -510,6 +510,7 @@ pub fn settle_hostd_spool(cfg: &Value, services: &[String], no_deps: bool, root:
     if !starting.contains("gateway") {
         return said;
     }
+    let Ok(install) = std::fs::metadata(root).map(|m| m.uid()) else { return said };
     let group = || std::fs::metadata(root.join(crate::host_spool::DIR)).ok().map(|m| m.gid());
     let before = group();
     for svc in &starting {
@@ -520,7 +521,7 @@ pub fn settle_hostd_spool(cfg: &Value, services: &[String], no_deps: bool, root:
             }
             let gid = group_added(cfg, svc);
             let withheld = gid.and_then(|gid| crate::host_spool::withheld(root, &[gid]));
-            let line = match crate::host_spool::settle_dir(Path::new(source), gid, withheld.as_ref()) {
+            let line = match crate::host_spool::settle_dir(install, Path::new(source), gid, withheld.as_ref()) {
                 crate::host_spool::Settled::Right => continue,
                 crate::host_spool::Settled::Changed(line) => line,
                 crate::host_spool::Settled::Kept(why) | crate::host_spool::Settled::Blocked(why) => format!("WARNING: {why}"),
@@ -1208,7 +1209,7 @@ mod tests {
         ]}}});
         let root = d.to_string_lossy().to_string();
         let (code, text) = launch(&cfg, &[], false, &[], Some(&root), &d);
-        assert_eq!((code, mode(&spool), mode(&other), mode(&namesake)), (0, 0o2775, 0o755, 0o755), "{text}");
+        assert_eq!((code, mode(&spool), mode(&other), mode(&namesake)), (0, 0o3775, 0o755, 0o755), "{text}");
         assert!(text.contains("the gateway can write it"), "{text}");
         assert_eq!(launch(&cfg, &[], false, &[], Some(&root), &d), (0, String::new()), "silent when it is right");
         // A start the check refuses changes nothing.
@@ -1242,7 +1243,7 @@ mod tests {
         assert!(settle_hostd_spool(&cfg, &["other".to_string()], true, &d).is_empty());
         assert_eq!(mode(), 0o775);
         assert!(!settle_hostd_spool(&cfg, &["gateway".to_string()], true, &d).is_empty());
-        assert_eq!(mode(), 0o2775);
+        assert_eq!(mode(), 0o3775);
     }
 
     /// A start of the gateway with a `NOO_HOST_GID` it cannot be given stops

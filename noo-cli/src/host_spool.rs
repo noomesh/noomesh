@@ -6,15 +6,17 @@
 //!
 //! One rule: the spool's group is the group the gateway is given
 //! (`group_add: ${NOO_HOST_GID:-1000}` in the compose files), and its mode
-//! is 2775. [`settle_env`] writes `NOO_HOST_GID` before a launcher renders
-//! the compose config; [`settle_dir`] gives the directory the group that
-//! config names, as the directory's owner and nobody else.
+//! is 3775, or 2775 when it is not the install owner's ([`STICKY`]).
+//! [`settle_env`] writes `NOO_HOST_GID` before a launcher renders the compose
+//! config; [`settle_dir`] gives the directory the group that config names, as
+//! the directory's owner and nobody else.
 //!
 //! A group that others are in ([`shared_group`]) is given write only when
 //! `NOO_HOST_GID` names it: that is the operator's choice, not ours. A spool
 //! that already has write for such a group moves to the install owner's own
-//! group; when that group is the one others are in, the spool stays as it is
-//! and every start that includes the gateway says so ([`Settled::Kept`]).
+//! group; when that group is the one others are in, the spool keeps its group
+//! and its write, is given the sticky bit by the same rule, and every start
+//! that includes the gateway says so ([`Settled::Kept`]).
 //!
 //! Not on macOS: Docker's file sharing there does not go by the host's group.
 
@@ -27,9 +29,13 @@ const ENV_KEY: &str = "NOO_HOST_GID";
 const COMPOSE_GID: u32 = 1000;
 /// The uid, and the gid, the gateway runs as.
 const GATEWAY_ID: u32 = 65532;
-/// Owner and group rwx, others r-x, and setgid so that a file in the spool
-/// takes its group.
-const MODE: u32 = 0o2775;
+/// Owner and group rwx, others r-x, setgid so that a file in the spool takes
+/// its group, and [`STICKY`]. `spoolMode` in `spool_create_unix.go` is the same.
+const MODE: u32 = 0o3775;
+/// Only a file's owner, and the spool's, may rename or remove the file. The
+/// helper runs as the install's owner and renames every writer's request to
+/// claim it, so the bit is there only when the spool is that account's.
+const STICKY: u32 = 0o1000;
 /// Write for every account on the machine.
 const OTHERS_WRITE: u32 = 0o002;
 /// Write for the directory's group.
@@ -40,6 +46,13 @@ const GROUP_WRITE: u32 = 0o020;
 /// bits away from this mode, never add one. A directory that is there stays.
 pub(crate) fn create_dir(path: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o755).create(path)
+}
+
+/// A new file for a request to noo-hostd, before it is renamed into place. The
+/// helper takes no request that every account can write, so the mode does not
+/// come from the umask, which can only take bits away from this one.
+pub(crate) fn new_request_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(path)
 }
 
 /// The account's primary group. Never this process's own group: under
@@ -464,11 +477,14 @@ enum Plan {
     Set { group: bool, mode: u32 },
 }
 
-/// The decision for a directory with this owner, group and mode, asked by
-/// `euid`. `shared`: others are in the group and the operator has not named it.
-fn plan(euid: u32, (uid, gid, mode): (u32, u32, u32), want: u32, shared: bool) -> Plan {
+/// The decision for a directory with this owner, group and mode, in an install
+/// that belongs to `install`, asked by `euid`. `shared`: others are in the
+/// group and the operator has not named it.
+fn plan(install: u32, euid: u32, (uid, gid, mode): (u32, u32, u32), want: u32, shared: bool) -> Plan {
     let mode = mode & 0o7777;
-    if gid == want && mode == MODE {
+    let sticky = if uid == install { STICKY } else { 0 };
+    let right = (MODE & !STICKY) | sticky;
+    if gid == want && mode == right {
         return Plan::Right;
     }
     let serves = serves(uid, gid, mode, &[want]);
@@ -476,12 +492,15 @@ fn plan(euid: u32, (uid, gid, mode): (u32, u32, u32), want: u32, shared: bool) -
         return if serves { Plan::Right } else { Plan::NotOwner };
     }
     if !shared {
-        return Plan::Set { group: true, mode: MODE };
+        return Plan::Set { group: true, mode: right };
     }
     // Group write is not added, and one that serves stays (`settle_dir` says
-    // so); write for everybody is taken away.
-    if mode & OTHERS_WRITE != 0 {
-        Plan::Set { group: false, mode: mode & !OTHERS_WRITE }
+    // so), with the sticky bit by its rule; write for everybody is taken away.
+    let closed = mode & !OTHERS_WRITE;
+    let through_group = closed & GROUP_WRITE != 0 && self::serves(uid, gid, closed, &[want]);
+    let settled = if through_group { (closed & !STICKY) | sticky } else { closed };
+    if settled != mode {
+        Plan::Set { group: false, mode: settled }
     } else if serves {
         Plan::Right
     } else {
@@ -514,17 +533,17 @@ fn change(path: &Path, before: &std::fs::Metadata, gid: Option<u32>, mode: u32) 
     dir.metadata()
 }
 
-/// Give the spool at `path` the group `gid` and mode 2775, as its owner.
-/// Without a group to give (`None`, or 0) only write for everybody is taken
+/// Give the spool at `path` the group `gid` and mode 3775, as its owner (2775
+/// when that is not `install`, the owner of the install directory). Without a group to give (`None`, or 0) only write for everybody is taken
 /// away. `withheld` is [`withheld`]'s answer: with one, group write is not
 /// added, and is kept, and said, where it is.
-pub(crate) fn settle_dir(path: &Path, gid: Option<u32>, withheld: Option<&Withheld>) -> Settled {
+pub(crate) fn settle_dir(install: u32, path: &Path, gid: Option<u32>, withheld: Option<&Withheld>) -> Settled {
     if cfg!(target_os = "macos") {
         return Settled::Right;
     }
     let Some(before) = std::fs::symlink_metadata(path).ok().filter(|m| m.is_dir()) else { return Settled::Right };
     let Some(want) = gid.filter(|gid| *gid != 0) else { return close_to_everybody(path, &before) };
-    let done = match plan(euid(), (before.uid(), before.gid(), before.mode()), want, withheld.is_some()) {
+    let done = match plan(install, euid(), (before.uid(), before.gid(), before.mode()), want, withheld.is_some()) {
         Plan::NotOwner => return Settled::Blocked(not_owner(path, &before, want, withheld)),
         Plan::Right | Plan::Withheld => Ok(before.clone()),
         Plan::Set { group, mode } => change(path, &before, group.then_some(want), mode),
@@ -591,7 +610,7 @@ fn install_owner(path: &Path) -> String {
 /// The command for a spool this user may not change: owned by the owner of
 /// the install directory again, with the gateway's group.
 fn chown_line(path: &Path, gid: u32) -> String {
-    format!("sudo chown {}:{gid} '{1}' && sudo chmod 2775 '{1}'", install_owner(path), path.display())
+    format!("sudo chown {}:{gid} '{1}' && sudo chmod 3775 '{1}'", install_owner(path), path.display())
 }
 
 /// May the gateway, given `groups` beside its own, create files in a
@@ -624,6 +643,16 @@ pub(crate) fn owner_expected(uid: u32, install_owner: u32) -> bool {
 #[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::*;
+
+    /// [`super::plan`] for a spool of the install's owner.
+    fn plan(euid: u32, spool: (u32, u32, u32), want: u32, shared: bool) -> Plan {
+        super::plan(spool.0, euid, spool, want, shared)
+    }
+
+    /// [`super::settle_dir`] in an install of this user's.
+    fn settle_dir(path: &Path, gid: Option<u32>, withheld: Option<&Withheld>) -> Settled {
+        super::settle_dir(euid(), path, gid, withheld)
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         crate::private_tmp::dir(&format!("noo-host-spool-{name}")).unwrap()
@@ -723,7 +752,7 @@ mod tests {
         assert_eq!(gid_to_write("", at(false), 1001, |gid| gid == 1000), None, "another account's spool keeps the group that works");
         assert_eq!(gid_to_write("", at(true), 1001, |_| true), None, "the owner's group is no better");
         // With 1001 in .env nothing is withheld, and the same start regroups.
-        assert_eq!(plan(1001, (1001, 1000, 0o2775), 1001, false), Plan::Set { group: true, mode: 0o2775 });
+        assert_eq!(plan(1001, (1001, 1000, 0o2775), 1001, false), Plan::Set { group: true, mode: 0o3775 });
     }
 
     #[test]
@@ -769,7 +798,7 @@ mod tests {
         assert!(w.open && w.next.contains(&format!("group {other}, which NOO_HOST_GID names")) && w.next.contains(&format!("to {gid} to accept")), "{w:?}");
         let Settled::Kept(said) = settle_dir(&spool, Some(gid), Some(&w)) else { panic!("not said") };
         assert!(said.ends_with(&w.text()), "{said}");
-        assert_eq!((std::fs::metadata(&spool).unwrap().gid(), mode(&spool)), (gid, 0o2775));
+        assert_eq!((std::fs::metadata(&spool).unwrap().gid(), mode(&spool)), (gid, 0o3775));
         assert_eq!(withheld_given(&d, &[gid], &gid.to_string(), |_, _| true), None, "the one named");
         assert_eq!(withheld_given(&d, &[gid], "", |_, _| false), None, "nobody else is in it");
         let _ = std::fs::remove_dir_all(&d);
@@ -972,24 +1001,97 @@ mod tests {
             assert_eq!(plan(euid, (1001, 1001, 0o2775), 1001, false), Plan::Right, "euid {euid}");
             assert_eq!(plan(euid, (1001, 1001, 0o775), 1001, false), Plan::Right, "one that serves as it is");
         }
-        assert_eq!(plan(1001, (1001, 1001, 0o755), 1001, false), Plan::Set { group: true, mode: 0o2775 });
-        assert_eq!(plan(0, (0, 0, 0o755), 65532, false), Plan::Set { group: true, mode: 0o2775 }, "root's own");
+        assert_eq!(plan(1001, (1001, 1001, 0o755), 1001, false), Plan::Set { group: true, mode: 0o3775 });
+        assert_eq!(plan(0, (0, 0, 0o755), 65532, false), Plan::Set { group: true, mode: 0o3775 }, "root's own");
     }
 
     #[test]
-    fn only_2775_with_the_group_is_right() {
-        for mode in [0o777, 0o2777, 0o3775, 0o1777, 0o775] {
-            assert_eq!(plan(1001, (1001, 1001, mode), 1001, false), Plan::Set { group: true, mode: 0o2775 }, "{mode:o}");
+    fn only_3775_with_the_group_is_right() {
+        for mode in [0o777, 0o2777, 0o2775, 0o1777, 0o1775, 0o775] {
+            assert_eq!(plan(1001, (1001, 1001, mode), 1001, false), Plan::Set { group: true, mode: 0o3775 }, "{mode:o}");
         }
-        assert_eq!(plan(1001, (1001, 1002, 0o2775), 1001, false), Plan::Set { group: true, mode: 0o2775 }, "another group");
-        assert_eq!(plan(1001, (1001, 1001, 0o42775), 1001, false), Plan::Right, "the file type does not count");
+        assert_eq!(plan(1001, (1001, 1002, 0o3775), 1001, false), Plan::Set { group: true, mode: 0o3775 }, "another group");
+        assert_eq!(plan(1001, (1001, 1001, 0o43775), 1001, false), Plan::Right, "the file type does not count");
+    }
+
+    /// The helper claims every writer's request, which the sticky bit allows
+    /// only to the spool's owner. Root's spool in the install of 1001 has none.
+    #[test]
+    fn a_spool_that_is_not_the_install_owners_is_not_sticky() {
+        for mode in [0o755, 0o775, 0o3775] {
+            assert_eq!(super::plan(1001, 0, (0, 1001, mode), 1001, false), Plan::Set { group: true, mode: 0o2775 }, "{mode:o}");
+        }
+        assert_eq!(super::plan(1001, 0, (0, 1001, 0o2775), 1001, false), Plan::Right);
+        assert_eq!(super::plan(1001, 1001, (1001, 1001, 0o2775), 1001, false), Plan::Set { group: true, mode: 0o3775 }, "the owner's own");
+        // One kept open to a shared group.
+        assert_eq!(super::plan(1001, 0, (0, 1001, 0o775), 1001, true), Plan::Right);
+        assert_eq!(super::plan(1001, 0, (0, 1001, 0o3775), 1001, true), Plan::Set { group: false, mode: 0o2775 });
+        assert_eq!(super::plan(1001, 0, (0, 1001, 0o1777), 1001, true), Plan::Set { group: false, mode: 0o775 });
+        let d = scratch("not-owner");
+        let gid = usable_gid(&d);
+        for _ in 0..2 {
+            let _ = super::settle_dir(euid() + 1, &d, Some(gid), None);
+            assert_eq!(mode(&d), 0o2775);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// noo-hostd makes a missing spool; the two give it the same modes.
+    #[test]
+    fn the_helper_makes_the_spool_with_the_same_mode() {
+        let go = include_str!("../../node-agent-go/internal/hostd/spool_create_unix.go");
+        let rule = format!("if spoolUID != installUID {{\n\t\treturn 0o{:o}\n\t}}\n\treturn 0o{MODE:o}\n", MODE & !STICKY);
+        assert!(go.contains(&rule), "{rule}");
+    }
+
+    /// Every writer of a request file in this CLI opens it with
+    /// [`new_request_file`].
+    #[test]
+    fn every_writer_of_a_request_opens_it_the_same_way() {
+        for (src, f) in [
+            (include_str!("commands/mesh.rs"), "fn write_spool_command("),
+            (include_str!("commands/image_retention.rs"), "fn run_rung(root"),
+        ] {
+            let code = crate::test_src::own_code(src);
+            let body = crate::test_src::fn_body(&code, f);
+            assert!(body.contains("host_spool::new_request_file(&tmp)") && !body.contains("File::create") && !body.contains("OpenOptions"), "{f}");
+        }
+    }
+
+    /// The umask is the whole process's, so it is set in a child: this same
+    /// test, run alone.
+    #[test]
+    fn a_request_file_is_not_writable_by_others_whatever_the_umask() {
+        const CHILD: &str = "NOO_TEST_REQUEST_UMASK_DIR";
+        if let Some(d) = std::env::var_os(CHILD) {
+            // SAFETY: umask has no preconditions, and this process runs one test.
+            unsafe { libc::umask(0) };
+            let p = Path::new(&d).join("request");
+            new_request_file(&p).unwrap();
+            assert_eq!(mode(&p), 0o644);
+            assert!(new_request_file(&p).is_err(), "only a new file");
+            return;
+        }
+        let d = scratch("request-umask");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host_spool::tests::a_request_file_is_not_writable_by_others_whatever_the_umask"])
+            .env(CHILD, &d)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn group_write_is_not_added_for_a_shared_group() {
         assert_eq!(plan(1001, (1001, 1001, 0o755), 1001, true), Plan::Withheld);
         assert_eq!(plan(1001, (1001, 1001, 0o757), 1001, true), Plan::Set { group: false, mode: 0o755 }, "write for everybody goes");
-        assert_eq!(plan(1001, (1001, 1001, 0o775), 1001, true), Plan::Right, "one that serves stays");
+        for (from, to) in [(0o775, 0o1775), (0o2775, 0o3775), (0o777, 0o1775)] {
+            assert_eq!(plan(1001, (1001, 1001, from), 1001, true), Plan::Set { group: false, mode: to }, "{from:o}: one that serves stays, sticky");
+            assert_eq!(plan(1001, (1001, 1001, to), 1001, true), Plan::Right, "{to:o}");
+        }
+        assert_eq!(plan(1001, (1001, 50, 0o775), 1001, true), Plan::Withheld, "write for another group");
         let d = scratch("shared");
         let gid = usable_gid(&d);
         let closed = guidance(&d, gid, "the group", false, None);
@@ -1002,8 +1104,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// Group write that is there for a shared group stays, and is said each
-    /// time; write for everybody goes all the same.
+    /// Group write that is there for a shared group stays, with the sticky bit,
+    /// and is said each time; write for everybody goes all the same.
     #[test]
     fn a_spool_open_to_a_shared_group_stays_and_is_said_each_time() {
         let d = scratch("kept");
@@ -1013,7 +1115,7 @@ mod tests {
         }
         let gid = std::fs::metadata(&d).unwrap().gid();
         let open = guidance(&d, gid, "the group", true, None);
-        for (from, to) in [(0o775, 0o775), (0o2775, 0o2775), (0o777, 0o775)] {
+        for (from, to) in [(0o775, 0o1775), (0o2775, 0o3775), (0o777, 0o1775)] {
             set_mode(&d, from);
             for _ in 0..2 {
                 let Settled::Kept(said) = settle_dir(&d, Some(gid), Some(&open)) else { panic!("{from:o} was not said") };
@@ -1025,13 +1127,13 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_spool_its_owner_owns_becomes_2775_once() {
+    fn an_existing_spool_its_owner_owns_becomes_3775_once() {
         let d = scratch("dir");
         let gid = usable_gid(&d);
-        for from in [0o755, 0o775, 0o700, 0o777, 0o1777] {
+        for from in [0o755, 0o775, 0o2775, 0o700, 0o777, 0o1777] {
             set_mode(&d, from);
             let Settled::Changed(said) = settle_dir(&d, Some(gid), None) else { panic!("{from:o} was not changed") };
-            assert_eq!(mode(&d), 0o2775, "{said}");
+            assert_eq!(mode(&d), 0o3775, "{said}");
             assert_eq!(settle_dir(&d, Some(gid), None), Settled::Right, "a second start changes nothing");
         }
         let _ = std::fs::remove_dir_all(&d);
@@ -1126,10 +1228,10 @@ mod tests {
             return;
         }
         let Settled::Blocked(said) = settle_dir(Path::new("/"), Some(4242), None) else { panic!("not blocked") };
-        assert!(said.contains("the host spool / is ") && said.contains(":4242 '/' && sudo chmod 2775 '/'"), "{said}");
+        assert!(said.contains("the host spool / is ") && said.contains(":4242 '/' && sudo chmod 3775 '/'"), "{said}");
         let closed = guidance(Path::new("/"), 4242, "4242", false, None);
         let Settled::Blocked(said) = settle_dir(Path::new("/"), Some(4242), Some(&closed)) else { panic!("not blocked") };
-        assert!(said.contains("sudo chmod 755 '/'. Then set NOO_HOST_GID in ") && !said.contains("2775"), "{said}");
+        assert!(said.contains("sudo chmod 755 '/'. Then set NOO_HOST_GID in ") && !said.contains("3775"), "{said}");
     }
 
     #[test]

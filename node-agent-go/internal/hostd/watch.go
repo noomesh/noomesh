@@ -5,10 +5,14 @@ package hostd
 
 import (
 	"context"
+	"errors"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -133,6 +137,7 @@ func (e *Engine) ScanOnce(ctx context.Context) {
 	// unspecified; a restart-then-recreate pair running backwards leaves the
 	// container down.
 	sort.Strings(matches)
+	maps.DeleteFunc(e.claimSaid, func(name string, _ bool) bool { return !slices.Contains(matches, name) })
 	for _, f := range matches {
 		select {
 		case <-ctx.Done():
@@ -141,11 +146,33 @@ func (e *Engine) ScanOnce(ctx context.Context) {
 		}
 		claimed, err := claim(e.Spool, f)
 		if err != nil {
-			continue // another iteration got it, or it vanished
+			e.sayUnclaimed(f, err)
+			continue
 		}
 		e.processCommand(ctx, claimed)
 	}
 }
+
+// maxClaimSaid bounds claimSaid: with more requests waiting than this, the
+// rest are not named.
+const maxClaimSaid = 64
+
+// sayUnclaimed logs a request that could not be claimed and stays queued, once
+// while it is there. One that is gone was withdrawn or claimed elsewhere.
+func (e *Engine) sayUnclaimed(name string, err error) {
+	if errors.Is(err, fs.ErrNotExist) || e.claimSaid[name] || len(e.claimSaid) >= maxClaimSaid {
+		return
+	}
+	if e.claimSaid == nil {
+		e.claimSaid = map[string]bool{}
+	}
+	e.claimSaid[name] = true
+	e.logf("WARN cannot claim %s, it stays queued: %v", name, err)
+}
+
+// otherWriterText is the result of a request that is not from one of the
+// install's own writers.
+const otherWriterText = "the request's writer is not one this helper takes requests from; nothing was run"
 
 // processCommand executes one claimed command file (a bare name inside the
 // spool) and writes its result.
@@ -161,7 +188,13 @@ func (e *Engine) processCommand(ctx context.Context, claimedName string) {
 	// The file is user-written: NOFOLLOW, regular file only, size-capped. A
 	// symlink, FIFO, directory or oversize file is never followed or read; it
 	// is logged, rejected like any unreadable command, and removed.
-	raw, _, err := spoolReadFile(e.Spool, claimedName, maxSpoolCommandBytes)
+	// Its writer must be one of the install's own (request_writer.go).
+	raw, err := spoolReadRequest(e.Spool, claimedName, e.Mode, requestWriters, maxSpoolCommandBytes)
+	if errors.Is(err, errOtherWriter) {
+		e.logf("REJECT %s: not taken: %v", name, err)
+		e.writeResult(name, Result{Op: "unknown", RC: 1, Stderr: otherWriterText})
+		return
+	}
 	if err != nil {
 		e.logf("REJECT %s: cannot read claimed command (skipped, not followed): %v", name, err)
 		e.writeResult(name, Result{Op: "unknown", RC: 1, Stderr: "unreadable"})
