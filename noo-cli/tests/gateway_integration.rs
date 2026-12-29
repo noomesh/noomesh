@@ -918,6 +918,79 @@ fn autonomy_enable_with_confirmation_succeeds() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// An `/api/autonomy/status` body with one rule, switched on or off.
+fn autonomy_rule(rule: &str, enabled: bool) -> String {
+    format!(r#"{{"enabled":true,"locations":[{{"name":"{rule}","enabled":{enabled},"armed":true,"dry_run":true}}]}}"#)
+}
+
+/// The JSON body of a captured request.
+fn sent_body(req: &str) -> serde_json::Value {
+    serde_json::from_str(req.split("\r\n\r\n").nth(1).expect("a body")).expect("JSON body")
+}
+
+/// `autonomy live` on a switched-off rule: one POST that also asks to switch
+/// it on; on a rule that is on, the plain request.
+#[test]
+fn autonomy_live_asks_to_switch_on_only_a_switched_off_rule() {
+    let live = r#"{"name":"cert_auto_rotate","enabled":true,"armed":true,"dry_run":false,"config":{},"live_means":""}"#;
+    for (enabled, want) in [
+        (false, serde_json::json!({"dry_run": false, "switch_on": true})),
+        (true, serde_json::json!({"dry_run": false})),
+    ] {
+        let mock = Mock::start_seq(vec![ok_json(&autonomy_rule("cert_auto_rotate", enabled)), ok_json(live)]);
+        let out = run(&["--gateway", &gw(mock.port), "autonomy", "live", "cert_auto_rotate", "--yes"], &[]);
+        let reqs = mock.requests();
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        assert!(reqs[0].starts_with("GET /api/autonomy/status "), "{}", reqs[0]);
+        assert!(reqs[1].starts_with("POST /api/autonomy/locations/cert_auto_rotate/dry-run "), "{}", reqs[1]);
+        assert_eq!(sent_body(&reqs[1]), want, "enabled: {enabled}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("cert_auto_rotate: Armed, live"), "{stdout}");
+        assert_eq!(stdout.contains("cert_auto_rotate was switched off; this switched it on"), !enabled, "{stdout}");
+    }
+}
+
+/// Under `--json` the switch-on line goes to stderr: stdout is the JSON alone.
+#[test]
+fn autonomy_live_json_says_it_switched_the_rule_on_beside_the_json() {
+    let live = r#"{"name":"cert_auto_rotate","enabled":true,"armed":true,"dry_run":false,"config":{},"live_means":""}"#;
+    let mock = Mock::start_seq(vec![ok_json(&autonomy_rule("cert_auto_rotate", false)), ok_json(live)]);
+    let out = run(&["--gateway", &gw(mock.port), "--json", "autonomy", "live", "cert_auto_rotate", "--yes"], &[]);
+    let _ = mock.requests();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("cert_auto_rotate was switched off; this switched it on"), "{stderr}");
+    let stdout: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(stdout["enabled"], true);
+}
+
+/// Without `--yes` nothing is sent, and the question says the rule is
+/// switched off and that going live switches it on.
+#[test]
+fn autonomy_live_unconfirmed_names_the_switch_on_and_changes_nothing() {
+    let mock = Mock::start(200, "OK", "application/json", &autonomy_rule("cert_auto_rotate", false), 1);
+    let out = run(&["--gateway", &gw(mock.port), "--json", "autonomy", "live", "cert_auto_rotate"], &[]);
+    let reqs = mock.requests();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(reqs.len(), 1, "only the status read: {reqs:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cert_auto_rotate is switched off; this switches it on, arms it and takes it out of preview."), "{stderr}");
+}
+
+/// `autonomy preview` on a switched-off rule: one plain request, done when
+/// the rule previews, on or off.
+#[test]
+fn autonomy_preview_works_on_a_switched_off_rule() {
+    let off = r#"{"name":"cert_auto_rotate","enabled":false,"armed":true,"dry_run":true,"config":{},"live_means":""}"#;
+    let mock = Mock::start(200, "OK", "application/json", off, 1);
+    let out = run(&["--gateway", &gw(mock.port), "autonomy", "preview", "cert_auto_rotate"], &[]);
+    let reqs = mock.requests();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(sent_body(&reqs[0]), serde_json::json!({"dry_run": true}));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("the rule is switched off"));
+}
+
 #[test]
 fn prompt_skills_create_posts_file_content() {
     let dir = std::env::temp_dir();

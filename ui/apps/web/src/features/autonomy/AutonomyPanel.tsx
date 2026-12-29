@@ -182,17 +182,18 @@ export function describeRuleState(s: RuleState): string {
 
 /** Take a gated rule live — ONE update that arms it and takes it out of
  *  preview — or back to preview (its arm state stays). Operator or admin only
- *  (the gateway checks the role); a switched-off rule is refused with how to
- *  switch it on; audited with who did it. Resolves to the state read back,
- *  and throws when that is not what was asked. */
+ *  (the gateway checks the role); a switched-off rule is refused unless
+ *  `switchOn` asks to switch it on in the same update; audited with who did
+ *  it. Resolves to the state read back, and throws when that is not what was
+ *  asked. */
 function useSetDryRun() {
   const client = useMetisClient();
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (vars: { name: string; dryRun: boolean }): Promise<RuleState> => {
+    mutationFn: async (vars: { name: string; dryRun: boolean; switchOn: boolean }): Promise<RuleState> => {
       const { data, error } = await client.POST('/api/autonomy/locations/{name}/dry-run', {
         params: { path: { name: vars.name as 'disk_watermark' | 'cert_auto_rotate' } },
-        body: { dry_run: vars.dryRun },
+        body: { dry_run: vars.dryRun, ...(vars.switchOn ? { switch_on: true } : {}) },
       });
       if (error) {
         const msg = (error as { error?: string }).error;
@@ -209,13 +210,23 @@ function useSetDryRun() {
   });
 }
 
-/** Three states, not two — see AutonomyLoc.armed. */
+/** The rule acts: switched on, armed and out of preview. */
+const isLive = (l: AutonomyLoc): boolean => l.enabled && !!l.armed && !l.dryRun;
+
+/** A gated rule that is off reads as off; otherwise three states, not two —
+ *  see AutonomyLoc.armed. */
 function armedMeta(l: AutonomyLoc): { label: string; tone: Tone; title: string } {
   if (l.armed === undefined)
     return {
       label: '—',
       tone: 'neutral',
       title: 'No action gate: this rule reports or alerts, it does not change anything.',
+    };
+  if (!l.enabled)
+    return {
+      label: 'Switched off',
+      tone: 'neutral',
+      title: 'Switched off: it does not run at all, armed or not.',
     };
   if (!l.armed)
     return {
@@ -279,7 +290,7 @@ export function AutonomyPanel() {
   const confirm = useConfirm();
   const d = auto.data;
   const active = d?.locations.filter((l) => l.enabled).length ?? 0;
-  const armedCount = d?.locations.filter((l) => l.armed && !l.dryRun).length ?? 0;
+  const armedCount = d?.locations.filter(isLive).length ?? 0;
   const busy = toggle.isPending ? toggle.variables?.name : undefined;
 
   async function onArm(l: AutonomyLoc, next: boolean) {
@@ -305,17 +316,23 @@ export function AutonomyPanel() {
   }
 
   async function onLive(l: AutonomyLoc, live: boolean) {
+    // Asked for only when the confirm says so: nothing is switched on unannounced.
+    const switchOn = live && !l.enabled;
     const ok = await confirm({
-      title: live ? `Arm ${l.name} and take it out of preview?` : `Put ${l.name} back into preview?`,
+      title: switchOn
+        ? `Switch ${l.name} on, arm it and take it out of preview?`
+        : live
+          ? `Arm ${l.name} and take it out of preview?`
+          : `Put ${l.name} back into preview?`,
       description: live
-        ? `From its next tick it will act. ${LIVE_MEANS[l.name]} Until now it only recorded what it would have done (the decisions below). The change is recorded in the audit log with your name.`
+        ? `${switchOn ? `${l.name} is switched off; this switches it on, arms it and takes it out of preview. ` : ''}From its next tick it will act. ${LIVE_MEANS[l.name]} ${switchOn ? '' : 'Until now it only recorded what it would have done (the decisions below). '}The change is recorded in the audit log with your name.`
         : 'It goes back to recording what it would have done, and changes nothing; it stays armed or not as it is. The change is recorded in the audit log with your name.',
       confirmText: live ? 'Go live' : 'Back to preview',
       destructive: live,
     });
     if (!ok) return;
     setDryRun.mutate(
-      { name: l.name, dryRun: !live },
+      { name: l.name, dryRun: !live, switchOn },
       {
         onSuccess: (s) =>
           toast.success(live ? 'Live' : 'Back to preview', {
@@ -405,18 +422,18 @@ export function AutonomyPanel() {
                 </Button>
               )}
               {/* One way to turn a gated rule on: Go live arms it AND takes it
-                  out of preview. Only on a rule with a dry-run gate, only for
-                  an operator or admin (the gateway checks the role again), and
-                  not on a switched-off rule (the gateway refuses that too). */}
+                  out of preview, and switches it on first when it is off (the
+                  confirm says so). Only on a rule with a dry-run gate, only
+                  for an operator or admin (the gateway checks the role again). */}
               {isOperator && LIVE_MEANS[l.name] && (
                 <Button
                   size="sm"
-                  variant={l.armed && !l.dryRun ? 'outline' : 'destructive'}
-                  disabled={(setDryRun.isPending && setDryRun.variables?.name === l.name) || (!l.enabled && !(l.armed && !l.dryRun))}
-                  title={!l.enabled ? 'This rule is switched off: switch it on before taking it live.' : undefined}
-                  onClick={() => onLive(l, !(l.armed && !l.dryRun))}
+                  variant={isLive(l) ? 'outline' : 'destructive'}
+                  disabled={setDryRun.isPending && setDryRun.variables?.name === l.name}
+                  title={!l.enabled ? 'This rule is switched off: Go live switches it on too.' : undefined}
+                  onClick={() => onLive(l, !isLive(l))}
                 >
-                  {l.armed && !l.dryRun ? 'Back to preview' : 'Go live'}
+                  {isLive(l) ? 'Back to preview' : 'Go live'}
                 </Button>
               )}
             </div>

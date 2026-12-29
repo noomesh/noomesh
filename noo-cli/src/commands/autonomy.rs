@@ -359,17 +359,42 @@ pub(crate) fn describe_state(rule: &str, s: RuleState) -> String {
     }
 }
 
+/// Does `GET /api/autonomy/status` report this rule as switched off? A rule
+/// or a flag that is not reported is not called off: `live` then asks for
+/// nothing extra and the gateway decides.
+pub(crate) fn is_switched_off(status: &serde_json::Value, rule: &str) -> bool {
+    status["locations"].as_array().is_some_and(|ls| ls.iter().any(|l| l["name"] == rule && l["enabled"] == false))
+}
+
 /// The confirm before going live: what one `live` does (arms the rule AND
-/// takes it out of preview) and what the rule then does.
-pub(crate) fn live_prompt(rule: &str, means: &str) -> String {
-    format!("Arm {rule} and take it out of preview? From its next tick it will act. {means}")
+/// takes it out of preview; a switched-off rule is switched on too) and what
+/// the rule then does.
+pub(crate) fn live_prompt(rule: &str, means: &str, off: bool) -> String {
+    let what = if off {
+        format!("{rule} is switched off; this switches it on, arms it and takes it out of preview. Go live?")
+    } else {
+        format!("Arm {rule} and take it out of preview?")
+    };
+    format!("{what} From its next tick it will act. {means}")
+}
+
+/// The dry-run route's body. `switch_on` is sent only when the gateway
+/// reported the rule as switched off. The confirm says so; under `--yes`,
+/// which asks nothing, the line printed after the change does.
+pub(crate) fn dry_run_body(dry_run: bool, switch_on: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({"dry_run": dry_run});
+    if switch_on {
+        body["switch_on"] = true.into();
+    }
+    body
 }
 
 /// `noo autonomy live <rule> [--yes]` — arm a rule with a dry-run gate and
-/// take it out of preview, in one update: it then acts. Asks first (on a
-/// terminal; `--yes` for agents and pipes), saying what the rule will delete
-/// or change. A switched-off rule is refused by the gateway with the remedy.
-/// Operator or admin only (the gateway checks), and audited with who did it.
+/// take it out of preview, in one update: it then acts. A switched-off rule
+/// is switched on in the same update. Asks first (on a terminal; `--yes` for
+/// agents and pipes), saying which of these it does and what the rule will
+/// delete or change. Operator or admin only (the gateway checks), and audited
+/// with who did it.
 pub fn autonomy_live(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     set_dry_run(g, args, false)
 }
@@ -392,12 +417,17 @@ fn set_dry_run(g: &Globals, args: &[String], dry_run: bool) -> Result<i32, Unhan
             Some("noo autonomy status"),
         );
     };
+    let switch_on = live && is_switched_off(&get_json(g, "/api/autonomy/status", true, 10), &rule);
     if live {
-        super::confirm_prompt(g, yes, &live_prompt(&rule, means));
+        super::confirm_prompt(g, yes, &live_prompt(&rule, means, switch_on));
     }
-    let resp = post_json(g, &format!("/api/autonomy/locations/{rule}/dry-run"), &serde_json::json!({"dry_run": dry_run}), true, 10);
+    let resp = post_json(g, &format!("/api/autonomy/locations/{rule}/dry-run"), &dry_run_body(dry_run, switch_on), true, 10);
     let state = rule_state(&resp);
     let done = state.is_some_and(|s| state_is_what_was_asked(s, live));
+    if switch_on && done {
+        let line = ui::note(&format!("{rule} was switched off; this switched it on"));
+        if g.json { eprintln!("{line}") } else { println!("{line}") }
+    }
     if g.json {
         println!("{resp}");
         return Ok(if done { 0 } else { 1 });
@@ -607,12 +637,31 @@ mod dry_run_tests {
         assert!(!state_is_what_was_asked(st(true, true, false), false));
     }
 
-    /// The prompt says one `live` arms AND takes out of preview, and the
-    /// state line uses `noo autonomy status`'s words.
+    /// Only a rule the gateway reports as off is called off: another rule's
+    /// flag, a missing flag or a missing rule is not.
+    #[test]
+    fn only_a_rule_reported_off_is_called_switched_off() {
+        let status = serde_json::json!({"locations": [
+            {"name": "cert_auto_rotate", "enabled": false},
+            {"name": "disk_watermark", "enabled": true},
+            {"name": "no_flag"},
+        ]});
+        assert!(is_switched_off(&status, "cert_auto_rotate"));
+        assert!(!is_switched_off(&status, "disk_watermark"));
+        assert!(!is_switched_off(&status, "no_flag"));
+        assert!(!is_switched_off(&status, "missing"));
+        assert!(!is_switched_off(&serde_json::json!({}), "cert_auto_rotate"));
+    }
+
+    /// The prompt says one `live` arms AND takes out of preview (and switches
+    /// on a rule that is off), and the state line uses `noo autonomy status`'s words.
     #[test]
     fn the_prompt_and_the_state_say_what_live_does() {
-        let p = live_prompt("disk_watermark", live_means("disk_watermark").unwrap());
+        let p = live_prompt("disk_watermark", live_means("disk_watermark").unwrap(), false);
         assert!(p.starts_with("Arm disk_watermark and take it out of preview? From its next tick it will act. ") && p.contains("DELETE"), "{p}");
+        let p = live_prompt("cert_auto_rotate", live_means("cert_auto_rotate").unwrap(), true);
+        assert!(p.starts_with("cert_auto_rotate is switched off; this switches it on, arms it and takes it out of preview. Go live? "), "{p}");
+        assert!(p.contains("From its next tick it will act. ") && p.contains("RE-ISSUE"), "{p}");
         assert!(describe_state("x", st(true, true, false)).starts_with("x: Armed, live"));
         assert!(describe_state("x", st(true, true, true)).starts_with("x: Dry-run (armed, previewing)"));
         assert!(describe_state("x", st(true, false, true)).starts_with("x: Off (not armed, previewing)"));

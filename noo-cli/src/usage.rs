@@ -320,7 +320,7 @@ pub const USAGE: &[(&[&str], &str, &str)] = &[
         (&["autonomy", "decisions"], "[-n|--limit <n>] [-l|--location <name>]", "What the disarmed autonomy locations would have done — the evidence for arming one"),
     (&["autonomy", "enable"], "", "Enable the autonomy engine"),
     (&["autonomy", "disable"], "", "Disable the autonomy engine"),
-    (&["autonomy", "live"], "<rule> [-y|--yes]", "Arm a gated rule and take it out of preview: it then acts; asks first; operator or admin"),
+    (&["autonomy", "live"], "<rule> [-y|--yes]", "Switch on and arm a gated rule, ending its preview: it acts; asks first; operator or admin"),
     (&["autonomy", "preview"], "<rule>", "Put a gated rule back into preview: it records what it would do; its arm state stays"),
     (&["proactive", "status"], "", "Show proactive agent state and rule counts"),
     (&["proactive", "rules"], "", "List configured proactive rules"),

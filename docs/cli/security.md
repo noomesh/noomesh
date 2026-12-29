@@ -343,7 +343,7 @@ machine. `pki rotate-ca` runs the same wait but only warns
 exit code 1 too; `--no-deliver`/`--no-reload` skip those steps and say
 so. Nothing expiring prints `no certificates expiring within N days`.
 Leaf rotation also runs unattended from the `cert_auto_rotate` autonomy
-location when enabled.
+rule once it is live: `noo autonomy live cert_auto_rotate`.
 
 **Door sidecars reload in place.** Only the sidecar of a model backend
 door (`stunnel-ollama`, `-ollama-embed`, `-ollama-embed-cpu`, `-llamacpp`,
