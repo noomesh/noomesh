@@ -11647,12 +11647,29 @@ fn named_days(certs: &[&(String, i64)]) -> String {
     parts.join(", ")
 }
 
+/// What renews the certificates `due`: `rotate-all` for the mesh's own, first,
+/// then one restart per add-on, in the order given. A path under `addons/`
+/// that names no add-on gets the listing, never a command built from it.
+fn cert_remedy<'a>(due: impl Iterator<Item = &'a str>) -> String {
+    let (addon, core): (Vec<&str>, Vec<&str>) = due.partition(|n| crate::pki::in_addon_tree(n));
+    let mut out: Vec<String> = Vec::new();
+    if !core.is_empty() {
+        out.push("noo security pki rotate-all".into());
+    }
+    for name in addon {
+        let cmd = crate::pki::addon_leaf_renewal(name).unwrap_or_else(|| "noo security pki status".into());
+        if !out.contains(&cmd) {
+            out.push(cmd);
+        }
+    }
+    out.join("; ")
+}
+
 /// `cert expiry`: every certificate under the PKI dir, `(name, days left)`.
 /// Expired fails; inside [`CERT_WARN_DAYS`] warns; each is named, soonest
-/// first, with its days.
+/// first, with its days. The remedy is [`cert_remedy`] of all of them.
 pub(crate) fn cert_expiry_row(certs: &[(String, i64)]) -> Check {
     const NAME: &str = "cert expiry";
-    const ROTATE: &str = "noo security pki rotate-all";
     if certs.is_empty() {
         return warn(NAME, "no certificate under the PKI dir to judge", Some("noo security pki status".into()));
     }
@@ -11660,15 +11677,16 @@ pub(crate) fn cert_expiry_row(certs: &[(String, i64)]) -> Check {
     sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     let expired: Vec<&(String, i64)> = sorted.iter().copied().filter(|c| c.1 < 0).collect();
     let soon: Vec<&(String, i64)> = sorted.iter().copied().filter(|c| (0..CERT_WARN_DAYS).contains(&c.1)).collect();
+    let remedy = cert_remedy(expired.iter().chain(&soon).map(|c| c.0.as_str()));
     if !expired.is_empty() {
         let mut detail = format!("{} expired: {}", expired.len(), named_days(&expired));
         if !soon.is_empty() {
             detail.push_str(&format!("; {} more within {CERT_WARN_DAYS} days: {}", soon.len(), named_days(&soon)));
         }
-        return fail(NAME, detail, ROTATE);
+        return fail(NAME, detail, remedy);
     }
     if !soon.is_empty() {
-        return warn(NAME, format!("{} within {CERT_WARN_DAYS} days: {}", soon.len(), named_days(&soon)), Some(ROTATE.into()));
+        return warn(NAME, format!("{} within {CERT_WARN_DAYS} days: {}", soon.len(), named_days(&soon)), Some(remedy));
     }
     ok(NAME, format!("{} certificate(s); the soonest, {}, in {} days", certs.len(), sorted[0].0, sorted[0].1))
 }
@@ -19837,6 +19855,44 @@ mod cert_expiry_row_tests {
         let r = cert_expiry_row(&[c("node old", -2), c("gateway", 10), c("cluster CA", 900)]);
         assert_eq!(r.verdict, Verdict::Fail);
         assert_eq!(r.detail, "1 expired: node old (expired 2 day(s) ago); 1 more within 30 days: gateway (10 days)");
+    }
+
+    /// The remedy names what renews each certificate that is due. Guards
+    /// `cert_remedy`: the partition, the core-first order, one command per
+    /// add-on, and `expired` counted beside `soon` in the call.
+    #[test]
+    fn the_remedy_names_what_renews_each_due_certificate() {
+        const ROTATE: &str = "noo security pki rotate-all";
+        const ADDON: &str = "noo stack restart rhaddon --force";
+        let remedy = |certs: &[(String, i64)]| cert_expiry_row(certs).remedy.expect("a due certificate has a remedy");
+        let (leaf, db) = ("addons/rhaddon/noo-rhaddon.crt", "addons/rhaddon/db-client.crt");
+
+        let node = "nodes/ctrl/node.crt";
+        assert_eq!(remedy(&[c(node, 5), c(leaf, 80)]), ROTATE, "an add-on leaf that is not due adds nothing");
+        assert_eq!(remedy(&[c(node, 80), c(leaf, 25), c(db, 25)]), ADDON, "two leaves of one add-on, one command");
+        assert_eq!(remedy(&[c(leaf, 5), c(node, 25)]), format!("{ROTATE}; {ADDON}"), "core first, whatever is due sooner");
+        assert_eq!(
+            remedy(&[c(leaf, 25), c("addons/rhaddon-two/db-client.crt", 5)]),
+            format!("noo stack restart rhaddon-two --force; {ADDON}")
+        );
+
+        let expired = cert_expiry_row(&[c(leaf, -1), c(node, 80)]);
+        assert_eq!((expired.verdict, expired.remedy.as_deref()), (Verdict::Fail, Some(ADDON)));
+        assert_eq!(remedy(&[c(leaf, -1), c(node, 5)]), format!("{ROTATE}; {ADDON}"), "expired and due soon both count");
+    }
+
+    /// Guards the `name_ok` check and the three-part shape in
+    /// `pki::addon_leaf_renewal`, and the listing `cert_remedy` gives instead.
+    #[test]
+    fn a_path_that_names_no_add_on_never_reaches_a_command() {
+        let odd = ["addons/a b/x.crt", "addons/$(id)/x.crt", "addons/x;id/x.crt", "addons/../x.crt", "addons/-f/x.crt",
+            "addons//x.crt", "addons/x.crt", "addons/rhaddon/deeper/x.crt"];
+        for path in odd {
+            assert_eq!(crate::pki::addon_leaf_renewal(path), None, "{path}");
+            let r = cert_expiry_row(&[c(path, 5)]);
+            assert_eq!((r.verdict, r.remedy.as_deref()), (Verdict::Warn, Some("noo security pki status")), "{path}");
+        }
+        assert_eq!(crate::pki::addon_leaf_renewal("services/rhaddon/service.crt"), None);
     }
 
     #[test]

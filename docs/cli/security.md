@@ -297,17 +297,45 @@ add-on's own certificates (`addons/`), or a node's **birth certificate**
 `/etc/noo/birth.crt` on the controller. The list you confirm is what will be
 re-issued; anything else inside the window is on one line, `not rotated by
 this command: …` (`not_rotated` in `--json`, where `expiring` is everything
-inside the window). If the controller's copy differs from
+inside the window; `renewed_by` maps an add-on's certificate to the command
+that renews it). If the controller's copy differs from
 `/etc/noo/birth.crt`, `rotate-all` sets it back to that file, and removes the
 `birth.key` beside it when that key belongs to the CA-issued certificate
 being replaced; this needs no confirmation of its own, and runs without any
 when there is nothing to rotate. It prints what it changed; `--json` has
 `birth_cert_restored`, `birth_key_removed` and, only when the copy could not
-be set, `birth_cert_error`. To put every leaf on one expiry date, use a wide
-window: `--warn-days 36500`.
+be set, `birth_cert_error`. To put every one of the mesh's own leaves on one
+expiry date, use a wide window: `--warn-days 36500`.
 
-It scans, confirms, backs up to `pki/.rotate-backup-<ts>`,
-re-issues every leaf expiring within `--warn-days`, delivers node certs
+**An add-on's certificates** (`addons/<addon>/`) are re-issued by
+`noo stack start`, `noo stack restart` and `noo stack rebuild` when 30 days or
+fewer are left and the add-on is enabled; there is no early renewal.
+`noo stack start` recreates an add-on's services when its certificate changed;
+`noo stack restart` does so only with `--force`. When `noo cluster verify`
+names one, run:
+
+```sh
+noo stack restart <addon> --force   # recreates that add-on's services only
+noo security pki status             # shows the new expiry
+```
+
+Run every command the row prints: one start, restart or rebuild renews the due
+certificates of every enabled add-on, but each add-on's services use a renewed
+certificate only after they are recreated. Three cases differ:
+
+- An add-on that was only provisioned: run its
+  `noo addons enable <addon> --provision-only` command again. It re-issues the
+  add-on's database client certificate when 30 days or fewer are left.
+- An add-on that is switched off: its certificates are renewed once it is on
+  again.
+- A certificate the add-on's bundle no longer declares: no command renews it,
+  and it stays listed.
+
+What an add-on declares to get a certificate:
+[Declaring runtime inputs](../development/addons.md#declaring-runtime-inputs).
+
+`rotate-all` scans, confirms, backs up to `pki/.rotate-backup-<ts>`,
+re-issues the mesh's own leaves expiring within `--warn-days`, delivers node certs
 on the pull rail (no fallback — a node with no birth cert on record must
 be re-enrolled first), restarts the consumers with the
 gateway last (a model backend's TLS door sidecar, `stunnel-<backend>`,

@@ -562,6 +562,47 @@ fn rotate_all_lists_what_it_re_issues_and_names_the_rest_apart() {
     assert!(!birth.with_extension("key").exists(), "no key is written beside it");
 }
 
+/// An add-on's leaf inside the window is named with the command that renews
+/// it: in `not_rotated_line`'s text, and in `renewed_by` of both JSON
+/// summaries (nothing to rotate, and after a re-issue). `not_rotated` stays
+/// a list of names. Any certificate stands in for the add-on's.
+#[test]
+fn rotate_all_names_what_renews_an_add_on_leaf() {
+    const RENEW: &str = "noo stack restart rhaddon --force";
+    const LEAF: &str = "addons/rhaddon/db-client.crt";
+    let repo = install_repo("repo");
+    let pki = scratch("pki");
+    assert!(run(&pki, &repo, &["security", "pki", "init"]).status.success());
+    assert!(run(&pki, &repo, &["security", "pki", "issue", "n1", "10.0.0.1", "--days", "25"]).status.success());
+    std::fs::create_dir_all(pki.join("addons/rhaddon")).unwrap();
+    std::fs::rename(pki.join("nodes/n1/node.crt"), pki.join(LEAF)).unwrap();
+    let before = std::fs::read(pki.join(LEAF)).unwrap();
+    let json = || {
+        let args = ["--json", "security", "pki", "rotate-all", "--no-reload", "--no-deliver", "--yes"];
+        let out = run(&pki, &repo, &args);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        serde_json::from_str::<serde_json::Value>(stdout(&out).trim()).unwrap()
+    };
+
+    let out = run(&pki, &repo, &["security", "pki", "rotate-all", "--no-reload"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let so = stdout(&out);
+    let line = so.lines().find(|l| l.contains("not rotated by this command:")).expect("the line is there");
+    assert!(line.contains(LEAF) && line.contains(&format!("with 30 or fewer left, `{RENEW}` renews it")), "{line}");
+
+    let v = json();
+    assert_eq!(v["not_rotated"], serde_json::json!([LEAF]), "{v}");
+    assert_eq!(v["renewed_by"], serde_json::json!({ LEAF: RENEW }), "{v}");
+    assert_eq!(v["results"], serde_json::json!([]), "{v}");
+
+    assert!(run(&pki, &repo, &["security", "pki", "issue", "n2", "10.0.0.2", "--days", "10"]).status.success());
+    let v = json();
+    assert_eq!(v["results"][0]["name"], "nodes/n2/node.crt", "{v}");
+    assert_eq!(v["not_rotated"], serde_json::json!([LEAF]), "{v}");
+    assert_eq!(v["renewed_by"], serde_json::json!({ LEAF: RENEW }), "{v}");
+    assert_eq!(std::fs::read(pki.join(LEAF)).unwrap(), before, "the add-on leaf keeps its bytes");
+}
+
 #[test]
 fn rotate_all_json_without_yes_is_refused() {
     let repo = install_repo("repo");
