@@ -611,7 +611,8 @@ EOF_HELD
         exit "$RESTART_RC"
     fi
     # Compose exiting 0 is not "restarted": every service named must be
-    # running now, or the restart failed and says which.
+    # running now (a one-shot: running or completed), or the restart failed
+    # and says which.
     # An embedder whose recreate failed is already said, and fails the run below.
     _want_up=("${SERVICES[@]}")
     [ -z "$_embed_failed" ] || _want_up=(${_restart_svcs[@]+"${_restart_svcs[@]}"})
