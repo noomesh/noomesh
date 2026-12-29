@@ -13,6 +13,7 @@ its no-checkout variant.
 ### Prerequisites
 
 - Docker with the compose plugin
+- `openssl`: a CA rotation and an add-on's start verify certificates with it
 - no registry login for the core images (they are public). Licensed add-ons
   (`trellion-intel`, `evolve`) are published to a private registry: run
   `docker login ghcr.io` once registry access is granted with the entitlement
