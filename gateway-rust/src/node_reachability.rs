@@ -251,6 +251,9 @@ pub fn probe_on_registration(state: &Arc<AppState>, node_id: &str) {
 /// buries the useful part; the distinctions that matter here are refused
 /// vs. timed out vs. rejected at the handshake.
 fn reason(e: &reqwest::Error) -> String {
+    if crate::tls::is_cluster_material_refusal(e) {
+        return OWN_MATERIAL.into();
+    }
     if crate::node_agent_auth::tls_name_mismatch(e) {
         return NAME_MISMATCH.into();
     }
@@ -273,6 +276,10 @@ fn reason(e: &reqwest::Error) -> String {
 /// address (i1173: the node's address moved, or a roll narrowed its leaf).
 const NAME_MISMATCH: &str = "TLS: its certificate does not name the address the gateway dials";
 
+/// The probe reason when the gateway refused its own call: nothing was
+/// learned about the node.
+const OWN_MATERIAL: &str = "the gateway's own cluster TLS material (NOO_TLS_*) cannot be used; the node was not judged";
+
 /// What the operator alert says and what it tells them to run, by the probe
 /// reason. The class keeps the observed fact; the next step is always
 /// `noo cluster verify <node>`, whose `agent certificate` row owns the
@@ -280,7 +287,9 @@ const NAME_MISMATCH: &str = "TLS: its certificate does not name the address the 
 /// only that row). Never `noo cluster provision`: provision re-issues for
 /// the ENROLLMENT address, which a node that moved no longer has (i1173).
 fn alert_advice(node: &str, why: &str) -> (&'static str, String) {
-    if why == NAME_MISMATCH {
+    if why == OWN_MATERIAL {
+        (OWN_MATERIAL, format!("noo cluster verify {node}"))
+    } else if why == NAME_MISMATCH {
         (
             "its certificate does not cover the address it now reports: its address \
              has likely changed (DHCP after a restart, a new network)",
@@ -503,6 +512,31 @@ mod tests {
         assert!(!code.contains("noo cluster provision"), "no advice here is provision");
         assert!(!code.contains("push-nodes {node}"), "the remedy is verify's row, not this alert's");
         assert!(code.contains("let (class, next) = alert_advice(&node, why);"), "the alert takes its advice from alert_advice");
+    }
+
+    /// A call the gateway refused over its own material names that, and never
+    /// the node's certificate; a node leaf that does not verify still does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_over_the_gateways_own_material_does_not_blame_the_node() {
+        use crate::tls::loopback_verification_tests::{issue, serve};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (_, leaf) = issue("reachability test CA", "localhost");
+        let t = crate::tls::ClientTimeouts::cluster();
+
+        let port = serve(&leaf).await;
+        let own = crate::tls::refusing_client(t, "cannot read NOO_TLS_CA at /x/ca.crt").unwrap();
+        let e = own.get(format!("https://localhost:{port}/health")).send().await.expect_err("refused");
+        assert!(crate::tls::is_cluster_material_refusal(&e), "{e:?}");
+        let why = reason(&e);
+        assert_eq!(why, OWN_MATERIAL);
+        assert!(!why.contains("certificate"), "{why}");
+        let (class, next) = alert_advice("node-b", &why);
+        assert_eq!((class, next.as_str()), (OWN_MATERIAL, "noo cluster verify node-b"));
+
+        let port = serve(&leaf).await;
+        let e = crate::tls::plain_client(t).get(format!("https://localhost:{port}/health")).send().await.expect_err("an unknown CA");
+        assert!(!crate::tls::is_cluster_material_refusal(&e), "{e:?}");
+        assert!(reason(&e).contains("TLS handshake rejected"), "{e:?}");
     }
 
     #[test]
