@@ -417,9 +417,13 @@ confirmation, before the backup: if it cannot be asked, nothing is changed.
 
 ```sh
 noo security pki rotate-ca                 # mint the next CA, transition every node, promote
-noo security pki status                    # every leaf now chains to the new CA
+noo stack restart <addon> --force          # each add-on: its leaves are re-issued under the new CA
 noo security pki rotate-ca --retire-old    # later: drop the old CA from every anchor
+noo stack restart <addon> --force          # each add-on once more: it takes the single-CA file
 ```
+
+These commands and an add-on's start verify certificates with `openssl`, so
+the controller needs it installed.
 
 `rotate-ca` mints the next CA into `pki/ca-next`, then for each remote
 node re-issues its leaf under the new CA and ships a transition bundle
@@ -427,9 +431,35 @@ whose anchor is the new **and** old CA concatenated, signed with the old
 key so the node's current anchor verifies it. Only when **every** node
 has landed does it promote locally (new key in, old pair backed up, local
 leaves re-issued, consumers reloaded); any node failing means nothing
-promotes and you re-run. `--retire-old` is a separate, later step that
-ships a new-only anchor once every leaf on disk chains to the new CA. A
-node's birth certificate is self-signed, not a leaf: neither step re-issues
+promotes and you re-run.
+
+An add-on's leaves (`pki/addons/<addon>/`) are re-issued when the add-on
+starts, so `rotate-ca` lists them (`--json`: `addon_leaves_on_old_ca`, and
+`addon_leaves_check_error`, the reason when they could not be checked and all
+are listed). Restart every add-on with `noo stack restart <addon> --force`: a
+running add-on uses its new certificate only after it is recreated.
+
+`--retire-old` is a separate, later step that ships a new-only anchor once
+every leaf on disk, the add-ons' included, chains to the new CA. Until then
+it refuses (code `stragglers`) and names each leaf, with the restart command
+for an add-on's; `--json` adds `leaves` and `addon_leaves` (`leaf`, `addon`,
+`command`; the last two are `null` when the path names no add-on). When the
+leaves cannot be checked at all, the code is `ca_check` and the message says
+why. For the add-on leaves it names:
+
+- each is re-issued when its add-on starts;
+- for an add-on that was only provisioned, run
+  `noo addons enable <addon> --provision-only`;
+- for an add-on that is off and was not only provisioned, or a certificate its
+  bundle no longer declares, remove that `.crt` and its `.key` under
+  `<pki dir>/addons/<addon>/`: an add-on that needs one gets a new one at its
+  start.
+
+After `--retire-old`, restart every add-on with `--force` once more: each
+takes the single-CA file when it is recreated. For an add-on that was only
+provisioned, run `noo addons enable <addon> --provision-only` again.
+
+A node's birth certificate is self-signed, not a leaf: neither step re-issues
 it or waits for it.
 Both steps ask for confirmation. If a CA changed outside that path (a
 re-onboard, for instance) and remote agents are crash-looping on

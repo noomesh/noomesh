@@ -948,17 +948,26 @@ fn cert_cn(cert: &Path) -> Option<String> {
 }
 
 /// `(cert, key)` PEM of `addon`'s leaf `stem`, issued when absent, close to
-/// expiry, or carrying any CN but [`crate::pki::addon_leaf_cn`] (a leaf
-/// issued before 0.6.13 is re-issued under the add-on namespace here).
+/// expiry, carrying any CN but [`crate::pki::addon_leaf_cn`] (a leaf
+/// issued before 0.6.13 is re-issued under the add-on namespace here), or
+/// not verifying against the current CA (the first start after a CA rotation
+/// re-issues it), or when the key file is not the certificate's own key.
+///
+/// When the current CA cannot be read or does not verify, `ca.key` is not its
+/// key, or openssl cannot be run, this is an `Err` and the files on disk stay
+/// as they are. [`plan`] then refuses the add-on; a resource marked
+/// `optional` is skipped with a note and the add-on starts without it.
 fn leaf_pair(ca: &crate::pki::ClusterCa, addon: &str, stem: &str, dns: &[String]) -> Result<(Vec<u8>, Vec<u8>), String> {
     if !ca.ca_exists() {
         return Err("this controller has no cluster CA to issue the leaf from (`noo security pki init`)".into());
     }
     let (cert, key) = ca.addon_leaf_paths(addon, stem);
     let fresh = days_left(&cert).is_some_and(|d| d > LEAF_RENEW_DAYS)
-        && key.is_file()
-        && cert_cn(&cert).as_deref() == Some(crate::pki::addon_leaf_cn(addon, stem).as_str());
+        && std::fs::read(&cert).is_ok_and(|pem| crate::pki::is_key_of_issued_leaf(&pem, &key))
+        && cert_cn(&cert).as_deref() == Some(crate::pki::addon_leaf_cn(addon, stem).as_str())
+        && ca.leaf_is_current(&cert)?;
     if !fresh {
+        ca.check_ca_pair()?;
         ca.issue_addon_leaf(addon, stem, dns, crate::pki::DEFAULT_DAYS)?;
     }
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
@@ -1316,6 +1325,86 @@ mod tests {
         assert!(retire_legacy_leaf(&ca, "evolve", None).unwrap().is_none());
         assert!(ca.dir.join("services/evolve/service.crt").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `(cert, key)` of rhaddon's leaf, as the launcher asks for it.
+    fn door_leaf(ca: &crate::pki::ClusterCa) -> Result<(Vec<u8>, Vec<u8>), String> {
+        leaf_pair(ca, ADDON, "noo-rhaddon", &["noo-rhaddon".to_string()])
+    }
+
+    #[test]
+    fn a_fresh_leaf_of_the_current_ca_is_kept() {
+        let ca = crate::pki::test_rotation::fresh("keep", "t");
+        let first = door_leaf(&ca).unwrap();
+        assert_eq!(door_leaf(&ca).unwrap(), first);
+        crate::pki::test_rotation::promote_next(&ca);
+        let second = door_leaf(&ca).unwrap();
+        assert_eq!(door_leaf(&ca).unwrap(), second, "kept while ca.crt holds both CAs too");
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    #[test]
+    fn a_fresh_leaf_of_a_previous_ca_is_re_issued() {
+        let ca = crate::pki::test_rotation::fresh("reissue", "t");
+        let (door, db) = (door_leaf(&ca).unwrap(), db_client_leaf(&ca, ADDON).unwrap());
+        crate::pki::test_rotation::promote_next(&ca);
+        for (stem, before, after) in [("noo-rhaddon", door, door_leaf(&ca).unwrap()), (DB_CLIENT_STEM, db, db_client_leaf(&ca, ADDON).unwrap())] {
+            assert!(after.0 != before.0 && after.1 != before.1, "{stem}: a new certificate and a new key");
+            let (crt, _) = ca.addon_leaf_paths(ADDON, stem);
+            assert_eq!(ca.leaf_is_current(&crt), Ok(true), "{stem}");
+            assert_eq!(cert_cn(&crt), Some(crate::pki::addon_leaf_cn(ADDON, stem)));
+        }
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    /// Without a readable current CA, or without its key, the leaf on disk is
+    /// neither handed out nor replaced.
+    #[test]
+    fn a_leaf_is_left_as_it_is_when_the_current_ca_cannot_issue() {
+        let ca = crate::pki::test_rotation::fresh("closed", "t");
+        let before = door_leaf(&ca).unwrap();
+        let (crt, key) = ca.addon_leaf_paths(ADDON, "noo-rhaddon");
+        let on_disk = || (std::fs::read(&crt).unwrap(), std::fs::read(&key).unwrap());
+        let (old_ca, old_key) = (std::fs::read(ca.ca_cert_path()).unwrap(), std::fs::read(ca.ca_key_path()).unwrap());
+
+        std::fs::write(ca.ca_cert_path(), "not a certificate").unwrap();
+        assert!(door_leaf(&ca).unwrap_err().contains("holds no readable CA certificate"));
+        assert_eq!(on_disk(), before);
+
+        std::fs::write(ca.ca_cert_path(), &old_ca).unwrap();
+        crate::pki::test_rotation::promote_next(&ca);
+        std::fs::write(ca.ca_key_path(), &old_key).unwrap();
+        assert!(door_leaf(&ca).unwrap_err().contains("is not the key of the current CA certificate"));
+        assert_eq!(on_disk(), before);
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    /// The same when the CA certificate itself does not verify, for a leaf
+    /// with time left and for one that is due.
+    #[test]
+    fn a_leaf_is_left_as_it_is_when_the_ca_certificate_does_not_verify() {
+        let ca = crate::pki::test_rotation::fresh_for("ca-expired", "t", -1);
+        for days in [90, 1] {
+            let (crt, key) = ca.issue_addon_leaf(ADDON, DB_CLIENT_STEM, &["pg-rhaddon-x".to_string()], days).unwrap();
+            let on_disk = || (std::fs::read(&crt).unwrap(), std::fs::read(&key).unwrap());
+            let before = on_disk();
+            let why = db_client_leaf(&ca, ADDON).unwrap_err();
+            assert!(why.starts_with("the current CA certificate does not verify") && why.contains("noo security pki status"), "{days}: {why}");
+            assert_eq!(on_disk(), before, "{days}");
+        }
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    #[test]
+    fn a_leaf_beside_another_pairs_key_is_re_issued() {
+        let ca = crate::pki::test_rotation::fresh("other-key", "t");
+        let (before, other) = (door_leaf(&ca).unwrap(), db_client_leaf(&ca, ADDON).unwrap());
+        let (_, key) = ca.addon_leaf_paths(ADDON, "noo-rhaddon");
+        std::fs::write(&key, &other.1).unwrap();
+        let after = door_leaf(&ca).unwrap();
+        assert!(after.0 != before.0 && after.1 != other.1, "a new certificate and a new key");
+        assert!(crate::pki::is_key_of_issued_leaf(&after.0, &key));
+        let _ = std::fs::remove_dir_all(&ca.dir);
     }
 
     #[test]

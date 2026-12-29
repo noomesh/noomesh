@@ -29,12 +29,20 @@ pub enum ExitCode {
 
 /// Print an error (JSON on stderr in json mode, human text otherwise) and exit.
 pub fn fail(json: bool, code: ExitCode, kind: &str, msg: &str, hint: Option<&str>) -> ! {
+    fail_with(json, code, kind, msg, hint, serde_json::Map::new())
+}
+
+/// [`fail`] whose JSON object also carries `extra`; the standard fields
+/// (`error`, `code`, `hint`) keep their own values.
+pub fn fail_with(json: bool, code: ExitCode, kind: &str, msg: &str, hint: Option<&str>, extra: serde_json::Map<String, serde_json::Value>) -> ! {
     if json {
-        let mut obj = serde_json::json!({ "error": msg, "code": kind });
+        let mut obj = extra;
+        obj.insert("error".into(), msg.into());
+        obj.insert("code".into(), kind.into());
         if let Some(h) = hint {
-            obj["hint"] = serde_json::Value::String(h.to_string());
+            obj.insert("hint".into(), h.into());
         }
-        eprintln!("{obj}");
+        eprintln!("{}", serde_json::Value::Object(obj));
     } else {
         crate::ui::failed(msg, hint);
     }
