@@ -616,7 +616,7 @@ def test_every_dependabot_update_targets_dev():
     assert doc.get("version") == 2
     updates = doc.get("updates") or []
     assert updates, "dependabot.yml declares no update entries — the parse found nothing to check"
-    off = [f"{u.get('package-ecosystem')} {u.get('directory')}: {u.get('target-branch')!r}"
+    off = [f"{u.get('package-ecosystem')} {u.get('directories') or u.get('directory')}: {u.get('target-branch')!r}"
            for u in updates if u.get("target-branch") != "dev"]
     assert not off, "update entries not targeting dev:\n" + "\n".join(off)
     ecosystems = {u.get("package-ecosystem") for u in updates}
@@ -628,11 +628,15 @@ def test_every_dependabot_directory_holds_a_manifest():
     manifests = {"npm": ["package.json"], "pip": ["pyproject.toml", "requirements.txt", "setup.py"],
                  "gomod": ["go.mod"], "cargo": ["Cargo.toml"]}
     for u in yaml.safe_load(DEPENDABOT.read_text())["updates"]:
-        eco, d = u["package-ecosystem"], REPO / u["directory"].lstrip("/")
+        eco = u["package-ecosystem"]
         if eco == "github-actions":
             assert (REPO / ".github" / "workflows").is_dir()
             continue
-        assert any((d / m).is_file() for m in manifests[eco]), f"{eco} {u['directory']}: no manifest"
+        listed = u.get("directories") or [u["directory"]]
+        assert listed, f"{eco}: an entry that lists no directory"
+        for name in listed:
+            d = REPO / name.lstrip("/")
+            assert any((d / m).is_file() for m in manifests[eco]), f"{eco} {name}: no manifest"
 
 
 # ---- user-visible strings name only paths that exist (followup i16) ----------
