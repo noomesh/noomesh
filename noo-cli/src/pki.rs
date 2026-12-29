@@ -55,6 +55,10 @@
 //!   ca.crt, ca.key
 //!   gateway/gateway.crt|key           CN=<host>, O=Mesh Cluster Gateway
 //!   nodes/<id>/node.crt|key           CN=<id>,   O=Mesh Cluster Node
+//!   nodes/<self>/birth.crt            a copy of the controller's own node's
+//!                                     birth certificate (`/etc/noo/birth.crt`
+//!                                     is the original): self-signed, not a
+//!                                     leaf of this CA, never rotated here
 //!   services/<svc>/service.crt|key    CN=<svc>,  O=Mesh Cluster Service
 //!   nodes/<id>/services/<svc>/service.crt|key
 //!                                     CN=<svc>,  O=Mesh Cluster Service —
@@ -143,6 +147,45 @@ pub struct CertInfo {
     /// Floor of the remaining time in whole days — Python `timedelta.days`
     /// floors toward −∞, so an expired cert shows e.g. −1, not 0.
     pub days_left: i64,
+}
+
+impl CertInfo {
+    /// Is this a leaf of the cluster CA that rotation may re-issue? The CA
+    /// (`ca`), a node's birth certificate (`birth`) and anything outside the
+    /// leaf trees (`other`) are not. The one rule for `rotate-all`,
+    /// `rotate-ca` and `rotate-ca --retire-old`.
+    pub fn rotatable(&self) -> bool {
+        matches!(self.role, "gateway" | "node" | "service")
+    }
+}
+
+/// `certs` as (what rotation re-issues, what it leaves alone), each in the
+/// order given.
+pub fn split_rotatable(certs: Vec<CertInfo>) -> (Vec<CertInfo>, Vec<CertInfo>) {
+    certs.into_iter().partition(CertInfo::rotatable)
+}
+
+/// Does `pem` hold a whole X.509 certificate (not only its header)?
+pub(crate) fn is_x509_pem(pem: &[u8]) -> bool {
+    x509_parser::pem::parse_x509_pem(pem).is_ok_and(|(_, p)| p.parse_x509().is_ok())
+}
+
+/// Is the file at `key` the private half of `cert_pem`, a certificate issued
+/// by another key than its own (so a CA-issued leaf, not a self-signed
+/// identity)? `false` whenever it cannot be shown.
+pub(crate) fn is_key_of_issued_leaf(cert_pem: &[u8], key: &Path) -> bool {
+    if !std::fs::symlink_metadata(key).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(cert_pem) else { return false };
+    let Ok(cert) = pem.parse_x509() else { return false };
+    if cert.issuer().as_raw() == cert.subject().as_raw() {
+        return false;
+    }
+    std::fs::read_to_string(key)
+        .ok()
+        .and_then(|k| KeyPair::from_pem(&k).ok())
+        .is_some_and(|k| k.public_key_raw() == &cert.public_key().subject_public_key.data[..])
 }
 
 /// Outcome of one cert in a `rotate_all_expiring` pass (ca.py dict parity:
@@ -2282,8 +2325,8 @@ impl ClusterCa {
 
     /// Re-issue every expiring LEAF cert in place, preserving its subject
     /// (CN + O) and SANs. The CA itself is never rotated. Per-cert errors
-    /// are captured so the rest keep rotating — ca.py `rotate_all_expiring`
-    /// parity, including the `role in ("ca","other") → skip` rule.
+    /// are captured so the rest keep rotating. What is not a leaf
+    /// ([`CertInfo::rotatable`]) is left alone, a birth certificate included.
     ///
     /// `role_for` names the role of a NODE cert's node (i11a): the
     /// controller's own node cert gains any controller name it lacks.
@@ -2294,10 +2337,8 @@ impl ClusterCa {
         role_for: impl Fn(&str) -> NodeRole,
     ) -> Vec<RotateResult> {
         let mut results = Vec::new();
-        for info in self.expiring_certs(warn_days) {
-            if info.role == "ca" || info.role == "other" {
-                continue;
-            }
+        let (leaves, _) = split_rotatable(self.expiring_certs(warn_days));
+        for info in leaves {
             let role = match self.node_of_cert(&info.path) {
                 Some(node) if info.role == "node" => role_for(&node),
                 _ => NodeRole::Worker,
@@ -2448,7 +2489,14 @@ impl ClusterCa {
     }
 
     fn role_of(&self, cert_path: &Path) -> &'static str {
+        use crate::commands::provision::SELF_BIRTH_CRT_PKI_NAME;
         let rel = cert_path.strip_prefix(&self.dir).unwrap_or(cert_path);
+        // `nodes/<node>/birth.crt` exactly: a node's own self-signed identity,
+        // not a leaf of this CA (the gateway's `cert_expiry::role_of` agrees).
+        let parts: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
+        if matches!(parts.as_slice(), ["nodes", _, SELF_BIRTH_CRT_PKI_NAME]) {
+            return "birth";
+        }
         match rel.components().next().and_then(|c| c.as_os_str().to_str()) {
             Some("gateway") => "gateway",
             Some("nodes") => "node",
@@ -4054,6 +4102,108 @@ mod public_view_tests {
         let sync = ca.sync_public_view();
         assert_eq!(sync.copied, vec!["services/nats/service.crt".to_string()]);
         assert!(ca.public_view_drift().is_clean());
+    }
+}
+
+/// Fixtures for the tests about a node's birth certificate.
+#[cfg(test)]
+pub(crate) mod test_birth {
+    use super::*;
+
+    /// A self-signed birth certificate for `node`, as `(cert PEM, key PEM)`.
+    pub(crate) fn pair(node: &str, days: i64) -> (String, String) {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, format!("noo-birth-{node}"));
+        params.not_after = OffsetDateTime::now_utc() + Duration::days(days);
+        (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+    }
+
+    /// A PKI holding a CA, `ctrl` (its node leaf and the copy of its birth
+    /// certificate), a second node `node_a`, a service leaf and an add-on
+    /// leaf, all inside a wide rotation window.
+    pub(crate) fn controller_pki(tag: &str) -> ClusterCa {
+        let dir = std::env::temp_dir()
+            .join(format!("noo-pki-birth-{tag}-{}", std::process::id()))
+            .join(format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let ca = ClusterCa::new(dir);
+        ca.generate_ca("t", 3650).unwrap();
+        for node in ["ctrl", "node_a"] {
+            ca.issue_node_cert(node, "10.0.0.2", 1, &[], &[], &NodeRole::Worker).unwrap();
+        }
+        ca.issue_service_cert("nats", &[], &[], 1).unwrap();
+        ca.issue_addon_leaf("rhaddon", "db-client", &["pg-rhaddon-x".to_string()], 1).unwrap();
+        write_file(&birth(&ca), pair("ctrl", 3650).0.as_bytes(), Some(0o644)).unwrap();
+        ca
+    }
+
+    pub(crate) fn birth(ca: &ClusterCa) -> PathBuf {
+        ca.dir.join("nodes/ctrl/birth.crt")
+    }
+}
+
+#[cfg(test)]
+mod birth_role_tests {
+    //! `nodes/<node>/birth.crt` is a node's own identity, not a leaf of the
+    //! cluster CA: rotation re-issues the leaves and leaves it alone.
+    use super::test_birth::{birth, controller_pki, pair};
+    use super::*;
+
+    fn names(certs: &[CertInfo]) -> Vec<&str> {
+        certs.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn only_a_nodes_own_birth_crt_has_the_birth_role() {
+        let ca = ClusterCa::new(PathBuf::from("/pki"));
+        let role = |rel: &str| ca.role_of(&ca.dir.join(rel));
+        assert_eq!(role("nodes/ctrl/birth.crt"), "birth");
+        assert_eq!(role("nodes/ctrl/node.crt"), "node");
+        assert_eq!(role("nodes/birth.crt/node.crt"), "node", "a node may be called anything");
+        assert_eq!(role("nodes/ctrl/services/vllm/birth.crt"), "node", "only the node's own file");
+        assert_eq!(role("services/x/birth.crt"), "service");
+        assert_eq!(role("ca.crt"), "ca");
+        assert_eq!(role("addons/rhaddon/db-client.crt"), "other");
+    }
+
+    #[test]
+    fn a_wide_window_re_issues_the_leaves_and_leaves_the_birth_certificate() {
+        let ca = controller_pki("wide");
+        let node = ca.dir.join("nodes/ctrl/node.crt");
+        let (node_before, birth_before) = (std::fs::read(&node).unwrap(), std::fs::read(birth(&ca)).unwrap());
+        let results = ca.rotate_all_expiring(36500, 90, |_| NodeRole::Worker);
+        assert!(results.iter().all(|r| r.status == "rotated"), "{:?}", results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let rotated: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(rotated, vec!["nodes/ctrl/node.crt", "nodes/node_a/node.crt", "services/nats/service.crt"]);
+        assert_ne!(std::fs::read(&node).unwrap(), node_before, "the node leaf is new");
+        assert_eq!(std::fs::read(birth(&ca)).unwrap(), birth_before, "the birth certificate is byte-identical");
+        assert!(!birth(&ca).with_extension("key").exists(), "no key is written beside it");
+    }
+
+    #[test]
+    fn the_split_names_what_is_re_issued_and_what_is_not() {
+        let ca = controller_pki("split");
+        let (leaves, rest) = split_rotatable(ca.expiring_certs(36500));
+        assert_eq!(names(&leaves), vec!["nodes/ctrl/node.crt", "nodes/node_a/node.crt", "services/nats/service.crt"]);
+        assert_eq!(names(&rest), vec!["addons/rhaddon/db-client.crt", "ca.crt", "nodes/ctrl/birth.crt"]);
+    }
+
+    #[test]
+    fn a_key_is_an_issued_leafs_only_when_shown_to_be() {
+        let ca = controller_pki("key");
+        let leaf = std::fs::read(ca.dir.join("nodes/ctrl/node.crt")).unwrap();
+        assert!(is_key_of_issued_leaf(&leaf, &ca.dir.join("nodes/ctrl/node.key")));
+        assert!(!is_key_of_issued_leaf(&leaf, &ca.dir.join("nodes/node_a/node.key")), "another leaf's key");
+        assert!(!is_key_of_issued_leaf(&leaf, &ca.dir.join("nodes/ctrl/none.key")), "no such file");
+        assert!(!is_key_of_issued_leaf(b"not a certificate", &ca.dir.join("nodes/ctrl/node.key")));
+        // A self-signed identity's own key is never one, though it matches.
+        let (cert, key) = pair("ctrl", 3650);
+        let own = ca.dir.join("nodes/ctrl/own.key");
+        std::fs::write(&own, key).unwrap();
+        assert!(!is_key_of_issued_leaf(cert.as_bytes(), &own));
+        let link = ca.dir.join("nodes/ctrl/link.key");
+        std::os::unix::fs::symlink(ca.dir.join("nodes/ctrl/node.key"), &link).unwrap();
+        assert!(!is_key_of_issued_leaf(&leaf, &link), "a symlink is not followed");
     }
 }
 

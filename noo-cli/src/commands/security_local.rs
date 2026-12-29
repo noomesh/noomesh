@@ -37,9 +37,10 @@ use crate::ui::{self, Col, Glyph};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::commands::provision::{restore_self_birth_cert, self_node_name, BirthSync, SELF_BIRTH_CRT};
 use crate::host_exec::which;
 use crate::output::{fail, ExitCode};
-use crate::pki::{pki_dir, ClusterCa, RotateResult};
+use crate::pki::{pki_dir, CertInfo, ClusterCa, RotateResult};
 use crate::{Globals, Unhandled};
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -3835,15 +3836,7 @@ pub fn pki_rotate_ca(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // the new CA: load_ca now reads the NEW cert (first in the anchor) with
     // the NEW key.
     let mut local_reissue_errs: Vec<String> = Vec::new();
-    for info in ca.list_certs() {
-        if info.role == "ca" || info.role == "other" {
-            continue;
-        }
-        if info.role == "node"
-            && cert_node_name(&info.name).is_some_and(|n| !n.eq_ignore_ascii_case(&hostname))
-        {
-            continue; // remote leaves were re-issued + delivered above
-        }
+    for info in local_leaves(&ca, &hostname) {
         // i11a: this host's node cert is the controller's own: keep (and
         // restore) the controller names across the CA rotation.
         let role = match ca.node_of_cert(&info.path) {
@@ -3942,6 +3935,24 @@ pub fn pki_rotate_ca(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     Ok(if healthy && local_reissue_errs.is_empty() { 0 } else { 1 })
 }
 
+/// The leaves `rotate-ca` re-issues on this controller: every rotatable one
+/// except another node's, which was re-issued and delivered on its own.
+fn local_leaves(ca: &ClusterCa, hostname: &str) -> Vec<CertInfo> {
+    ca.list_certs()
+        .into_iter()
+        .filter(|c| {
+            c.rotatable()
+                && (c.role != "node" || cert_node_name(&c.name).is_none_or(|n| n.eq_ignore_ascii_case(hostname)))
+        })
+        .collect()
+}
+
+/// The leaves that keep the old CA from being retired: every rotatable
+/// certificate that `chains` says does not verify against the new CA alone.
+fn retire_stragglers(ca: &ClusterCa, chains: impl Fn(&Path) -> bool) -> Vec<String> {
+    ca.list_certs().into_iter().filter(|c| c.rotatable() && !chains(&c.path)).map(|c| c.name).collect()
+}
+
 /// The --retire-old finisher: verify every leaf chains to the new CA alone,
 /// ship NEW-only anchors to every node, then drop the old cert locally.
 fn rotate_ca_retire(g: &Globals, ca: &ClusterCa, yes: bool) -> Result<i32, Unhandled> {
@@ -3961,22 +3972,15 @@ fn rotate_ca_retire(g: &Globals, ca: &ClusterCa, yes: bool) -> Result<i32, Unhan
         .unwrap_or_else(|e| fail(g.json, ExitCode::Generic, "retire_incomplete", &e, None));
     let new_only_path = work.join("ca-new-only.crt");
     let _ = std::fs::write(&new_only_path, &new_only);
-    let mut stragglers: Vec<String> = Vec::new();
-    for info in ca.list_certs() {
-        if info.role == "ca" || info.role == "other" {
-            continue;
-        }
-        let ok = Command::new("openssl")
+    let stragglers = retire_stragglers(ca, |cert| {
+        Command::new("openssl")
             .args(["verify", "-CAfile"])
             .arg(&new_only_path)
-            .arg(&info.path)
+            .arg(cert)
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !ok {
-            stragglers.push(info.name);
-        }
-    }
+            .unwrap_or(false)
+    });
     if !stragglers.is_empty() {
         let _ = std::fs::remove_dir_all(&work);
         fail(g.json, ExitCode::Generic, "stragglers",
@@ -5341,6 +5345,49 @@ pub(crate) fn parse_rotate_all_with(a: &mut Args) -> Result<(i64, i64, bool, boo
     Ok((warn_days, new_days, skip_confirm, !no_reload, !no_deliver))
 }
 
+/// The certificates inside the window that `rotate-all` leaves alone, on one
+/// line; `None` when there are none.
+fn not_rotated_line(skipped: &[CertInfo]) -> Option<String> {
+    let named: Vec<String> = skipped.iter().map(|c| format!("{} ({} days left)", c.name, c.days_left)).collect();
+    (!named.is_empty()).then(|| format!("not rotated by this command: {}", named.join(", ")))
+}
+
+/// Keep the PKI's copy of this controller's own node's birth certificate
+/// (`node`; `None` = this box names none) the host's, `host_crt`. Says what it
+/// changed, a removed key included. A failure is said and does not fail the
+/// rotation: `noo cluster provision` runs the same sync.
+fn restore_birth_copy(ca: &ClusterCa, node: Option<&str>, host_crt: &Path, json: bool) -> Result<BirthSync, String> {
+    let Some(me) = node else { return Ok(BirthSync::default()) };
+    let done = restore_self_birth_cert(&ca.dir, me, host_crt);
+    let host = host_crt.display();
+    match &done {
+        Ok(s) => {
+            if s.changed && !json {
+                ui::done(&format!("nodes/{me}/birth.crt set to this node's birth certificate ({host})"));
+            }
+            match s.key_line(me) {
+                // Under --quiet a removed key is still said, on stderr.
+                Some(line) if !s.key_removed || (ui::quiet() && !json) => eprintln!("{line}"),
+                Some(line) if !json => ui::done(&line),
+                _ => {}
+            }
+        }
+        Err(e) => eprintln!("nodes/{me}/birth.crt could not be set to {host}: {e}; run `noo cluster provision {me}`"),
+    }
+    done
+}
+
+/// What [`restore_birth_copy`] did, in the JSON summary. `birth_cert_error`
+/// is there only when it could not be done, so "not needed" reads apart.
+fn with_birth(mut summary: serde_json::Value, birth: &Result<BirthSync, String>) -> serde_json::Value {
+    summary["birth_cert_restored"] = serde_json::json!(birth.as_ref().is_ok_and(|b| b.changed));
+    summary["birth_key_removed"] = serde_json::json!(birth.as_ref().is_ok_and(|b| b.key_removed));
+    if let Err(e) = birth {
+        summary["birth_cert_error"] = serde_json::json!(e);
+    }
+    summary
+}
+
 /// Re-issues expiring CERTIFICATES only. The Grafana SSO pair under
 /// `pki/sso/` is not a certificate and is never rotated here — by
 /// construction (`list_certs` collects `*.crt`) and on purpose: a new SSO
@@ -5350,15 +5397,26 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let (warn_days, new_days, skip_confirm, reload, deliver) = parse_rotate_all_with(&mut Args::new(args))?;
 
     let ca = ClusterCa::new(pki_dir());
-    let expiring = ca.expiring_certs(warn_days);
+    // JSON `expiring` is everything inside the window; `not_rotated` names
+    // the part of it this command leaves alone.
+    let window = ca.expiring_certs(warn_days);
+    let in_window: Vec<String> = window.iter().map(|c| c.name.clone()).collect();
+    let (expiring, skipped) = crate::pki::split_rotatable(window);
+    let not_rotated: Vec<&str> = skipped.iter().map(|c| c.name.as_str()).collect();
     if expiring.is_empty() {
+        if !g.json {
+            let none = if skipped.is_empty() { "no certificates expiring" } else { "no certificates to rotate" };
+            println!("{}", ui::status_line(Glyph::Ok, &format!("{none} within {warn_days} days")));
+            if let Some(line) = not_rotated_line(&skipped) {
+                println!("  {}", ui::muted(&line));
+            }
+        }
+        let birth = restore_birth_copy(&ca, self_node_name().as_deref(), Path::new(SELF_BIRTH_CRT), g.json);
         if g.json {
-            println!(
-                "{}",
-                serde_json::json!({ "expiring": [], "results": [], "reloaded": [] })
-            );
-        } else {
-            println!("{}", ui::status_line(Glyph::Ok, &format!("no certificates expiring within {warn_days} days")));
+            let summary = serde_json::json!({
+                "expiring": in_window, "not_rotated": not_rotated, "results": [], "reloaded": [],
+            });
+            println!("{}", with_birth(summary, &birth));
         }
         return Ok(0);
     }
@@ -5368,6 +5426,9 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         println!("  {}", ui::muted(&format!("{} certificate(s) expiring within {warn_days} days", expiring.len())));
         for c in &expiring {
             println!("  {}  {}  {}", ui::glyph(Glyph::Warn), c.name, ui::muted(&format!("{} days left", c.days_left)));
+        }
+        if let Some(line) = not_rotated_line(&skipped) {
+            println!("  {}", ui::muted(&line));
         }
     }
 
@@ -5433,6 +5494,7 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             .collect();
         print!("{}", ui::table(&[Col::left(""), Col::left("certificate"), Col::left("role"), Col::left("status"), Col::left("detail")], &rows));
     }
+    let birth = restore_birth_copy(&ca, self_node_name().as_deref(), Path::new(SELF_BIRTH_CRT), g.json);
 
     let rotated: Vec<&RotateResult> = results.iter().filter(|r| r.status == "rotated").collect();
 
@@ -5493,8 +5555,9 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     }
 
     let json_summary = |reloaded: &[String], healthy: Option<bool>, reverted: bool| {
-        serde_json::json!({
-            "expiring": expiring.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+        with_birth(serde_json::json!({
+            "expiring": in_window,
+            "not_rotated": not_rotated,
             "results": results.iter().map(|r| serde_json::json!({
                 "name": r.name, "role": r.role, "status": r.status,
                 "error": if r.error.is_empty() { serde_json::Value::Null }
@@ -5507,7 +5570,7 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
                 "node": n, "delivered": d.ok(), "detail": d.label(),
             })).collect::<Vec<_>>(),
             "backup": backup_dir.to_string_lossy(),
-        })
+        }), &birth)
     };
     // A rotation whose deliveries failed is NOT a success exit — the node
     // is still counting down on its old cert and someone must act.
@@ -7400,6 +7463,71 @@ none /mnt/c/deeper tmpfs rw 0 0
         assert_eq!(cert_node_name("gateway/gateway.crt"), None);
         assert_eq!(cert_node_name("services/nats/service.crt"), None);
         assert_eq!(cert_node_name("nodes/host5/services/vllm/service.crt"), Some("host5"));
+    }
+
+    /// `rotate-ca` re-issues this host's leaves: not another node's, not the
+    /// CA, not an add-on's, and not the node's birth certificate.
+    #[test]
+    fn rotate_ca_re_issues_this_hosts_leaves_only() {
+        let ca = crate::pki::test_birth::controller_pki("rotate-ca");
+        let names: Vec<String> = local_leaves(&ca, "CTRL").into_iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["nodes/ctrl/node.crt", "services/nats/service.crt"]);
+    }
+
+    /// `--retire-old` waits for the leaves of the cluster CA; a self-signed
+    /// birth certificate is not one, whatever the chain check answers.
+    #[test]
+    fn retire_old_waits_for_leaves_only() {
+        let ca = crate::pki::test_birth::controller_pki("retire");
+        assert_eq!(
+            retire_stragglers(&ca, |_| false),
+            vec!["nodes/ctrl/node.crt", "nodes/node_a/node.crt", "services/nats/service.crt"]
+        );
+        assert_eq!(retire_stragglers(&ca, |p| !p.ends_with("nats/service.crt")), vec!["services/nats/service.crt"]);
+        assert!(retire_stragglers(&ca, |p| !p.ends_with("birth.crt")).is_empty());
+    }
+
+    /// Restored, not needed and could-not are three different answers in the
+    /// JSON summary, and a removed key is in it.
+    #[test]
+    fn the_summary_tells_restored_from_not_needed_from_failed() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let ca = controller_pki("summary");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::copy(birth(&ca), &host).unwrap();
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        let run = |node: Option<&str>| with_birth(serde_json::json!({"results": []}), &restore_birth_copy(&ca, node, &host, true));
+        let not_needed = serde_json::json!({"results": [], "birth_cert_restored": false, "birth_key_removed": false});
+
+        assert_eq!(run(None), not_needed, "a box with no node name");
+        assert_eq!(
+            run(Some("ctrl")),
+            serde_json::json!({"results": [], "birth_cert_restored": true, "birth_key_removed": true})
+        );
+        assert_eq!(std::fs::read(birth(&ca)).unwrap(), std::fs::read(&host).unwrap());
+        assert_eq!(run(Some("ctrl")), not_needed);
+        std::fs::write(&host, "garbage").unwrap();
+        let failed = run(Some("ctrl"));
+        assert_eq!(failed["birth_cert_restored"], false);
+        assert!(failed["birth_cert_error"].as_str().unwrap().contains("not a PEM certificate"), "{failed}");
+    }
+
+    /// rotate-all restores the copy on both of its paths: when there is
+    /// nothing to rotate, and after the re-issue. Each summary carries it.
+    #[test]
+    fn rotate_all_restores_the_birth_copy_on_both_paths() {
+        let body = crate::test_src::fn_body(include_str!("security_local.rs"), "pub fn pki_rotate_all(");
+        let call = "let birth = restore_birth_copy(&ca, self_node_name().as_deref(), Path::new(SELF_BIRTH_CRT), g.json);";
+        let calls: Vec<usize> = body.match_indices(call).map(|(at, _)| at).collect();
+        assert_eq!((calls.len(), body.matches("restore_birth_copy(").count()), (2, 2), "one call on each path");
+        let branch = body.find("if expiring.is_empty() {").expect("the nothing-to-rotate branch");
+        let leave = body[branch..].find("return Ok(0);").expect("it returns") + branch;
+        assert!(branch < calls[0] && calls[0] < leave, "before the early return");
+        let confirm = body.find("confirm_destructive(").expect("the confirmation");
+        let rotate = body.find("rotate_all_expiring(").expect("the re-issue");
+        let next = body.find("let rotated: Vec<&RotateResult>").expect("what follows it");
+        assert!(confirm < rotate && rotate < calls[1] && calls[1] < next, "right after the re-issue");
+        assert_eq!(body.matches("with_birth(").count(), 2, "both summaries carry the answer");
     }
 
     #[test]

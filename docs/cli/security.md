@@ -290,8 +290,23 @@ noo security pki rotate-all --warn-days 30 --new-days 90
 ```
 
 `status` lists every cert under the PKI dir with expiry, days left and
-`OK` / `EXPIRING SOON` / `EXPIRED`. `rotate-all` **never touches the
-CA**: it scans, confirms, backs up to `pki/.rotate-backup-<ts>`,
+`OK` / `EXPIRING SOON` / `EXPIRED`. `rotate-all` re-issues leaves only:
+the gateway's, the nodes' and the services'. It never re-issues the CA, an
+add-on's own certificates (`addons/`), or a node's **birth certificate**
+(`nodes/<node>/birth.crt`), which is not a leaf: it is a self-signed copy of
+`/etc/noo/birth.crt` on the controller. The list you confirm is what will be
+re-issued; anything else inside the window is on one line, `not rotated by
+this command: …` (`not_rotated` in `--json`, where `expiring` is everything
+inside the window). If the controller's copy differs from
+`/etc/noo/birth.crt`, `rotate-all` sets it back to that file, and removes the
+`birth.key` beside it when that key belongs to the CA-issued certificate
+being replaced; this needs no confirmation of its own, and runs without any
+when there is nothing to rotate. It prints what it changed; `--json` has
+`birth_cert_restored`, `birth_key_removed` and, only when the copy could not
+be set, `birth_cert_error`. To put every leaf on one expiry date, use a wide
+window: `--warn-days 36500`.
+
+It scans, confirms, backs up to `pki/.rotate-backup-<ts>`,
 re-issues every leaf expiring within `--warn-days`, delivers node certs
 on the pull rail (no fallback — a node with no birth cert on record must
 be re-enrolled first), restarts the consumers with the
@@ -341,7 +356,9 @@ machine. `pki rotate-ca` runs the same wait but only warns
 `rotate-all`, `cluster verify`) skip the dot-directories of the PKI dir
 (`.rotate-backup-*`, `.forgotten-*`). A node that did not take its cert makes the
 exit code 1 too; `--no-deliver`/`--no-reload` skip those steps and say
-so. Nothing expiring prints `no certificates expiring within N days`.
+so. Nothing expiring prints `no certificates expiring within N days`;
+when only certificates it does not re-issue are inside the window, it prints
+`no certificates to rotate within N days` and names them. Both exit 0.
 Leaf rotation also runs unattended from the `cert_auto_rotate` autonomy
 location when enabled.
 
@@ -411,7 +428,9 @@ key so the node's current anchor verifies it. Only when **every** node
 has landed does it promote locally (new key in, old pair backed up, local
 leaves re-issued, consumers reloaded); any node failing means nothing
 promotes and you re-run. `--retire-old` is a separate, later step that
-ships a new-only anchor once every leaf on disk chains to the new CA.
+ships a new-only anchor once every leaf on disk chains to the new CA. A
+node's birth certificate is self-signed, not a leaf: neither step re-issues
+it or waits for it.
 Both steps ask for confirmation. If a CA changed outside that path (a
 re-onboard, for instance) and remote agents are crash-looping on
 `certificate signed by unknown authority`, `noo security pki push-nodes`
