@@ -174,3 +174,44 @@ def test_an_interrupted_launcher_ends_the_docker_call_it_waits_for(tmp_path, sig
             os.kill(int(pid), signal.SIGKILL)
     assert p.returncode == 143 and "WENT_ON" not in out
     assert list(tmp.iterdir()) == []
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="signals process groups as Linux does")
+@pytest.mark.parametrize("stubborn", [False, True])
+@pytest.mark.parametrize("strict", ["", "set -eu; "])
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_an_interrupted_call_removes_its_temp_folder_after_its_waiter_has_ended(tmp_path, sig, strict, stubborn):
+    # The waiter is the subshell that writes the call's status into the temp
+    # folder: the parent of the fake docker. The fake mv keeps it at that write
+    # for a moment; the fake rm notes whether it is still there. A docker that is
+    # not stubborn ends on TERM: the KILL that follows then finds nothing, and
+    # under the caller's `set -e` the folder is removed all the same.
+    def stub(name: str, body: str) -> None:
+        (tmp_path / name).write_text("#!/bin/bash\n" + body)
+        (tmp_path / name).chmod(0o755)
+
+    stub("docker", ("trap '' TERM INT\n" if stubborn else "")
+         + f'echo "$PPID" > {tmp_path}/w.tmp && /bin/mv {tmp_path}/w.tmp {tmp_path}/waiter\nexec sleep 60\n')
+    stub("mv", 'sleep 0.3\nexec /bin/mv "$@"\n')
+    stub("rm", f'if kill -0 "$(cat {tmp_path}/waiter)" 2>/dev/null; then echo running; else echo ended; fi >> {tmp_path}/waiter-at-rm\n'
+               'exec /bin/rm "$@"\n')
+    tmp = tmp_path / "t"
+    tmp.mkdir()
+    p = subprocess.Popen(
+        ["bash", "-c", f"{strict}. {SCRIPTS}/lib-stuck-container.sh; _noo_bounded 120 docker compose stop redis; echo WENT_ON"],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "TMPDIR": str(tmp)}, stdout=subprocess.PIPE, text=True, start_new_session=True,
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    end = time.monotonic() + 60
+    while not (tmp_path / "waiter").exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    assert (tmp_path / "waiter").exists()
+    # Ctrl+C reaches the group, and the waiter ignores it; a TERM to the
+    # launcher alone does not reach the waiter.
+    if sig == signal.SIGINT:
+        os.killpg(p.pid, sig)
+    else:
+        os.kill(p.pid, sig)
+    out, _ = p.communicate(timeout=60)
+    assert p.returncode == 143 and "WENT_ON" not in out
+    assert (tmp_path / "waiter-at-rm").read_text().split() == ["ended"]
+    assert list(tmp.iterdir()) == []
