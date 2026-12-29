@@ -121,6 +121,25 @@ pub fn addon_leaf_cn(addon: &str, stem: &str) -> String {
     format!("{ADDON_CN_PREFIX}{addon}/{stem}")
 }
 
+/// Is this PKI-relative path under the add-ons' own tree, which `rotate-all`
+/// does not re-issue?
+pub fn in_addon_tree(rel: &str) -> bool {
+    rel.starts_with("addons/")
+}
+
+/// The command that renews the add-on leaf at this PKI-relative path
+/// (`addons/<addon>/<stem>.crt`) once `addons::resources::LEAF_RENEW_DAYS`
+/// or fewer days are left: the launcher re-issues it, and `--force` recreates
+/// the containers that mount it. `None` for any other path, and for an
+/// `<addon>` that is not an add-on name: a directory name never reaches a
+/// command unchecked.
+pub fn addon_leaf_renewal(rel: &str) -> Option<String> {
+    match rel.split('/').collect::<Vec<_>>().as_slice() {
+        ["addons", addon, _] if crate::addons::trust::name_ok(addon) => Some(format!("noo stack restart {addon} --force")),
+        _ => None,
+    }
+}
+
 /// $NOO_PKI_DIR, else ~/.config/mesh/pki — same resolution as the Python
 /// CLI (`os.getenv("NOO_PKI_DIR", "~/.config/mesh/pki")`); the repo .env is
 /// already loaded by `ensure_repo_env` before handlers run.

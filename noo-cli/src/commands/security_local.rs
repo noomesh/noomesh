@@ -5346,10 +5346,25 @@ pub(crate) fn parse_rotate_all_with(a: &mut Args) -> Result<(i64, i64, bool, boo
 }
 
 /// The certificates inside the window that `rotate-all` leaves alone, on one
-/// line; `None` when there are none.
+/// line, an add-on's leaf with what renews it; `None` when there are none.
 fn not_rotated_line(skipped: &[CertInfo]) -> Option<String> {
-    let named: Vec<String> = skipped.iter().map(|c| format!("{} ({} days left)", c.name, c.days_left)).collect();
+    use crate::addons::resources::LEAF_RENEW_DAYS;
+    let named: Vec<String> = skipped
+        .iter()
+        .map(|c| {
+            let by = crate::pki::addon_leaf_renewal(&c.name)
+                .map(|cmd| format!("; with {LEAF_RENEW_DAYS} or fewer left, `{cmd}` renews it"))
+                .unwrap_or_default();
+            format!("{} ({} days left{by})", c.name, c.days_left)
+        })
+        .collect();
     (!named.is_empty()).then(|| format!("not rotated by this command: {}", named.join(", ")))
+}
+
+/// JSON `renewed_by`: the command that renews a `not_rotated` certificate,
+/// by its name. Only an add-on's leaf has one.
+fn renewed_by(skipped: &[CertInfo]) -> std::collections::BTreeMap<&str, String> {
+    skipped.iter().filter_map(|c| Some((c.name.as_str(), crate::pki::addon_leaf_renewal(&c.name)?))).collect()
 }
 
 /// Keep the PKI's copy of this controller's own node's birth certificate
@@ -5398,7 +5413,8 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
 
     let ca = ClusterCa::new(pki_dir());
     // JSON `expiring` is everything inside the window; `not_rotated` names
-    // the part of it this command leaves alone.
+    // the part of it this command leaves alone, `renewed_by` what renews
+    // the add-on leaves among those.
     let window = ca.expiring_certs(warn_days);
     let in_window: Vec<String> = window.iter().map(|c| c.name.clone()).collect();
     let (expiring, skipped) = crate::pki::split_rotatable(window);
@@ -5414,7 +5430,8 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         let birth = restore_birth_copy(&ca, self_node_name().as_deref(), Path::new(SELF_BIRTH_CRT), g.json);
         if g.json {
             let summary = serde_json::json!({
-                "expiring": in_window, "not_rotated": not_rotated, "results": [], "reloaded": [],
+                "expiring": in_window, "not_rotated": not_rotated, "renewed_by": renewed_by(&skipped),
+                "results": [], "reloaded": [],
             });
             println!("{}", with_birth(summary, &birth));
         }
@@ -5558,6 +5575,7 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         with_birth(serde_json::json!({
             "expiring": in_window,
             "not_rotated": not_rotated,
+            "renewed_by": renewed_by(&skipped),
             "results": results.iter().map(|r| serde_json::json!({
                 "name": r.name, "role": r.role, "status": r.status,
                 "error": if r.error.is_empty() { serde_json::Value::Null }
@@ -7485,6 +7503,32 @@ none /mnt/c/deeper tmpfs rw 0 0
         );
         assert_eq!(retire_stragglers(&ca, |p| !p.ends_with("nats/service.crt")), vec!["services/nats/service.crt"]);
         assert!(retire_stragglers(&ca, |p| !p.ends_with("birth.crt")).is_empty());
+    }
+
+    /// Guards the `by` clause of `not_rotated_line` and the filter in
+    /// `renewed_by`: only an add-on's leaf is given a command.
+    #[test]
+    fn only_an_add_on_leaf_is_named_with_what_renews_it() {
+        let cert = |name: &str, days_left: i64| CertInfo {
+            name: name.into(),
+            path: Path::new("/pki").join(name),
+            role: "other",
+            expires: String::new(),
+            days_left,
+        };
+        let skipped = [cert("addons/rhaddon/db-client.crt", 25), cert("addons/a b/x.crt", 7), cert("ca.crt", 9)];
+        assert_eq!(
+            not_rotated_line(&skipped).as_deref(),
+            Some(
+                "not rotated by this command: addons/rhaddon/db-client.crt (25 days left; with 30 or fewer left, \
+                 `noo stack restart rhaddon --force` renews it), addons/a b/x.crt (7 days left), ca.crt (9 days left)"
+            )
+        );
+        assert_eq!(
+            serde_json::json!(renewed_by(&skipped)),
+            serde_json::json!({"addons/rhaddon/db-client.crt": "noo stack restart rhaddon --force"})
+        );
+        assert_eq!(not_rotated_line(&[]), None);
     }
 
     /// Restored, not needed and could-not are three different answers in the

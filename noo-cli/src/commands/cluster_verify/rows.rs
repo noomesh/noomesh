@@ -413,7 +413,7 @@ pub(crate) const ROWS: &[Row] = &[
         scope: Scope::Controller,
         verdicts: &[Verdict::Warn, Verdict::Fail],
         meaning: "Whether every live certificate under the PKI directory is still valid, not expired or due within 30 days; certificates of retired services are left out and counted in a note.",
-        clears: "Run `noo security pki rotate-all` (`noo security pki status` to list).",
+        clears: "Run `noo security pki rotate-all` for the mesh's own certificates and `noo stack restart <addon> --force` for an enabled add-on's (`addons/<addon>/`); `noo security pki status` lists them.",
         findings: &[],
         shown_as: None,
         doc: None,
