@@ -133,19 +133,10 @@ fn group_label(gid: u32, group: &str) -> String {
 
 /// `NOO_HOST_GID` as compose gets it from a launcher this process starts, `""`
 /// when it is empty or not set (`${NOO_HOST_GID:-1000}` takes the two for the
-/// same): see [`value_of`].
+/// same): see [`value_of`]. A script run directly gets the same one: there
+/// compose reads `.env` itself, by the rule this CLI exports it with.
 fn set_value(root: &Path) -> String {
-    value_of(std::env::var(ENV_KEY).ok(), &dotenv_text(root))
-}
-
-/// `NOO_HOST_GID` as compose gets it from the script that started this
-/// process: see [`given_of`].
-fn given_value(root: &Path) -> String {
-    given_of(std::env::var(ENV_KEY).ok(), &dotenv_text(root))
-}
-
-fn dotenv_text(root: &Path) -> String {
-    std::fs::read_to_string(root.join(".env")).unwrap_or_default()
+    value_of(std::env::var(ENV_KEY).ok(), &std::fs::read_to_string(root.join(".env")).unwrap_or_default())
 }
 
 /// A value in the process environment is used as it is, also an empty one: the
@@ -153,40 +144,12 @@ fn dotenv_text(root: &Path) -> String {
 /// noomesh.yaml's `compose_env` and `.env`'s lines there. Without one, compose
 /// reads `.env` itself.
 fn value_of(env: Option<String>, dotenv: &str) -> String {
-    env.unwrap_or_else(|| compose_reads(dotenv))
+    env.unwrap_or_else(|| dotenv_value(dotenv))
 }
 
-/// [`value_of`] for the script above this process. A value that is what
-/// `ensure_repo_env` makes of `.env` was put there for this process only: a
-/// script run directly leaves the line to compose.
-fn given_of(env: Option<String>, dotenv: &str) -> String {
-    value_of(env.filter(|v| exported(dotenv).as_ref() != Some(v)), dotenv)
-}
-
-/// The text after `NOO_HOST_GID=` in each line of `.env` that assigns it.
-fn assigned(dotenv: &str) -> impl DoubleEndedIterator<Item = &str> {
-    dotenv.lines().filter_map(|line| {
-        let line = line.trim();
-        let (key, value) = line.strip_prefix("export ").unwrap_or(line).split_once('=')?;
-        (key.trim() == ENV_KEY).then_some(value.trim())
-    })
-}
-
-/// Compose's own read of `.env`: the last line, the text between quotes, or
-/// without quotes the text before a ` #` comment.
-fn compose_reads(dotenv: &str) -> String {
-    let v = assigned(dotenv).next_back().unwrap_or_default();
-    let read = match v.chars().next() {
-        Some(quote @ ('"' | '\'')) => v[1..].split(quote).next(),
-        _ => v.split(" #").next().map(str::trim_end),
-    };
-    read.unwrap_or_default().to_string()
-}
-
-/// What `envfile::ensure_repo_env` exports for `.env`: the first line, without
-/// the quotes around the text, a ` #` comment included.
-fn exported(dotenv: &str) -> Option<String> {
-    assigned(dotenv).next().map(|v| v.trim_matches('"').trim_matches('\'').to_string())
+/// What `.env` gives the key, `""` when it has no line for it.
+fn dotenv_value(dotenv: &str) -> String {
+    crate::envfile::dotenv_last(dotenv, ENV_KEY).unwrap_or_default()
 }
 
 /// The group a set value names, if it is one the gateway can be given.
@@ -216,8 +179,8 @@ pub(crate) fn refused_as_rendered(root: &Path, groups: &[String]) -> Option<Stri
     if cfg!(target_os = "macos") {
         return None;
     }
-    let mut values = [given_value(root), set_value(root)].into_iter().filter(|set| groups.contains(set));
-    values.find_map(|set| refused(&set)).map(|why| stopped(&why))
+    let set = set_value(root);
+    refused(&set).filter(|_| groups.contains(&set)).map(|why| stopped(&why))
 }
 
 /// [`refused`] for the install at `root`, for a run that goes on.
@@ -226,19 +189,6 @@ pub(crate) fn warned_here(root: &Path) -> Option<String> {
         return None;
     }
     refused(&set_value(root)).map(|why| warned(&why))
-}
-
-/// [`warned_here`], asked by the script that started this process.
-pub(crate) fn warned_in_script(root: &Path) -> Option<String> {
-    if cfg!(target_os = "macos") {
-        return None;
-    }
-    refused(&given_value(root)).map(|why| warned(&why))
-}
-
-/// [`warned_here`], where the launcher's own check will not say it.
-pub(crate) fn warned_before_script(root: &Path) -> Option<String> {
-    if warned_in_script(root).is_some() { None } else { warned_here(root) }
 }
 
 fn stopped(why: &str) -> String {
@@ -348,7 +298,7 @@ fn settle_env_given(root: &Path, set: &str, shared: fn(u32, u32) -> bool) {
     // `upsert_env` takes a file it cannot read for an empty one.
     let Ok(text) = std::fs::read_to_string(&env) else { return };
     // Named there, under an empty value in the environment: it stays.
-    if !compose_reads(&text).is_empty() {
+    if !dotenv_value(&text).is_empty() {
         return;
     }
     let Ok(owner) = std::fs::metadata(root) else { return };
@@ -412,7 +362,7 @@ fn unchosen_shared(named: Option<u32>, automatic: u32, groups: &[u32], spool: Op
 /// What a start says about the group of the spool of the install at `root`,
 /// when others are in it and nobody named it. `groups`: the gateway's.
 pub(crate) fn withheld(root: &Path, groups: &[u32]) -> Option<Withheld> {
-    withheld_given(root, groups, &given_value(root), shared_here)
+    withheld_given(root, groups, &set_value(root), shared_here)
 }
 
 pub(crate) fn withheld_given(root: &Path, groups: &[u32], set: &str, shared: fn(u32, u32) -> bool) -> Option<Withheld> {
@@ -924,24 +874,30 @@ mod tests {
         std::fs::write(d.join(".env"), "NOO_HOST_GID=1001 # mine\n").unwrap();
         assert_eq!(set_value(&d), "1001", "nothing exported: compose reads .env");
         let _ = std::fs::remove_dir_all(&d);
-        // Exported by this CLI for a launcher, and read by compose itself.
-        for (dotenv, out, read) in [
-            ("A=1", None, ""),
-            ("NOO_HOST_GID=1001", Some("1001"), "1001"),
-            ("NOO_HOST_GID=1001  ", Some("1001"), "1001"),
-            ("export NOO_HOST_GID=1001", Some("1001"), "1001"),
-            ("NOO_HOST_GID=\"1001\"", Some("1001"), "1001"),
-            ("NOO_HOST_GID='1001'", Some("1001"), "1001"),
-            ("NOO_HOST_GID=1001 # mine", Some("1001 # mine"), "1001"),
-            ("NOO_HOST_GID=\"1001\" # mine", Some("1001\" # mine"), "1001"),
-            ("NOO_HOST_GID=", Some(""), ""),
-            ("NOO_HOST_GID=7\nNOO_HOST_GID=8", Some("7"), "8"),
+        // One value, whether this CLI exports it for a launcher (`env_pairs`,
+        // the loader's list) or a script run directly leaves it to compose.
+        for (dotenv, want, usable) in [
+            ("A=1", "", true),
+            ("NOO_HOST_GID=1001", "1001", true),
+            ("NOO_HOST_GID=1001  ", "1001", true),
+            ("NOO_HOST_GID=1001\r", "1001", true),
+            ("export NOO_HOST_GID=1001", "1001", true),
+            ("NOO_HOST_GID=\"1001\"", "1001", true),
+            ("NOO_HOST_GID='1001'", "1001", true),
+            ("NOO_HOST_GID=1001 # mine", "1001", true),
+            ("NOO_HOST_GID=\"1001\" # mine", "1001", true),
+            ("NOO_HOST_GID=", "", true),
+            ("NOO_HOST_GID=7\nNOO_HOST_GID=8", "8", true),
+            ("NOO_HOST_GID=0 # none", "0", false),
+            ("NOO_HOST_GID=staff # 1001", "staff", false),
+            ("NOO_HOST_GID=1001#mine", "1001#mine", false),
+            ("NOO_HOST_GID=\"1001 # mine\"", "1001 # mine", false),
+            ("NOO_HOST_GID=8\nNOO_HOST_GID=0", "0", false),
         ] {
-            assert_eq!(exported(dotenv).as_deref(), out, "{dotenv}");
-            assert_eq!(compose_reads(dotenv), read, "{dotenv}");
-            // A script run directly has not exported it; `noo stack` has.
-            assert_eq!(given_of(exported(dotenv), dotenv), read, "{dotenv}");
-            assert_eq!(value_of(exported(dotenv), dotenv), out.unwrap_or_default(), "{dotenv}");
+            let exported = crate::envfile::env_pairs(dotenv).into_iter().find(|(key, _)| key == ENV_KEY).map(|(_, value)| value);
+            assert_eq!(value_of(exported, dotenv), want, "{dotenv}");
+            assert_eq!(value_of(None, dotenv), want, "{dotenv}");
+            assert_eq!(refused(want).is_none(), usable, "{dotenv}");
         }
         // The environment is used as it is, and first; empty is unset.
         let of = |env: &str, dotenv: &str| value_of(Some(env.to_string()), dotenv);
@@ -949,22 +905,21 @@ mod tests {
         assert!(refused(&of("1001 ", "")).is_some() && refused(&of("\"1001\"", "")).is_some());
         assert_eq!(of("7", "NOO_HOST_GID=8\n"), "7");
         assert_eq!(of("", "NOO_HOST_GID=8\n"), "", "compose does not go on to .env");
-        assert_eq!(given_of(Some("0".to_string()), "NOO_HOST_GID=8\n"), "0", "not from .env: the script has it too");
     }
 
-    /// `ensure_repo_env` loads this process's own environment once, so what it
-    /// does with a line is read, not run: [`exported`] does the same.
+    /// The value judged here is the one the loader exports: both read `.env`
+    /// with `envfile`'s one rule. `ensure_repo_env` loads this process's own
+    /// environment once, so that is read, not run; its steps are
+    /// `envfile::the_loader_exports_what_the_shared_rule_reads`.
     #[test]
     fn the_exported_text_follows_the_loader() {
-        let code = crate::test_src::own_code(include_str!("envfile.rs"));
-        let body = crate::test_src::fn_body(&code, "pub fn ensure_repo_env(");
-        let mut last = 0;
-        for step in ["line.trim()", "strip_prefix(\"export \")", "split_once('=')", "key.trim()", ".trim_matches('\"')", ".trim_matches('\\'')", "std::env::var_os(key).is_some()", "std::env::set_var(key, value)"] {
-            let at = body.find(step).unwrap_or_else(|| panic!("{step} is not in ensure_repo_env"));
-            assert!(at > last, "{step} is out of order");
-            last = at;
-        }
-        assert!(!body.contains("\" #\""), "a comment stays in the exported text");
+        let loader = crate::test_src::own_code(include_str!("envfile.rs"));
+        assert!(crate::test_src::fn_body(&loader, "pub fn ensure_repo_env(").contains("in env_pairs(&content) {"));
+        let own = crate::test_src::own_code(include_str!("host_spool.rs"));
+        // This module has a wider `cfg` than `own_code` removes, so it is cut off by name.
+        let own = own.split("\nmod tests {").next().unwrap_or_default();
+        assert!(crate::test_src::fn_body(own, "fn dotenv_value(").contains("crate::envfile::dotenv_last(dotenv, ENV_KEY)"));
+        assert!(!own.contains("split_once('=')"), "no reading of `.env` of its own");
     }
 
     #[test]

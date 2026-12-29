@@ -641,13 +641,15 @@ fn write_manifest_atomic(home: &Path, manifest: &Manifest) -> io::Result<()> {
 /// Upsert `key=val` in `home/.env` — replaces an existing line (and drops
 /// duplicates), else appends. Unlike `seed_install_mode_dist`, this is for
 /// values that must CHANGE on upgrade (the stack pin), not seed-if-absent.
+/// The value is written with `envfile::env_text`, as every `.env` writer does.
 pub fn upsert_env(home: &Path, key: &str, val: &str) -> io::Result<()> {
+    let val = crate::envfile::env_text(val).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
     let env = home.join(".env");
     let existing = std::fs::read_to_string(&env).unwrap_or_default();
     let mut out = String::new();
     let mut replaced = false;
     for l in existing.lines() {
-        if l.trim_start().starts_with(&format!("{key}=")) {
+        if crate::envfile::env_line_sets(l, key) {
             if !replaced {
                 out.push_str(&format!("{key}={val}\n"));
                 replaced = true;

@@ -535,8 +535,8 @@ group only the install's owner is in, or to that same group to accept it. A
 value you set is used as it is, and accepts that one group: the row still warns
 while the spool is open to another shared one.
 
-`0`, or something that is not a number, cannot be used. Put nothing after the
-number: `noo stack` hands the rest of the line on, a comment included. An upgrade, and a start,
+`0`, or something that is not a number, cannot be used. A comment after the
+number is allowed, with a space before its `#`. An upgrade, and a start,
 restart or rebuild that includes the gateway, stop and name the value. A run of
 other services goes on with a warning, and the gateway keeps its current group
 until you correct the value.

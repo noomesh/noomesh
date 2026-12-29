@@ -49,6 +49,19 @@ docker inspect noo-gateway --format '{{range .Mounts}}{{println .Destination}}{{
 
 ## Bootstrap flags (`.env`, read by the launcher before anything else)
 
+When the `noo` CLI loads this file for a command, it reads each line by
+docker compose's rules: without quotes a value ends at the first ` #` (the
+rest is a comment), in single or double quotes a `#` is part of it, and of
+two lines for one key the last counts. A variable already set in the
+environment wins over the file. Unlike compose, the CLI does not expand
+`${VAR}`: the value is that text. The launcher scripts, and a few CLI checks
+that look up one key themselves (`NOO_SECRETS_BACKEND`, `NOO_IMAGE_TAG`,
+`NOO_INSTALL_MODE` and `NOO_BASE_REGISTRY` among them), keep their own
+simpler reading. So write a plain `KEY=value` line, one for each key, with no comment
+after the value: every reader agrees on that. `noo upgrade` refuses a file
+with a key whose value depends on the reading
+([upgrade](../operating/operator-manual.md#upgrade)).
+
 > **Add-ons are not here.** Which add-ons run is declared in `noomesh.yaml`
 > under `addons:` — one map, read by the launcher to compose each enabled
 > add-on's overlay file (add-ons have no compose profiles) and by

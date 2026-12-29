@@ -73,15 +73,12 @@ fn run_script(g: &Globals, name: &str, args: &[String], json_action: Option<&str
     // word on a missing directory.
     if ["start", "restart", "rebuild"].iter().any(|verb| name == format!("noomesh-{verb}.sh")) {
         // First of all, before anything is written, stopped or removed. A run
-        // of other services goes on: the launcher's own check warns there, or
-        // this does where only the text this process exports is not a number.
+        // of other services goes on: the launcher's own check warns there.
         let gateway = crate::host_spool::gateway_in(name, args, super::upgrade::install_mode(&root) == "dist");
         if gateway != crate::host_spool::GatewayRun::Absent {
             if let Some(why) = crate::host_spool::refused_here(&root) {
                 fail(g.json, ExitCode::Generic, "host_gid_invalid", &format!("{why} — nothing was changed"), None);
             }
-        } else if let Some(why) = crate::host_spool::warned_before_script(&root) {
-            eprintln!("warning: {why}");
         }
         let ca = crate::pki::ClusterCa::new(crate::pki::pki_dir());
         if ca.ca_cert_path().is_file() {
@@ -1958,7 +1955,6 @@ mod host_spool_wiring_tests {
             "if gateway != crate::host_spool::GatewayRun::Absent {",
             "host_spool::refused_here(&root)",
             "fail(g.json, ExitCode::Generic, \"host_gid_invalid\"",
-            "} else if let Some(why) = crate::host_spool::warned_before_script(&root) {",
             "sync_public_view()",
             "if gateway == crate::host_spool::GatewayRun::Recreated {",
             "host_spool::settle_env(&root)",

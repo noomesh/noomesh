@@ -196,6 +196,18 @@ noo upgrade --nodes                 # re-provision every pull-capable node with 
 noo upgrade --all                   # both
 ```
 
+Every form but `--check` and `--controller` first looks at the install's
+`.env`, and refuses (exit 1, `env_reading_differs`) while a key there would
+change its value because the CLI reads the file by docker compose's rules
+([env.md](../reference/env.md)). The stack has not been changed at that
+point; when the CLI you started has no such check, the new binary it
+installed makes it, before the stack stage. It names each key, never a value, and why: a trailing comment,
+quotes, two lines for this key, or an export prefix. Edit the file so that
+each named key has one line, without `export`, holding exactly the intended
+value: remove the trailing comment, or put a value that contains ` #` or a
+quote in one pair of quotes. Then run the upgrade again. No flag skips this.
+With `--json` the keys and reasons are in `keys`.
+
 The node phase restarts nodes that share a model class or embedding space
 one at a time, and stages the next only once the previous one serves again
 (placed, healthy, lane serving, as `noo cluster class list` shows it). If it

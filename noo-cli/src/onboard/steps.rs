@@ -873,7 +873,7 @@ fn offer_retired_env_keys(ctx: &mut Ctx) -> bool {
     // Say the exact command before the line goes, so the choice is carried
     // into the DB instead of lost with the env value.
     let (existing, _) = env::env_map(&ctx.env_path);
-    if let Some(cmd) = existing.get("PAGEINDEX_LLM_MODEL").and_then(|v| keep_llm_preference_hint(v)) {
+    if let Some(cmd) = existing.get("PAGEINDEX_LLM_MODEL").and_then(|v| keep_llm_preference_hint(&crate::envfile::env_value(v))) {
         ctx.info(&format!("To keep trellion preferring that model: {cmd}"));
     }
     if ctx.dry_run {
@@ -930,7 +930,7 @@ pub fn environment(ctx: &mut Ctx) {
     // Before the read: a removal must not be written straight back by the merge below.
     offer_retired_env_keys(ctx);
     let (existing, order) = env::env_map(&ctx.env_path);
-    let get = |k: &str| existing.get(k).cloned().unwrap_or_default();
+    let get = |k: &str| existing.get(k).map(|text| crate::envfile::env_value(text)).unwrap_or_default();
     if !existing.is_empty() {
         // A standalone first run arrives here with the 4 keys prepare()
         // seeded (install mode, profile, image tag+prefix) — "existing"
@@ -1080,14 +1080,16 @@ The default is right (press enter)")
     // Python writer's `merged = dict(existing); merged.update(new_vals)`.
     let mut merged = existing.clone();
     let mut merged_order = order.clone();
-    let set = |m: &mut std::collections::BTreeMap<String, String>,
+    // The map holds each line's own text (`env::read_env_pairs`), and `put`
+    // writes a new value as such text.
+    let mut unwritable: Vec<String> = Vec::new();
+    let mut set = |m: &mut std::collections::BTreeMap<String, String>,
                    ord: &mut Vec<String>,
                    k: &str,
                    v: String| {
-        if !m.contains_key(k) {
-            ord.push(k.to_string());
+        if let Err(why) = env::put(m, ord, k, &v) {
+            unwritable.push(format!("{k}: {why}"));
         }
-        m.insert(k.to_string(), v);
     };
     set(&mut merged, &mut merged_order, "NODE_ID", node_id.clone());
     set(&mut merged, &mut merged_order, "NODE_IP", node_ip.clone());
@@ -1143,6 +1145,10 @@ The default is right (press enter)")
     ctx.state.port_offset = off_trim.parse().unwrap_or(0);
 
     ctx.progress("Writing environment configuration...");
+    if !unwritable.is_empty() {
+        ctx.error(&format!("Failed to write .env: {}", unwritable.join("; ")));
+        return;
+    }
     let now = util::local_timestamp();
     let body = env::render_sectioned(&merged, &merged_order, &now);
     if ctx.dry_run {
@@ -3096,10 +3102,7 @@ fn carry_plaintext_into_store(ctx: &mut Ctx, env_was_live: bool) -> Result<usize
     if keys.is_empty() {
         return Ok(0);
     }
-    let values: Vec<(String, String)> = keys
-        .iter()
-        .map(|k| (k.clone(), crate::onboard::env::read_env_key(&ctx.env_path, k)))
-        .collect();
+    let values = crate::onboard::env::last_texts(&pairs, &keys);
     let store = crate::commands::secrets::SecretStore::load_sops(&ctx.secrets_dir.join("env.sops"))?;
     let plan = carry_plan(&values, env_was_live, &|k| {
         store.state(k) == crate::commands::secrets::State::Set

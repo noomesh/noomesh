@@ -202,18 +202,250 @@ fn accept_key(key: &str, file: &Path, trusted: bool, notes: &mut Vec<String>) ->
     false
 }
 
-/// The value `.env`-style `text` assigns `key`: the LAST assignment wins
-/// (compose reads the file that way), `export ` is allowed, surrounding
-/// quotes are removed. None when the key is not assigned. The one reader
-/// the security scan and `cluster verify` share, so a duplicated key
+/// The value of the text after `KEY=` in an install's `.env`, by docker
+/// compose's rules:
+///
+/// - Whitespace around it does not count (a CRLF line end included).
+/// - Without quotes it ends at the first ` #`: the rest is a comment. A `#`
+///   with no space before it is part of the value.
+/// - In single or double quotes it is the text up to the closing quote, a `#`
+///   included; what follows is ignored. `\"` in double quotes, and `\'` in
+///   single ones, is that quote.
+///
+/// Two things compose does are not done here, and the text stays as typed:
+/// `${VAR}` and backslash sequences are not expanded, and a quote that does
+/// not close on its line (a value over several lines) is not followed to the
+/// next one.
+pub(crate) fn env_value(raw: &str) -> String {
+    let raw = raw.trim();
+    let Some(quote) = raw.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return raw.split(" #").next().unwrap_or_default().trim_end().to_string();
+    };
+    let mut value = String::new();
+    let mut rest = raw.chars().skip(1);
+    while let Some(c) = rest.next() {
+        if c == quote {
+            return value;
+        }
+        if c != '\\' {
+            value.push(c);
+            continue;
+        }
+        match rest.next() {
+            Some(next) if next == quote => value.push(quote),
+            next => {
+                value.push('\\');
+                value.extend(next);
+            }
+        }
+    }
+    raw.trim_matches('"').trim_matches('\'').to_string()
+}
+
+/// The key one line of `.env` assigns and the text after its `=`, or `None`
+/// for a blank line, a `#` line and one that assigns nothing. A leading
+/// `export ` is allowed, and is not part of the key.
+pub(crate) fn env_assignment(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    let line = line.strip_prefix("export").filter(|rest| rest.starts_with(char::is_whitespace)).unwrap_or(line);
+    let (key, raw) = line.split_once('=')?;
+    let key = key.trim();
+    (!key.is_empty()).then_some((key, raw))
+}
+
+/// [`env_assignment`] with the value its text stands for ([`env_value`]).
+pub(crate) fn env_line(line: &str) -> Option<(&str, String)> {
+    env_assignment(line).map(|(key, raw)| (key, env_value(raw)))
+}
+
+/// Does this line of `.env` assign `key`?
+pub(crate) fn env_line_sets(line: &str, key: &str) -> bool {
+    env_line(line).is_some_and(|(k, _)| k == key)
+}
+
+/// Every key `.env` text assigns, once, with the value of its LAST line.
+pub(crate) fn env_pairs(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (key, value) in text.lines().filter_map(env_line) {
+        match out.iter_mut().find(|(k, _)| k.as_str() == key) {
+            Some(had) => had.1 = value,
+            None => out.push((key.to_string(), value)),
+        }
+    }
+    out
+}
+
+/// The value `.env` text assigns `key` ([`env_value`]'s rule): the LAST
+/// assignment wins, as in compose. None when the key is not assigned. The one
+/// reader the security scan and `cluster verify` share, so a duplicated key
 /// cannot be judged by its first (overridden) value.
 pub(crate) fn dotenv_last(text: &str, key: &str) -> Option<String> {
-    text.lines().rev().find_map(|l| {
-        let l = l.trim();
-        let l = l.strip_prefix("export ").map(str::trim_start).unwrap_or(l);
-        let v = l.strip_prefix(key)?.strip_prefix('=')?;
-        Some(v.trim().trim_matches('"').trim_matches('\'').to_string())
-    })
+    text.lines().rev().filter_map(env_line).find(|(k, _)| *k == key).map(|(_, value)| value)
+}
+
+/// The text to write after `KEY=` so that [`env_value`] and compose read
+/// `value` back: the value itself, or in quotes when it needs them (a ` #`, a
+/// leading `#` or quote, whitespace at an end). An error when no form on one
+/// line holds it; the message does not repeat the value. A `${VAR}` that needs
+/// no quotes is written as it is, and compose expands it.
+pub(crate) fn env_text(value: &str) -> Result<String, String> {
+    if value.contains(['\n', '\r', '\0']) {
+        return Err("a value in .env is one line of text".to_string());
+    }
+    if env_value(value) == value && !value.starts_with('#') && !value.contains("\t#") {
+        return Ok(value.to_string());
+    }
+    // Compose expands `$` and backslashes in double quotes, not in single ones.
+    let expands = value.contains(['\\', '$']);
+    if !expands && !value.contains('"') {
+        Ok(format!("\"{value}\""))
+    } else if !value.contains('\'') && !value.ends_with('\\') {
+        Ok(format!("'{value}'"))
+    } else if !expands {
+        Ok(format!("\"{}\"", value.replace('"', "\\\"")))
+    } else {
+        Err("the value needs quotes in .env, and has a single quote together with a `$` or a backslash (or ends in one), which no quoting there keeps".to_string())
+    }
+}
+
+#[cfg(test)]
+mod env_rule_tests {
+    use super::*;
+
+    /// One row for each case an install's `.env` can hold.
+    #[test]
+    fn a_line_of_env_is_read_as_compose_reads_it() {
+        for (line, want) in [
+            ("K=v", Some("v")),
+            ("K=1001 # mine", Some("1001")),
+            ("K=1001   # mine # again", Some("1001")),
+            ("K=a#b", Some("a#b")),
+            ("K=a#b # c", Some("a#b")),
+            ("K=a=b", Some("a=b")),
+            ("K=two words", Some("two words")),
+            ("K=it's \"so\"", Some("it's \"so\"")),
+            ("K=\"a # b\"", Some("a # b")),
+            ("K='a # b'", Some("a # b")),
+            ("K=\"a # b\" # c", Some("a # b")),
+            ("K='a' # it's c", Some("a")),
+            ("K=\"it's\"", Some("it's")),
+            ("K='say \"so\"'", Some("say \"so\"")),
+            ("K=\" a \"", Some(" a ")),
+            (r#"K="say \"so\" # b""#, Some("say \"so\" # b")),
+            (r#"K="a\\" # c"#, Some(r"a\\")),
+            (r"K=a\b", Some(r"a\b")),
+            ("export K=v", Some("v")),
+            ("export\tK=\"v\"", Some("v")),
+            ("  K = v  ", Some("v")),
+            ("K=v\r", Some("v")),
+            ("K=\"v\"\r", Some("v")),
+            ("K=v # c\r", Some("v")),
+            ("K=", Some("")),
+            ("K=  ", Some("")),
+            ("K=\"\"", Some("")),
+            ("K='' # c", Some("")),
+            ("", None),
+            ("   ", None),
+            ("# K=v", None),
+            ("  # K=v", None),
+            ("K", None),
+            ("=v", None),
+            ("export =v", None),
+        ] {
+            assert_eq!(env_line(line), want.map(|v| ("K", v.to_string())), "{line:?}");
+        }
+        assert_eq!(env_line("export=v"), Some(("export", "v".to_string())), "a key of that name");
+        assert_eq!(env_line("exported=v"), Some(("exported", "v".to_string())));
+    }
+
+    /// `${VAR}`, a backslash sequence and a value over several lines are
+    /// compose's to expand: here they are the text of the line.
+    #[test]
+    fn interpolation_and_multi_line_values_stay_the_text_that_is_there() {
+        for (line, want) in [
+            ("K=${HOME}/x", "${HOME}/x"),
+            ("K=\"${A:-b}\"", "${A:-b}"),
+            ("K=$A", "$A"),
+            (r#"K="a\nb""#, r"a\nb"),
+            ("K=\"first", "first"),
+            ("K='first # x", "first # x"),
+        ] {
+            assert_eq!(env_line(line), Some(("K", want.to_string())), "{line:?}");
+        }
+        assert_eq!(env_pairs("K=\"first\nsecond\"\nL=1\n"), [("K".to_string(), "first".to_string()), ("L".to_string(), "1".to_string())]);
+    }
+
+    /// The last of two lines wins, for every reader; the first does not.
+    #[test]
+    fn the_last_of_two_lines_is_the_value() {
+        let text = "K=1\r\nA=x\r\n# K=9\r\nexport K = \"2\" # c\r\n";
+        assert_eq!(env_pairs(text), [("K".to_string(), "2".to_string()), ("A".to_string(), "x".to_string())]);
+        assert_eq!(dotenv_last(text, "K").as_deref(), Some("2"));
+        assert_eq!(dotenv_last("K=1\nK=\n", "K").as_deref(), Some(""), "an empty last line too");
+    }
+
+    #[test]
+    fn a_written_value_is_read_back() {
+        for value in [
+            "", "v", "1001", "a=b", "a#b", "two words", "it's", "say \"so\"", "https://127.0.0.1:8080/#/x", "a # b", "#a", "a\t# b", " a ", "\"a\"",
+            "'a'", "say \"so\" # b", "it's # b", "it's \"so\" # b", "a\\b # c", "$a # b", "${HOME}/x", "a\\",
+        ] {
+            let text = with_env_value("A=1\nexport K=old # c\nB=2\n", "K", Some(value)).unwrap();
+            assert_eq!(dotenv_last(&text, "K").as_deref(), Some(value), "{text}");
+            assert_eq!(text.lines().count(), 3, "{text}");
+            assert!(text.starts_with("A=1\nK=") && text.ends_with("\nB=2\n"), "{text}");
+        }
+        for (value, text) in [
+            ("dir:/mnt/x", "dir:/mnt/x"),
+            ("a b", "a b"),
+            ("a # b", "\"a # b\""),
+            ("#a", "\"#a\""),
+            ("a\t# b", "\"a\t# b\""),
+            ("say \"so\" # b", "'say \"so\" # b'"),
+            ("$a # b", "'$a # b'"),
+            ("it's \"so\" # b", "\"it's \\\"so\\\" # b\""),
+        ] {
+            assert_eq!(env_text(value).as_deref(), Ok(text), "quotes only where they are needed");
+        }
+    }
+
+    #[test]
+    fn a_value_no_line_holds_is_an_error_that_does_not_repeat_it() {
+        for value in ["red\nblue", "red\r", "it's $red # blue", "red # blue\\"] {
+            let why = env_text(value).unwrap_err();
+            assert!(!why.contains("red") && !why.contains("blue"), "{why}");
+            assert!(with_env_value("K=1\n", "K", Some(value)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_cleared_value_leaves_no_line() {
+        assert_eq!(with_env_value("A=1\nK=1\nexport K=2\n# K=3\n", "K", None).unwrap(), "A=1\n# K=3\n");
+    }
+
+    /// `ensure_repo_env` loads this process's own environment once, so its use
+    /// of the rule is read, not run: the shared parser, then the variable that
+    /// is set already, then the export, and no reading of a line of its own.
+    #[test]
+    fn the_loader_exports_what_the_shared_rule_reads() {
+        let code = crate::test_src::own_code(include_str!("envfile.rs"));
+        let body = crate::test_src::fn_body(&code, "pub fn ensure_repo_env(");
+        let mut last = 0;
+        for step in ["load_sops_secrets(", "load_yaml_compose_env(", "in env_pairs(&content) {", "std::env::var_os(&key).is_some()", "accept_key(&key,", "std::env::set_var(key, value)"] {
+            let at = body.find(step).unwrap_or_else(|| panic!("{step} is not in ensure_repo_env"));
+            assert!(at > last, "{step} is out of order");
+            last = at;
+        }
+        for own in [".lines()", "split_once(", "trim_matches(", "strip_prefix("] {
+            assert!(!body.contains(own), "{own}: a line is read by env_line alone");
+        }
+        let backend = crate::test_src::fn_body(&code, "pub fn sops_backend_active(");
+        assert!(backend.contains("dotenv_last(&t, \"NOO_SECRETS_BACKEND\")"), "{backend}");
+        assert!(crate::test_src::fn_body(&code, "pub fn set_env_value(").contains("with_env_value(&existing, key, value)"));
+    }
 }
 
 #[cfg(test)]
@@ -232,8 +464,9 @@ mod dotenv_last_tests {
     }
 }
 
-/// Load `<repo>/.env` into the process env. Already-exported vars win.
-/// Values may be quoted; lines starting with `#` are skipped.
+/// Load `<repo>/.env` into the process env. Already-exported vars win. What a
+/// line means is [`env_value`]'s rule, compose's own: the script a command
+/// starts and the compose it runs get one value for a key.
 ///
 /// **Trust boundary.** The repo root can come from the cwd (see
 /// [`cwd_repo_root`]), so on a box with several checkouts — a dev clone next
@@ -277,24 +510,11 @@ pub fn ensure_repo_env() {
 
         let path = repo_root().join(".env");
         if let Ok(content) = std::fs::read_to_string(&path) {
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
+            for (key, value) in env_pairs(&content) {
+                if std::env::var_os(&key).is_some() {
                     continue;
                 }
-                let line = line.strip_prefix("export ").unwrap_or(line);
-                let Some((key, value)) = line.split_once('=') else {
-                    continue;
-                };
-                let key = key.trim();
-                let value = value
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
-                if key.is_empty() || std::env::var_os(key).is_some() {
-                    continue;
-                }
-                if !accept_key(key, &path, trusted, &mut notes) {
+                if !accept_key(&key, &path, trusted, &mut notes) {
                     continue;
                 }
                 std::env::set_var(key, value);
@@ -426,6 +646,8 @@ fn load_sops_secrets(trusted: bool, notes: &mut Vec<String>) {
         if key == "NOO_IMAGE_TAG" {
             continue;
         }
+        // Not [`env_value`]: the store holds each value as it was given, so a
+        // ` #` here is part of a secret, never the start of a comment.
         let value = value.trim().trim_matches('"').trim_matches('\'');
         if key.is_empty() {
             continue;
@@ -456,7 +678,7 @@ pub fn sops_backend_active() -> bool {
         return true;
     }
     std::fs::read_to_string(repo_root().join(".env"))
-        .map(|t| t.lines().any(|l| l.trim() == "NOO_SECRETS_BACKEND=sops"))
+        .map(|t| dotenv_last(&t, "NOO_SECRETS_BACKEND").as_deref() == Some("sops"))
         .unwrap_or(false)
 }
 
@@ -731,35 +953,33 @@ pub fn gateway_url_source(override_url: &Option<String>) -> (String, GatewaySour
 pub fn set_env_value(key: &str, value: Option<&str>) -> Result<(), String> {
     let path = repo_root().join(".env");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let body = with_env_value(&existing, key, value).map_err(|e| format!("could not write {key} to {}: {e}", path.display()))?;
+    std::fs::write(&path, body).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
 
+/// [`set_env_value`] over the file's text. The value is written with
+/// [`env_text`], so [`dotenv_last`] and compose read it back as given.
+fn with_env_value(existing: &str, key: &str, value: Option<&str>) -> Result<String, String> {
+    let assignment = value.map(env_text).transpose()?.map(|v| format!("{key}={v}"));
     let mut out: Vec<String> = Vec::new();
     let mut replaced = false;
     for line in existing.lines() {
-        let bare = line.trim().strip_prefix("export ").unwrap_or(line.trim());
-        let is_this_key = bare
-            .split_once('=')
-            .map(|(k, _)| k.trim() == key)
-            .unwrap_or(false);
-        if is_this_key && !bare.starts_with('#') {
-            if let Some(v) = value {
-                out.push(format!("{key}={v}"));
-            }
+        if env_line_sets(line, key) {
+            out.extend(assignment.clone());
             replaced = true;
         } else {
             out.push(line.to_string());
         }
     }
-    if let Some(v) = value {
-        if !replaced {
-            out.push(format!("{key}={v}"));
-        }
+    if !replaced {
+        out.extend(assignment);
     }
 
     let mut body = out.join("\n");
     if !body.ends_with('\n') {
         body.push('\n');
     }
-    std::fs::write(&path, body).map_err(|e| format!("could not write {}: {e}", path.display()))
+    Ok(body)
 }
 
 pub fn set_env_flag(key: &str, on: bool) -> Result<(), String> {
