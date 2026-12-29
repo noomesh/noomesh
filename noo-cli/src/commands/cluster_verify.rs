@@ -11745,7 +11745,8 @@ pub(crate) fn refused_detail(refused: &[&Value], when: &str) -> String {
 /// from the report it writes beside the keep file
 /// (`<root>/.noo-host-spool/image-retention-report.json`). Read-only: it
 /// never asks for a run. No report means no reclaim run has had a keep file
-/// yet, which is a fresh install's normal state, not a fault.
+/// yet, which is a fresh install's normal state, not a fault, or that the
+/// last roll's run wrote none (the roll said so: it clears the report first).
 pub(crate) fn image_retention_row(report: Option<Result<Value, String>>, blocked: Option<Value>) -> Check {
     const NAME: &str = "image retention";
     // A roll whose gate blocked (the stack or add-on rows did not prove the
@@ -11768,7 +11769,7 @@ pub(crate) fn image_retention_row(report: Option<Result<Value, String>>, blocked
         }
     }
     let Some(report) = report else {
-        return ok(NAME, "not judged yet: no reclaim run has had a keep file");
+        return ok(NAME, "no reclaim report: images are not judged yet, or the last run wrote none");
     };
     let rep = match report {
         Ok(v) => v,

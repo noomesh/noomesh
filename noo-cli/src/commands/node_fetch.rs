@@ -254,7 +254,7 @@ fn write_new_file(p: &Path, bytes: &[u8], mode: u32, chown_root: bool) -> std::i
 /// Write one file of the user's tree, AS THE USER: a temp file beside it and
 /// a rename, so a file left root-owned by an older applier is replaced
 /// rather than written through, and a running binary is never truncated.
-fn user_write(dst: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+pub(crate) fn user_write(dst: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let parent = dst.parent().unwrap_or(Path::new("."));
     let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let next = parent.join(format!(".{name}.noo-next"));

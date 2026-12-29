@@ -35,5 +35,7 @@ func (d *spoolDir) openAppend(string, uint32) (*os.File, error)  { return nil, e
 func (d *spoolDir) readFile(string, int64) ([]byte, time.Time, error) {
 	return nil, time.Time{}, errNoSpoolFD
 }
+func readRegularFile(string, int64) ([]byte, error) { return nil, errNoSpoolFD }
+
 func (d *spoolDir) rename(string, string) error { return errNoSpoolFD }
 func (d *spoolDir) remove(string) error         { return errNoSpoolFD }

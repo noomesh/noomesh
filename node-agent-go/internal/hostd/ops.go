@@ -601,6 +601,9 @@ func (e *Engine) runRebuildScript(ctx context.Context, logPath string, args []st
 // stack-rebuild's: here the safe default is dry_run=true, so a malformed
 // argument degrades to previewing instead of deleting. Erroring out on a
 // mangled watermark, by contrast, would leave a filling disk unattended.
+//
+// keep= is the exception: it names a file, and only the spool's own is
+// accepted (resolveKeepArg), whether or not the run is a dry one.
 func opDiskReclaim(ctx context.Context, e *Engine, _ string, c *Command) (int, string) {
 	dryRun := true
 	watermark := 85
@@ -623,9 +626,15 @@ func opDiskReclaim(ctx context.Context, e *Engine, _ string, c *Command) (int, s
 				capBytes = v
 			}
 		case strings.HasPrefix(a, "keep="):
-			// Rung 5's keep file; loadKeepFile refuses anything but an
-			// absolute path to image-keep.json.
-			keepPath = resolveKeepArg(strings.TrimPrefix(a, "keep="), e.Spool)
+			// Rung 5's keep file is the spool's own. The one argument
+			// that refuses the request: nothing has been read, run or
+			// written yet. Every keep= in a request must name it, so
+			// neither the first nor the last of several wins.
+			p, err := resolveKeepArg(strings.TrimPrefix(a, "keep="), e.Spool)
+			if err != nil {
+				return 1, "disk-reclaim: " + err.Error() + "; nothing was done"
+			}
+			keepPath = p
 		case a == "only=superseded-images":
 			// The post-roll step: rung 5 alone, whatever the watermark.
 			onlySuperseded = true
