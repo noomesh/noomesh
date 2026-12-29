@@ -325,10 +325,15 @@ pub(crate) fn write_keep_file(root: &Path) -> Result<PathBuf, String> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))?;
+    put_in_spool(&p, &serde_json::to_vec_pretty(&v).unwrap_or_default())?;
     Ok(p)
+}
+
+/// Put a file into the spool, which the gateway writes too: a temp file made
+/// exclusively beside it, renamed onto the name. A link at either name is
+/// replaced, never followed.
+fn put_in_spool(p: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::commands::node_fetch::user_write(p, bytes, 0o644)
 }
 
 /// Keep the outgoing `stack.lock` / `addons.lock` as `<file>.prev` before a
@@ -412,10 +417,28 @@ fn hostd_up() -> bool {
         .unwrap_or(false)
 }
 
+/// The request for rung 5 alone. `keep=spool` is hostd's name for the keep
+/// file in its own spool, the only one it accepts.
+fn rung_args(live: bool) -> [String; 3] {
+    [format!("dry_run={}", !live), "only=superseded-images".into(), "keep=spool".into()]
+}
+
+/// Remove an earlier run's report, so that the one read after a run is that
+/// run's own. The name itself goes, not what a link there points at.
+fn clear_report(report: &Path) -> Result<(), String> {
+    match std::fs::remove_file(report) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("an earlier report cannot be removed: {}: {e}", report.display())),
+        _ => Ok(()),
+    }
+}
+
 /// Queue hostd's rung 5 alone and wait for its result (bounded).
 fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, String> {
     use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     let dir = spool_dir(root);
+    let report = keep.with_file_name(REPORT_FILE);
+    clear_report(&report)?;
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let name = format!("{nanos}-{:08x}", std::process::id());
     let payload = json!({
@@ -423,12 +446,17 @@ fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, String> {
         "service": "docker",
         "health_check": false,
         "rollback": null,
-        "args": [format!("dry_run={}", !live), "only=superseded-images", format!("keep={}", keep.display())],
+        "args": rung_args(live),
         "requested_by": "cli:upgrade_post_roll",
         "ts": crate::commands::secrets_reveal::now_rfc3339(),
     });
     let tmp = dir.join(format!(".{name}.tmp"));
-    let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     f.write_all(payload.to_string().as_bytes()).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join(format!("{name}.cmd.json"))).map_err(|e| e.to_string())?;
     let result = dir.join(format!("{name}.result.json"));
@@ -438,7 +466,7 @@ fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, String> {
             if r["ok"].as_bool() != Some(true) {
                 return Err(format!("hostd: {}", r["stderr"].as_str().unwrap_or("failed")));
             }
-            let rep = std::fs::read(keep.with_file_name(REPORT_FILE)).map_err(|e| format!("no report from hostd ({e}): {}", r["stderr"].as_str().unwrap_or("")))?;
+            let rep = std::fs::read(&report).map_err(|e| format!("no report from hostd ({e}): {}", r["stderr"].as_str().unwrap_or("")))?;
             return serde_json::from_slice(&rep).map_err(|e| format!("hostd's report is not JSON: {e}"));
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -590,6 +618,12 @@ pub(crate) fn post_roll_on(h: &mut impl PostRollHost, set: Option<&str>, preview
     }
 }
 
+/// Best effort: the roll's own line says the same.
+fn record_blocked_in(root: &Path, tag: &str, rows: &[String]) {
+    let b = json!({"at": crate::commands::secrets_reveal::now_rfc3339(), "tag": tag, "rows": rows});
+    let _ = put_in_spool(&spool_dir(root).join(BLOCKED_FILE), b.to_string().as_bytes());
+}
+
 struct LivePostRoll<'a> {
     g: &'a crate::Globals,
     root: &'a Path,
@@ -609,8 +643,7 @@ impl PostRollHost for LivePostRoll<'_> {
         crate::addons::licensed_on(self.root).map(|v| v.into_iter().map(str::to_string).collect())
     }
     fn record_blocked(&mut self, tag: &str, rows: &[String]) {
-        let b = json!({"at": crate::commands::secrets_reveal::now_rfc3339(), "tag": tag, "rows": rows});
-        let _ = std::fs::write(spool_dir(self.root).join(BLOCKED_FILE), b.to_string());
+        record_blocked_in(self.root, tag, rows);
     }
     fn clear_blocked(&mut self) {
         let _ = std::fs::remove_file(spool_dir(self.root).join(BLOCKED_FILE));
@@ -674,6 +707,41 @@ mod tests {
             roots: vec!["ghcr.io/noomesh/".into()],
             local: vec![],
         }
+    }
+
+    /// What the CLI puts in the spool lands in the spool: a link at the
+    /// file's name, or at a temp name beside it, is not followed, and what it
+    /// points at keeps its content.
+    #[test]
+    fn the_keep_file_and_the_blocked_record_are_not_written_through_a_link() {
+        let keep: fn(&Path) = |root| put_in_spool(&keep_path(root), b"{\"version\": 1}").unwrap();
+        let blocked: fn(&Path) = |root| record_blocked_in(root, "v0.6.24", &["stack images (x)".to_string()]);
+        for (file, write, holds) in [(KEEP_FILE, keep, "\"version\""), (BLOCKED_FILE, blocked, "stack images (x)")] {
+            for at in [file.to_string(), format!("{file}.tmp"), format!(".{file}.noo-next")] {
+                let d = crate::private_tmp::Dir::new("noo-spool-link").unwrap();
+                let root = d.path().join("root");
+                std::fs::create_dir_all(spool_dir(&root)).unwrap();
+                let target = d.path().join("target");
+                std::fs::write(&target, "kept").unwrap();
+                std::os::unix::fs::symlink(&target, spool_dir(&root).join(&at)).unwrap();
+                write(&root);
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept", "written through a link at {at}");
+                let p = spool_dir(&root).join(file);
+                assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_file(), "{file} is not a regular file (link at {at})");
+                assert!(std::fs::read_to_string(&p).unwrap().contains(holds), "{file} (link at {at})");
+            }
+        }
+        // The keep file goes through the same writer.
+        let own = crate::test_src::own_code(include_str!("image_retention.rs"));
+        assert!(crate::test_src::fn_body(&own, "pub(crate) fn write_keep_file(").contains("put_in_spool(&p, "));
+    }
+
+    /// hostd accepts one keep file, its own spool's, and `keep=spool` names it
+    /// whatever path this process knows the install root by.
+    #[test]
+    fn the_rung_is_asked_for_with_the_spools_own_keep_file() {
+        assert_eq!(rung_args(false), ["dry_run=true", "only=superseded-images", "keep=spool"]);
+        assert_eq!(rung_args(true), ["dry_run=false", "only=superseded-images", "keep=spool"]);
     }
 
     /// Captured fixtures: tests/fixtures/image-retention/README.md.
@@ -915,6 +983,7 @@ mod tests {
         blocked: Vec<Vec<String>>,
         cleared: u32,
         keep_err: Option<String>,
+        rung_err: Option<String>,
     }
 
     impl PostRollHost for FakeHost {
@@ -946,6 +1015,9 @@ mod tests {
         }
         fn run_rung(&mut self, _keep: &Path, live: bool) -> Result<Value, String> {
             self.rungs.push(live);
+            if let Some(e) = &self.rung_err {
+                return Err(e.clone());
+            }
             Ok(self.rung.clone().unwrap_or_else(|| json!({"images": []})))
         }
         fn mark_previewed(&mut self, tag: &str) {
@@ -1141,6 +1213,85 @@ mod tests {
         h.rung = Some(some_superseded());
         post_roll_on(&mut h, Some("preview"), true, "v3");
         assert_eq!((h.rungs.clone(), h.marked.len()), (vec![false], 0));
+    }
+
+    /// Plays hostd for one request in `spool`: writes `report` when given,
+    /// then an ok result saying `said`. False when no request came in time.
+    fn answer_one(spool: &Path, report: Option<&str>, said: &str) -> bool {
+        for _ in 0..600 {
+            let mut names = std::fs::read_dir(spool).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+            if let Some(name) = names.find_map(|n| n.strip_suffix(".cmd.json").map(str::to_string)) {
+                if let Some(r) = report {
+                    std::fs::write(spool.join(REPORT_FILE), r).unwrap();
+                }
+                let tmp = spool.join("result.tmp");
+                std::fs::write(&tmp, json!({"ok": true, "stderr": said}).to_string()).unwrap();
+                std::fs::rename(&tmp, spool.join(format!("{name}.result.json"))).unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// The report a run returns is the one that run wrote. With an earlier
+    /// one in the spool and none written now, the run has no report and says
+    /// what hostd said; a link at the report's name goes, its target stays.
+    #[test]
+    fn a_run_returns_only_the_report_it_wrote() {
+        let earlier = r#"{"written_at": "earlier", "images": [{"remove": true}]}"#;
+        for linked in [false, true] {
+            for now in [None, Some(r#"{"written_at": "now", "images": []}"#)] {
+                let d = crate::private_tmp::Dir::new("noo-own-report").unwrap();
+                let root = d.path().join("root");
+                let spool = spool_dir(&root);
+                std::fs::create_dir_all(&spool).unwrap();
+                let target = d.path().join("target");
+                std::fs::write(&target, earlier).unwrap();
+                if linked {
+                    std::os::unix::fs::symlink(&target, spool.join(REPORT_FILE)).unwrap();
+                } else {
+                    std::fs::write(spool.join(REPORT_FILE), earlier).unwrap();
+                }
+                let got = std::thread::scope(|s| {
+                    let hostd = s.spawn(|| answer_one(&spool, now, "the per-image report was not written: x"));
+                    let got = run_rung(&root, &keep_path(&root), false);
+                    assert!(hostd.join().unwrap(), "no request was queued");
+                    got
+                });
+                match now {
+                    Some(_) => assert_eq!(got.unwrap()["written_at"], "now"),
+                    None => {
+                        let e = got.unwrap_err();
+                        assert!(e.starts_with("no report from hostd") && e.ends_with("the per-image report was not written: x"), "{e}");
+                    }
+                }
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), earlier, "linked={linked}");
+            }
+        }
+    }
+
+    /// An earlier report that cannot be removed queues nothing.
+    #[test]
+    fn a_report_that_cannot_be_cleared_queues_no_request() {
+        let d = crate::private_tmp::Dir::new("noo-kept-report").unwrap();
+        let spool = spool_dir(d.path());
+        std::fs::create_dir_all(spool.join(REPORT_FILE)).unwrap();
+        let e = run_rung(d.path(), &keep_path(d.path()), true).unwrap_err();
+        assert!(e.starts_with("an earlier report cannot be removed"), "{e}");
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 1, "a request was queued");
+    }
+
+    /// The one-time preview is spent on a list this run reported, and on
+    /// nothing else.
+    #[test]
+    fn a_run_with_no_report_does_not_spend_the_preview() {
+        let mut h = passed(&[]);
+        h.rung = Some(some_superseded());
+        h.rung_err = Some("no report from hostd".into());
+        post_roll_on(&mut h, None, false, "v1");
+        assert_eq!((h.rungs.clone(), h.marked.len()), (vec![false], 0));
+        assert_eq!(h.said, vec!["images: not cleaned up: no report from hostd".to_string()]);
     }
 
     #[test]

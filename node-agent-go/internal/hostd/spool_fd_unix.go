@@ -223,6 +223,39 @@ func (d *spoolDir) readFile(name string, max int64) ([]byte, time.Time, error) {
 	return b, st.ModTime(), nil
 }
 
+// readRegularFile reads the regular file at path, of at most max bytes;
+// anything else is an error and is never read. Unlike readFile it takes a path
+// outside the spool, which may pass through a link.
+func readRegularFile(path string, max int64) ([]byte, error) {
+	perr := func(op string, err error) error { return &os.PathError{Op: op, Path: path, Err: err} }
+	// O_NONBLOCK so that a FIFO cannot hang the open.
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, perr("open", err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, perr("read", errNotRegular)
+	}
+	if st.Size() > max {
+		return nil, perr("read", errTooLarge)
+	}
+	// Read at most max+1 so a file that grows after the fstat is caught.
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, perr("read", errTooLarge)
+	}
+	return b, nil
+}
+
 func (d *spoolDir) rename(oldName, newName string) error {
 	if err := unix.Renameat(d.fd, oldName, d.fd, newName); err != nil {
 		return d.perr("rename", oldName, err)
