@@ -112,7 +112,12 @@ async fn serve_at(ip: &str, leaf: &rcgen::CertifiedKey<rcgen::KeyPair>) -> u16 {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let cert = CertificateDer::from(leaf.cert.der().to_vec());
     let key = PrivateKeyDer::try_from(leaf.signing_key.serialize_der()).unwrap();
-    let cfg = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert], key).unwrap();
+    let cfg = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
     let listener = tokio::net::TcpListener::bind(format!("{ip}:0")).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -142,7 +147,7 @@ async fn serve_at(ip: &str, leaf: &rcgen::CertifiedKey<rcgen::KeyPair>) -> u16 {
 /// built from the real `cluster_rustls_config`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leaf_for_another_node_is_refused_at_dial() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let ca = ca();
     let (ip_a, ip_b) = ("127.0.0.31", "127.0.0.32");
     let a = node_leaf(&ca, "pin-two-a", NODE_ORG, &[ip_a]);
@@ -231,7 +236,7 @@ fn pin_client(ca: &Ca, tag: &str) -> reqwest::ClientBuilder {
 /// - a docker service name (`noo-*`, `gateway`): never in the book, passes.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_peer_kind_the_cluster_clients_reach() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let ca = ca();
     let (ip_node, ip_ctrl, ip_free, ip_docker) = ("127.0.0.41", "127.0.0.42", "127.0.0.43", "127.0.0.44");
 
