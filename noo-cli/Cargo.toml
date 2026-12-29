@@ -32,9 +32,9 @@ libc = "0.2"
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 x509-parser = "0.18"
 # `push-nodes --prove` (i1074) dials a node and pins its leaf with a custom
-# rustls verifier. The same rustls + ring ureq already links, so the
-# lockfile gains no crate.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# rustls verifier. The code names the aws-lc-rs provider, the one ureq uses;
+# Cargo.lock records `ring` for rustls and rustls-webpki, so it stays listed.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 sha1 = "0.11"
 # "formatting" also serves `config export-effective`'s generated_at stamp.
 time = { version = "0.3", features = ["formatting"] }
@@ -61,10 +61,10 @@ crossterm = "0.29"
 rustyline = "19"
 
 # tests/recovery_rehearsal.rs serves a TLS mock gateway that asks for a
-# client certificate (the operator's). Same rustls + ring the
-# ureq dependency already links, so the lockfile gains no crate.
+# client certificate (the operator's). Same rustls and provider as the
+# dependency above, so the lockfile gains no crate.
 [dev-dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 
 # build.rs reads each add-on overlay's `x-noo-addon` block
 # and generates the add-on key rows from it. Same version as the
