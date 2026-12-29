@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 PersonifAI LLC
+
+# The CLI's cross, static and macOS release targets build whenever its
+# dependencies, toolchain or release lanes change. ci.yml builds the CLI for
+# glibc x86_64 only; a crate with C sources can build there and not under musl
+# or a cross compiler.
+#
+# The build arms below are the ones in noo-cli-release.yml, line for line. The
+# two files must stay in step: a change to one is a change to the other
+# (tests/test_ci_public_safety.py compares them).
+#
+# GitHub-hosted only. No secrets, a read-only token, nothing uploaded or
+# published, and no cache: every run compiles from the lockfile.
+name: noo-cli-static-build
+
+on:
+  pull_request:
+    branches: [ main, staging, develop, dev ]
+    paths:
+      - 'noo-cli/Cargo.lock'
+      - 'noo-cli/Cargo.toml'
+      - 'noo-cli/build.rs'
+      - 'noo-cli/rust-toolchain.toml'
+      - 'crates/**/Cargo.toml'
+      - '.github/workflows/noo-cli-release.yml'
+      - '.github/workflows/noo-cli-static-build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: noo-cli-static-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-build:
+    name: static build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            kind: gnu-cross
+            want: dynamic
+            runner: ubuntu-latest
+          - target: x86_64-unknown-linux-musl
+            kind: musl-container
+            want: static
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            kind: musl-zig
+            want: static
+            runner: ubuntu-latest
+          - target: aarch64-apple-darwin
+            kind: darwin-host
+            want: macho
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build (${{ matrix.kind }})
+        run: |
+          set -eux
+          mkdir -p dist
+          # rustup's own bin dir, stated for EVERY lane rather than trusted to
+          # the runner image's PATH.
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # The CLI's crypto is built from the crate's bundled sources.
+          export AWS_LC_SYS_USE_SYSTEM=0
+          case "${{ matrix.kind }}" in
+            darwin-host)
+              (cd noo-cli && rustup target add aarch64-apple-darwin)
+              (cd noo-cli && cargo build --release --locked --target aarch64-apple-darwin)
+              cp "noo-cli/target/aarch64-apple-darwin/release/noo" "dist/noo-${{ matrix.target }}"
+              # The linux release-job smoke can't exec Mach-O — smoke HERE,
+              # on the only runner that can.
+              ./dist/noo-${{ matrix.target }} --version
+              ;;
+            gnu-cross)
+              # Install only when missing (a hosted runner has passwordless
+              # sudo and lacks the cross gcc).
+              command -v aarch64-linux-gnu-gcc >/dev/null \
+                || { sudo apt-get update -q && sudo apt-get install -y -q gcc-aarch64-linux-gnu; }
+              (cd noo-cli && rustup target add aarch64-unknown-linux-gnu)
+              (cd noo-cli && \
+                CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+                CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+                AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+                cargo build --release --locked --target aarch64-unknown-linux-gnu)
+              cp "noo-cli/target/aarch64-unknown-linux-gnu/release/noo" "dist/noo-${{ matrix.target }}"
+              ;;
+            musl-container)
+              # Mount the WHOLE repo, build from the crate subdir: build.rs
+              # embeds the standalone deploy slice (fu67) from the parent
+              # tree — a crate-only mount builds an asset-less binary the
+              # sentinel check below rejects.
+              # cmake/perl/make/g++: the tools for aws-lc-sys's C sources, as in the gateway lane.
+              docker run --rm \
+                -e NOO_STACK_TAG="${NOO_STACK_TAG:-}" \
+                -e AWS_LC_SYS_USE_SYSTEM=0 \
+                -v "${PWD}":/build \
+                -w /build/noo-cli \
+                rust:1-alpine \
+                sh -c 'apk add -q musl-dev cmake perl make g++ && cargo build --release --locked'
+              cp "noo-cli/target/release/noo" "dist/noo-${{ matrix.target }}"
+              # target/ is root-owned (container writes as root) — reclaim so
+              # the cache step can save it.
+              docker run --rm -v "${PWD}/noo-cli":/w alpine chown -R "$(id -u):$(id -g)" /w/target
+              ;;
+            musl-zig)
+              # NOT pipx: its isolated venv hides the ziglang wheel from the
+              # `python3 -m ziglang` lookup cargo-zigbuild uses to find zig
+              # ("Failed to find zig" on the first fast-lane run). Plain pip,
+              # ziglang EXPLICIT; --break-system-packages fallback for
+              # PEP-668-managed pythons.
+              # Skip when present; a hosted runner lacks it and has pip.
+              export PATH="$HOME/.local/bin:$PATH"
+              command -v cargo-zigbuild >/dev/null || {
+                PIP="$(command -v pip || command -v pip3 || echo 'python3 -m pip')"
+                $PIP install --user cargo-zigbuild ziglang \
+                  || $PIP install --user --break-system-packages cargo-zigbuild ziglang
+              }
+              export PATH="$HOME/.local/bin:$PATH"
+              cargo-zigbuild --version
+              # cmake for aws-lc-sys, installed only when missing, as in the gateway lane.
+              command -v cmake >/dev/null \
+                || { sudo apt-get update -q && sudo apt-get install -y -q cmake; }
+              (cd noo-cli && rustup target add aarch64-unknown-linux-musl)
+              (cd noo-cli && NOO_STACK_TAG="${NOO_STACK_TAG:-}" \
+                cargo zigbuild --release --locked --target aarch64-unknown-linux-musl)
+              cp "noo-cli/target/aarch64-unknown-linux-musl/release/noo" "dist/noo-${{ matrix.target }}"
+              ;;
+          esac
+
+      # A musl binary is static: the release lane's own assertion.
+      - name: Show the binary
+        run: |
+          set -eux
+          f="dist/noo-${{ matrix.target }}"
+          ls -l "$f"
+          file "$f"
+          case "${{ matrix.want }}" in
+            static)  file "$f" | grep -E 'static(-pie)? linked|statically linked' ;;
+          esac
+
+      # The Linux target the runner can execute; the darwin arm runs its own.
+      - name: Run it
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: ./dist/noo-x86_64-unknown-linux-musl --version

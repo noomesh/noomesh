@@ -52,7 +52,7 @@ scripts/setup-dev.sh --dry-run   # print the plan, change nothing
 scripts/setup-dev.sh
 ```
 
-It installs Docker Engine + Compose v2 (on WSL2 it leaves Docker Desktop
+It installs the base packages (cmake among them), Docker Engine + Compose v2 (on WSL2 it leaves Docker Desktop
 alone if that serves `docker`; on macOS it checks for Docker Desktop or
 colima), the NVIDIA container toolkit when `nvidia-smi` works, Rust via
 rustup, Go at the `node-agent-go/go.mod` version, Python from
