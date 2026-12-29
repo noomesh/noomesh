@@ -236,7 +236,7 @@ pub(crate) fn launch_refusal(missing: &[(String, Vec<String>)]) -> String {
 /// each enabled system's credentials.
 ///
 /// It is the launchers' first check, so it also warns of a `NOO_HOST_GID` the
-/// gateway cannot be given (`host_spool::warned_in_script`). It does not refuse for
+/// gateway cannot be given (`host_spool::warned_here`). It does not refuse for
 /// that: the run may be of another service, noo-hostd's recovery of one
 /// included. `bind_sources::launch` refuses it for a start of the gateway.
 ///
@@ -252,7 +252,7 @@ pub fn launch_check(args: &[String]) -> i32 {
             return 2;
         }
     };
-    if let Some(why) = file.parent().and_then(crate::host_spool::warned_in_script) {
+    if let Some(why) = file.parent().and_then(crate::host_spool::warned_here) {
         eprintln!("WARNING: {why}");
     }
     let Ok(text) = std::fs::read_to_string(&file) else {
@@ -841,7 +841,7 @@ mod launch_check_tests {
         assert_eq!(run(&p), EXIT_REFUSED, "the check's own question is still asked");
         let own = crate::test_src::own_code(include_str!("systems.rs"));
         let body = crate::test_src::fn_body(&own, "pub fn launch_check(");
-        let warn = body.split("and_then(crate::host_spool::warned_in_script) {").nth(1).expect("the check asks");
+        let warn = body.split("and_then(crate::host_spool::warned_here) {").nth(1).expect("the check asks");
         assert!(warn.trim_start().starts_with("eprintln!(\"WARNING: {why}\");"), "{body}");
     }
 

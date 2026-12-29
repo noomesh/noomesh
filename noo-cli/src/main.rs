@@ -81,6 +81,7 @@ mod hostd_boot;
 mod release_sig;
 mod release_gate;
 mod engines;
+mod env_reading;
 mod envfile;
 #[cfg(test)]
 mod hint_lint;

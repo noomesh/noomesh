@@ -1799,10 +1799,11 @@ impl State {
     }
 }
 
-/// Parse dotenv text. Mirrors `envfile::ensure_repo_env`'s tolerance
-/// (`export ` prefix, surrounding quotes) so the audit sees the same keys the
-/// CLI itself would load — an audit that parsed differently from the loader
-/// would report drift that does not exist, or miss drift that does.
+/// Parse the store's text, and a secret's plaintext copy in `.env` by the same
+/// rule, so the two compare as they are. The keys are the ones the CLI loads
+/// (`export ` prefix, surrounding quotes, the last line). A ` #` is part of the
+/// value here: the store has no comments. A setting in `.env` is read with
+/// `envfile::dotenv_last`, which takes a ` #` for one, as compose does.
 pub fn parse_dotenv(text: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in text.lines() {
@@ -7928,7 +7929,8 @@ mod tests {
     }
 
     #[test]
-    fn dotenv_parsing_matches_the_loader() {
+    fn dotenv_parsing_keeps_the_text_of_a_secret() {
+        assert_eq!(parse_dotenv("K=a # b\n").get("K").map(String::as_str), Some("a # b"), "a ` #` is part of a secret");
         let m = parse_dotenv(
             "# comment\n\
              export FOO=bar\n\

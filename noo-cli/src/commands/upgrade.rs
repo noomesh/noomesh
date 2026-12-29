@@ -253,6 +253,10 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     if (stack || nodes) && !check_only {
         refuse_when_storage_hangs(g);
     }
+    // Before the channel step, which writes `.env`, and in both stages.
+    if !check_only {
+        crate::env_reading::refuse_if_it_differs(g);
+    }
 
     // Stage 2: we ARE the freshly-installed binary; run the stack/node
     // stages with THIS build's paired tag + embedded assets.

@@ -114,7 +114,7 @@ impl AtRest {
             .iter()
             .rev()
             .find(|(k, _)| k == "NOO_SECRETS_BACKEND")
-            .map(|(_, v)| v.trim_matches('"').trim().to_string())
+            .map(|(_, v)| crate::envfile::env_value(v))
             .unwrap_or_default();
         let backend = std::env::var("NOO_SECRETS_BACKEND")
             .ok()

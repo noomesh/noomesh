@@ -10,23 +10,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Read the whole `.env` into an ordered list of `(key, value)` pairs,
-/// skipping comments/blanks. Mirrors step_environment.py's parse loop
-/// (`k, _, v = line.partition("=")`, both trimmed). Later duplicate keys win
-/// on lookup but order of first appearance is preserved.
+/// skipping comments/blanks. A line is taken apart by
+/// `envfile::env_assignment`, so the key is the one the CLI loads, an
+/// `export ` before it left out. Later duplicate keys win on lookup but order
+/// of first appearance is preserved. The value is the line's own text, quotes
+/// and comment included, so a file written from it says what it said:
+/// `envfile::env_value` gives the value it stands for.
 pub fn read_env_pairs(path: &Path) -> Vec<(String, String)> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut out: Vec<(String, String)> = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || !line.contains('=') {
-            continue;
-        }
-        let (k, v) = line.split_once('=').unwrap();
-        out.push((k.trim().to_string(), v.trim().to_string()));
-    }
-    out
+    content.lines().filter_map(crate::envfile::env_assignment).map(|(k, raw)| (k.to_string(), raw.trim().to_string())).collect()
 }
 
 /// Merge existing pairs into a map keyed by name (last value wins), preserving
@@ -43,24 +37,32 @@ pub fn env_map(path: &Path) -> (BTreeMap<String, String>, Vec<String>) {
     (map, order)
 }
 
-/// Read a single key. `''` when absent. Parity with `_read_env_key`.
-pub fn read_env_key(path: &Path, key: &str) -> String {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return String::new();
-    };
-    let prefix = format!("{key}=");
-    for line in content.lines() {
-        let stripped = line.trim();
-        if let Some(rest) = stripped.strip_prefix(&prefix) {
-            return rest.trim().to_string();
-        }
+/// Give `k` the value `v` in an [`env_map`]: as the text `envfile::env_text`
+/// writes for it, or, when the line there has that value already, as it is.
+pub fn put(map: &mut BTreeMap<String, String>, order: &mut Vec<String>, k: &str, v: &str) -> Result<(), String> {
+    if map.get(k).is_some_and(|text| crate::envfile::env_value(text) == v) {
+        return Ok(());
     }
-    String::new()
+    let text = crate::envfile::env_text(v)?;
+    if map.insert(k.to_string(), text).is_none() {
+        order.push(k.to_string());
+    }
+    Ok(())
 }
 
-/// Update or append `key=value` in place, preserving all other lines. Exact
-/// port of `helpers._update_env`: matches `key=` OR `key =` at line start;
-/// appends if not found; writes joined with `\n` + a trailing newline.
+/// The secret-class values [`read_env_pairs`] has for `keys`, as the last line
+/// of each has them, a ` #` included. They go into the encrypted store, which
+/// has no comments: what stands behind a ` #` may be part of the secret.
+pub fn last_texts(pairs: &[(String, String)], keys: &[String]) -> Vec<(String, String)> {
+    keys.iter().filter_map(|key| pairs.iter().rev().find(|(k, _)| k == key).cloned()).collect()
+}
+
+/// Read a single key, by the rule the CLI loads `.env` with
+/// (`envfile::dotenv_last`). `''` when absent.
+pub fn read_env_key(path: &Path, key: &str) -> String {
+    std::fs::read_to_string(path).ok().and_then(|text| crate::envfile::dotenv_last(&text, key)).unwrap_or_default()
+}
+
 /// Delete every `KEY=…` line. A BLANKED slot is not enough for a retired
 /// flag: the launcher's refusal greps `^KEY=` and matches `KEY=` too.
 /// Returns whether anything was removed.
@@ -133,18 +135,20 @@ pub fn remove_retired_keys(path: &Path, keys: &[String], ts: &str) -> std::io::R
     Ok(backup)
 }
 
+/// Update or append `key=value` in place, preserving all other lines: every
+/// line that assigns `key` is replaced; appends if there is none; writes
+/// joined with `\n` + a trailing newline. The value is written with
+/// `envfile::env_text`, so [`read_env_key`] and compose read it back as given.
 pub fn update_env_key(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    let value = crate::envfile::env_text(value).map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?;
     if !path.exists() {
         return std::fs::write(path, format!("{key}={value}\n"));
     }
     let content = std::fs::read_to_string(path)?;
-    let eq = format!("{key}=");
-    let sp = format!("{key} =");
     let mut found = false;
     let mut new_lines: Vec<String> = Vec::new();
     for line in content.lines() {
-        let stripped = line.trim_start();
-        if stripped.starts_with(&eq) || stripped.starts_with(&sp) {
+        if crate::envfile::env_line_sets(line, key) {
             new_lines.push(format!("{key}={value}"));
             found = true;
         } else {
@@ -341,14 +345,94 @@ mod tests {
         assert_eq!(pairs, vec![("A".into(), "1".into()), ("B".into(), "two".into())]);
     }
 
+    /// The loader's rule for the value; the pairs keep the line's own text.
     #[test]
-    fn read_key_ignores_spaced_form_like_python() {
-        // Parity: `_read_env_key` only matches `KEY=` (not `KEY =`); the
-        // spaced form is readable only via read_env_pairs' partition.
-        let p = tmp();
-        std::fs::write(&p, "B = two\n").unwrap();
-        assert_eq!(read_env_key(&p, "B"), "");
-        assert_eq!(read_env_pairs(&p), vec![("B".into(), "two".into())]);
+    fn a_key_is_read_by_the_loaders_rule_and_the_pairs_keep_the_text() {
+        let d = crate::private_tmp::dir("noo-env-read").unwrap();
+        let p = d.join(".env");
+        std::fs::write(&p, "A=1\nB = two\nexport C=\"3\"\nA=4 # c\n").unwrap();
+        assert_eq!(read_env_key(&p, "A"), "4", "the last line, without its comment");
+        assert_eq!(read_env_key(&p, "B"), "two");
+        assert_eq!(read_env_key(&p, "C"), "3");
+        assert_eq!(env_map(&p).0.get("A").map(String::as_str), Some("4 # c"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What `update_env_key` and `upsert_env` write, `read_env_key` returns.
+    #[test]
+    fn a_written_value_is_read_back_whatever_it_holds() {
+        let d = crate::private_tmp::dir("noo-env-round").unwrap();
+        let p = d.join(".env");
+        for value in ["v", "a # b", "a=b", "it's \"so\" # b", "\"a\"", " a "] {
+            std::fs::write(&p, "A=1\nexport K=old\n").unwrap();
+            update_env_key(&p, "K", value).unwrap();
+            assert_eq!(read_env_key(&p, "K"), value);
+            assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 2, "{value:?} took the line's place");
+            std::fs::write(&p, "A=1\nK=x\nexport K=old\n").unwrap();
+            crate::onboard::standalone::upsert_env(&d, "K", value).unwrap();
+            assert_eq!(read_env_key(&p, "K"), value);
+            assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 2, "{value:?} is there once");
+            std::fs::remove_file(&p).unwrap();
+            update_env_key(&p, "K", value).unwrap();
+            assert_eq!(read_env_key(&p, "K"), value, "a new file");
+        }
+        std::fs::write(&p, "K=1\n").unwrap();
+        assert!(update_env_key(&p, "K", "a\nB=2").is_err() && crate::onboard::standalone::upsert_env(&d, "K", "a\nB=2").is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "K=1\n", "an unwritable value changes nothing");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A re-run keeps the lines it does not change as they are, and a new value
+    /// is read back as given.
+    #[test]
+    fn a_merged_map_keeps_the_text_of_a_value_that_stays() {
+        let d = crate::private_tmp::dir("noo-env-put").unwrap();
+        let p = d.join(".env");
+        std::fs::write(&p, "NODE_ID=n1 # mine\nNODE_IP='${ADDR}'\nX=${Y}\nNODE_TIER=1\n").unwrap();
+        let (mut map, mut order) = env_map(&p);
+        for (k, v) in [("NODE_ID", "n1"), ("NODE_IP", "${ADDR}"), ("NODE_TIER", "2"), ("NEW", "a # b")] {
+            put(&mut map, &mut order, k, v).unwrap();
+        }
+        assert!(put(&mut map, &mut order, "NEWER", "a\nb").is_err());
+        assert_eq!(order, ["NODE_ID", "NODE_IP", "X", "NODE_TIER", "NEW"]);
+        std::fs::write(&p, render_sectioned(&map, &order, "now")).unwrap();
+        let body = std::fs::read_to_string(&p).unwrap();
+        for line in ["NODE_ID=n1 # mine", "NODE_IP='${ADDR}'", "X=${Y}", "NODE_TIER=2"] {
+            assert!(body.lines().any(|l| l == line), "{line}: {body}");
+        }
+        assert_eq!(read_env_key(&p, "NEW"), "a # b");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An `export` line is its key's line: a re-run changes that one, and the
+    /// new value is the one in force.
+    #[test]
+    fn an_export_line_is_its_keys_line_in_a_merged_map() {
+        let d = crate::private_tmp::dir("noo-env-export").unwrap();
+        let p = d.join(".env");
+        std::fs::write(&p, "export NODE_ID=old\nexport\tNODE_IP=\"192.0.2.1\" # c\nexport X=1\nexported=2\n").unwrap();
+        let (mut map, mut order) = env_map(&p);
+        assert_eq!(order, ["NODE_ID", "NODE_IP", "X", "exported"]);
+        put(&mut map, &mut order, "NODE_ID", "new").unwrap();
+        put(&mut map, &mut order, "NODE_IP", "192.0.2.1").unwrap();
+        let body = render_sectioned(&map, &order, "now");
+        let lines: Vec<&str> = body.lines().filter(|l| l.contains('=')).collect();
+        assert_eq!(lines, ["NODE_ID=new", "NODE_IP=\"192.0.2.1\" # c", "X=1", "exported=2"], "one line for each key");
+        std::fs::write(&p, &body).unwrap();
+        for (key, value) in [("NODE_ID", "new"), ("NODE_IP", "192.0.2.1"), ("X", "1"), ("exported", "2")] {
+            assert_eq!(read_env_key(&p, key), value, "{body}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A secret on its way into the store is not shortened.
+    #[test]
+    fn a_secret_is_carried_with_all_its_text() {
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let pairs = [pair("A_PASSWORD", "old"), pair("B", "1"), pair("A_PASSWORD", "one # two")];
+        assert_eq!(last_texts(&pairs, &["A_PASSWORD".to_string()]), [pair("A_PASSWORD", "one # two")]);
+        let own = crate::test_src::own_code(include_str!("steps.rs"));
+        assert!(crate::test_src::fn_body(&own, "fn carry_plaintext_into_store(").contains("env::last_texts(&pairs, &keys)"));
     }
 
     #[test]
