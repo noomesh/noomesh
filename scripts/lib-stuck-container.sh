@@ -79,23 +79,34 @@ NOO_EXCLUDED_SERVICES=""   # services compose would touch the held one through
 NOO_PROBE_DONE=""          # 1 once noo_hold_hung ran for this launch
 _NOO_CFG_JSON=""
 
-# _noo_bounded_interrupted <dir> — INT/TERM while _noo_bounded waits: the child
-# has a session of its own, so the signal did not reach it. Its group gets TERM,
-# and KILL a second later; then the temp dir goes.
+# _noo_bounded_interrupted <dir> <waiter pid> — INT/TERM while _noo_bounded
+# waits: the child has a session of its own, so the signal did not reach it. Its
+# group gets TERM, and KILL a second later. The waiter (the subshell that writes
+# rc) then has a second to end, and KILL after it; the temp dir goes once the
+# waiter has ended. The waiter's pid is empty when the signal came before it was
+# noted: then rc, the last file it writes, is waited for, for a second at most.
+# Callers may run under `set -e`: a kill of what has ended must not stop this.
 _noo_bounded_interrupted() {
-    local d="$1" child="" i=0
+    local d="$1" sub="$2" child="" i=0
     trap '' INT TERM
     # The pid is written right after the start: wait for it a moment.
-    while [ ! -s "$d/pid" ] && [ ! -f "$d/rc" ] && [ "$i" -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
-    [ -f "$d/rc" ] || child="$(cat "$d/pid" 2>/dev/null)"
+    while [ ! -s "$d/pid" ] && [ ! -f "$d/rc" ] && [ "$i" -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1 || :; i=$((i + 1)); done
+    [ -f "$d/rc" ] || child="$(cat "$d/pid" 2>/dev/null)" || child=""
     if [ -n "$child" ]; then
-        kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null
+        kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || :
         i=0
-        while kill -0 -- "-$child" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
-        kill -KILL -- "-$child" 2>/dev/null
-        kill -KILL "$child" 2>/dev/null
+        while kill -0 -- "-$child" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1 || :; i=$((i + 1)); done
+        kill -KILL -- "-$child" 2>/dev/null || :
+        kill -KILL "$child" 2>/dev/null || :
     fi
-    rm -rf "$d"
+    i=0
+    while [ ! -f "$d/rc" ] && { [ -z "$sub" ] || kill -0 "$sub" 2>/dev/null; } && [ "$i" -lt 10 ]; do sleep 0.1 2>/dev/null || sleep 1 || :; i=$((i + 1)); done
+    if [ -n "$sub" ]; then
+        # Still there: its child does not die. The waiter itself does.
+        [ "$i" -lt 10 ] || kill -KILL "$sub" 2>/dev/null || :
+        wait "$sub" 2>/dev/null || :
+    fi
+    rm -rf "$d" || :
 }
 
 # _noo_bounded <secs> cmd args... — run cmd with a deadline that HOLDS (the
@@ -113,8 +124,7 @@ _noo_bounded() {
     # unbounded call is the defect this library exists to remove.
     d="$(mktemp -d "${TMPDIR:-/tmp}/noo-bounded.XXXXXX" 2>/dev/null)" || { echo "noo: no temp dir for a bounded call to docker (TMPDIR=${TMPDIR:-/tmp}); not running it unbounded" >&2; return 125; }
     oldint="$(trap -p INT)"; oldterm="$(trap -p TERM)"
-    # shellcheck disable=SC2064
-    trap "_noo_bounded_interrupted '$d'; exit 143" INT TERM
+    trap '_noo_bounded_interrupted "$d" "${sub:-}"; exit 143' INT TERM
     (
         if command -v setsid >/dev/null 2>&1; then
             setsid "$@" >"$d/out" 2>"$d/err" </dev/null &
