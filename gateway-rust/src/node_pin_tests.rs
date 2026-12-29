@@ -201,6 +201,59 @@ fn every_cluster_client_carries_the_node_pin() {
     assert!(f.contains("crate::node_pin::NodePinVerifier::new("), "{f}");
     assert!(f.contains(".with_custom_certificate_verifier("), "{f}");
     assert!(!f.contains(".with_root_certificates("), "a stock verifier would skip the pin: {f}");
+    // Each shared client is that one or a refusal, never a plain one; and
+    // both processes that hold them check the material at start.
+    for accessor in ["pub fn cluster_client(", "pub fn cluster_stream_client(", "pub fn failover_client("] {
+        let f = crate::test_src::fn_body(&own, accessor);
+        assert!(f.contains("cluster_client_or_refusal(ClientTimeouts::"), "{accessor}: {f}");
+        assert!(!f.contains("plain_client("), "{accessor}: {f}");
+    }
+    let f = crate::test_src::fn_body(&own, "fn cluster_client_or_refusal(");
+    assert!(f.contains("refusing_client(") && !f.contains("plain_client(") && !f.contains("unwrap_or_default("), "{f}");
+    // The gateway before its config (so before migrations or any loop), the
+    // harness before it connects to anything in the cluster.
+    for (file, src, start, then) in [
+        ("main.rs", include_str!("main.rs"), "async fn main(", "config::load_config()"),
+        ("harness_main.rs", include_str!("harness_main.rs"), "pub async fn run(", "crate::bus::connect("),
+    ] {
+        let own = crate::test_src::own_code(src);
+        let body = crate::test_src::fn_body(&own, start);
+        let check = body
+            .find("tls::require_cluster_client_material()")
+            .unwrap_or_else(|| panic!("{file} must check the material at start"));
+        let next = body.find(then).unwrap_or_else(|| panic!("this guard is stale: {file} has no `{then}`"));
+        assert!(check < next, "{file}: the material is checked before `{then}`");
+    }
+}
+
+/// The three shared clients' builder, over real material: each refuses
+/// another node's leaf at a booked address.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_shared_client_refuses_another_nodes_leaf() {
+    use crate::tls::ClientTimeouts;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let ca = ca();
+    let ip = "127.0.0.61";
+    let wrong = node_leaf(&ca, "pin-shared-b", NODE_ORG, &[ip]);
+    let port = serve_at(ip, &wrong).await;
+    note("pin-shared-a", &json!({"ip_address": ip}));
+
+    let ca_pem = std::env::temp_dir().join(format!("noo-pin-shared-{}.crt", std::process::id()));
+    std::fs::write(&ca_pem, ca.cert.pem()).unwrap();
+    let clients = {
+        let _g = crate::tls::loopback_verification_tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(crate::tls::CA_ENV, &ca_pem);
+        let clients = [ClientTimeouts::cluster(), ClientTimeouts::cluster_stream(), ClientTimeouts::failover()]
+            .map(|t| crate::tls::build_https_client_with(t).unwrap());
+        std::env::remove_var(crate::tls::CA_ENV);
+        clients
+    };
+    let _ = std::fs::remove_file(&ca_pem);
+    for client in clients {
+        let err = client.get(format!("https://{ip}:{port}/health")).send().await.expect_err("another node's leaf");
+        assert!(identity_mismatch(&err).is_some(), "{err:?}");
+    }
+    forget("pin-shared-a");
 }
 
 /// A client built from the real `cluster_rustls_config` over `ca`.

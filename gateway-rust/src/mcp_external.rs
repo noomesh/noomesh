@@ -1464,6 +1464,9 @@ mod tests {
     #[test]
     fn self_url_is_https_whatever_the_env_says() {
         let _guard = env_guard();
+        // A certificate named without its key is refused by the cluster
+        // clients: keep it from the tests that build one.
+        let _tls = crate::tls::loopback_verification_tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
         // The listener is TLS-only, so the self-URL does not consult
         // NOO_TLS_CERT any more: set, empty or absent, it is https.
         std::env::set_var("NOO_TLS_CERT", "/pki/gateway.crt");
@@ -1477,7 +1480,6 @@ mod tests {
     #[test]
     fn self_url_honours_port() {
         let _guard = env_guard();
-        std::env::remove_var("NOO_TLS_CERT");
         std::env::set_var("NOO_PORT", "9090");
         assert_eq!(self_url_default(), "https://127.0.0.1:9090");
         std::env::remove_var("NOO_PORT");

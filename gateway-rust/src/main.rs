@@ -427,6 +427,13 @@ async fn main() -> Result<()> {
         tracing::error!("{e}");
         return Err(e);
     }
+    // The files are there; the cluster clients must also be buildable from
+    // them (CA, node pin, client certificate), or this gateway could not
+    // identify a node or itself to one.
+    if let Err(e) = tls::require_cluster_client_material() {
+        tracing::error!("{e}");
+        return Err(e);
+    }
 
     // Launcher sentinel (onboard audit item 11). The sanctioned launchers
     // (noo stack start/restart/rebuild via lib-config.sh, and the onboard
