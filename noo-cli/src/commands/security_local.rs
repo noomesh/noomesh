@@ -7677,6 +7677,34 @@ none /mnt/c/deeper tmpfs rw 0 0
     }
 
     #[test]
+    fn retire_old_waits_for_a_mesh_leaf_too() {
+        let ca = rotated_pki_with_an_addon_leaf("retire-mesh");
+        // The fixture's one leaf of the previous CA, moved to a mesh service's
+        // place: the path is what makes it a mesh leaf.
+        let mesh = ca.dir.join("services/nats/service.crt");
+        std::fs::create_dir_all(mesh.parent().unwrap()).unwrap();
+        std::fs::rename(ca.dir.join("addons/rhaddon/db-client.crt"), &mesh).unwrap();
+        let anchor = std::fs::read(ca.ca_cert_path()).unwrap();
+        let (code, _, err) = retire_old(&ca, "json");
+        assert_eq!(code, Some(1), "{err}");
+        let said = refusal_json(&err);
+        assert_eq!(said["code"], "stragglers");
+        assert_eq!(said["leaves"], serde_json::json!(["services/nats/service.crt"]));
+        assert_eq!(said["addon_leaves"], serde_json::json!([]));
+        assert!(ca.dir.join("ca-old.crt").is_file(), "the old CA is still on record");
+        assert_eq!(std::fs::read(ca.ca_cert_path()).unwrap(), anchor, "and still trusted");
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    #[test]
+    fn retire_old_counts_a_leaf_it_cannot_verify_as_waiting() {
+        // A source check: the case needs openssl to stop being runnable between two calls.
+        let code = crate::test_src::own_code(include_str!("security_local.rs"));
+        let body = crate::test_src::fn_body(&code, "fn rotate_ca_retire(");
+        assert!(body.contains("chains_to(&new_only_path, cert).unwrap_or(false)"), "{body}");
+    }
+
+    #[test]
     fn retire_old_proceeds_once_the_addons_leaf_is_of_the_new_ca() {
         let ca = rotated_pki_with_an_addon_leaf("retire-ready");
         let new_only = first_pem_block(&std::fs::read_to_string(ca.ca_cert_path()).unwrap()).unwrap();
