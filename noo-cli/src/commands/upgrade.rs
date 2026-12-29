@@ -64,7 +64,7 @@ const TAG_PREFIX: &str = "noo-cli-v";
 /// The release installer, served by the controller mirror as `install.sh`.
 const INSTALLER: &str = include_str!("../../install.sh");
 const UPGRADE_USAGE: &str =
-    "usage: noo upgrade [--check] [--version X.Y.Z] [--stack] [--nodes] [--seats|--no-seats] [--all] [--tag vX.Y.Z] [--controller] [--allow-unsigned] [--skip-gateway-key-check] [--allow-downgrade] [--recreate] [--allow-unserved] [--allow-sole-server] [--channel public|rollback|custom [--release-repo <owner/repo> --image-prefix <registry/path> [--base-registry <registry/path>]]] [--yes]";
+    "usage: noo upgrade [--check] [--version X.Y.Z] [--stack] [--nodes] [--seats|--no-seats] [--all] [--tag vX.Y.Z] [--controller] [--allow-unsigned] [--skip-gateway-key-check] [--allow-downgrade] [--recreate] [--allow-unserved | --keep-served] [--channel public|rollback|custom [--release-repo <owner/repo> --image-prefix <registry/path> [--base-registry <registry/path>]]] [--yes]";
 
 /// THE release repo, for every caller. `NOO_CLI_REPO` overrides the default.
 ///
@@ -144,10 +144,12 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // phase (roll_stagger::Release).
     let mut allow_unserved = false;
     // The node phase: a node that is the only server of a model class or
-    // embedding space is rolled (last, its gap reported) instead of the roll
-    // being refused before anything is staged. Narrower than
-    // --allow-unserved, which accepts this gap too.
-    let mut allow_sole_server = false;
+    // embedding space refuses the roll before anything is staged. Without it
+    // that node is rolled last, named up front and its gap reported.
+    let mut keep_served = false;
+    // Retired: accepted for this release as a no-op, never forwarded. The
+    // CLI of the release before forwards it to this binary's stage 2.
+    let mut sole_server_given = false;
     // `--stack` only: the explicit escape. Every container is recreated, as
     // every roll did before 0.6.30; without it the roll recreates only what
     // is out of line (compose's config hash plus the `noo.inputs` label).
@@ -171,7 +173,8 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             "--skip-gateway-key-check" => skip_gw_key_check = true,
             "--allow-downgrade" => allow_downgrade = true,
             "--allow-unserved" => allow_unserved = true,
-            "--allow-sole-server" => allow_sole_server = true,
+            "--keep-served" => keep_served = true,
+            "--allow-sole-server" => sole_server_given = true,
             "--recreate" => recreate = true,
             "--yes" | "-y" => yes = true,
             "--channel" | "--release-repo" | "--image-prefix" | "--base-registry" => match it.next() {
@@ -219,6 +222,19 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         }
     }
 
+    if sole_server_given {
+        ui::say(&ui::note(SOLE_SERVER_RETIRED));
+    }
+    if let Some(e) = keep_served_conflict(keep_served, allow_unserved, sole_server_given) {
+        fail(g.json, ExitCode::Usage, "usage", e, Some(UPGRADE_USAGE));
+    }
+    if keep_served && !nodes {
+        fail(g.json, ExitCode::Usage, "usage", "--keep-served applies to the node roll only (--nodes or --all)",
+            Some(UPGRADE_USAGE));
+    }
+    if let Some(e) = keep_served_older_pin(keep_served, env!("CARGO_PKG_VERSION"), pin.as_deref()) {
+        fail(g.json, ExitCode::Usage, "usage", &e, Some(UPGRADE_USAGE));
+    }
     if seats_only && no_seats {
         fail(g.json, ExitCode::Usage, "usage", "--seats and --no-seats contradict each other", Some(UPGRADE_USAGE));
     }
@@ -245,7 +261,7 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         // The fresh binary corrects what an older one could not know about
         // (the parent of a self-update is the previous release).
         super::channel::migrate_legacy_base_registry(g, false);
-        return run_fleet_stages(g, stack, nodes, seats, tag_override.as_deref(), force, skip_gw_key_check, allow_downgrade, allow_unserved, allow_sole_server, recreate);
+        return run_fleet_stages(g, stack, nodes, seats, tag_override.as_deref(), force, skip_gw_key_check, allow_downgrade, allow_unserved, keep_served, recreate);
     }
 
     let current = env!("CARGO_PKG_VERSION").to_string();
@@ -439,7 +455,7 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         if stack || nodes || seats {
             // No swap happened — this process IS the current build, so its
             // paired tag and assets are already the right ones.
-            return run_fleet_stages(g, stack, nodes, seats, tag_override.as_deref(), force, skip_gw_key_check, allow_downgrade, allow_unserved, allow_sole_server, recreate);
+            return run_fleet_stages(g, stack, nodes, seats, tag_override.as_deref(), force, skip_gw_key_check, allow_downgrade, allow_unserved, keep_served, recreate);
         }
         return Ok(0);
     }
@@ -605,7 +621,7 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             if let Some(t) = &g.token { cmd.env("NOO_TOKEN", t); }
             cmd.args(stage2_args(g, &Stage2 {
                 stack, nodes, seats_only, no_seats, tag: tag_override.as_deref(),
-                force, skip_gw_key_check, allow_downgrade, allow_unserved, allow_sole_server, recreate,
+                force, skip_gw_key_check, allow_downgrade, allow_unserved, keep_served, recreate,
             }));
             let err = cmd.exec(); // only returns on failure
             fail(g.json, ExitCode::Generic, "reexec_failed",
@@ -940,20 +956,25 @@ fn warm_release_digests(g: &Globals) {
 
 /// Run the requested fleet stages from a binary whose paired tag/assets are
 /// current (either freshly re-exec'd, or already-current with no swap).
-fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_override: Option<&str>, force: bool, skip_gw_key_check: bool, allow_downgrade: bool, allow_unserved: bool, allow_sole_server: bool, recreate: bool)
+fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_override: Option<&str>, force: bool, skip_gw_key_check: bool, allow_downgrade: bool, allow_unserved: bool, keep_served: bool, recreate: bool)
     -> Result<i32, Unhandled>
 {
-    // i1521a: before anything is staged (the stack too), a node to be rolled
-    // that is the only server of a model class or embedding space refuses the
-    // roll, unless the operator accepts the gap. A gateway that does not
-    // answer names no one here; the Gateway phase below reports it.
-    if nodes && !(allow_sole_server || allow_unserved) {
-        if let Some(rail) = crate::http::get_json_opt(g, "/api/security/bootstrap-tokens", true, 15)
-            .and_then(|doc| doc.get("tokens").and_then(|t| t.as_array()).map(|toks| rail_names_of(toks)))
-        {
-            let again = if stack { "noo upgrade --all" } else { "noo upgrade --nodes" };
-            super::roll_stagger::refuse_sole_servers(g, &rail, local_agent_node(&rail).as_deref(), again);
+    // i1521a: before anything is staged (the stack too), the nodes to be
+    // rolled that are the only server of a model class or embedding space are
+    // named; with --keep-served they refuse the roll, and so does a view that
+    // cannot be read. `--nodes` alone names them from the stagger's own read,
+    // which every roll makes, and which refuses too before a node is staged.
+    let mut notice = super::roll_stagger::Notice::new(stack, keep_served);
+    if nodes && (stack || keep_served) {
+        let rail = crate::http::get_json_opt(g, "/api/security/bootstrap-tokens", true, 15)
+            .and_then(|doc| doc.get("tokens").and_then(|t| t.as_array()).map(|toks| rail_names_of(toks)));
+        let me = rail.as_deref().and_then(local_agent_node);
+        let seen = super::roll_stagger::sole_view(g, rail.as_deref(), me.as_deref());
+        if let Some(r) = notice.refusal(&seen, false) {
+            r.print(g);
+            return Ok(super::roll_stagger::REFUSED);
         }
+        notice.say(g, &seen);
     }
     let mut rc = 0;
     let mut failed_stage = "";
@@ -1081,7 +1102,7 @@ fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_over
             warm_release_digests(g);
             let mut early_seats = None;
             if nodes {
-                rc = upgrade_nodes(g, allow_unserved, if seats { Some(&mut early_seats) } else { None })?;
+                rc = upgrade_nodes(g, allow_unserved, if seats { Some(&mut early_seats) } else { None }, &mut notice)?;
                 if rc != 0 { failed_stage = "nodes"; }
             }
             // Kiosk seats AFTER the nodes (i77), whatever the nodes did: a
@@ -1102,8 +1123,8 @@ fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_over
         // (the lock is re-verified), nodes that already applied re-register
         // in seconds. Pointing at `noo stack start` (the old hint) dropped
         // the operator out of the flow and skipped the nodes stage.
-        let mut resume = String::from("noo upgrade");
-        resume.push_str(if stack && nodes { " --all" } else if nodes { " --nodes" } else if stack && seats { " --stack --seats" } else if seats { " --seats" } else { " --stack" });
+        let stages = if stack && nodes { "--all" } else if nodes { "--nodes" } else if stack && seats { "--stack --seats" } else if seats { "--seats" } else { "--stack" };
+        let mut resume = super::roll_stagger::roll_command(stages, keep_served);
         if let Some(t) = tag_override { resume.push_str(&format!(" --tag {t}")); }
         ui::close_failed(&format!("upgrade stopped at the {failed_stage} stage — fix the cause above, then resume"), Some(&resume));
         eprintln!("{}", ui::note("stages are idempotent — the CLI stays current, the stack re-pulls on the moved pin, nodes restage"));
@@ -3429,7 +3450,7 @@ fn rail_names(mut names: Vec<String>, is_self: impl Fn(&str) -> bool, on_control
 /// own noo-fetch timer — no SSH, no waiting here. The controller's own node
 /// rides the same rail, last (i67): no sudo, and a refusal with the remedy
 /// when its pull units are missing.
-fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Option<crate::commands::kiosk_seat::EarlySeats>>) -> Result<i32, Unhandled> {
+fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Option<crate::commands::kiosk_seat::EarlySeats>>, notice: &mut super::roll_stagger::Notice) -> Result<i32, Unhandled> {
     // A node agent's stop during THIS roll is reported (drain_bound_hits).
     let roll_started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     // The gateway wait is the caller's Gateway phase (run_fleet_stages).
@@ -3473,11 +3494,22 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
             if !g.json { println!("{}", ui::phase("Nodes")); }
             let mut failed: Vec<String> = Vec::new();
             let mut pending: Vec<super::provision::PendingApply> = Vec::new();
+            // No other node to wait for: the stagger only names what this
+            // node serves alone, and times it.
+            let Some(mut stagger) = super::roll_stagger::Stagger::start(g, &names, Some(&me), allow_unserved, notice) else {
+                return Ok(super::roll_stagger::REFUSED);
+            };
             ui::blank();
             let before = [(me.clone(), super::provision::live_node_record(g, &me))];
+            stagger.note_probe(&me, before[0].1.as_ref());
             upgrade_self_node(g, &me, &mut failed, &mut pending);
+            if let Some(p) = pending.iter().find(|p| p.node == me) {
+                stagger.staged(p);
+            }
             let waited = if pending.is_empty() { Vec::new() } else { wait_and_settle_nodes(g, &pending, Some(&me), &mut failed) };
+            stagger.finish(g);
             print_node_outcomes(g, &node_outcome_rows(std::slice::from_ref(&me), &[], &waited, &failed));
+            print_stagger(g, &stagger);
             print_node_reports(g, std::slice::from_ref(&me), roll_started, &before);
             return Ok(if failed.is_empty() { 0 } else { 1 });
         }
@@ -3553,7 +3585,9 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
     if let Some(me) = &me {
         before.push((me.clone(), super::provision::live_node_record(g, me)));
     }
-    let mut stagger = super::roll_stagger::Stagger::start(g, &names, me.as_deref(), allow_unserved);
+    let Some(mut stagger) = super::roll_stagger::Stagger::start(g, &names, me.as_deref(), allow_unserved, notice) else {
+        return Ok(super::roll_stagger::REFUSED);
+    };
     let rail_order: Vec<String> = stagger.order.iter().filter(|n| Some(n.as_str()) != me.as_deref()).cloned().collect();
     let mut stopped: Option<String> = None;
     let mut held: Vec<String> = Vec::new();
@@ -3625,6 +3659,9 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
             stopped = Some(line);
         } else {
             upgrade_self_node(g, me, &mut failed, &mut pending);
+            if let Some(p) = pending.iter().find(|p| p.node == *me) {
+                stagger.staged(p);
+            }
         }
     }
     let waited = if pending.is_empty() { Vec::new() } else { wait_and_settle_nodes(g, &pending, me.as_deref(), &mut failed) };
@@ -3635,12 +3672,7 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
     let order: Vec<String> = rail_order.iter().cloned().chain(me.clone()).collect();
     print_node_outcomes(g, &node_outcome_rows(&order, &skipped, &waited, &failed));
     print_held_nodes(g, &held);
-    if g.json && !stagger.json.is_empty() {
-        println!("{}", serde_json::json!({"stagger": stagger.json}));
-    }
-    for line in &stagger.notes {
-        ui::say(&ui::status_line(Glyph::Warn, line));
-    }
+    print_stagger(g, &stagger);
     print_node_reports(g, &order, roll_started, &before);
     // A node whose first staging failed is already in `failed`; waiting
     // for it to apply a bundle it never got would only burn the budget.
@@ -3701,13 +3733,21 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
         ui::guide(&cmds.iter().map(|c| (c.as_str(), why)).collect::<Vec<_>>());
     }
     if stopped.is_some() && !g.json {
-        ui::guide(&[
-            ("noo cluster class list", "shows which candidates serve now (placed and healthy)"),
-            ("noo upgrade --nodes", "resumes once they serve: restages every node, the rolled ones at the release they already run"),
-            ("noo upgrade --nodes --allow-unserved", "rolls the held nodes without waiting for a serving candidate"),
-        ]);
+        let guide = super::roll_stagger::stop_guide(notice.keep_served);
+        ui::guide(&guide.iter().map(|(c, why)| (c.as_str(), *why)).collect::<Vec<_>>());
     }
     Ok(rc)
+}
+
+/// What the stagger recorded, after the table: its rows with --json, and one
+/// line per bound hit or group that had no candidate.
+fn print_stagger(g: &Globals, stagger: &super::roll_stagger::Stagger) {
+    if g.json && !stagger.json.is_empty() {
+        println!("{}", serde_json::json!({"stagger": stagger.json}));
+    }
+    for line in &stagger.notes {
+        ui::say(&ui::status_line(Glyph::Warn, line));
+    }
 }
 
 /// The nodes the stagger held (the node phase stopped before them): one
@@ -6460,8 +6500,35 @@ struct Stage2<'a> {
     skip_gw_key_check: bool,
     allow_downgrade: bool,
     allow_unserved: bool,
-    allow_sole_server: bool,
+    keep_served: bool,
     recreate: bool,
+}
+
+/// What `--allow-sole-server` prints: the roll it asked for is the default.
+const SOLE_SERVER_RETIRED: &str =
+    "--allow-sole-server is deprecated and does nothing: a roll takes the only server of a model class by default; a later release removes the flag";
+
+/// Why these flags cannot be given together: `--keep-served` refuses the gap
+/// the other two accept.
+fn keep_served_conflict(keep_served: bool, allow_unserved: bool, sole_server_given: bool) -> Option<&'static str> {
+    if !keep_served {
+        None
+    } else if allow_unserved {
+        Some("--keep-served and --allow-unserved contradict each other")
+    } else if sole_server_given {
+        Some("--keep-served and --allow-sole-server contradict each other")
+    } else {
+        None
+    }
+}
+
+/// Why `--keep-served` cannot go with this `--version`: a pin older than the
+/// running CLI re-execs that version for the roll, and it may not know the
+/// flag. A pin that is not a version is left to the self-update to judge.
+fn keep_served_older_pin(keep_served: bool, current: &str, pin: Option<&str>) -> Option<String> {
+    let p = pin.filter(|_| keep_served)?;
+    (decide_cli_action(current, p, true) == CliAction::DowngradePinned).then(|| format!(
+        "--keep-served cannot be given with a --version older than this CLI ({current}): {p} then runs the roll, and its own rules decide about the only server of a model class (a version that refuses one by default takes --allow-sole-server)"))
 }
 
 /// The re-exec's argv after the binary: the globals first (the stage-2 run is
@@ -6480,7 +6547,7 @@ fn stage2_args(g: &Globals, s: &Stage2) -> Vec<String> {
         (s.stack, "--stack"), (s.nodes, "--nodes"), (s.seats_only, "--seats"), (s.no_seats, "--no-seats"),
         (s.force, "--force"), (s.skip_gw_key_check, "--skip-gateway-key-check"),
         (s.allow_downgrade, "--allow-downgrade"), (s.allow_unserved, "--allow-unserved"),
-        (s.allow_sole_server, "--allow-sole-server"), (s.recreate, "--recreate"),
+        (s.keep_served, "--keep-served"), (s.recreate, "--recreate"),
     ] {
         if on { a.push(flag.into()); }
     }
@@ -6501,7 +6568,7 @@ mod reexec_tests {
         ("--tag", "tag_override"), ("--force", "force"),
         ("--skip-gateway-key-check", "skip_gw_key_check"), ("--allow-downgrade", "allow_downgrade"),
         ("--allow-unserved", "allow_unserved"),
-        ("--allow-sole-server", "allow_sole_server"),
+        ("--keep-served", "keep_served"),
         ("--recreate", "recreate"),
     ];
 
@@ -6512,15 +6579,63 @@ mod reexec_tests {
         };
         stage2_args(&g, &Stage2 {
             stack: true, nodes: true, seats_only: true, no_seats: true, tag: Some("v0.6.16"),
-            force: true, skip_gw_key_check: true, allow_downgrade: true, allow_unserved: true, allow_sole_server: true, recreate: true,
+            force: true, skip_gw_key_check: true, allow_downgrade: true, allow_unserved: true, keep_served: true, recreate: true,
         })
+    }
+
+    /// `--allow-sole-server` is parsed, says it does nothing, and goes no
+    /// further: the stage-2 argv and the usage line do not carry it.
+    #[test]
+    fn the_retired_sole_server_flag_is_parsed_said_and_not_forwarded() {
+        let own = crate::test_src::own_code(include_str!("upgrade.rs"));
+        let up = crate::test_src::fn_body(&own, "pub fn upgrade(");
+        assert!(up.contains("\"--allow-sole-server\" => sole_server_given = true,"), "still accepted");
+        assert!(up.contains("if sole_server_given {\n        ui::say(&ui::note(SOLE_SERVER_RETIRED));"), "and said");
+        assert!(super::SOLE_SERVER_RETIRED.contains("does nothing") && super::SOLE_SERVER_RETIRED.contains("by default"));
+        let args = all_set();
+        assert!(!args.iter().any(|a| a == "--allow-sole-server"), "{args:?}");
+        assert!(!super::UPGRADE_USAGE.contains("--allow-sole-server"));
+        assert!(super::UPGRADE_USAGE.contains("--keep-served"));
+    }
+
+    #[test]
+    fn keep_served_contradicts_both_flags_that_accept_the_gap() {
+        use super::keep_served_conflict as c;
+        assert!(c(true, true, false).is_some_and(|e| e.contains("--allow-unserved")));
+        assert!(c(true, false, true).is_some_and(|e| e.contains("--allow-sole-server")));
+        assert_eq!(c(true, false, false), None);
+        assert_eq!(c(false, true, true), None, "without --keep-served nothing contradicts");
+    }
+
+    /// A pin older than the CLI hands the roll to that version, so the flag
+    /// is refused with it; the same or a newer version knows the flag.
+    #[test]
+    fn keep_served_is_refused_with_an_older_pin() {
+        let c = super::keep_served_older_pin;
+        let e = c(true, "0.6.42", Some("0.6.40")).expect("refused");
+        assert!(e.contains("0.6.40 then runs the roll") && e.contains("--allow-sole-server"), "{e}");
+        for (keep, pin) in [(true, None), (true, Some("0.6.42")), (true, Some("0.6.43")), (true, Some("latest")), (false, Some("0.6.40"))] {
+            assert_eq!(c(keep, "0.6.42", pin), None, "{keep} {pin:?}");
+        }
+    }
+
+    /// `keep_served` reaches the fleet stages by each of its three ways:
+    /// stage 2, a run with no swap, and the re-exec's flags.
+    #[test]
+    fn keep_served_reaches_every_way_into_the_fleet_stages() {
+        let own = crate::test_src::own_code(include_str!("upgrade.rs"));
+        let up = crate::test_src::fn_body(&own, "pub fn upgrade(");
+        assert_eq!(up.matches("run_fleet_stages(").count(), 2);
+        assert_eq!(up.matches("allow_downgrade, allow_unserved, keep_served, recreate);").count(), 2, "both direct calls");
+        let lit = &up[up.find("stage2_args(g, &Stage2 {").expect("the re-exec")..];
+        assert!(lit[..lit.find("}));").expect("its end")].contains("allow_unserved, keep_served, recreate,"), "the re-exec");
     }
 
     #[test]
     fn the_reexec_forwards_every_fleet_flag_and_the_globals() {
         let args = all_set();
         for (flag, _) in FLEET_FLAGS {
-            assert!(args.iter().any(|a| a.as_str() == *flag), "{flag} is parsed but not forwarded: {args:?}");
+            assert_eq!(args.iter().filter(|a| a.as_str() == *flag).count(), 1, "{flag} is forwarded once: {args:?}");
         }
         let at = |s: &str| args.iter().position(|a| a.as_str() == s).unwrap_or_else(|| panic!("{s} missing: {args:?}"));
         assert_eq!(args[at("--tag") + 1], "v0.6.16");
@@ -8827,9 +8942,54 @@ mod json_stdout_tests {
         println!("{END}");
     }
 
+    const SOLE_CHILD: &str = "commands::upgrade::json_stdout_tests::sole_server_child";
+
+    /// The child half for the sole-server notice and the `--keep-served`
+    /// refusal, as [`settle_end_child`].
+    #[test]
+    fn sole_server_child() {
+        let Ok(mode) = std::env::var(CHILD_ENV) else { return };
+        let json = mode == "json";
+        if json {
+            crate::ui::set_silent(true);
+        }
+        let g = crate::Globals {
+            json, verbose: false, gateway_override: None, timeout_secs: None, token: None, quiet: false,
+        };
+        let seen = crate::commands::roll_stagger::SoleView {
+            sole: vec![("node_c".to_string(), vec!["fast".to_string()])],
+            unread: vec![],
+        };
+        println!("{BEGIN}");
+        crate::commands::roll_stagger::Notice::new(true, false).say(&g, &seen);
+        crate::commands::roll_stagger::Notice::new(true, true).refusal(&seen, true).expect("refused").print(&g);
+        println!("{END}");
+    }
+
+    /// The notice is stdout (one JSON line with --json); the refusal is
+    /// stderr in both modes (one JSON object with --json).
+    #[test]
+    fn the_sole_server_notice_and_refusal_keep_their_streams() {
+        let (out, err) = child_of(SOLE_CHILD, "human");
+        assert!(out.iter().any(|l| l.contains("node_c: the only node serving fast")), "stdout: {out:?}");
+        assert!(!out.iter().any(|l| l.contains("refused (--keep-served)")), "stdout: {out:?}");
+        assert!(err.contains("refused (--keep-served): node_c is the only server of fast"), "stderr: {err}");
+        let (out, err) = child_of(SOLE_CHILD, "json");
+        assert_eq!(out.len(), 1, "one stdout line: {out:?}");
+        let v: serde_json::Value = serde_json::from_str(&out[0]).unwrap();
+        assert_eq!(v["sole_servers"][0]["node"], "node_c");
+        let line = err.lines().find(|l| l.starts_with('{')).unwrap_or_else(|| panic!("no JSON on stderr: {err}"));
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["code"], "sole_server");
+    }
+
     fn child(mode: &str) -> (Vec<String>, String) {
+        child_of(CHILD, mode)
+    }
+
+    fn child_of(test: &str, mode: &str) -> (Vec<String>, String) {
         let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", CHILD, "--nocapture", "--test-threads", "1"])
+            .args(["--exact", test, "--nocapture", "--test-threads", "1"])
             .env(CHILD_ENV, mode)
             .output()
             .expect("re-exec the test binary");
@@ -8880,7 +9040,7 @@ mod json_stdout_tests {
         let up = crate::test_src::own_code(include_str!("upgrade.rs"));
         let files: [(&str, &str, &[&str]); 3] = [
             ("upgrade.rs", up.as_str(),
-             &["upgrade_nodes", "wait_and_settle_nodes", "prefetch_post_apply_records", "settle_end", "mac_leaves_pass", "upgrade_self_node", "upload_cli_assets"]),
+             &["upgrade_nodes", "wait_and_settle_nodes", "prefetch_post_apply_records", "settle_end", "mac_leaves_pass", "upgrade_self_node", "upload_cli_assets", "print_stagger"]),
             ("kiosk_seat.rs", include_str!("kiosk_seat.rs"), &["upgrade_seats"]),
             ("cluster_verify.rs", include_str!("cluster_verify.rs"), &["verify_node_after_apply"]),
         ];
@@ -9742,7 +9902,7 @@ mod roll_settle_tests {
         assert!(n.contains("if let Some(slot) = early_seats {"), "no slot, no early staging");
         let f = crate::test_src::fn_body(&up, "fn run_fleet_stages(");
         let stack = f.find("upgrade_stack(g,").expect("stack stage");
-        let nodes = f.find("rc = upgrade_nodes(g, allow_unserved, if seats { Some(&mut early_seats) } else { None })?;").expect("--no-seats passes no slot");
+        let nodes = f.find("rc = upgrade_nodes(g, allow_unserved, if seats { Some(&mut early_seats) } else { None }, &mut notice)?;").expect("--no-seats passes no slot");
         let report = f.find("crate::commands::kiosk_seat::upgrade_seats(g, early_seats)").expect("the Seats stage");
         assert!(stack < nodes && nodes < report, "{f}");
         assert!(f[nodes..report].contains("if seats {\n"), "the later stage is gated by the same flag");
