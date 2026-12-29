@@ -18,6 +18,15 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// The crypto provider (aws-lc-rs) the process installs as its default, named
+/// by every rustls config and verifier that this crate builds itself.
+pub(crate) fn provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .clone()
+}
+
 /// Env var overriding how long a gateway → cluster HTTP call may take.
 pub const BACKEND_TIMEOUT_ENV: &str = "NOO_BACKEND_TIMEOUT_SECS";
 
@@ -523,7 +532,8 @@ pub fn cluster_rustls_config() -> Result<Option<std::sync::Arc<rustls::ClientCon
         // config carries it.
         let verifier = crate::node_pin::NodePinVerifier::new(std::sync::Arc::new(root_store))
             .map_err(|e| anyhow::anyhow!("cluster TLS verifier: {e}"))?;
-        let config_builder = rustls::ClientConfig::builder()
+        let config_builder = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(verifier));
 
@@ -784,7 +794,23 @@ pub async fn load_rustls_config() -> Result<axum_server::tls_rustls::RustlsConfi
     for ca in rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(&ca_path)?)) {
         roots.add(ca?)?;
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder(roots.into())
+    let cfg = verified_listener_config(certs, key, roots)?;
+
+    tracing::info!(
+        cert = %cert_path, ca = %ca_path,
+        "TLS: server certificate loaded; client certificates are VERIFIED against the cluster CA when presented (optional mTLS)"
+    );
+    Ok(axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(cfg)))
+}
+
+/// The listener's config: the server leaf, and client certificates verified
+/// against `roots` when presented.
+fn verified_listener_config(
+    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+    roots: rustls::RootCertStore,
+) -> Result<rustls::ServerConfig> {
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider())
         // Deliberate: browsers, the CLI and the MCP doors present no leaf and
         // are authenticated per route (JWT / service key / operator key);
         // `NOO_MTLS_GATEWAY` is what gates the NODE routes on the identity a
@@ -794,17 +820,13 @@ pub async fn load_rustls_config() -> Result<axum_server::tls_rustls::RustlsConfi
         .build()
         .map_err(|e| anyhow::anyhow!("client verifier: {e}"))?;
 
-    let mut cfg = rustls::ServerConfig::builder()
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)?;
     // from_pem_file sets these; keep HTTP/2 working on the manual path.
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-    tracing::info!(
-        cert = %cert_path, ca = %ca_path,
-        "TLS: server certificate loaded; client certificates are VERIFIED against the cluster CA when presented (optional mTLS)"
-    );
-    Ok(axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(cfg)))
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -857,7 +879,9 @@ pub(crate) mod loopback_verification_tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         let cert = CertificateDer::from(leaf.cert.der().to_vec());
         let key = PrivateKeyDer::try_from(leaf.signing_key.serialize_der()).unwrap();
-        let cfg = rustls::ServerConfig::builder()
+        let cfg = rustls::ServerConfig::builder_with_provider(super::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
@@ -897,7 +921,7 @@ pub(crate) mod loopback_verification_tests {
         // reads NOO_TLS_CA again — `loopback_client()` is a OnceLock built
         // right here, and the two sibling tests take the same lock, so the
         // env var cannot change under them either.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let dir = std::env::temp_dir().join(format!("noo-97a-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -944,8 +968,42 @@ pub(crate) mod loopback_verification_tests {
             good.err()
         );
 
-        std::env::remove_var("NOO_TLS_CA");
+        {
+            let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::remove_var("NOO_TLS_CA");
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cluster client and the listener both name [`super::provider`],
+    /// whose first key exchange group is the X25519 + ML-KEM-768 hybrid.
+    #[test]
+    fn the_cluster_client_and_the_listener_use_aws_lc_and_prefer_the_hybrid_group() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let (ca, leaf) = issue("provider test CA", "localhost");
+
+        let ca_pem = std::env::temp_dir().join(format!("noo-tls-provider-{}.crt", std::process::id()));
+        std::fs::write(&ca_pem, ca.cert.pem()).unwrap();
+        let client = {
+            let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("NOO_TLS_CA", &ca_pem);
+            let cfg = super::cluster_rustls_config();
+            std::env::remove_var("NOO_TLS_CA");
+            cfg.unwrap().expect("the cluster config")
+        };
+        let _ = std::fs::remove_file(&ca_pem);
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(ca.cert.der().to_vec())).unwrap();
+        let cert = CertificateDer::from(leaf.cert.der().to_vec());
+        let key = PrivateKeyDer::try_from(leaf.signing_key.serialize_der()).unwrap();
+        let listener = super::verified_listener_config(vec![cert], key, roots).unwrap();
+
+        for (side, used) in [("client", client.crypto_provider()), ("listener", listener.crypto_provider())] {
+            assert!(Arc::ptr_eq(used, &super::provider()), "{side}: not the gateway's provider");
+            let first = used.kx_groups.first().map(|g| g.name());
+            assert_eq!(first, Some(rustls::NamedGroup::X25519MLKEM768), "{side}");
+        }
     }
 
     #[test]

@@ -404,7 +404,7 @@ pub(crate) struct NodePinVerifier {
 
 impl NodePinVerifier {
     pub(crate) fn new(roots: Arc<rustls::RootCertStore>) -> Result<Self, rustls::client::VerifierBuilderError> {
-        Ok(Self { inner: rustls::client::WebPkiServerVerifier::builder(roots).build()? })
+        Ok(Self { inner: rustls::client::WebPkiServerVerifier::builder_with_provider(roots, crate::tls::provider()).build()? })
     }
 }
 

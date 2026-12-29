@@ -350,7 +350,7 @@ async fn main() -> Result<()> {
     // the window the legacy-lane counters are counted over.
     let _ = legacy_lanes::process_start_unix();
     // Install rustls crypto provider BEFORE any TLS connections
-    rustls::crypto::aws_lc_rs::default_provider()
+    (*tls::provider()).clone()
         .install_default()
         .expect("Failed to install rustls crypto provider");
 

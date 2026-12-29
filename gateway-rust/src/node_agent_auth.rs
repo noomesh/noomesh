@@ -743,12 +743,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_self_agent_from_another_cluster_is_named_not_silent() {
         use crate::tls::loopback_verification_tests::{issue, serve};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ours, _) = issue("our cluster CA", "localhost");
         let (_, foreign) = issue("another cluster CA", "localhost");
         let mut roots = rustls::RootCertStore::empty();
         roots.add(rustls::pki_types::CertificateDer::from(ours.cert.der().to_vec())).unwrap();
-        let cfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let cfg = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let client = reqwest::Client::builder().tls_backend_preconfigured(cfg).build().unwrap();
 
         // `serve` accepts two connections: one call here, one probe.
