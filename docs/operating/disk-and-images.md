@@ -116,6 +116,16 @@ before it asks for its own. The files a controller's keep file names as its
 sources are read only when they are regular files of at most 4 MiB; on a node a
 keep file that names sources is not used, and the rung is skipped.
 
+The keep file is held to
+[the rule for requests](runbooks/backup-restore-secrets.md#the-requests-writer-is-not-one-this-helper-takes-requests-from),
+or the rung is skipped; on a controller its writers are the spool's owner, root
+and the helper's own account. On a controller noo-hostd removes images only in the install's own
+namespaces, which it reads itself: `ghcr.io/noomesh/`, and the repository
+of each image pinned in `<root>/addons.lock` and `<root>/addons.lock.prev`.
+Another namespace in the keep file is ignored and
+the result says so: `ignored <n> namespace(s) of the keep file that are not
+this install's`. When none is left, only this rung is skipped.
+
 **The gate.** Read from `noo --json cluster verify --controller --wait`,
 `controller.checks[]`. Cleanup runs only when all of these hold; the exit
 code is not read:

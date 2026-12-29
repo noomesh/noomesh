@@ -435,7 +435,6 @@ fn clear_report(report: &Path) -> Result<(), String> {
 /// Queue hostd's rung 5 alone and wait for its result (bounded).
 fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, String> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let dir = spool_dir(root);
     let report = keep.with_file_name(REPORT_FILE);
     clear_report(&report)?;
@@ -451,12 +450,7 @@ fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, String> {
         "ts": crate::commands::secrets_reveal::now_rfc3339(),
     });
     let tmp = dir.join(format!(".{name}.tmp"));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut f = crate::host_spool::new_request_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     f.write_all(payload.to_string().as_bytes()).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join(format!("{name}.cmd.json"))).map_err(|e| e.to_string())?;
     let result = dir.join(format!("{name}.result.json"));

@@ -27,7 +27,8 @@ import (
 // `docker system df -v`). This rung removes an image ONLY when all of:
 //
 //  1. it is OURS: every one of its tags and repo digests is under a
-//     namespace the keep file names (the registries our locks pin from).
+//     namespace the keep file names (the registries our locks pin from) and
+//     that, on a controller, is the install's own (own_namespaces.go).
 //     An image with any foreign name — the operator's ollama/ollama:latest,
 //     a trading image, a local build — is never a candidate. An image with
 //     no tag and no digest is rung 1's, not this one's.
@@ -106,8 +107,9 @@ var errNodeSources = errors.New("a node's keep file is judged by its age and nam
 // readKeepOrSource returns loadKeepFile's reader. Both the keep file and a
 // source it names must be a regular file of at most maxImageKeepBytes. The
 // keep file is read through the spool's directory descriptor and no link is
-// followed; a source is read by its path, which may pass through one (an
-// install's lock or image store may live elsewhere).
+// followed, and it must come from one of its writers (keepWriters); a source is
+// read by its path, which may pass through one (an install's lock or image
+// store may live elsewhere).
 //
 // On a node no source is read: the agent there writes max_age_seconds and
 // never sources, so a file that has them is not the agent's and the rung is
@@ -116,8 +118,7 @@ func readKeepOrSource(mode, keepPath string) func(string) ([]byte, error) {
 	return func(p string) ([]byte, error) {
 		if p == keepPath {
 			dir, name := splitSpoolPath(p)
-			b, _, err := spoolReadFile(dir, name, maxImageKeepBytes)
-			return b, err
+			return spoolReadRequest(dir, name, mode, keepWriters, maxImageKeepBytes)
 		}
 		if mode == ModeWorker {
 			return nil, errNodeSources
@@ -460,6 +461,10 @@ func (e *Engine) supersededImages(ctx context.Context, keepPath string, dryRun b
 	if err != nil {
 		return "rung5 superseded images: SKIPPED — " + err.Error(), 0
 	}
+	ignored := e.keepOwnNamespaces(k)
+	if len(k.Namespaces) == 0 {
+		return "rung5 superseded images: SKIPPED — the keep file names no namespace of this install" + ignored, 0
+	}
 	used, err := e.usedImageIDs(ctx)
 	if err != nil {
 		return "rung5 superseded images: SKIPPED — " + err.Error(), 0
@@ -499,15 +504,15 @@ func (e *Engine) supersededImages(ctx context.Context, keepPath string, dryRun b
 	if dryRun {
 		line := fmt.Sprintf("rung5 superseded images: would remove %d (%s), keep %d", countRemove(verdicts), humanBytes(freed), kept)
 		if noReport != "" {
-			return line + noReport, freed
+			return line + noReport + ignored, freed
 		}
-		return line + " — per image in " + filepath.Join(filepath.Dir(keepPath), imageReportBasename), freed
+		return line + " — per image in " + filepath.Join(filepath.Dir(keepPath), imageReportBasename) + ignored, freed
 	}
 	line := fmt.Sprintf("rung5 superseded images: removed %d (%s), kept %d", removed, humanBytes(freed), kept)
 	if refused > 0 {
 		line += fmt.Sprintf(", %d refused by docker", refused)
 	}
-	return line + noReport, freed
+	return line + noReport + ignored, freed
 }
 
 func countRemove(vs []imageVerdict) int {

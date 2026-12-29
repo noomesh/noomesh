@@ -1298,7 +1298,7 @@ pub(crate) fn write_spool_command(op: &str, args: &[String], requested_by: &str)
     // Temp file in the SAME dir, then atomic rename — the watcher must
     // never observe a half-written command.
     let tmp = dir.join(format!(".{name}.tmp"));
-    let mut f = std::fs::File::create(&tmp)?;
+    let mut f = crate::host_spool::new_request_file(&tmp)?;
     f.write_all(payload.to_string().as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, dir.join(format!("{name}.cmd.json"))).inspect_err(|_| {

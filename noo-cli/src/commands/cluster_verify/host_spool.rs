@@ -7,12 +7,16 @@
 //! was made with: the gateway image has no shell to ask in. An ACL on the
 //! directory is not read.
 
-use super::{fail, ok, warn, Check};
+use super::{fail, ok, warn, Check, Verdict};
 use crate::host_spool::{gateway_can_write, owner_expected, serves, Withheld};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const NAME: &str = "host spool";
+/// noo-hostd looks every two seconds.
+const UNCLAIMED_AFTER: Duration = Duration::from_secs(120);
+/// Longer than any host command takes.
+const BUSY_FOR: Duration = Duration::from_secs(3600);
 
 /// Owner, group and mode bits of the directory; `owner` is the install's.
 #[derive(Debug, Clone, Copy)]
@@ -74,13 +78,66 @@ pub(crate) fn row_here() -> Option<Check> {
     }
     let groups = groups(&String::from_utf8_lossy(&out.stdout))?;
     let withheld = crate::host_spool::withheld(&root, &groups);
-    Some(judge(&path, Seen { uid: m.uid(), gid: m.gid(), mode: m.mode() & 0o7777, owner }, &groups, withheld.as_ref()))
+    let row = judge(&path, Seen { uid: m.uid(), gid: m.gid(), mode: m.mode() & 0o7777, owner }, &groups, withheld.as_ref());
+    Some(with_waiting(row, waiting(&path, SystemTime::now())))
+}
+
+/// How many requests nobody claimed in [`UNCLAIMED_AFTER`]. None while
+/// noo-hostd works on one: it takes them one at a time, and a backup is longer
+/// than that. One it claimed over [`BUSY_FOR`] ago was left by a stopped run.
+fn waiting(spool: &Path, now: SystemTime) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = std::fs::read_dir(spool) else { return 0 };
+    let mut n = 0;
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // A rename keeps the time of the last write and sets the change time.
+        let Ok(changed) = entry.metadata().map(|m| SystemTime::UNIX_EPOCH + Duration::from_secs(m.ctime().unsigned_abs())) else { continue };
+        let age = now.duration_since(changed).unwrap_or_default();
+        if name.ends_with(".cmd.json.processing") && age < BUSY_FOR {
+            return 0;
+        }
+        n += usize::from(name.ends_with(".cmd.json") && age > UNCLAIMED_AFTER);
+    }
+    n
+}
+
+/// `row`, or a warning for the requests that wait when the row has none.
+fn with_waiting(row: Check, waiting: usize) -> Check {
+    if waiting == 0 || row.verdict != Verdict::Ok {
+        return row;
+    }
+    warn(NAME, format!("{waiting} request(s) older than two minutes that noo-hostd has not claimed; {}", row.detail), Some("`journalctl --user -u noo-hostd` says why, or that it is not running; then `noo onboard --only services`".to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::cluster_verify::Verdict;
+
+    #[test]
+    fn requests_nobody_claimed_are_counted_and_warn() {
+        let d = crate::private_tmp::dir("noo-verify-waiting").unwrap();
+        let put = |name: &str| std::fs::write(d.join(name), "{}").unwrap();
+        let after = |secs| waiting(&d, SystemTime::now() + Duration::from_secs(secs));
+        for name in ["1-a.cmd.json", "2-b.cmd.json", "3-c.result.json", ".4-d.tmp"] {
+            put(name);
+        }
+        assert_eq!((after(0), after(60), after(180)), (0, 0, 2));
+        put("0-z.cmd.json.processing");
+        assert_eq!((after(180), after(7200)), (0, 2), "it works on one, and one a stopped run left");
+        assert_eq!(waiting(&d.join("absent"), SystemTime::now()), 0);
+        let _ = std::fs::remove_dir_all(&d);
+
+        let right = || at(1001, 1001, 0o3775, &[1001]);
+        assert_eq!(with_waiting(right(), 0).verdict, Verdict::Ok);
+        let c = with_waiting(right(), 2);
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(c.detail.starts_with("2 request(s) older than two minutes") && c.detail.contains("mode 3775") && !c.detail.contains(".cmd.json"), "{}", c.detail);
+        assert!(c.remedy.is_some_and(|r| r.contains("journalctl --user -u noo-hostd")));
+        let c = with_waiting(at(1001, 1001, 0o777, &[1001]), 2);
+        assert_eq!(c.verdict, Verdict::Fail, "what is wrong with the directory comes first: {}", c.detail);
+    }
 
     fn at(uid: u32, gid: u32, mode: u32, groups: &[u32]) -> Check {
         judge(Path::new("/srv/noo/.noo-host-spool"), Seen { uid, gid, mode, owner: 1001 }, groups, None)
@@ -169,6 +226,7 @@ mod tests {
         let own = crate::test_src::own_code(include_str!("host_spool.rs"));
         let body = crate::test_src::fn_body(&own, "fn row_here(");
         assert!(body.contains("crate::host_spool::withheld(&root, &groups)") && body.contains("withheld.as_ref()"), "{body}");
+        assert!(body.contains("with_waiting(row, waiting(&path, SystemTime::now()))"), "{body}");
     }
 
     #[test]

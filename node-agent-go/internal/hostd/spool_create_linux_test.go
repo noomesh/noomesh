@@ -102,8 +102,8 @@ func TestASharedGroupIsNotOpenedUntilItIsNamed(t *testing.T) {
 	if note, err = EnsureControllerSpool(root, spool); err != nil || note != "" {
 		t.Fatalf("note %q, err %v", note, err)
 	}
-	if st := statOf(t, spool); int(st.Gid) != gid || st.Mode&0o7777 != 0o2775 {
-		t.Errorf("group %d mode %04o, want %d 2775", st.Gid, st.Mode&0o7777, gid)
+	if st := statOf(t, spool); int(st.Gid) != gid || st.Mode&0o7777 != 0o3775 {
+		t.Errorf("group %d mode %04o, want %d 3775", st.Gid, st.Mode&0o7777, gid)
 	}
 }
 
@@ -166,11 +166,41 @@ func TestAMissingControllerSpoolIsMadeForTheGatewaysGroup(t *testing.T) {
 		t.Fatalf("note %q, err %v", note, err)
 	}
 	st := statOf(t, spool)
-	if st.Mode&0o7777 != 0o2775 {
-		t.Errorf("mode %04o, want 2775", st.Mode&0o7777)
+	if st.Mode&0o7777 != 0o3775 {
+		t.Errorf("mode %04o, want 3775", st.Mode&0o7777)
 	}
 	if int(st.Uid) != uid || int(st.Gid) != want {
 		t.Errorf("owner %d:%d, want %d:%d", st.Uid, st.Gid, uid, want)
+	}
+}
+
+// The helper claims every writer's request, which the sticky bit allows only to
+// the spool's owner: a spool of another account than the install's has none.
+func TestASpoolThatIsNotTheInstallOwnersIsNotSticky(t *testing.T) {
+	if got := spoolMode(1001, 1001); got != 0o3775 {
+		t.Errorf("the install owner's: %04o", got)
+	}
+	if got := spoolMode(0, 1001); got != 0o2775 {
+		t.Errorf("root's, in another account's install: %04o", got)
+	}
+	if got := spoolMode(0, 0); got != 0o3775 {
+		t.Errorf("root's own install: %04o", got)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root gives the spool to the install's owner")
+	}
+	old := installDirUID
+	installDirUID = func(*unix.Stat_t) uint32 { return uint32(os.Geteuid()) + 1 }
+	t.Cleanup(func() { installDirUID = old })
+	root := t.TempDir()
+	gid := int(statOf(t, root).Gid)
+	setHostGID(t, root, strconv.Itoa(gid))
+	spool := filepath.Join(root, ".noo-host-spool")
+	if note, err := EnsureControllerSpool(root, spool); err != nil || note != "" {
+		t.Fatalf("note %q, err %v", note, err)
+	}
+	if st := statOf(t, spool); int(st.Uid) != os.Geteuid() || int(st.Gid) != gid || st.Mode&0o7777 != 0o2775 {
+		t.Errorf("got %d:%d mode %04o, want 2775", st.Uid, st.Gid, st.Mode&0o7777)
 	}
 }
 
@@ -189,7 +219,7 @@ func TestRootMakesTheSpoolForTheInstallsOwner(t *testing.T) {
 	if _, err := EnsureControllerSpool(root, spool); err != nil {
 		t.Fatal(err)
 	}
-	if st := statOf(t, spool); st.Uid != id || st.Gid != id || st.Mode&0o7777 != 0o2775 {
+	if st := statOf(t, spool); st.Uid != id || st.Gid != id || st.Mode&0o7777 != 0o3775 {
 		t.Errorf("got %d:%d mode %04o", st.Uid, st.Gid, st.Mode&0o7777)
 	}
 	// A group the owner named is theirs to give.
@@ -223,7 +253,7 @@ func TestAnExistingSpoolIsReportedAndNotChanged(t *testing.T) {
 	for _, c := range []struct {
 		mode uint32
 		said bool
-	}{{0o755, true}, {0o700, true}, {0o777, true}, {0o775, false}, {0o2775, false}} {
+	}{{0o755, true}, {0o700, true}, {0o777, true}, {0o775, false}, {0o2775, false}, {0o3775, false}} {
 		if err := unix.Chmod(spool, c.mode); err != nil {
 			t.Fatal(err)
 		}

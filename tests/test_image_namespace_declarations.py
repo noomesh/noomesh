@@ -37,7 +37,7 @@ SITES = [
     # The ONE definition per language; every other reader resolves it.
     ("scripts/lib-dist.sh", r"release_image_namespace\(\) \{ printf 'ghcr\.io/([^']+)'"),
     ("noo-cli/src/registry.rs", r'IMAGE_NAMESPACE: &str = "ghcr\.io/([^"]+)"'),
-    ("node-agent-go/internal/docker/registry.go", r'DefaultImagePrefix = "ghcr\.io/([^"]+)"'),
+    ("node-agent-go/internal/imageroot/imageroot.go", r'^const Prefix = "ghcr\.io/([^"]+)"'),
     ("docker/Dockerfile.gateway-rust", r'^ARG UI_IMAGE=ghcr\.io/([^/]+)/'),
 ]
 
@@ -67,6 +67,14 @@ def test_every_site_declares_the_same_namespace():
 def test_the_parse_found_every_site():
     """Guard the guard: an empty SITES agrees with itself perfectly."""
     assert len(_declared()) == len(SITES) == 7
+
+
+def test_the_node_agents_default_prefix_and_allow_root_are_the_go_home():
+    """The node agent pulls from, and allows, the declared namespace: both are
+    read from the Go home, so any namespace typed in registry.go fails here."""
+    text = (ROOT / "node-agent-go/internal/docker/registry.go").read_text()
+    assert re.search(r"^const DefaultImagePrefix = imageroot\.Prefix$", text, re.M)
+    assert re.search(r"^var managedRegistryRoots = \[\]string\{\s*imageroot\.Root,\s*\}$", text, re.M)
 
 
 # DHI-derived images: the dhi.io hardened bases (DHI Community) and the images
@@ -242,7 +250,7 @@ PUBLIC_ORGS = {"noomesh", "personifAI"}
 HOMES = {
     "noo-cli/src/registry.rs": "Rust home (IMAGE_NAMESPACE, RELEASE_REPO, matchers)",
     "scripts/lib-dist.sh": "shell home (release_image_namespace)",
-    "node-agent-go/internal/docker/registry.go": "Go home (DefaultImagePrefix, allow roots)",
+    "node-agent-go/internal/imageroot/imageroot.go": "Go home (Prefix, Root)",
     ".github/workflows/images-release.yml": "workflow push-side OWNER (pinned by SITES)",
     ".github/workflows/publish-harrier.yml": "workflow push-side OWNER (pinned by SITES)",
     "node-agent-go/internal/hostd/install.go": "systemd unit Documentation= URL, metadata only",
@@ -340,7 +348,7 @@ def test_no_literal_namespace_or_release_repo_outside_the_declared_homes():
         "after the move these keep pointing at the old location. Resolve it "
         "from the home for the language (noo-cli/src/registry.rs, "
         "scripts/lib-dist.sh::release_image_namespace, "
-        "node-agent-go/internal/docker/registry.go), or add the file to HOMES "
+        "node-agent-go/internal/imageroot/imageroot.go), or add the file to HOMES "
         "with a reason:\n  " + "\n  ".join(bad)
     )
 

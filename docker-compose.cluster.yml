@@ -150,7 +150,7 @@ services:
     # The gateway runs as uid 65532 (nonroot) and writes its host commands
     # (the 6-hourly database_backup among them) into ./.noo-host-spool, which
     # the host operator owns. The operator's group is added here and the
-    # directory is 2775 with that group. The noo CLI keeps the two the same: it
+    # directory is 3775 with that group. The noo CLI keeps the two the same: it
     # writes NOO_HOST_GID into .env when the operator's gid is not 1000 and
     # nobody else is in that group, and gives the directory this group at every
     # start that includes the gateway; for a group others are in it says what to set
