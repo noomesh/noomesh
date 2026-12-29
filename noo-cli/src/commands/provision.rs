@@ -7282,6 +7282,82 @@ mod self_node_rail_tests {
         assert_eq!(std::fs::read_to_string(&key).unwrap(), old_key, "an earlier identity's key stays");
     }
 
+    /// A copy that did not change keeps the key beside it, also when the
+    /// copy is a CA-issued leaf and the key is that leaf's own.
+    #[test]
+    fn a_copy_that_did_not_change_keeps_the_key_beside_it() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let ca = controller_pki("same");
+        let key = birth(&ca).with_extension("key");
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        let cert = std::fs::read(birth(&ca)).unwrap();
+        let key_before = std::fs::read(&key).unwrap();
+        assert!(crate::pki::is_key_of_issued_leaf(&cert, &key), "the fixture holds an issued copy and its key");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::write(&host, &cert).unwrap();
+
+        assert_eq!(restore_self_birth_cert(&ca.dir, "ctrl", &host), Ok(BirthSync::default()));
+        assert_eq!(std::fs::read(&key).unwrap(), key_before, "the key stays as it is");
+        assert_eq!(std::fs::read(birth(&ca)).unwrap(), cert);
+    }
+
+    const CHILD_ENV: &str = "NOO_TEST_BIRTH_SYNC_CHILD";
+    const BEGIN: &str = "<<<birth-sync-begin>>>";
+    const END: &str = "<<<birth-sync-end>>>";
+    const CHILD: &str = "commands::provision::self_node_rail_tests::birth_sync_child";
+
+    /// The child half: runs only when the test below re-execs this binary
+    /// with CHILD_ENV set, so its prints reach a real stdout (libtest
+    /// captures them in-process).
+    #[test]
+    fn birth_sync_child() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let Ok(mode) = std::env::var(CHILD_ENV) else { return };
+        if mode == "quiet" {
+            crate::ui::set_silent(true);
+        }
+        let ca = controller_pki("sync-said");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::copy(birth(&ca), &host).unwrap();
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        println!("{BEGIN}");
+        let done = sync_self_birth_cert(&ca.dir, "ctrl", &host);
+        println!("{END}");
+        assert_eq!(done, Ok(true));
+        assert!(!birth(&ca).with_extension("key").exists(), "the key was removed");
+    }
+
+    fn child(mode: &str) -> (Vec<String>, String) {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", CHILD, "--nocapture", "--test-threads", "1"])
+            .env(CHILD_ENV, mode)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "child failed: {stdout}\n{stderr}");
+        let lines: Vec<String> = stdout.lines()
+            // libtest may print `test <name> ... ` ahead of the first line
+            .skip_while(|l| !l.ends_with(BEGIN)).skip(1)
+            .take_while(|l| !l.starts_with(END))
+            .map(str::to_string)
+            .collect();
+        assert!(stdout.contains(END), "the child never reached its end marker: {stdout}");
+        (lines, stderr)
+    }
+
+    /// The sync says that it removed a key: on stdout, and on stderr when
+    /// stdout is kept clean.
+    #[test]
+    fn a_removed_key_is_said_by_the_sync() {
+        let said = "removed nodes/ctrl/birth.key";
+        let (human, _) = child("human");
+        assert!(human.iter().any(|l| l.contains(said)), "human stdout: {human:?}");
+        let (quiet, err) = child("quiet");
+        assert!(!quiet.iter().any(|l| l.contains(said)), "quiet stdout: {quiet:?}");
+        assert!(err.contains(said), "quiet stderr: {err}");
+    }
+
     #[test]
     fn restoring_never_creates_the_first_copy() {
         use crate::pki::test_birth::{birth, controller_pki};

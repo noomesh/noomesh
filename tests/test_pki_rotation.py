@@ -134,6 +134,16 @@ class TestClusterCA:
         assert birth.read_bytes() == before
         assert not (node_dir / "birth.key").exists()
 
+    def test_only_a_nodes_own_birth_crt_has_the_birth_role(self):
+        """The same rule as noo-cli/src/pki.rs role_of."""
+        def role(rel: str) -> str:
+            return self.ca._role_of(self.pki_dir / rel)
+
+        assert role("nodes/n1/birth.crt") == "birth"
+        assert role("nodes/n1/node.crt") == "node"
+        assert role("nodes/n1/services/vllm/birth.crt") == "node", "only the node's own file"
+        assert role("services/x/birth.crt") == "service"
+
     def test_default_lifetime_90_days(self):
         from cryptography import x509
 
