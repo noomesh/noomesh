@@ -145,16 +145,46 @@ restart_missing() {
     return 0
 }
 
+# restart_oneshot_exit SERVICE <compose args> - for a one-shot: `exited 0` when
+# it has a container and every one exited 0, else the first other code
+# (`exited 3`) of one that exited; nothing for any other service or state, or
+# when Docker does not say. A one-shot is a service on
+# config/oneshot-services.txt (read from the install root, where the launcher
+# runs; the first word of a line, as noo-cli/src/oneshots.rs reads it). The
+# restart policy does not decide: a long-running service can carry `no`.
+restart_oneshot_exit() {
+    local _svc="$1" _ids _id _st _exit="" _other=""
+    shift
+    awk -v s="$_svc" '{ sub(/\r$/, "") } $1 == s { hit = 1 } END { exit !hit }' config/oneshot-services.txt 2>/dev/null || return 0
+    noo_service_is_left_out "$_svc" && return 0
+    _ids="$(docker compose "$@" ps -aq "$_svc" 2>/dev/null)" || return 0
+    [ -n "$_ids" ] || return 0
+    for _id in $_ids; do
+        _st="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$_id" 2>/dev/null)" || _st=""
+        case "$_st" in
+            "exited 0") ;;
+            "exited "*) _exit="${_exit:-$_st}" ;;
+            *) _other=1 ;;
+        esac
+    done
+    [ -n "$_exit$_other" ] || _exit="exited 0"
+    [ -z "$_exit" ] || printf '%s\n' "$_exit"
+}
+
 # restart_not_running <compose args> -- <service>...
-# Prints the named services with no RUNNING container. Called after the
-# restart: "Services restarted" is only true when every one named is up. A
-# compose that cannot answer counts as not running (not confirmed).
+# Prints the named services that are not up, one per line. Called after the
+# restart: "Services restarted" is only true when every one named is up. Up is
+# a RUNNING container, or a one-shot that completed (exit 0); a one-shot that
+# exited otherwise is printed as `<service> (exited <code>)`. A compose that
+# cannot answer counts as not running (not confirmed).
 restart_not_running() {
-    local _cargs=() _s
+    local _cargs=() _s _exit
     while [ $# -gt 0 ] && [ "$1" != "--" ]; do _cargs+=("$1"); shift; done
     shift
     for _s in "$@"; do
-        [ -n "$(docker compose "${_cargs[@]}" ps -q --status running "$_s" 2>/dev/null | head -1)" ] || printf '%s\n' "$_s"
+        [ -z "$(docker compose "${_cargs[@]}" ps -q --status running "$_s" 2>/dev/null | head -1)" ] || continue
+        _exit="$(restart_oneshot_exit "$_s" "${_cargs[@]}")"
+        [ "$_exit" = "exited 0" ] || printf '%s\n' "$_s${_exit:+ ($_exit)}"
     done
     return 0
 }

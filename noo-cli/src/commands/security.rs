@@ -3076,23 +3076,20 @@ pub fn security_service_key_provision(g: &Globals, args: &[String]) -> Result<i3
     if partial {
         println!("{}", ui::muted("the launcher recreated the stack EXCEPT a container Docker does not answer for (named above); a reboot of this host clears it"));
     }
+    // The launcher's exit status says the launcher ran, not that every
+    // consumer was recreated (#258), and a failed launcher may have recreated
+    // some. Same verdict function `rotate` uses, so there is one answer to
+    // "was this container recreated", not two.
+    let after: std::collections::BTreeMap<String, Option<String>> = t.containers.iter()
+        .map(|c| (c.clone(), crate::commands::secrets::container_created_pub(c))).collect();
+    let verdicts = crate::commands::secrets::recreate_verdicts(&t.containers, &before, &after);
     if !partial && !matches!(st, Ok(s) if s.success()) {
         // Name the launcher, not the consumers. "a consumer did not come back"
         // is true here and sends the reader to look at containers, when what
         // failed was the script — which printed its own reason above.
-        return finish(
-            g,
-            &t,
-            crate::commands::secrets::ProvisionOutcome::StoredNotRecreated,
-            "the launcher failed (its error is above); the value IS in the store",
-        );
+        return finish_not_recreated(g, &t, &scope, &verdicts,
+            "the launcher failed (its error is above); the value IS in the store");
     }
-    let after: std::collections::BTreeMap<String, Option<String>> = t.containers.iter()
-        .map(|c| (c.clone(), crate::commands::secrets::container_created_pub(c))).collect();
-    // The launcher's exit status says the launcher ran, not that every
-    // consumer was recreated (#258). Same verdict function `rotate` uses, so
-    // there is one answer to "was this container recreated", not two.
-    let verdicts = crate::commands::secrets::recreate_verdicts(&t.containers, &before, &after);
     let stale: Vec<&str> = verdicts.iter()
         .filter(|(_, v)| matches!(v, crate::commands::secrets::RecreateVerdict::Unchanged
                                     | crate::commands::secrets::RecreateVerdict::Vanished
@@ -3109,12 +3106,8 @@ pub fn security_service_key_provision(g: &Globals, args: &[String]) -> Result<i3
         } else {
             format!(" (held, Docker does not answer for the container, so it still holds the OLD value until this host is rebooted: {})", held.join(", "))
         };
-        return finish(
-            g,
-            &t,
-            crate::commands::secrets::ProvisionOutcome::StoredNotRecreated,
-            &format!("these consumers did not come back on the new value: {}{held_note}", stale.join(", ")),
-        );
+        return finish_not_recreated(g, &t, &scope, &verdicts,
+            &format!("these consumers did not come back on the new value: {}{held_note}", stale.join(", ")));
     }
 
     // ── 4. prove it is in use ────────────────────────────────────────────
@@ -3322,15 +3315,54 @@ fn finish(
         }
         O::StoredNotRecreated => {
             println!("{}", ui::status_line(Glyph::Err, &format!(
-                "'{}' is stored but not live — {detail}", t.consumer)));
-            println!("{}", ui::note(
-                "the consumer keeps its previous credential, so nothing is broken — but \
-                 `secrets audit` will show a stored key that nothing presents",
-            ));
-            println!("{}", ui::hint("noo stack restart --force"));
+                "'{}' is stored but not confirmed live — {detail}", t.consumer)));
         }
     }
     Ok(if outcome.exits_zero() { 0 } else { 1 })
+}
+
+/// [`finish`] for a key that is stored while a restart did not complete: what
+/// is known of each container, and the restart that finishes the job.
+fn finish_not_recreated(
+    g: &Globals,
+    t: &crate::commands::secrets::ProvisionTargets,
+    scope: &crate::commands::secrets::LauncherScope,
+    verdicts: &[(String, crate::commands::secrets::RecreateVerdict)],
+    detail: &str,
+) -> Result<i32, Unhandled> {
+    let code = finish(g, t, crate::commands::secrets::ProvisionOutcome::StoredNotRecreated, detail)?;
+    if !g.json {
+        println!("{}", ui::note(&credential_note(verdicts)));
+        if let Some(cmd) = restart_remedy(scope) {
+            println!("{}", ui::hint(&cmd));
+        }
+    }
+    Ok(code)
+}
+
+/// What the creation stamps say of each of the consumer's containers after a
+/// restart that did not complete.
+fn credential_note(verdicts: &[(String, crate::commands::secrets::RecreateVerdict)]) -> String {
+    use crate::commands::secrets::RecreateVerdict as V;
+    let of = |want: &[V]| verdicts.iter().filter(|(_, v)| want.contains(v)).map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ");
+    [
+        ("recreated after the new key was stored", of(&[V::Recreated])),
+        ("not recreated, so still on the previous credential", of(&[V::Unchanged])),
+        ("Docker did not answer, so not known", of(&[V::Held])),
+        ("no container found", of(&[V::Vanished, V::NotRunning])),
+    ]
+    .iter()
+    .filter(|(_, who)| !who.is_empty())
+    .map(|(what, who)| format!("{what}: {who}"))
+    .collect::<Vec<_>>()
+    .join("; ")
+}
+
+/// The restart the launcher was asked for, as a command: the consumer's own
+/// services, or the whole stack when the scope is the stack. `None` when the
+/// launcher was not run: a restart does not clear a held container.
+fn restart_remedy(scope: &crate::commands::secrets::LauncherScope) -> Option<String> {
+    scope.launcher_args().map(|args| format!("noo stack restart {}", args.join(" ")))
 }
 
 /// The route of `action` on the key stored as exactly `consumer`, or why no
@@ -4325,6 +4357,68 @@ mod parse_pin_tests {
         for l in both.iter().chain(m.iter()).chain(op.iter()) {
             assert!(!l.contains("/mcp\""), "{l}");
         }
+    }
+}
+
+#[cfg(test)]
+mod not_recreated_tests {
+    use super::*;
+    use crate::commands::secrets::{LauncherScope, RecreateVerdict as V};
+
+    #[test]
+    fn the_note_says_which_credential_each_container_holds() {
+        let v = |c: &str, v: V| (c.to_string(), v);
+        assert_eq!(
+            credential_note(&[v("noo-rhaddon", V::Recreated), v("noo-rhaddon-routes", V::Vanished)]),
+            "recreated after the new key was stored: noo-rhaddon; no container found: noo-rhaddon-routes"
+        );
+        assert_eq!(
+            credential_note(&[v("noo-rhaddon", V::Unchanged), v("noo-rhaddon-b", V::Held)]),
+            "not recreated, so still on the previous credential: noo-rhaddon; \
+             Docker did not answer, so not known: noo-rhaddon-b"
+        );
+        assert_eq!(credential_note(&[v("noo-rhaddon", V::Held)]), "Docker did not answer, so not known: noo-rhaddon");
+    }
+
+    #[test]
+    fn the_remedy_names_the_consumers_own_services() {
+        let scoped = LauncherScope::Scoped {
+            containers: vec!["noo-rhaddon".into(), "noo-rhaddon-routes".into()],
+            services: vec!["rhaddon".into(), "rhaddon-routes".into()],
+        };
+        assert_eq!(restart_remedy(&scoped).as_deref(), Some("noo stack restart --force rhaddon rhaddon-routes"));
+        let full = LauncherScope::Full { reason: "noo-rhaddon depends on postgres, which is not running".into() };
+        assert_eq!(restart_remedy(&full).as_deref(), Some("noo stack restart --force"));
+    }
+
+    /// `held` never answers; every other container is there and runs.
+    struct Stack {
+        held: &'static [&'static str],
+    }
+
+    impl crate::commands::secrets::StackProbe for Stack {
+        fn present(&self, _: &str) -> bool {
+            true
+        }
+        fn held(&self, container: &str) -> bool {
+            self.held.contains(&container)
+        }
+        fn running(&self, _: &str) -> bool {
+            true
+        }
+        fn depends_on(&self, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_held_container_is_not_in_the_remedy() {
+        let remedy = |held: &'static [&'static str]| {
+            let containers = ["noo-rhaddon".to_string(), "noo-rhaddon-routes".to_string()];
+            restart_remedy(&crate::commands::secrets::launcher_scope(&containers, "noo", &Stack { held }))
+        };
+        assert_eq!(remedy(&["noo-rhaddon", "noo-rhaddon-routes"]), None, "only a reboot clears it");
+        assert_eq!(remedy(&["noo-rhaddon"]).as_deref(), Some("noo stack restart --force rhaddon-routes"));
     }
 }
 
