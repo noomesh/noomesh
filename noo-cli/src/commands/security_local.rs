@@ -7512,6 +7512,65 @@ none /mnt/c/deeper tmpfs rw 0 0
         assert!(failed["birth_cert_error"].as_str().unwrap().contains("not a PEM certificate"), "{failed}");
     }
 
+    const BIRTH_CHILD_ENV: &str = "NOO_TEST_ROTATE_ALL_BIRTH_CHILD";
+    const BIRTH_BEGIN: &str = "<<<rotate-all-birth-begin>>>";
+    const BIRTH_END: &str = "<<<rotate-all-birth-end>>>";
+    const BIRTH_CHILD: &str = "commands::security_local::tests::rotate_all_birth_child";
+
+    /// The child half: runs only when the test below re-execs this binary
+    /// with BIRTH_CHILD_ENV set, so its prints reach a real stdout (libtest
+    /// captures them in-process). The `json` mode leaves `ui` as it is, so
+    /// the `json` argument alone decides what stdout gets.
+    #[test]
+    fn rotate_all_birth_child() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let Ok(mode) = std::env::var(BIRTH_CHILD_ENV) else { return };
+        if mode == "quiet" {
+            crate::ui::set_silent(true);
+        }
+        let ca = controller_pki("rotate-said");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::copy(birth(&ca), &host).unwrap();
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        println!("{BIRTH_BEGIN}");
+        let done = restore_birth_copy(&ca, Some("ctrl"), &host, mode == "json");
+        println!("{BIRTH_END}");
+        assert_eq!(done, Ok(BirthSync { changed: true, key_removed: true, key_note: None }));
+    }
+
+    fn birth_child(mode: &str) -> (Vec<String>, String) {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", BIRTH_CHILD, "--nocapture", "--test-threads", "1"])
+            .env(BIRTH_CHILD_ENV, mode)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "child failed: {stdout}\n{stderr}");
+        let lines: Vec<String> = stdout.lines()
+            // libtest may print `test <name> ... ` ahead of the first line
+            .skip_while(|l| !l.ends_with(BIRTH_BEGIN)).skip(1)
+            .take_while(|l| !l.starts_with(BIRTH_END))
+            .map(str::to_string)
+            .collect();
+        assert!(stdout.contains(BIRTH_END), "the child never reached its end marker: {stdout}");
+        (lines, stderr)
+    }
+
+    /// rotate-all says that it removed a key: on stdout, on stderr under
+    /// --quiet, and under --json in the summary only.
+    #[test]
+    fn a_removed_key_is_said_by_rotate_all() {
+        let (human, _) = birth_child("human");
+        // `ui::done` starts the sentence with a capital.
+        assert!(human.iter().any(|l| l.contains("Removed nodes/ctrl/birth.key")), "human stdout: {human:?}");
+        let (quiet, err) = birth_child("quiet");
+        assert!(!quiet.iter().any(|l| l.contains("nodes/ctrl/birth.key")), "quiet stdout: {quiet:?}");
+        assert!(err.contains("removed nodes/ctrl/birth.key"), "quiet stderr: {err}");
+        let (json, _) = birth_child("json");
+        assert!(json.is_empty(), "stdout is the caller's JSON alone: {json:?}");
+    }
+
     /// rotate-all restores the copy on both of its paths: when there is
     /// nothing to rotate, and after the re-issue. Each summary carries it.
     #[test]
