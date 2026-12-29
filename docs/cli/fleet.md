@@ -940,8 +940,10 @@ noo autonomy disable         # stop the patrols (re-enable with enable)
 Locations, conditions and actions are listed by `noo autonomy locations`.
 Two rules can delete or change things, `disk_watermark` (reclaims Docker
 space) and `cert_auto_rotate` (re-issues certificates). They preview by
-default. `noo autonomy live <rule>` (or Go live in the console) arms one
-and takes it out of preview; `noo autonomy preview <rule>` puts it back. If a backend keeps
+default, and `cert_auto_rotate` is switched off until you take it live.
+`noo autonomy live <rule>` (or Go live in the console) arms one and takes it
+out of preview, and switches it on if it is off; it asks first and says which.
+`noo autonomy preview <rule>` puts it back into preview. If a backend keeps
 refusing to start after an outage, `noo cluster clear-cooldowns` resets
 the auto-start backoff (the gateway clears every node regardless of the
 argument).
@@ -1487,7 +1489,7 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo autonomy decisions` | `[-n\|--limit <n>] [-l\|--location <name>]` | What the disarmed autonomy locations would have done — the evidence for arming one |
 | `noo autonomy enable` | — | Enable the autonomy engine |
 | `noo autonomy disable` | — | Disable the autonomy engine |
-| `noo autonomy live` | `<rule> [-y\|--yes]` | Arm a gated rule and take it out of preview: it then acts; asks first; operator or admin |
+| `noo autonomy live` | `<rule> [-y\|--yes]` | Switch on and arm a gated rule, ending its preview: it acts; asks first; operator or admin |
 | `noo autonomy preview` | `<rule>` | Put a gated rule back into preview: it records what it would do; its arm state stays |
 
 ### `noo skills` — Containerized skill management

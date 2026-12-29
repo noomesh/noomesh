@@ -360,7 +360,7 @@ so. Nothing expiring prints `no certificates expiring within N days`;
 when only certificates it does not re-issue are inside the window, it prints
 `no certificates to rotate within N days` and names them. Both exit 0.
 Leaf rotation also runs unattended from the `cert_auto_rotate` autonomy
-location when enabled.
+rule once it is live: `noo autonomy live cert_auto_rotate`.
 
 **Door sidecars reload in place.** Only the sidecar of a model backend
 door (`stunnel-ollama`, `-ollama-embed`, `-ollama-embed-cpu`, `-llamacpp`,

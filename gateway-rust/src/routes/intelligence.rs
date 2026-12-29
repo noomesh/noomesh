@@ -2015,7 +2015,16 @@ async fn autonomy_status(State(state): State<Arc<AppState>>) -> AppResult {
         .collect();
     for b in crate::autonomy_loop::load_locations(&state).await {
         if custom_names.contains(&b.name) {
-            continue; // a config entry with the same name wins the listing
+            // A config entry with the same name wins the listing, but its
+            // on/armed/preview state is what the loop runs, which is also what
+            // the dry-run route decides on.
+            for listed in location_summaries.iter_mut().filter(|l| l["name"] == b.name.as_str()) {
+                if let Some(o) = listed.as_object_mut() {
+                    o.insert("enabled".into(), json!(b.enabled));
+                    gate(&b.name, &b.config, o);
+                }
+            }
+            continue;
         }
         let mut o = serde_json::Map::new();
         o.insert("name".into(), json!(b.name));
@@ -2264,13 +2273,15 @@ pub(crate) fn dry_run_patch(live: bool) -> Value {
     }
 }
 
-/// A rule that is switched off does not run at all, so taking it live would
-/// change nothing: refused, with how to switch it back on.
-pub(crate) fn live_refusal(name: &str, enabled: bool) -> Option<String> {
-    (!enabled).then(|| {
+/// A rule that is switched off does not run at all, so taking it live alone
+/// would change nothing: refused, naming the command that does both, unless
+/// the caller asked to switch it on too.
+pub(crate) fn live_refusal(name: &str, enabled: bool, switch_on: bool) -> Option<String> {
+    (!enabled && !switch_on).then(|| {
         format!(
-            "'{name}' is switched off, so it would not run at all: switch it on first \
-             (POST /api/autonomy/locations/{name}/toggle with {{\"enabled\": true}}), then take it live"
+            "'{name}' is switched off, so it would not run at all: `noo autonomy live {name}` \
+             switches it on, arms it and takes it out of preview, asking first (needs a current \
+             noo CLI; over the API send \"switch_on\": true with \"dry_run\": false)"
         )
     })
 }
@@ -2285,8 +2296,9 @@ pub(crate) fn dry_run_state(name: &str, enabled: bool, config: &Value, live_mean
 /// POST /api/autonomy/locations/{name}/dry-run — `{"dry_run": false}` takes
 /// a gated rule live: it arms it and takes it out of preview in one update
 /// (see [`dry_run_patch`]; it then acts: [`dry_run_gate`]). A switched-off
-/// rule is refused. `{"dry_run": true}` puts it back into preview and leaves
-/// it armed or not. Operator or admin only; merged into the rule's stored
+/// rule is refused, unless the body also says `"switch_on": true`: then the
+/// same update switches it on. `{"dry_run": true}` puts it back into preview
+/// and leaves it armed or not. Operator or admin only; merged into the rule's stored
 /// config (nothing else changes); audited with who did it. Answers the state
 /// read back ([`dry_run_state`]).
 async fn autonomy_set_dry_run(
@@ -2303,20 +2315,31 @@ async fn autonomy_set_dry_run(
         return Err(AppError::BadRequest(format!("'{name}' has no dry-run gate (only disk_watermark and cert_auto_rotate do)")));
     };
     let live = !dry_run;
+    let switch_on = body.get("switch_on").and_then(|v| v.as_bool()).unwrap_or(false);
+    if switch_on && !live {
+        return Err(AppError::BadRequest("'switch_on' goes with \"dry_run\": false (live) only".into()));
+    }
     let enabled_now = crate::autonomy_loop::load_locations(&state).await.into_iter().find(|l| l.name == name).map(|l| l.enabled).unwrap_or(false);
     if live {
-        if let Some(why) = live_refusal(&name, enabled_now) {
+        if let Some(why) = live_refusal(&name, enabled_now, switch_on) {
             return Err(AppError::Conflict(why));
         }
     }
     let who = ctx.as_ref().map(|axum::Extension(c)| c.sub.clone()).unwrap_or_else(|| "api".to_string());
-    upsert_builtin_override(&state.db, &name, None, Some(&dry_run_patch(live)), &who)
+    upsert_builtin_override(&state.db, &name, switch_on.then_some(true), Some(&dry_run_patch(live)), &who)
         .await
         .map_err(|e| AppError::Internal(format!("autonomy override upsert: {e}")))?;
+    // Asked for, and off at the read above; a toggle between that read and the write is not seen here.
+    let switched_on = switch_on && !enabled_now;
+    let change = match (live, switched_on) {
+        (true, true) => "autonomy rule switched on, armed and live",
+        (true, false) => "autonomy rule armed and live",
+        (false, _) => "autonomy rule back to preview",
+    };
     crate::audit::record(
         &state.db,
         crate::audit::AuditEvent::new(crate::audit::AuditKind::ConfigUpdate, &who, &format!("autonomy:{name}"))
-            .details(json!({"change": if live { "autonomy rule armed and live" } else { "autonomy rule back to preview" }, "location": name, "dry_run": dry_run})),
+            .details(json!({"change": change, "location": name, "dry_run": dry_run, "switched_on": switched_on})),
     )
     .await;
     tracing::info!(event = "autonomy_dry_run_set", location = %name, dry_run, by = %who, "autonomy: dry run changed");
@@ -2751,13 +2774,103 @@ mod dry_run_tests {
         assert_eq!(crate::autonomy_loop::gate_of("cert_auto_rotate", &armed_preview), Some((true, true)));
     }
 
-    /// A switched-off rule would not run at all: going live is refused, with
-    /// how to switch it on. A rule that is on is not refused.
+    /// A switched-off rule would not run at all: going live alone is refused,
+    /// naming the command that also switches it on. A rule that is on, or a
+    /// caller who asked to switch it on, is not refused.
     #[test]
-    fn a_switched_off_rule_is_not_taken_live() {
-        let why = live_refusal("disk_watermark", false).expect("refused");
-        assert!(why.contains("'disk_watermark' is switched off") && why.contains("/api/autonomy/locations/disk_watermark/toggle") && why.contains("\"enabled\": true"), "{why}");
-        assert!(live_refusal("disk_watermark", true).is_none());
+    fn a_switched_off_rule_goes_live_only_when_asked_to_switch_it_on() {
+        let why = live_refusal("disk_watermark", false, false).expect("refused");
+        assert!(why.contains("'disk_watermark' is switched off") && why.contains("`noo autonomy live disk_watermark`"), "{why}");
+        assert!(!why.contains("/api/"), "a command, not a route: {why}");
+        assert!(why.contains("needs a current noo CLI") && why.contains("send \"switch_on\": true with \"dry_run\": false"), "{why}");
+        assert!(live_refusal("disk_watermark", false, true).is_none());
+        assert!(live_refusal("disk_watermark", true, false).is_none());
+    }
+
+    async fn ask(state: &Arc<AppState>, role: Role, rule: &str, body: Value) -> AppResult {
+        let ctx = RequesterCtx { sub: "alice".into(), scopes: vec!["read".into(), "write".into()], role, harness: None, act: None };
+        autonomy_set_dry_run(State(state.clone()), Some(axum::Extension(ctx)), Path(rule.to_string()), Json(body)).await
+    }
+
+    async fn state_on(db: sqlx::PgPool) -> Arc<AppState> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db).await.expect("state"));
+        *state.config_yaml.write().await = json!({});
+        state
+    }
+
+    /// The handler's answers that need no database: asking to switch the rule
+    /// on widens neither who may ask nor which rules can go live.
+    #[tokio::test]
+    async fn switch_on_keeps_the_role_check_and_the_gated_rules() {
+        let state = state_on(crate::ops::tests::dead_pool()).await;
+        let on = || json!({"dry_run": false, "switch_on": true});
+        let e = ask(&state, Role::User, "cert_auto_rotate", on()).await.expect_err("a user");
+        assert!(matches!(e, AppError::Forbidden(_)), "{e}");
+        for rule in ["memory_pressure", "backend_scaling", "no_such_rule"] {
+            let e = ask(&state, Role::Admin, rule, on()).await.expect_err(rule);
+            assert!(matches!(&e, AppError::BadRequest(m) if m.contains("has no dry-run gate")), "{e}");
+        }
+        let e = ask(&state, Role::Operator, "cert_auto_rotate", json!({"dry_run": true, "switch_on": true})).await.expect_err("preview");
+        assert!(matches!(&e, AppError::BadRequest(m) if m.contains("switch_on")), "{e}");
+        // the plain request, and a value that is not `true`, do not switch it on
+        for body in [json!({"dry_run": false}), json!({"dry_run": false, "switch_on": false}), json!({"dry_run": false, "switch_on": "yes"})] {
+            let e = ask(&state, Role::Operator, "cert_auto_rotate", body.clone()).await.expect_err("switched off");
+            assert!(matches!(&e, AppError::Conflict(m) if m.contains("`noo autonomy live cert_auto_rotate`")), "{body}: {e}");
+        }
+    }
+
+    /// Status reports a built-in rule named in the config as the loop runs it:
+    /// an entry with no `enabled` key does not list a switched-off rule as on,
+    /// and its gate is read where the loop reads it. No database needed.
+    #[tokio::test]
+    async fn status_reports_a_configured_built_in_as_the_loop_runs_it() {
+        let state = state_on(crate::ops::tests::dead_pool()).await;
+        *state.config_yaml.write().await = json!({"autonomy": {"locations": [
+            {"name": "cert_auto_rotate", "enabled_action": true, "dry_run": false},
+        ]}});
+        let runs = crate::autonomy_loop::load_locations(&state).await.into_iter().find(|l| l.name == "cert_auto_rotate").expect("built in");
+        assert!(!runs.enabled, "the loop does not run it");
+        let Json(got) = autonomy_status(State(state.clone())).await.expect("status");
+        let listed: Vec<&Value> = got["locations"].as_array().expect("locations").iter().filter(|l| l["name"] == "cert_auto_rotate").collect();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["source"], json!("config"), "the config entry keeps the listing");
+        assert_eq!(listed[0]["enabled"], json!(false), "{listed:?}");
+        assert_eq!((listed[0]["armed"].clone(), listed[0]["dry_run"].clone()), (json!(true), json!(false)), "{listed:?}");
+    }
+
+    /// Through the handler on the real schema: a switched-off rule stays as it
+    /// is on the plain request, and is on, armed and live after the explicit
+    /// one, with the audit entry saying so. Skips without a DSN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_request_switches_a_rule_on_and_takes_it_live() {
+        let _serial = crate::ops::tests::DB_LOCK.lock().await;
+        let Some(db) = crate::ops::tests::scratch("autonomy_switch_on").await else { return };
+        let state = state_on(db.clone()).await;
+        let flags = |v: &Value| (v["enabled"].clone(), v["armed"].clone(), v["dry_run"].clone());
+        let stored = || crate::repo::autonomy::override_enabled(&db, "cert_auto_rotate");
+
+        let e = ask(&state, Role::Operator, "cert_auto_rotate", json!({"dry_run": false})).await.expect_err("switched off");
+        assert!(matches!(e, AppError::Conflict(_)), "{e}");
+        assert_eq!(stored().await.unwrap(), None, "a refusal writes nothing");
+
+        // preview works on a switched-off rule and leaves it off
+        let Json(got) = ask(&state, Role::Operator, "cert_auto_rotate", json!({"dry_run": true})).await.expect("preview");
+        assert_eq!(flags(&got), (json!(false), json!(false), json!(true)), "{got}");
+
+        let Json(got) = ask(&state, Role::Operator, "cert_auto_rotate", json!({"dry_run": false, "switch_on": true})).await.expect("live");
+        assert_eq!(flags(&got), (json!(true), json!(true), json!(false)), "{got}");
+        assert_eq!(stored().await.unwrap(), Some(true));
+        let rows = crate::repo::audit::list(&db, None, Some("config_update"), Some("alice"), None, 1).await.unwrap();
+        let (resource, details) = (rows[0].5.as_str(), rows[0].8.clone().unwrap_or_default());
+        assert_eq!(resource, "autonomy:cert_auto_rotate");
+        let details: Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(details["switched_on"], json!(true), "{details}");
+
+        // a rule that is on goes live on the plain request, its flag untouched
+        let Json(got) = ask(&state, Role::Operator, "disk_watermark", json!({"dry_run": false})).await.expect("live");
+        assert_eq!(flags(&got), (json!(true), json!(true), json!(false)), "{got}");
+        assert_eq!(crate::repo::autonomy::override_enabled(&db, "disk_watermark").await.unwrap(), None);
     }
 
     /// The answer is the rule's state read back from what was stored.
@@ -2778,7 +2891,7 @@ mod dry_run_tests {
         let own = crate::test_src::own_code(include_str!("intelligence.rs"));
         let body = crate::test_src::fn_body(&own, "async fn autonomy_set_dry_run(");
         let perm = body.find("may_change_dry_run(").expect("the role check");
-        let refuse = body.find("if let Some(why) = live_refusal(&name, enabled_now) {").expect("the switched-off refusal");
+        let refuse = body.find("if let Some(why) = live_refusal(&name, enabled_now, switch_on) {").expect("the switched-off refusal");
         let write = body.find("Some(&dry_run_patch(live))").expect("the one patch");
         let back = body.rfind("load_locations(&state)").expect("the read back");
         let answer = body.find("Ok(Json(dry_run_state(&name, enabled, &config, what)))").expect("the answer");
