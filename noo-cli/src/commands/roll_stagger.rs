@@ -55,6 +55,22 @@
 //! The order ([`stagger_order`]) keeps two nodes of one group apart when
 //! another node can sit between them, so a wait overlaps staging that other
 //! node.
+//!
+//! Views that were read and show no serving candidate in any group are not
+//! taken as "nothing to keep served" when the roll has rail nodes, or named
+//! a sole server before the stack stage ([`Notice::expects_servers`]): a
+//! gateway that has just restarted answers before its nodes are seen serving
+//! again. The read the node phase starts from is repeated for up to
+//! [`NONE_SERVING_BUDGET_SECS`] ([`first_views`]). Views still without a
+//! serving candidate are said once and the roll goes on; with
+//! [`KEEP_SERVED`] the roll is refused as it is for a view that cannot be
+//! read, before any node is staged ([`Notice::refusal_none`]).
+//!
+//! A node the roll named as a sole server before the stack stage, staged
+//! when the node phase's read does not show it as the only server of those
+//! groups, has no gap to measure: [`Stagger::finish`] says that instead
+//! (`sole_unmeasured`), so every named node that was staged gets a closing
+//! line.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,6 +90,11 @@ use crate::ui::{self, Glyph};
 pub(crate) const SERVING_BUDGET_SECS: u64 = 900;
 /// How long a staging waits for a pending node to report applying at all.
 pub(crate) const APPLY_BUDGET_SECS: u64 = 600;
+/// How long the read the node phase starts from is repeated while the views
+/// answer and show no serving candidate in any group: one interval of the
+/// controller's reachability probe (120 s), the slowest of the signals a
+/// candidate needs to read as serving after the gateway restarts.
+pub(crate) const NONE_SERVING_BUDGET_SECS: u64 = 120;
 const POLL_SECS: u64 = 3;
 /// At most one progress line this often while a staging waits.
 const PROGRESS_SECS: u64 = 60;
@@ -306,6 +327,35 @@ impl Probe for Live<'_> {
     }
 }
 
+/// Whether both views were read and no group in them has a serving member.
+/// A view that could not be read is not this: it is said, and refused, as
+/// unread ([`unread_views`]).
+pub(crate) fn none_serving(classes: &Value, spaces: &Value) -> bool {
+    unread_views(classes, spaces).is_empty() && groups_now(classes, spaces).values().all(|m| m.is_empty())
+}
+
+/// The (classes, spaces) the node phase starts from. `first` is the read
+/// just made. When `expected` (the roll has nodes that should be serving:
+/// [`Notice::expects_servers`]) and the views show [`none_serving`], they are
+/// read again each poll until a group has a serving member, a view cannot be
+/// read, or [`NONE_SERVING_BUDGET_SECS`] have passed; the last read is
+/// returned either way.
+fn first_views(p: &mut dyn Probe, first: (Value, Value), expected: bool) -> (Value, Value) {
+    let mut views = first;
+    let mut said = false;
+    while expected && none_serving(&views.0, &views.1) && p.elapsed() < NONE_SERVING_BUDGET_SECS {
+        if !said {
+            ui::say(&ui::status_line(Glyph::Step, &format!(
+                "no node is seen serving a model class or embedding space yet: reading again for up to {NONE_SERVING_BUDGET_SECS}s before the first node is staged")));
+            said = true;
+        }
+        p.pause();
+        let (classes, spaces, _) = p.views();
+        views = (classes, spaces);
+    }
+    views
+}
+
 /// The roll's stagger state across the nodes loop.
 pub(crate) struct Stagger {
     /// Group -> members serving when the roll started.
@@ -319,6 +369,12 @@ pub(crate) struct Stagger {
     probed_at_stage: BTreeMap<String, Option<String>>,
     /// Sole server -> the roll clock's seconds when it was staged.
     staged_at: BTreeMap<String, u64>,
+    /// Node -> the groups the notice named it the only server of that
+    /// `start` does not show it as the only server of.
+    named_before: BTreeMap<String, Vec<String>>,
+    /// The nodes of `named_before` that were staged, with those groups: no
+    /// gap is measured for them, and [`Stagger::finish`] says so.
+    unmeasured: BTreeMap<String, Vec<String>>,
     /// The roll clock's origin.
     origin: std::time::Instant,
     /// `--allow-unserved`: a bound that is hit stages the node anyway
@@ -337,25 +393,43 @@ impl Stagger {
     /// sole servers it has not said yet. `None`: the roll was started with
     /// `--keep-served` and this read refuses it (said here); stage nothing.
     pub(crate) fn start(g: &Globals, rail: &[String], self_node: Option<&str>, allow_unserved: bool, notice: &mut Notice) -> Option<Stagger> {
-        let views = read_views(g);
+        let t0 = std::time::Instant::now();
+        let views = first_views(&mut Live { g, t0, origin: t0 }, read_views(g), notice.expects_servers(rail));
         let mut st = Stagger::begin(g, &views, rail, self_node, notice)?;
         st.allow_unserved = allow_unserved;
         Some(st)
     }
 
-    /// [`Stagger::start`] from the (classes, spaces) already read.
+    /// [`Stagger::start`] from the (classes, spaces) already read (after
+    /// [`first_views`]: views that still show no serving candidate where one
+    /// is expected are said, or refuse a `--keep-served` roll).
     fn begin(g: &Globals, views: &(Value, Value), rail: &[String], self_node: Option<&str>, notice: &mut Notice) -> Option<Stagger> {
         let (classes, spaces) = views;
         let mut st = Stagger::from_views(classes, spaces, rail, self_node);
         st.keep_served = notice.keep_served;
         let seen = SoleView { sole: st.sole_servers(), unread: unread_views(classes, spaces) };
-        if let Some(r) = notice.refusal(&seen, true) {
+        let none = none_serving(classes, spaces) && notice.expects_servers(rail);
+        if let Some(r) = notice.refusal(&seen, true).or_else(|| notice.refusal_none(none)) {
             r.print(g);
             return None;
         }
         notice.say(g, &seen);
+        if none {
+            notice.say_none(g);
+        }
+        st.carry_named(&notice.named());
         st.announce();
         Some(st)
+    }
+
+    /// `named` is every (node, group) the notice named a sole server of:
+    /// those `start` does not show as that are kept, for the closing line.
+    fn carry_named(&mut self, named: &[(String, String)]) {
+        for (node, grp) in named {
+            if !sole_groups(node, &self.start).contains(grp) {
+                self.named_before.entry(node.clone()).or_default().push(grp.clone());
+            }
+        }
     }
 
     pub(crate) fn from_views(classes: &Value, spaces: &Value, rail: &[String], self_node: Option<&str>) -> Stagger {
@@ -369,6 +443,8 @@ impl Stagger {
             pending: BTreeMap::new(),
             probed_at_stage: BTreeMap::new(),
             staged_at: BTreeMap::new(),
+            named_before: BTreeMap::new(),
+            unmeasured: BTreeMap::new(),
             origin: std::time::Instant::now(),
             allow_unserved: false,
             keep_served: false,
@@ -516,6 +592,9 @@ impl Stagger {
         if !sole_groups(&p.node, &self.start).is_empty() {
             self.staged_at.insert(p.node.clone(), at);
         }
+        if let Some(groups) = self.named_before.get(&p.node) {
+            self.unmeasured.insert(p.node.clone(), groups.clone());
+        }
         if node_groups(&self.start).contains_key(&p.node) {
             self.pending.insert(p.node.clone(), p.sha.clone());
         }
@@ -554,26 +633,32 @@ impl Stagger {
     /// After the roll's combined wait: one more read of the views (no new
     /// wait), so a sole server staged last, with no staging after it to see
     /// it return, still gets its gap said. One this read does not see serving
-    /// is said as not yet seen, with how long since it was staged.
+    /// is said as not yet seen, with how long since it was staged. A staged
+    /// node the notice named for groups the node phase's read did not show
+    /// it as the only server of is said as not measured (no read needed).
     pub(crate) fn finish(&mut self, g: &Globals) {
         self.finish_with(&mut Live { g, t0: std::time::Instant::now(), origin: self.origin });
     }
 
     /// [`Stagger::finish`] against any [`Probe`].
     pub(crate) fn finish_with(&mut self, p: &mut dyn Probe) {
-        if self.staged_at.is_empty() {
-            return;
+        if !self.staged_at.is_empty() {
+            let (classes, spaces, nodes) = p.views();
+            let now = groups_now(&classes, &spaces);
+            self.collect_returned(p, &now, &nodes);
+            let left: Vec<(String, u64)> = std::mem::take(&mut self.staged_at).into_iter().collect();
+            for (n, at) in left {
+                let groups = sole_groups(&n, &self.start);
+                let secs = p.now_secs().saturating_sub(at);
+                let list = groups.join(", ");
+                self.notes.push(format!("{list}: {n} not yet seen serving it {secs}s after it was staged (`noo cluster class list`)"));
+                self.json.push(serde_json::json!({"node": n, "outcome": "sole_unserved", "groups": groups, "secs": secs}));
+            }
         }
-        let (classes, spaces, nodes) = p.views();
-        let now = groups_now(&classes, &spaces);
-        self.collect_returned(p, &now, &nodes);
-        let left: Vec<(String, u64)> = std::mem::take(&mut self.staged_at).into_iter().collect();
-        for (n, at) in left {
-            let groups = sole_groups(&n, &self.start);
-            let secs = p.now_secs().saturating_sub(at);
+        for (n, groups) in std::mem::take(&mut self.unmeasured) {
             let list = groups.join(", ");
-            self.notes.push(format!("{list}: {n} not yet seen serving it {secs}s after it was staged (`noo cluster class list`)"));
-            self.json.push(serde_json::json!({"node": n, "outcome": "sole_unserved", "groups": groups, "secs": secs}));
+            self.notes.push(format!("{list}: {n} was named as its only server, and was not seen as that when the node phase began, so no gap was measured (`noo cluster class list`)"));
+            self.json.push(serde_json::json!({"node": n, "outcome": "sole_unmeasured", "groups": groups}));
         }
     }
 
@@ -699,15 +784,67 @@ pub(crate) struct Notice {
     hinted: bool,
     said: BTreeSet<(String, String)>,
     said_unread: bool,
+    said_none: bool,
 }
 
 impl Notice {
     pub(crate) fn new(stack: bool, keep_served: bool) -> Notice {
-        Notice { stack, keep_served, hinted: false, said: BTreeSet::new(), said_unread: false }
+        Notice { stack, keep_served, hinted: false, said: BTreeSet::new(), said_unread: false, said_none: false }
     }
 
     fn stages(&self) -> &'static str {
         if self.stack { "--all" } else { "--nodes" }
+    }
+
+    /// Whether the read the node phase starts from should show a serving
+    /// node: the roll has rail nodes, or an earlier read named a sole
+    /// server. A controller with no other node and nothing named may serve
+    /// nothing at all.
+    pub(crate) fn expects_servers(&self, rail: &[String]) -> bool {
+        !rail.is_empty() || !self.said.is_empty()
+    }
+
+    /// Every (node, group) named so far, sorted.
+    pub(crate) fn named(&self) -> Vec<(String, String)> {
+        self.said.iter().cloned().collect()
+    }
+
+    /// The refusal of the read the node phase starts from when `none`: its
+    /// views show no serving candidate where one is expected. `None` without
+    /// `--keep-served`.
+    pub(crate) fn refusal_none(&self, none: bool) -> Option<SoleRefusal> {
+        if !self.keep_served || !none {
+            return None;
+        }
+        let mut r = none_serving_refusal(&roll_command(self.stages(), false));
+        self.at_node_phase(&mut r);
+        Some(r)
+    }
+
+    /// Adds what has run already to a refusal made at the node phase.
+    fn at_node_phase(&self, r: &mut SoleRefusal) {
+        r.msg.push_str(if self.stack { "; the stack stage has already run and no node was staged" } else { "; no node was staged" });
+        r.json["error"] = Value::String(r.msg.clone());
+    }
+
+    /// The line for views that show no serving candidate where one is
+    /// expected, once per roll.
+    pub(crate) fn take_none(&mut self) -> ToSay {
+        if self.said_none {
+            return ToSay::default();
+        }
+        self.said_none = true;
+        ToSay {
+            lines: vec![format!(
+                "the gateway shows no node serving any model class or embedding space after {NONE_SERVING_BUDGET_SECS}s: the roll goes on, and cannot keep a model class or embedding space served while its nodes restart")],
+            hint: None,
+            json: Some(serde_json::json!({ "sole_servers": null, "none_serving": true })),
+        }
+    }
+
+    /// [`Notice::take_none`], printed as [`Notice::say`] prints.
+    pub(crate) fn say_none(&mut self, g: &Globals) {
+        self.take_none().print(g);
     }
 
     /// Why `v` refuses this roll: `None` without `--keep-served`, else
@@ -719,8 +856,7 @@ impl Notice {
         }
         let mut r = refusal_of(v, &roll_command(self.stages(), false))?;
         if node_phase {
-            r.msg.push_str(if self.stack { "; the stack stage has already run and no node was staged" } else { "; no node was staged" });
-            r.json["error"] = Value::String(r.msg.clone());
+            self.at_node_phase(&mut r);
         }
         Some(r)
     }
@@ -762,17 +898,23 @@ impl Notice {
     /// [`Notice::take`], printed: one stdout line with `--json`, else the
     /// `!` lines and the hint.
     pub(crate) fn say(&mut self, g: &Globals, v: &SoleView) {
-        let s = self.take(v);
+        self.take(v).print(g);
+    }
+}
+
+impl ToSay {
+    /// One stdout line with `--json`, else the `!` lines and the hint.
+    fn print(&self, g: &Globals) {
         if g.json {
-            if let Some(j) = &s.json {
+            if let Some(j) = &self.json {
                 println!("{j}");
             }
             return;
         }
-        for line in &s.lines {
+        for line in &self.lines {
             ui::say(&ui::status_line(Glyph::Warn, line));
         }
-        if let Some(h) = &s.hint {
+        if let Some(h) = &self.hint {
             ui::guide(&[(h.as_str(), "refuses the roll instead, before anything is staged")]);
         }
     }
@@ -851,6 +993,29 @@ pub(crate) fn unknown_refusal(v: &SoleView, again: &str) -> Option<SoleRefusal> 
     }
     let nodes = v.sole.iter().map(|(node, groups)| format!("{node}: {}", groups.join(", "))).collect();
     Some(SoleRefusal { msg, nodes, guide, json })
+}
+
+/// [`SoleRefusal`] when the views were read and, after the repeated read,
+/// show no serving candidate in any group where one is expected: who serves
+/// what is not known, as for a view that could not be read (the same code,
+/// with an empty `unread` and `none_serving`). Pure.
+pub(crate) fn none_serving_refusal(again: &str) -> SoleRefusal {
+    let msg = format!(
+        "roll refused ({KEEP_SERVED}): the gateway shows no node serving any model class or embedding space after {NONE_SERVING_BUDGET_SECS}s, so which nodes are the only server of one is not known");
+    let list = "noo cluster class list";
+    let guide = vec![
+        (list.to_string(), "shows which candidates serve now; once the nodes serve again, run the same command again".to_string()),
+        (again.to_string(), format!("without {KEEP_SERVED}, rolls every node, the only server of a model class included")),
+    ];
+    let json = serde_json::json!({
+        "error": msg,
+        "code": "serving_unknown",
+        "hint": list,
+        "unread": [],
+        "none_serving": true,
+        "next": [crate::output::next_cmd(list, &[]), crate::output::next_cmd(again, &[])],
+    });
+    SoleRefusal { msg, nodes: Vec::new(), guide, json }
 }
 
 /// The refusal of a `--keep-served` roll on `v`: a view that could not be
@@ -1291,6 +1456,307 @@ mod tests {
         let v = sole_view(&g, None, None);
         assert_eq!(v.unread, vec!["node enrollments"], "an unread rail is not an empty one");
         assert_eq!(refusal_of(&v, "noo upgrade --all").expect("refused").json["code"], "serving_unknown");
+    }
+
+    // ── views that answer and show nobody serving ────────────────────────
+
+    /// A fake gateway for the read the node phase starts from: one
+    /// (classes, spaces) per read; each pause moves to the next (the last
+    /// repeats) and advances the clock by `step` seconds.
+    struct Reads {
+        frames: Vec<(Value, Value)>,
+        i: usize,
+        t: u64,
+        step: u64,
+    }
+    impl Probe for Reads {
+        fn views(&mut self) -> (Value, Value, Value) {
+            let (c, s) = self.frames[self.i.min(self.frames.len() - 1)].clone();
+            (c, s, Value::Null)
+        }
+        fn applied(&mut self, _node: &str, _sha: &str) -> bool {
+            true
+        }
+        fn elapsed(&mut self) -> u64 {
+            self.t
+        }
+        fn now_secs(&mut self) -> u64 {
+            self.t
+        }
+        fn pause(&mut self) {
+            self.t += self.step;
+            self.i += 1;
+        }
+    }
+
+    /// [`first_views`] over `frames` (the first is the read already made),
+    /// 30 s a poll: what it returns, and the seconds it took.
+    fn read_first(frames: Vec<(Value, Value)>, expected: bool) -> ((Value, Value), u64) {
+        let first = frames[0].clone();
+        let mut p = Reads { frames, i: 0, t: 0, step: 30 };
+        let views = first_views(&mut p, first, expected);
+        (views, p.t)
+    }
+
+    /// Both candidates of `chat-pair` listed, neither serving; the spaces
+    /// view answers with no space.
+    fn nobody_serving() -> (Value, Value) {
+        (classes_with(PAIR, &[("chat-pair", "node_a"), ("chat-pair", "node_b")]), spaces(&[]))
+    }
+
+    fn quiet_json() -> Globals {
+        Globals { json: true, verbose: false, gateway_override: None, timeout_secs: None, token: None, quiet: true }
+    }
+
+    const SOLO_AND_PAIR: &[(&str, &[&str])] = &[("solo", &["node_a"]), ("chat-pair", &["node_a", "node_b"])];
+    const UNMEASURED_SOLO: &str = "solo: node_a was named as its only server, and was not seen as that when the node phase began, so no gap was measured (`noo cluster class list`)";
+
+    /// Views that were read and have no serving member in any group: nothing
+    /// listed, or listed and not serving. One serving member, or a view that
+    /// could not be read, is not that.
+    #[test]
+    fn views_that_answer_with_no_serving_candidate_are_told_from_unread_ones() {
+        let (down, no_spaces) = nobody_serving();
+        assert!(none_serving(&classes(&[]), &no_spaces), "nothing listed");
+        assert!(none_serving(&down, &no_spaces), "listed, none serving");
+        assert!(none_serving(&down, &spaces(&[("knowledge", &[("node_a", false)])])), "a pool node not advertising");
+        assert!(!none_serving(&classes(PAIR), &no_spaces), "a class is served");
+        assert!(!none_serving(&down, &spaces(&[("knowledge", &[("node_a", true)])])), "a space is served");
+        assert!(!none_serving(&Value::Null, &no_spaces), "an unread view is said as unread");
+        assert!(!none_serving(&down, &Value::Null), "an unread view is said as unread");
+    }
+
+    /// The gateway answers before its nodes are seen serving again: the read
+    /// is repeated, and the first one that shows a serving node is the one
+    /// the stagger starts from, with its usual protection.
+    #[test]
+    fn the_node_phase_read_is_repeated_until_a_node_is_seen_serving() {
+        let none = nobody_serving();
+        let up = (classes(PAIR), spaces(&[]));
+        let ((c, s), took) = read_first(vec![none.clone(), none.clone(), up.clone()], true);
+        assert_eq!(((&c, &s), took), ((&up.0, &up.1), 60), "the third read, two polls later");
+        let rail = names(&["node_a", "node_b"]);
+        let mut notice = Notice::new(true, true);
+        let mut st = Stagger::begin(&quiet_json(), &(c, s), &rail, None, &mut notice).expect("nothing to refuse");
+        assert_ne!(notice.take_none(), ToSay::default(), "no line about nobody serving was said");
+        assert_eq!(st.start.get("chat-pair"), Some(&set(&["node_a", "node_b"])));
+        st.staged(&pend("node_a"));
+        let now = groups_now(&classes_with(PAIR, &[("chat-pair", "node_a")]), &Value::Null);
+        let pending: BTreeSet<String> = st.pending.keys().cloned().collect();
+        assert_eq!(blocked("node_b", &st.start, &now, &pending).len(), 1, "node_b waits for node_a");
+    }
+
+    /// Nobody is seen serving to the end of the bound: the last read is
+    /// returned once the bound has passed, not before and not a poll later.
+    #[test]
+    fn the_repeated_read_is_bounded() {
+        let none = nobody_serving();
+        let (views, took) = read_first(vec![none.clone()], true);
+        assert_eq!(views, none);
+        assert_eq!(took, NONE_SERVING_BUDGET_SECS, "polled every 30 s up to the bound, and no further");
+        assert_eq!(NONE_SERVING_BUDGET_SECS, 120);
+    }
+
+    /// No wait at all: when a node serves on the first read, when a view
+    /// cannot be read (said and refused as unread, as before), and when the
+    /// roll has nothing that should be serving. A repeated read that comes
+    /// back unread ends the wait and is handled as unread.
+    #[test]
+    fn the_read_is_not_repeated_when_a_node_serves_or_a_view_is_unread_or_none_is_expected() {
+        let none = nobody_serving();
+        let up = (classes(PAIR), spaces(&[]));
+        assert_eq!(read_first(vec![up.clone(), none.clone()], true), (up, 0));
+        let unread = (Value::Null, spaces(&[]));
+        assert_eq!(read_first(vec![unread.clone(), none.clone()], true), (unread.clone(), 0));
+        let half = (none.0.clone(), Value::Null);
+        assert_eq!(read_first(vec![half.clone(), none.clone()], true), (half, 0));
+        assert_eq!(read_first(vec![none.clone()], false), (none.clone(), 0), "nothing is expected to serve");
+
+        let ((c, s), took) = read_first(vec![none, unread.clone(), unread], true);
+        assert_eq!(took, 30);
+        let rail = names(&["node_a", "node_b"]);
+        let seen = sole_view_in(&c, &s, &rail, None);
+        assert_eq!(seen.unread, vec!["model classes"]);
+        let r = Notice::new(true, true).refusal(&seen, true).expect("refused as unread");
+        assert_eq!(r.json["unread"], json!(["model classes"]));
+        assert!(r.json.get("none_serving").is_none(), "{}", r.json);
+        assert!(Stagger::begin(&quiet_json(), &(c.clone(), s.clone()), &rail, None, &mut Notice::new(true, true)).is_none());
+        let mut notice = Notice::new(true, false);
+        assert!(Stagger::begin(&quiet_json(), &(c, s), &rail, None, &mut notice).is_some(), "the default goes on");
+        assert_eq!(notice.take(&seen), ToSay::default(), "the unread view was said by the read");
+        assert_ne!(notice.take_none(), ToSay::default(), "and not as nobody serving");
+    }
+
+    /// A roll expects a serving node when it has rail nodes, or when an
+    /// earlier read named a sole server; a controller with no other node and
+    /// nothing named may serve nothing.
+    #[test]
+    fn a_roll_with_rail_nodes_or_a_named_sole_server_expects_a_serving_node() {
+        let mut n = Notice::new(true, false);
+        assert!(n.expects_servers(&names(&["node_a"])));
+        assert!(!n.expects_servers(&[]));
+        assert!(n.named().is_empty());
+        n.take(&sole_view_in(&classes(&[("solo", &["ctrl"])]), &spaces(&[]), &[], Some("ctrl")));
+        assert!(n.expects_servers(&[]), "ctrl was named");
+        assert_eq!(n.named(), vec![("ctrl".to_string(), "solo".to_string())]);
+    }
+
+    /// Nobody seen serving after the repeated read, by default: one line,
+    /// said once, and the roll goes on with nothing to hold back. A node
+    /// named before the stack stage still gets its closing line.
+    #[test]
+    fn nobody_seen_serving_is_said_once_and_the_roll_goes_on() {
+        let mut n = Notice::new(true, false);
+        assert_eq!(n.take_none(), ToSay {
+            lines: vec!["the gateway shows no node serving any model class or embedding space after 120s: the roll goes on, and cannot keep a model class or embedding space served while its nodes restart".to_string()],
+            hint: None,
+            json: Some(json!({"sole_servers": null, "none_serving": true})),
+        });
+        assert_eq!(n.take_none(), ToSay::default(), "said once");
+        assert!(n.refusal_none(true).is_none(), "refused only under --keep-served");
+
+        let none = nobody_serving();
+        let rail = names(&["node_a", "node_b"]);
+        let mut notice = Notice::new(true, false);
+        notice.take(&sole_view_in(&classes(SOLO_AND_PAIR), &spaces(&[]), &rail, None));
+        let mut st = Stagger::begin(&quiet_json(), &none, &rail, None, &mut notice).expect("the default goes on");
+        assert_eq!(notice.take_none(), ToSay::default(), "said by the read the node phase starts from");
+        assert!(st.start.is_empty() && st.json.is_empty());
+        assert_eq!(st.order, rail);
+        st.staged_at_secs(&pend("node_a"), 0);
+        st.staged_at_secs(&pend("node_b"), 0);
+        st.finish_with(&mut Fake::new(vec![none.0.clone()], 30));
+        assert_eq!(st.notes, vec![UNMEASURED_SOLO.to_string()]);
+        assert_eq!(st.json, vec![json!({"node": "node_a", "outcome": "sole_unmeasured", "groups": ["solo"]})]);
+    }
+
+    /// Nobody seen serving after the repeated read, with `--keep-served`:
+    /// refused before any node is staged, under the code of a view that
+    /// could not be read, saying what has run. A controller with no other
+    /// node and nothing named is not refused; one that was named is.
+    #[test]
+    fn nobody_seen_serving_refuses_a_keep_served_roll_before_any_node() {
+        let r = none_serving_refusal("noo upgrade --all");
+        assert_eq!(r.msg, "roll refused (--keep-served): the gateway shows no node serving any model class or embedding space after 120s, so which nodes are the only server of one is not known");
+        assert!(r.nodes.is_empty());
+        assert_eq!(r.json, json!({
+            "error": r.msg,
+            "code": "serving_unknown",
+            "hint": "noo cluster class list",
+            "unread": [],
+            "none_serving": true,
+            "next": [
+                {"kind": "command", "command": "noo cluster class list"},
+                {"kind": "command", "command": "noo upgrade --all"},
+            ],
+        }));
+        assert_eq!(r.guide.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), vec!["noo cluster class list", "noo upgrade --all"]);
+        assert!(r.guide[1].1.starts_with("without --keep-served"), "{}", r.guide[1].1);
+
+        assert!(Notice::new(true, true).refusal_none(false).is_none(), "a node is seen serving");
+        let at = |stack: bool| {
+            let r = Notice::new(stack, true).refusal_none(true).expect("refused");
+            assert_eq!(r.json["error"], r.msg.as_str());
+            assert_eq!(r.json["code"], "serving_unknown");
+            assert_eq!(r.json["next"][1]["command"], if stack { "noo upgrade --all" } else { "noo upgrade --nodes" });
+            r.msg
+        };
+        assert!(at(true).ends_with("is not known; the stack stage has already run and no node was staged"));
+        assert!(at(false).ends_with("is not known; no node was staged"));
+
+        let g = quiet_json();
+        let none = nobody_serving();
+        let rail = names(&["node_a", "node_b"]);
+        assert!(Stagger::begin(&g, &none, &rail, None, &mut Notice::new(true, true)).is_none(), "refused");
+        let mut alone = Notice::new(false, true);
+        assert!(Stagger::begin(&g, &none, &[], Some("ctrl"), &mut alone).is_some(), "nothing is expected to serve");
+        assert_ne!(alone.take_none(), ToSay::default(), "and nothing was said");
+        let mut named = Notice::new(true, true);
+        named.take(&sole_view_in(&classes(&[("solo", &["ctrl"])]), &spaces(&[]), &[], Some("ctrl")));
+        assert!(Stagger::begin(&g, &none, &[], Some("ctrl"), &mut named).is_none(), "ctrl was named as serving solo alone");
+        assert_eq!(REFUSED, 6);
+    }
+
+    /// node_a was named as the only server of `solo` before the stack stage.
+    /// At the node phase node_b serves `solo` too: node_a is staged with no
+    /// gap to measure, and the end of the node phase says so, once. A named
+    /// node that is not staged gets no line.
+    #[test]
+    fn a_named_node_that_is_not_a_sole_server_at_the_node_phase_gets_a_closing_line() {
+        let g = quiet_json();
+        let rail = names(&["node_a", "node_b"]);
+        let both: &[(&str, &[&str])] = &[("solo", &["node_a", "node_b"]), ("chat-pair", &["node_a", "node_b"])];
+        let after = (classes(both), spaces(&[]));
+        let begin = || {
+            let mut notice = Notice::new(true, false);
+            notice.take(&sole_view_in(&classes(SOLO_AND_PAIR), &spaces(&[]), &rail, None));
+            Stagger::begin(&g, &after, &rail, None, &mut notice).expect("goes on")
+        };
+        let mut st = begin();
+        assert!(st.json.is_empty(), "no sole server at the node phase: no row");
+        st.staged_at_secs(&pend("node_b"), 5);
+        st.staged_at_secs(&pend("node_a"), 10);
+        let mut p = Fake::new(vec![after.0.clone()], 30);
+        p.t = 70;
+        st.finish_with(&mut p);
+        assert_eq!(st.notes, vec![UNMEASURED_SOLO.to_string()]);
+        assert_eq!(st.json, vec![json!({"node": "node_a", "outcome": "sole_unmeasured", "groups": ["solo"]})]);
+        st.finish_with(&mut p);
+        assert_eq!((st.notes.len(), st.json.len()), (1, 1), "said once");
+
+        let mut st = begin();
+        st.staged_at_secs(&pend("node_b"), 5);
+        st.finish_with(&mut p);
+        assert!(st.notes.is_empty() && st.json.is_empty(), "node_a was not staged: {:?}", st.notes);
+    }
+
+    /// node_a was named for `solo` and `tiny`; at the node phase it is still
+    /// the only server of `tiny`. The gap of `tiny` is measured as usual, and
+    /// `solo` is said as not measured.
+    #[test]
+    fn a_node_still_sole_for_some_of_its_named_groups_gets_both_lines() {
+        let rail = names(&["node_a", "node_b"]);
+        let before = classes(&[("solo", &["node_a"]), ("tiny", &["node_a"])]);
+        let after = (classes(&[("solo", &["node_a", "node_b"]), ("tiny", &["node_a"])]), spaces(&[]));
+        let mut notice = Notice::new(true, false);
+        notice.take(&sole_view_in(&before, &spaces(&[]), &rail, None));
+        let mut st = Stagger::begin(&quiet_json(), &after, &rail, None, &mut notice).expect("goes on");
+        st.staged_at_secs(&pend("node_a"), 10);
+        let mut p = Fake::new(vec![after.0.clone()], 30);
+        p.t = 70;
+        st.finish_with(&mut p);
+        assert_eq!(st.notes, vec![
+            "tiny: no candidate from the staging of node_a until it was seen serving again 60s later".to_string(),
+            UNMEASURED_SOLO.to_string(),
+        ]);
+        assert_eq!(st.json, vec![
+            json!({"node": "node_a", "outcome": "sole", "groups": ["tiny"]}),
+            json!({"node": "node_a", "outcome": "sole_gap", "groups": ["tiny"], "secs": 60}),
+            json!({"node": "node_a", "outcome": "sole_unmeasured", "groups": ["solo"]}),
+        ]);
+    }
+
+    /// Source guard for what only the live roll runs: the read the node
+    /// phase starts from goes through the repeated read, on the same
+    /// expectation `begin` judges by, and `begin` refuses before it says.
+    #[test]
+    fn the_node_phase_starts_from_the_repeated_read() {
+        let own = crate::test_src::own_code(include_str!("roll_stagger.rs"));
+        let start = crate::test_src::fn_body(&own, "fn start(");
+        let read = start.find("let views = first_views(&mut Live { g, t0, origin: t0 }, read_views(g), notice.expects_servers(rail));")
+            .expect("the first read is repeated while nobody is seen serving");
+        assert!(read < start.find("Stagger::begin(g, &views, rail, self_node, notice)?").expect("begin"), "{start}");
+        assert_eq!(start.matches("read_views(g)").count(), 1, "no other read to start from");
+        let begin = crate::test_src::fn_body(&own, "fn begin(");
+        let none = begin.find("let none = none_serving(classes, spaces) && notice.expects_servers(rail);").expect("judged from the views begin was given");
+        let refuse = begin.find("notice.refusal(&seen, true).or_else(|| notice.refusal_none(none))").expect("refuses");
+        let say = begin.find("notice.say(g, &seen);").expect("says");
+        assert!(none < refuse && refuse < say, "{begin}");
+        assert!(begin[say..].contains("if none {\n            notice.say_none(g);\n        }"), "{begin}");
+        let carried = begin.find("st.carry_named(&notice.named());").expect("the named nodes reach the stagger");
+        assert!(say < carried, "after this read's own sole servers are named");
+        let wait = crate::test_src::fn_body(&own, "fn first_views(");
+        assert!(wait.contains("while expected && none_serving(&views.0, &views.1) && p.elapsed() < NONE_SERVING_BUDGET_SECS {"), "{wait}");
     }
 
     /// The notice and the refusal run before the stack roll and anything of

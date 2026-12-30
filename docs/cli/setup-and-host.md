@@ -257,7 +257,17 @@ views are read before the stack stage (`--all`) and again before the first node;
 with `--json` the notice is one stdout line per read that names something new,
 with `sole_servers` (`node`, `groups`), and the gap is a `sole_gap` or
 `sole_unserved` row of `stagger`. When the gateway cannot say who serves what,
-the roll goes on and says so once (`unread` in the JSON line).
+the roll goes on and says so once (`unread` in the JSON line). A node that was
+named before the stack and is staged when the read before the first node does not
+show it as the only server of those groups has no gap to measure: the end of the
+node phase says so (a `sole_unmeasured` row, with `node` and `groups`).
+
+A gateway that has just restarted can answer before it sees any node serving. When
+the read before the first node shows no serving candidate in any class or space,
+and the roll has other nodes or named a node before the stack, the roll reads
+again for up to 120 s before it stages anything. If still nobody is seen serving,
+it says so once (`none_serving` in the JSON line) and goes on, with nothing it can
+hold a node back for.
 
 `--keep-served` refuses instead: exit 6, naming each such node and its groups,
 with `noo cluster class list` to find the model to place on a second node. The
@@ -267,6 +277,8 @@ stack stage has already run, and no node was staged. `--json` prints one error
 object on stderr with `code: "sole_server"`, `sole_servers` (`node`, `groups`)
 and `next`; the code is `serving_unknown`, with `unread`, when a view could not be
 read (an expired login reads the same as a gateway that does not answer). The
+same code, with `none_serving: true` and an empty `unread`, refuses the roll when
+the read before the first node still shows nobody serving after the 120 s. The
 commands the roll prints to resume carry the flag. The flag is about models only:
 `--all` still restarts the gateway, so it does not mean no downtime. It applies to
 the node roll only (`--nodes` or `--all`) and cannot be combined with
