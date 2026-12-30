@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "noo-cli"
-version = "0.6.41"
+version = "0.6.42"
 dependencies = [
  "addon-manifest",
  "base64 0.23.1",
