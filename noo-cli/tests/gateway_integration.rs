@@ -2329,8 +2329,9 @@ fn security_service_key_issue_defaults_full_scopes() {
     let reqs = mock.requests();
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(reqs[0].starts_with("POST /api/security/service-keys "), "request:\n{}", reqs[0]);
-    // Default scope set goes in the payload (SERVICE_KEY_SCOPES parity).
-    assert!(reqs[0].contains("embeddings"), "request:\n{}", reqs[0]);
+    // The default set goes in the payload. Words a gateway without decisions
+    // knows, so this CLI issues a key there too; `decision` is only by name.
+    assert_eq!(req_body(&reqs[0])["scopes"], serde_json::json!(["chat", "embeddings", "rerank", "classify", "mcp"]), "request:\n{}", reqs[0]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("raw-key-abc123"), "raw key must print once: {stdout}");
     assert!(stdout.contains("uncapped"), "stdout was: {stdout}");

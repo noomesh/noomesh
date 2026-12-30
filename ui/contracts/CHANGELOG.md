@@ -5,6 +5,16 @@
 `GET /api/cluster/engines` gains `constrained_choice` on each engine: whether
 it can hold a chat answer to a JSON schema. `schema` stays 1. Additive.
 
+Added `POST /api/external/decisions` (service key, scope `decision`) and
+`POST /api/inference/decisions` (User tier and up): one of the caller's listed
+options per item, with `results`, `counts`, `spec_id`, `usage` and
+`elapsed_ms`. `POST /api/external/inference` takes `kind: "decision"`, and `GET
+/api/external/capabilities` gains `decision`. An item's `error.code` is one of
+`invalid_choice`, `context_too_small`, `deadline` and `backend_error`. Service
+keys take the scope `decision` only by name: a key issued without `scopes` does
+not get it, and `GET /api/security/service-keys/scopes` lists it with
+`default: false`. Additive.
+
 ## 2026-12-29
 
 `POST /api/autonomy/locations/{name}/dry-run` takes an optional

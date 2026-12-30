@@ -39,8 +39,8 @@ use crate::usage::UsageActor;
 ///
 /// Internal callers (JWT subject / cluster HMAC / legacy env key / dev
 /// bypass) resolve to `Consumer::all`, whose scope set already contains
-/// "chat"/"embeddings"/"rerank"/"classify", so `has_scope` returns true for
-/// them and this is never hit. Only narrowly-scoped named service keys can.
+/// "chat"/"embeddings"/"rerank"/"classify"/"decision", so `has_scope` returns
+/// true for them and this is never hit. Only narrowly-scoped named service keys can.
 fn forbidden_v1(scope: &str) -> axum::response::Response {
     (
         StatusCode::FORBIDDEN,

@@ -48,12 +48,16 @@ use super::{AppError, AppResult};
 //
 // Control scopes (`auth::is_control_scope`: `temporal`, `heartbeat`,
 // `config:<section>`, `conversation_stats`, …) are issuable but deliberately NOT here: this list is
-// also the DEFAULT for a key issued without scopes, and a default must never
-// carry a control-plane write.
+// also the DEFAULT for a key issued without scopes (minus
+// `NAMED_ONLY_KEY_SCOPES`), and a default must never carry a control-plane write.
 const SERVICE_KEY_SCOPES: &[&str] = &[
-    "chat", "embeddings", "rerank", "classify", "mcp",
+    "chat", "embeddings", "rerank", "classify", "decision", "mcp",
     crate::auth::ADDON_SCOPE,
 ];
+
+/// The words of [`SERVICE_KEY_SCOPES`] a key carries only when it is issued
+/// with them by name: a key issued without scopes does not get them.
+const NAMED_ONLY_KEY_SCOPES: &[&str] = &["decision"];
 
 /// What each plain scope opens, for `GET /api/security/service-keys/scopes`
 /// (`provision` shows the operator the route beside each
@@ -73,6 +77,8 @@ const SCOPE_OPENS: &[(&str, &[&str])] = &[
     ("embeddings", &["POST /api/external/embeddings", "POST /api/external/inference (embeddings)"]),
     ("rerank", &["POST /api/external/rerank", "POST /api/external/inference (rerank)"]),
     ("classify", &["POST /api/external/classify", "POST /api/external/inference (classify)"]),
+    ("decision", &["POST /api/external/decisions", "POST /api/external/inference (decision)",
+                   "POST /api/inference/decisions (add-on token)"]),
     ("mcp", &["POST /mcp/user"]),
     (crate::auth::ADDON_SCOPE, &["POST /api/addon/token"]),
     (crate::mcp_local::OPERATOR_SCOPE, &["POST /mcp/operator"]),
@@ -2567,7 +2573,7 @@ async fn service_key_scopes(_op: OperatorOrInternal) -> AppResult {
 fn scope_vocabulary() -> Value {
     let plain: Vec<Value> = SERVICE_KEY_SCOPES
         .iter()
-        .map(|s| json!({ "scope": s, "opens": scope_opens(s), "default": true }))
+        .map(|s| json!({ "scope": s, "opens": scope_opens(s), "default": !NAMED_ONLY_KEY_SCOPES.contains(s) }))
         .collect();
     let mut control: Vec<(String, Vec<String>)> = Vec::new();
     for (scope, method, path) in crate::auth::control_scope_rows() {
@@ -2614,7 +2620,7 @@ struct IssueKeyBody {
 }
 
 fn default_key_scopes() -> Vec<String> {
-    SERVICE_KEY_SCOPES.iter().map(|s| s.to_string()).collect()
+    SERVICE_KEY_SCOPES.iter().filter(|s| !NAMED_ONLY_KEY_SCOPES.contains(s)).map(|s| s.to_string()).collect()
 }
 
 /// Scopes an OPERATOR may put on a key beyond [`SERVICE_KEY_SCOPES`].
@@ -5387,6 +5393,17 @@ pub(crate) mod tests {
         assert!(super::validate_key_scopes(&["config:security".to_string()]).is_err());
     }
 
+    /// `decision` is granted by name: a key issued without scopes gets the
+    /// others, and never this one.
+    #[test]
+    fn a_key_issued_without_scopes_does_not_get_decision() {
+        assert!(super::validate_key_scopes(&["decision".to_string()]).is_ok());
+        assert_eq!(super::default_key_scopes(), ["chat", "embeddings", "rerank", "classify", "mcp", crate::auth::ADDON_SCOPE]);
+        for s in super::NAMED_ONLY_KEY_SCOPES {
+            assert!(super::SERVICE_KEY_SCOPES.contains(s), "{s} is not issuable");
+        }
+    }
+
     /// A scope that opens an exchange door must be one the issuer will put on
     /// a key. The door table (`auth::exchange_scope_for`) and the issuer's
     /// allowlist are two declarations of one fact; PR 343 updated the first
@@ -5462,7 +5479,10 @@ pub(crate) mod tests {
             assert!(v["config"]["gated_sections"].as_array().unwrap().iter().any(|x| x == g));
             assert!(super::validate_key_scopes(&[format!("config:{g}")]).is_err());
         }
-        assert!(v["plain"].as_array().unwrap().iter().all(|r| r["default"] == true));
+        for r in v["plain"].as_array().unwrap() {
+            let given = super::default_key_scopes().iter().any(|s| r["scope"] == s.as_str());
+            assert_eq!(r["default"], given, "the listing and the issuer agree: {r}");
+        }
         assert!(v["control"].as_array().unwrap().iter().all(|r| r["default"] == false),
             "a control scope is never a default");
     }

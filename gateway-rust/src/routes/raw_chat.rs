@@ -540,11 +540,19 @@ pub struct Timeouts {
     pub first_token: Duration,
     /// Between chunks of a non-streaming request after the first.
     pub idle: Duration,
+    /// The shortest `first_token` window whose silence says something about
+    /// the engine. A caller in a hurry asks with a shorter one: its call moves
+    /// on, but other requests' order is unchanged and no alert is sent.
+    pub stall_counts_from: Duration,
 }
 
 impl Timeouts {
-    pub const PRODUCTION: Timeouts =
-        Timeouts { header: STREAM_HEADER_TIMEOUT, first_token: FIRST_TOKEN_TIMEOUT, idle: STREAM_IDLE_TIMEOUT };
+    pub const PRODUCTION: Timeouts = Timeouts {
+        header: STREAM_HEADER_TIMEOUT,
+        first_token: FIRST_TOKEN_TIMEOUT,
+        idle: STREAM_IDLE_TIMEOUT,
+        stall_counts_from: Duration::from_secs(5),
+    };
 }
 
 const CHAT_PATH: &str = "/v1/chat/completions";
@@ -599,6 +607,37 @@ fn busy_text(body: &str, cand: &Candidate) -> String {
     format!("busy: {}/{} has every slot taken ({said})", cand.node_id, cand.backend)
 }
 
+/// Whether what a failing backend said may go into the log line, the alert
+/// and the error's detail. A backend's error can repeat the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackendText {
+    Quote,
+    /// The status and the kind of failure only.
+    Withhold,
+}
+
+/// Stands where the backend's own words would.
+const WITHHELD: &str = "(text withheld)";
+
+impl BackendText {
+    /// Decision calls promise that no item text is logged
+    /// (`routes::decisions`); every other source quotes the backend.
+    fn for_source(source: &str) -> BackendText {
+        if source == super::decisions::SOURCE {
+            BackendText::Withhold
+        } else {
+            BackendText::Quote
+        }
+    }
+
+    fn shown(self, said: &str) -> &str {
+        match self {
+            BackendText::Quote => said,
+            BackendText::Withhold => WITHHELD,
+        }
+    }
+}
+
 /// What a successful attempt hands back.
 pub(crate) enum CoreBody {
     Stream(Box<reqwest::Response>),
@@ -615,7 +654,7 @@ pub(crate) struct CoreSuccess {
 /// The failover loop without the gateway's state: the client, the timeouts
 /// and the alert are passed in, so it runs against fake backends in a test.
 /// `on_failover(failed_url, detail)` is called when a candidate failed and
-/// another will be tried.
+/// another will be tried. `said` decides whether a failure quotes the backend.
 pub(crate) async fn failover_core<'a, F, A>(
     client: &reqwest::Client,
     class: &str,
@@ -626,6 +665,7 @@ pub(crate) async fn failover_core<'a, F, A>(
     retry_first: Option<Duration>,
     mut build: F,
     mut on_failover: A,
+    said: BackendText,
 ) -> Result<CoreSuccess, RawChatError>
 where
     F: FnMut(&Candidate) -> (String, Value),
@@ -714,6 +754,8 @@ where
             Ok(req.send().await)
         };
         let mut stalled = false;
+        // The window was too short to call its silence a stall of the engine.
+        let mut too_soon = aggregate && !last && timeouts.first_token < timeouts.stall_counts_from;
         let mut busy = false;
         let mut restarting: Option<Duration> = None;
         let failure = match sent {
@@ -747,12 +789,14 @@ where
                         }
                         Err(ReadFailure::Idle) => {
                             stalled = true;
+                            // Judged by the idle window, not the first-token one.
+                            too_soon = false;
                             stall_text("the answer stopped", timeouts.idle.as_secs(), cand)
                         }
                         Err(ReadFailure::Deadline) => "overall deadline reached while the answer was streaming".into(),
                         Err(ReadFailure::Transport(e)) => format!("the stream broke: {e}"),
                         Err(ReadFailure::Truncated) => "the stream ended before the answer was complete".into(),
-                        Err(ReadFailure::Backend(m)) => format!("the backend reported an error mid-answer: {}", crate::text::clip(&m, 200)),
+                        Err(ReadFailure::Backend(m)) => format!("the backend reported an error mid-answer: {}", crate::text::clip(said.shown(&m), 200)),
                     }
                 } else {
                     // Read whole, then parsed: reqwest's json() reports a body
@@ -787,20 +831,22 @@ where
                     format!("the node agent is restarting (retry after {}s)", w.as_secs())
                 } else if is_busy_reply(status.as_u16(), &text) {
                     busy = true;
-                    busy_text(&text, cand)
+                    busy_text(said.shown(&text), cand)
                 } else {
                     if !door_lost && !coordinator::is_retryable_llm_http_error(status.as_u16(), &text) {
                         let st = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-                        return Err(RawChatError::upstream(st, &text, &cand.model, &cand.url));
+                        return Err(RawChatError::upstream(st, said.shown(&text), &cand.model, &cand.url));
                     }
-                    format!("HTTP {status}: {}", crate::text::clip(&text, 200))
+                    format!("HTTP {status}: {}", crate::text::clip(said.shown(&text), 200))
                 }
             }
         };
         all_stalled &= stalled;
         all_busy &= busy;
         all_restarting &= restarting.is_some();
-        if stalled {
+        // Only a stall is excused: a backend that is down is reported as ever.
+        let too_soon = stalled && too_soon;
+        if stalled && !too_soon {
             // Demote it for the next requests too, not only this one.
             classes::note_stall(&cand.url, &cand.backend);
         }
@@ -861,14 +907,16 @@ where
                 tracing::info!(class, busy_node = %cand.node_id, next_node = %next.node_id, next_model = %next.model, "raw_chat_busy_moved_on");
             } else if guard.may_retry(tried) {
                 tracing::info!(class, failed_node = %cand.node_id, next_node = %next.node_id, next_model = %next.model, "raw_chat_failover");
-                on_failover(
-                    cand.url.clone(),
-                    format!(
-                        "class {class}: failed {}/{} at {}; reason: {failure}; next {}/{} ({}) at {}",
-                        cand.node_id, cand.backend, cand.url, next.node_id, next.backend, next.model, next.url
-                    ),
-                )
-                .await;
+                if !too_soon {
+                    on_failover(
+                        cand.url.clone(),
+                        format!(
+                            "class {class}: failed {}/{} at {}; reason: {failure}; next {}/{} ({}) at {}",
+                            cand.node_id, cand.backend, cand.url, next.node_id, next.backend, next.model, next.url
+                        ),
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -921,7 +969,27 @@ pub async fn send_with_failover<F>(
 where
     F: FnMut(&Candidate) -> (String, Value),
 {
-    send_with_failover_pinned(state, class, candidates, stream, source, actor, false, chat_affinity::Note::NONE, build).await
+    send_with_failover_pinned(state, class, candidates, stream, source, actor, false, chat_affinity::Note::NONE, FIRST_TOKEN_TIMEOUT, build).await
+}
+
+/// [`send_with_failover`] for a non-streaming caller with less time than
+/// [`FIRST_TOKEN_TIMEOUT`] allows for: a candidate silent for `first_token`
+/// is left and the next one is asked. It counts as stalled for other requests
+/// too from [`Timeouts::stall_counts_from`] up. The last candidate is still
+/// waited on; the caller ends the call at its own deadline.
+pub(crate) async fn send_with_failover_within<F>(
+    state: &AppState,
+    class: &str,
+    candidates: &[Candidate],
+    source: &'static str,
+    actor: UsageActor,
+    first_token: Duration,
+    build: F,
+) -> Result<Outcome, RawChatError>
+where
+    F: FnMut(&Candidate) -> (String, Value),
+{
+    send_with_failover_pinned(state, class, candidates, false, source, actor, false, chat_affinity::Note::NONE, first_token, build).await
 }
 
 /// Whether this call's key is set to refuse an over-long prompt: a service
@@ -985,7 +1053,8 @@ where
 /// that is not strictly pinned goes through the expected-wait rule first:
 /// the candidates it may already use are dropped or reordered, never added
 /// to, and nothing that can answer within a minute is a 503 with
-/// Retry-After and a reason the caller can read.
+/// Retry-After and a reason the caller can read. `first_token` is the silence
+/// after which a non-streaming request moves on ([`Timeouts::first_token`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_with_failover_pinned<F>(
     state: &AppState,
@@ -996,6 +1065,7 @@ pub async fn send_with_failover_pinned<F>(
     actor: UsageActor,
     strict: bool,
     affinity: chat_affinity::Note,
+    first_token: Duration,
     build: F,
 ) -> Result<Outcome, RawChatError>
 where
@@ -1093,7 +1163,8 @@ where
     };
     let deadline = Instant::now() + OVERALL_DEADLINE;
     let client = crate::tls::failover_client();
-    let mut ok = failover_core(&client, class, candidates, stream, Timeouts::PRODUCTION, deadline, retry_first, build, move |url, detail| {
+    let timeouts = Timeouts { first_token, ..Timeouts::PRODUCTION };
+    let mut ok = failover_core(&client, class, candidates, stream, timeouts, deadline, retry_first, build, move |url, detail| {
         Box::pin(async move {
             crate::operator_alert::send_operator_alert_detached_with(
                 state,
@@ -1102,7 +1173,7 @@ where
             )
             .await;
         })
-    })
+    }, BackendText::for_source(source))
     .await?;
 
     ok.guard._admission = admission;
@@ -1258,7 +1329,7 @@ pub async fn chat_completions_with(
         body["stream_options"] = json!({"include_usage": true});
     }
     let template = body.clone();
-    let outcome = send_with_failover_pinned(state, &class, &cands, stream, source, actor, pin.strict, affinity, |cand| {
+    let outcome = send_with_failover_pinned(state, &class, &cands, stream, source, actor, pin.strict, affinity, FIRST_TOKEN_TIMEOUT, |cand| {
         let mut b = template.clone();
         b["model"] = json!(cand.model);
         adjust(&mut b, cand);
@@ -2187,13 +2258,22 @@ mod tests {
     }
 
     /// Short windows so the tests run in a fraction of a second.
-    const FAST: Timeouts =
-        Timeouts { header: Duration::from_millis(250), first_token: Duration::from_millis(250), idle: Duration::from_millis(250) };
+    /// Every stall counts, however short the window.
+    const FAST: Timeouts = Timeouts {
+        header: Duration::from_millis(250),
+        first_token: Duration::from_millis(250),
+        idle: Duration::from_millis(250),
+        stall_counts_from: Duration::ZERO,
+    };
 
     /// For a test that asserts something happens well BEFORE a window: long
     /// enough that "waited the window" and "a loaded box" cannot overlap.
-    const BUSY_WINDOW: Timeouts =
-        Timeouts { header: Duration::from_secs(5), first_token: Duration::from_secs(5), idle: Duration::from_secs(5) };
+    const BUSY_WINDOW: Timeouts = Timeouts {
+        header: Duration::from_secs(5),
+        first_token: Duration::from_secs(5),
+        idle: Duration::from_secs(5),
+        stall_counts_from: Duration::ZERO,
+    };
 
     type Alerts = Arc<Mutex<Vec<(String, String)>>>;
 
@@ -2228,6 +2308,7 @@ mod tests {
                 sink.lock().unwrap().push((url, detail));
                 Box::pin(async {})
             },
+            BackendText::Quote,
         )
         .await;
         (r, alerts)
@@ -2292,6 +2373,16 @@ mod tests {
         assert_eq!(r.err().unwrap().status, StatusCode::BAD_GATEWAY);
     }
 
+    /// A decision call never quotes what a backend said; the callers that
+    /// always did still do.
+    #[test]
+    fn only_a_decision_call_withholds_the_backends_text() {
+        assert_eq!(BackendText::for_source(crate::routes::decisions::SOURCE).shown("words"), WITHHELD);
+        for s in ["external", "v1", "api", "batch"] {
+            assert_eq!(BackendText::for_source(s).shown("words"), "words", "{s}");
+        }
+    }
+
     #[test]
     fn a_busy_reply_is_a_503_that_names_backend_busy() {
         assert!(is_busy_reply(503, r#"{"error":{"code":"backend_busy","message":"m"}}"#));
@@ -2324,6 +2415,40 @@ mod tests {
             assert!(detail.contains("no token") || detail.contains("no response"), "{detail}");
             assert!(detail.contains("noo cluster restart-backends node-a noo-vllm"), "names the node and container: {detail}");
         }
+    }
+
+    /// Silence in a first-token window shorter than `stall_counts_from` moves
+    /// this call on and nothing more: no demotion, no alert. A window of just
+    /// that length counts, as does any other failure in a short one.
+    #[tokio::test]
+    async fn a_short_windows_silence_moves_only_this_call_on() {
+        let short = Timeouts { stall_counts_from: FAST.first_token + Duration::from_millis(1), ..FAST };
+        let enough = Timeouts { stall_counts_from: FAST.first_token, ..FAST };
+        for (name, first, window, counts) in [
+            ("silent, short", Fake::Silent, short, false),
+            ("headers only, short", Fake::HeadersOnly, short, false),
+            ("silent, long enough", Fake::Silent, enough, true),
+            ("headers only, long enough", Fake::HeadersOnly, enough, true),
+            ("stopped mid-answer, short", Fake::DiesMidAnswer, short, true),
+        ] {
+            let quiet = fake_backend(first).await;
+            let healthy = fake_backend(Fake::Answer("from the second")).await;
+            let cands = [cand("node-a", "vllm", "m1", &quiet.url), cand("node-b", "ollama", "m2", &healthy.url)];
+            let (r, alerts) = run(&cands, false, window).await;
+            assert_eq!(json_of(r).0, 1, "{name}: the second candidate answered");
+            assert_eq!(quiet.seen.lock().unwrap().len(), 1, "{name}: asked once in this call");
+            assert_eq!(classes::recently_stalled(&quiet.url, "vllm"), counts, "{name}: demoted");
+            assert_eq!(alerts.lock().unwrap().len(), usize::from(counts), "{name}: alerts");
+        }
+        // A backend that failed outright is reported whatever the window.
+        let down = fake_backend(Fake::FailsFirst("never")).await;
+        let healthy = fake_backend(Fake::Answer("from the second")).await;
+        let (r, alerts) = run(&[cand("node-a", "vllm", "m1", &down.url), cand("node-b", "ollama", "m2", &healthy.url)], false, short).await;
+        assert_eq!(json_of(r).0, 1);
+        assert_eq!(alerts.lock().unwrap().len(), 1);
+        // The chat routes' own window is well past the limit.
+        assert_eq!(Timeouts::PRODUCTION.stall_counts_from, Duration::from_secs(5));
+        assert!(Timeouts::PRODUCTION.first_token >= Timeouts::PRODUCTION.stall_counts_from);
     }
 
     /// 2026-10-19: every external chat to node-mac (the only live chat-default
@@ -2546,6 +2671,7 @@ mod tests {
             Instant::now() + Duration::from_secs(20), Some(Duration::from_millis(100)),
             |c| (CHAT_PATH.to_string(), json!({"model": c.model, "n": 2, "messages": [{"role":"user","content":"hi"}]})),
             |_, _| Box::pin(async {}),
+            BackendText::Quote,
         )
         .await;
         let (_, data) = json_of(r);
@@ -2719,7 +2845,7 @@ mod num_ctx_tests {
         let f = crate::test_src::fn_body(&code, "pub async fn send_with_failover_pinned");
         let ask = f.find("crate::chat_context::num_ctx_for_node(state, &c.node_id, &c.backend, &c.model).await").expect("resolves per candidate");
         let stamp = f.find("with_num_ctx(&path, &mut body, n);").expect("stamps the built body");
-        let core = f.find("failover_core(&client, class, candidates, stream, Timeouts::PRODUCTION, deadline, retry_first, build,").expect("hands the wrapped builder over");
+        let core = f.find("failover_core(&client, class, candidates, stream, timeouts, deadline, retry_first, build,").expect("hands the wrapped builder over");
         assert!(ask < stamp && stamp < core, "{f}");
     }
 }

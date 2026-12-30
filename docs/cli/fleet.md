@@ -505,9 +505,10 @@ missing is judged at once.
 
 **Purposes.** Stack services name a purpose instead of a model:
 trellion's answers and ingestion send `knowledge`, conversation
-extraction sends `graph`. `class list` shows them as `(purpose)` aliases.
-Undeclared, a purpose means `chat-default` (any live chat node) and is not
-a fallback. To prefer a model for one, point the purpose at it; the mesh
+extraction sends `graph`, a decision call that names no model `decision`.
+`class list` shows them as `(purpose)` aliases. Undeclared, a purpose means
+`chat-default` (any live chat node) and is not a fallback (a decision's own
+answer does label it one). To prefer a model for one, point the purpose at it; the mesh
 still answers behind it when that model cannot:
 
 ```sh
@@ -1378,7 +1379,7 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo cluster class list` | — | Show the model classes consumers may send as `model`, with candidate placement and health |
 | `noo cluster class set` | `<class> <node>/<backend>[=<model>]... [--degraded <node>/<backend>[=<model>]]... [--alias <name>]... [--pool]` | Declare a model class: failover order, or --pool to share the load; --degraded ones last |
 | `noo cluster class unset` | `<class>` | Forget a declared model class and its aliases; the derived class of its model takes over |
-| `noo cluster prefer` | `[<purpose> <model\|class> \| <purpose> --clear]` | Show or set which model a stack purpose (knowledge, graph) tries first |
+| `noo cluster prefer` | `[<purpose> <model\|class> \| <purpose> --clear]` | Show or set which model a stack purpose (knowledge, graph, decision) tries first |
 | `noo cluster embedding-space list` | — | Show each embedding space, its model and the nodes serving it |
 | `noo cluster embedding-space set` | `<space> <model> [--dims <n>]` | Declare an embedding space: a purpose bound to one embedding model |
 | `noo cluster embedding-space unset` | `<space>` | Forget an embedding space; the default (knowledge) cannot be removed |

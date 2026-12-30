@@ -115,11 +115,13 @@ pub const BUILTIN_ALIASES: [&str; 2] = ["default", "auto"];
 /// of a model name, so which model serves that purpose is a preference in
 /// the DB, not a value in the caller's env. trellion's answers and page
 /// extraction send `knowledge`; the worker's conversation (temporal)
-/// extraction sends `graph`. Undeclared, each one means [`CHAT_DEFAULT`]
-/// (the whole mesh) and is NOT a fallback: no preference was unmet. Unlike
-/// the built-ins they may be declared (`noo cluster class set <class> …
+/// extraction sends `graph`; a decision call that names no model sends
+/// `decision`. Undeclared, each one means [`CHAT_DEFAULT`] (the whole mesh)
+/// and is NOT a fallback here: no preference was unmet (the decision route
+/// itself labels an undeclared `decision` as one in its answer). Unlike the
+/// built-ins they may be declared (`noo cluster class set <class> …
 /// --alias knowledge`), and the declaration wins.
-pub const PURPOSE_ALIASES: [&str; 2] = ["knowledge", "graph"];
+pub const PURPOSE_ALIASES: [&str; 3] = ["knowledge", "graph", "decision"];
 
 /// The node agent's heartbeat cadence (node-agent-go `config.HeartbeatInterval`
 /// default, seconds). A record older than twice this is a node the gateway
@@ -3485,6 +3487,8 @@ mod tests {
         assert!(sel.candidates[1].rank.starts_with("fallback,"), "{:?}", sel.candidates[1]);
         // `graph` is still undeclared: the mesh, best node first.
         assert_eq!(first_node(&select_with(&t, Some("graph"), None, false, &|_| false, &idle, &fresh).unwrap()), "node-mac");
+        // The class of a decision call that names none is one of the purposes.
+        assert!(PURPOSE_ALIASES.contains(&crate::decision::DEFAULT_CLASS));
         // Purposes are declarable (the built-ins are not).
         assert!(valid_name("knowledge").is_ok());
     }

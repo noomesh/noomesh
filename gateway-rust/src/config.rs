@@ -687,6 +687,12 @@ pub struct InferenceConfig {
     /// 8; zero turns batch inference off. Read at startup.
     #[serde(default)]
     pub batch_slots: Option<u16>,
+    /// Decision items that may be with a model at once on this gateway, all
+    /// decision calls together (`POST /api/inference/decisions`). Unset is 4;
+    /// zero turns the decision kind off. Items skip chat admission
+    /// (`chat_slots`) and count toward the chat engines' load. Read at startup.
+    #[serde(default)]
+    pub decision_slots: Option<u16>,
     /// How long, in seconds, a caller (by its `user`, else by its prompt's
     /// leading messages) stays tied to the engine that last served it (chat
     /// caller affinity). Unset is 600; zero turns the feature off. Read per
@@ -724,6 +730,11 @@ impl InferenceConfig {
     /// The batch gate's slot count: the configured value, else the default.
     pub fn batch_slots(&self) -> usize {
         self.batch_slots.map(usize::from).unwrap_or(crate::inference_batch::DEFAULT_BATCH_SLOTS)
+    }
+
+    /// The decision items in flight at once: the configured value, else the default.
+    pub fn decision_slots(&self) -> usize {
+        self.decision_slots.map(usize::from).unwrap_or(crate::routes::decisions::DEFAULT_SLOTS)
     }
 }
 

@@ -449,6 +449,13 @@ pub async fn num_ctx_for_node(state: &crate::state::AppState, node_id: &str, bac
     next.sticky.map(|s| s.tokens)
 }
 
+/// Hold a decided context for (node, model), for a test with no node records.
+#[cfg(test)]
+pub(crate) fn hold_for_test(node_id: &str, model: &str, tokens: u64) {
+    let now = Held { sticky: Some(Sticky { tokens, declared: tokens }), at: std::time::Instant::now(), failed: false };
+    held().insert((node_id.to_string(), model.to_string()), now);
+}
+
 /// The node a backend URL belongs to, mapped as dispatch maps one
 /// (`coordinator::resolve_node_id`), held like the decision.
 async fn node_of_url(state: &crate::state::AppState, url: &str) -> Option<String> {
