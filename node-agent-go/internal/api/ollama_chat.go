@@ -643,7 +643,12 @@ func (g *reservedTokenGuard) feed(content string, done bool) bool {
 
 // streamOllamaChat relays an /api/chat NDJSON stream as OpenAI SSE, one
 // flush per line, so the first token reaches the caller when Ollama emits
-// it. The stream ends with `data: [DONE]`.
+// it. The closing `data: [DONE]` is written only for a stream that ended:
+// Ollama's final `done` object was relayed, or an error event took its
+// place. A stream that stops short of that (the request was cancelled, or
+// the upstream closed or failed before `done`) ends without the closing
+// frame, so its reader can tell it from a complete answer; an upstream read
+// failure is also said as an error event.
 func streamOllamaChat(ctx context.Context, w http.ResponseWriter, body io.Reader, c *ollamaChunker) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -659,6 +664,7 @@ func streamOllamaChat(ctx context.Context, w http.ResponseWriter, body io.Reader
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64<<10), 16<<20)
 	var guard reservedTokenGuard
+	ended := false
 	for sc.Scan() {
 		if ctx.Err() != nil {
 			return
@@ -676,6 +682,7 @@ func streamOllamaChat(ctx context.Context, w http.ResponseWriter, body io.Reader
 			e, _ := json.Marshal(map[string]any{"error": map[string]any{"message": reply.Error, "type": "node_agent_proxy_error", "code": "backend_error"}})
 			fmt.Fprintf(w, "data: %s\n\n", e)
 			flush()
+			ended = true
 			break
 		}
 		if len(reply.Message.ToolCalls) == 0 && guard.feed(reply.Message.Content, reply.Done) {
@@ -683,6 +690,7 @@ func streamOllamaChat(ctx context.Context, w http.ResponseWriter, body io.Reader
 			e, _ := json.Marshal(map[string]any{"error": map[string]any{"message": badOutputMessage, "type": "node_agent_proxy_error", "code": "bad_output", "status": 502}})
 			fmt.Fprintf(w, "data: %s\n\n", e)
 			flush()
+			ended = true
 			break
 		}
 		for _, ch := range c.chunks(&reply) {
@@ -694,11 +702,22 @@ func streamOllamaChat(ctx context.Context, w http.ResponseWriter, body io.Reader
 		}
 		flush()
 		if reply.Done {
+			ended = true
 			break
 		}
 	}
-	if err := sc.Err(); err != nil && ctx.Err() == nil {
+	if !ended {
+		if ctx.Err() != nil {
+			return
+		}
+		err := sc.Err()
 		slog.Warn("inference proxy: /api/chat stream ended early", "error", err)
+		if err != nil {
+			e, _ := json.Marshal(map[string]any{"error": map[string]any{"message": "the backend's stream ended before the answer was complete: " + err.Error(), "type": "node_agent_proxy_error", "code": "backend_error"}})
+			fmt.Fprintf(w, "data: %s\n\n", e)
+			flush()
+		}
+		return
 	}
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	flush()
