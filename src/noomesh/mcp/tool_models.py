@@ -214,12 +214,8 @@ class ToolDef(BaseModel):
         """
         if isinstance(data, str):
             return data
-        try:
-            from .. import json_fast as json
-            return json.dumps(data, default=str, indent=2)
-        except ImportError:
-            import json
-            return json.dumps(data, default=str, indent=2)
+        from .. import json_fast as json
+        return json.dumps(data, default=str, indent=2)
 
     @classmethod
     def to_tool_schema(cls) -> Dict[str, Any]:
