@@ -290,9 +290,52 @@ noo security pki rotate-all --warn-days 30 --new-days 90
 ```
 
 `status` lists every cert under the PKI dir with expiry, days left and
-`OK` / `EXPIRING SOON` / `EXPIRED`. `rotate-all` **never touches the
-CA**: it scans, confirms, backs up to `pki/.rotate-backup-<ts>`,
-re-issues every leaf expiring within `--warn-days`, delivers node certs
+`OK` / `EXPIRING SOON` / `EXPIRED`. `rotate-all` re-issues leaves only:
+the gateway's, the nodes' and the services'. It never re-issues the CA, an
+add-on's own certificates (`addons/`), or a node's **birth certificate**
+(`nodes/<node>/birth.crt`), which is not a leaf: it is a self-signed copy of
+`/etc/noo/birth.crt` on the controller. The list you confirm is what will be
+re-issued; anything else inside the window is on one line, `not rotated by
+this command: …` (`not_rotated` in `--json`, where `expiring` is everything
+inside the window; `renewed_by` maps an add-on's certificate to the command
+that renews it). If the controller's copy differs from
+`/etc/noo/birth.crt`, `rotate-all` sets it back to that file, and removes the
+`birth.key` beside it when that key belongs to the CA-issued certificate
+being replaced; this needs no confirmation of its own, and runs without any
+when there is nothing to rotate. It prints what it changed; `--json` has
+`birth_cert_restored`, `birth_key_removed` and, only when the copy could not
+be set, `birth_cert_error`. To put every one of the mesh's own leaves on one
+expiry date, use a wide window: `--warn-days 36500`.
+
+**An add-on's certificates** (`addons/<addon>/`) are re-issued by
+`noo stack start`, `noo stack restart` and `noo stack rebuild` when 30 days or
+fewer are left and the add-on is enabled; there is no early renewal.
+`noo stack start` recreates an add-on's services when its certificate changed;
+`noo stack restart` does so only with `--force`. When `noo cluster verify`
+names one, run:
+
+```sh
+noo stack restart <addon> --force   # recreates that add-on's services only
+noo security pki status             # shows the new expiry
+```
+
+Run every command the row prints: one start, restart or rebuild renews the due
+certificates of every enabled add-on, but each add-on's services use a renewed
+certificate only after they are recreated. Three cases differ:
+
+- An add-on that was only provisioned: run its
+  `noo addons enable <addon> --provision-only` command again. It re-issues the
+  add-on's database client certificate when 30 days or fewer are left.
+- An add-on that is switched off: its certificates are renewed once it is on
+  again.
+- A certificate the add-on's bundle no longer declares: no command renews it,
+  and it stays listed.
+
+What an add-on declares to get a certificate:
+[Declaring runtime inputs](../development/addons.md#declaring-runtime-inputs).
+
+`rotate-all` scans, confirms, backs up to `pki/.rotate-backup-<ts>`,
+re-issues the mesh's own leaves expiring within `--warn-days`, delivers node certs
 on the pull rail (no fallback — a node with no birth cert on record must
 be re-enrolled first), restarts the consumers with the
 gateway last (a model backend's TLS door sidecar, `stunnel-<backend>`,
@@ -341,9 +384,11 @@ machine. `pki rotate-ca` runs the same wait but only warns
 `rotate-all`, `cluster verify`) skip the dot-directories of the PKI dir
 (`.rotate-backup-*`, `.forgotten-*`). A node that did not take its cert makes the
 exit code 1 too; `--no-deliver`/`--no-reload` skip those steps and say
-so. Nothing expiring prints `no certificates expiring within N days`.
+so. Nothing expiring prints `no certificates expiring within N days`;
+when only certificates it does not re-issue are inside the window, it prints
+`no certificates to rotate within N days` and names them. Both exit 0.
 Leaf rotation also runs unattended from the `cert_auto_rotate` autonomy
-location when enabled.
+rule once it is live: `noo autonomy live cert_auto_rotate`.
 
 **Door sidecars reload in place.** Only the sidecar of a model backend
 door (`stunnel-ollama`, `-ollama-embed`, `-ollama-embed-cpu`, `-llamacpp`,
@@ -400,9 +445,13 @@ confirmation, before the backup: if it cannot be asked, nothing is changed.
 
 ```sh
 noo security pki rotate-ca                 # mint the next CA, transition every node, promote
-noo security pki status                    # every leaf now chains to the new CA
+noo stack restart <addon> --force          # each add-on: its leaves are re-issued under the new CA
 noo security pki rotate-ca --retire-old    # later: drop the old CA from every anchor
+noo stack restart <addon> --force          # each add-on once more: it takes the single-CA file
 ```
+
+These commands and an add-on's start verify certificates with `openssl`, so
+the controller needs it installed.
 
 `rotate-ca` mints the next CA into `pki/ca-next`, then for each remote
 node re-issues its leaf under the new CA and ships a transition bundle
@@ -410,8 +459,36 @@ whose anchor is the new **and** old CA concatenated, signed with the old
 key so the node's current anchor verifies it. Only when **every** node
 has landed does it promote locally (new key in, old pair backed up, local
 leaves re-issued, consumers reloaded); any node failing means nothing
-promotes and you re-run. `--retire-old` is a separate, later step that
-ships a new-only anchor once every leaf on disk chains to the new CA.
+promotes and you re-run.
+
+An add-on's leaves (`pki/addons/<addon>/`) are re-issued when the add-on
+starts, so `rotate-ca` lists them (`--json`: `addon_leaves_on_old_ca`, and
+`addon_leaves_check_error`, the reason when they could not be checked and all
+are listed). Restart every add-on with `noo stack restart <addon> --force`: a
+running add-on uses its new certificate only after it is recreated.
+
+`--retire-old` is a separate, later step that ships a new-only anchor once
+every leaf on disk, the add-ons' included, chains to the new CA. Until then
+it refuses (code `stragglers`) and names each leaf, with the restart command
+for an add-on's; `--json` adds `leaves` and `addon_leaves` (`leaf`, `addon`,
+`command`; the last two are `null` when the path names no add-on). When the
+leaves cannot be checked at all, the code is `ca_check` and the message says
+why. For the add-on leaves it names:
+
+- each is re-issued when its add-on starts;
+- for an add-on that was only provisioned, run
+  `noo addons enable <addon> --provision-only`;
+- for an add-on that is off and was not only provisioned, or a certificate its
+  bundle no longer declares, remove that `.crt` and its `.key` under
+  `<pki dir>/addons/<addon>/`: an add-on that needs one gets a new one at its
+  start.
+
+After `--retire-old`, restart every add-on with `--force` once more: each
+takes the single-CA file when it is recreated. For an add-on that was only
+provisioned, run `noo addons enable <addon> --provision-only` again.
+
+A node's birth certificate is self-signed, not a leaf: neither step re-issues
+it or waits for it.
 Both steps ask for confirmation. If a CA changed outside that path (a
 re-onboard, for instance) and remote agents are crash-looping on
 `certificate signed by unknown authority`, `noo security pki push-nodes`

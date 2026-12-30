@@ -235,7 +235,9 @@ class ClusterCA:
         if rel.parts[0] == "gateway":
             return "gateway"
         if rel.parts[0] == "nodes":
-            return "node"
+            # nodes/<node>/birth.crt: the node's own identity, not a leaf of
+            # this CA (noo-cli/src/pki.rs role_of has the same rule).
+            return "birth" if len(rel.parts) == 3 and rel.name == "birth.crt" else "node"
         if rel.parts[0] == "services":
             return "service"
         return "ca" if cert_path.name == "ca.crt" else "other"
@@ -266,10 +268,10 @@ class ClusterCA:
 
     def rotate_all_expiring(self, warn_days: int = 30, new_days: int = _DEFAULT_DAYS) -> list[dict]:
         """Re-issue every expiring LEAF cert, preserving its subject and
-        SANs. The CA itself is never rotated here."""
+        SANs. The CA itself and a birth certificate are never rotated here."""
         results: list[dict] = []
         for info in self.get_expiring_certs(warn_days=warn_days):
-            if info["role"] in ("ca", "other"):
+            if info["role"] in ("ca", "birth", "other"):
                 continue
             cert_path = Path(info["path"])
             entry = {"name": info["name"], "role": info["role"], "status": "rotated"}

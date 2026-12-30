@@ -350,7 +350,7 @@ async fn main() -> Result<()> {
     // the window the legacy-lane counters are counted over.
     let _ = legacy_lanes::process_start_unix();
     // Install rustls crypto provider BEFORE any TLS connections
-    rustls::crypto::aws_lc_rs::default_provider()
+    (*tls::provider()).clone()
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
@@ -424,6 +424,13 @@ async fn main() -> Result<()> {
     // gateway has no plaintext listener (below), so a process that cannot
     // bind TLS must not touch the database first and die later.
     if let Err(e) = tls::require_server_material() {
+        tracing::error!("{e}");
+        return Err(e);
+    }
+    // The files are there; the cluster clients must also be buildable from
+    // them (CA, node pin, client certificate), or this gateway could not
+    // identify a node or itself to one.
+    if let Err(e) = tls::require_cluster_client_material() {
         tracing::error!("{e}");
         return Err(e);
     }

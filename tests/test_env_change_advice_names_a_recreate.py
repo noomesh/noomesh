@@ -28,7 +28,26 @@ CLI = REPO / "noo-cli/src"
 
 # The sentence that means "this changed a value a container holds in its env".
 ENV_CHANGE = re.compile(r"env change|environment change|hold the old value", re.I)
-PLAIN_RESTART = re.compile(r"noo stack restart(?!\s*--force)")
+# Only service names, or a `<placeholder>` for one, may stand before `--force`.
+PLAIN_RESTART = re.compile(r"noo stack restart(?!(?:\s+(?:<[a-z][a-z0-9_-]*>|[a-z][a-z0-9_-]*))*\s+--force)")
+
+
+def test_a_restart_that_names_services_and_then_force_is_a_recreate():
+    for plain in (
+        "noo stack restart",
+        "noo stack restart <addon>",
+        "noo stack restart rhaddon",
+        "`noo stack restart rhaddon`, then `--force`",
+        "noo stack restart rhaddon; --force",
+    ):
+        assert PLAIN_RESTART.search(plain), plain
+    for recreate in (
+        "noo stack restart --force",
+        "noo stack restart <addon> --force",
+        "noo stack restart rhaddon --force",
+        "noo stack restart rhaddon rhaddon-two --force",
+    ):
+        assert not PLAIN_RESTART.search(recreate), recreate
 
 
 def test_no_env_change_advice_recommends_a_plain_restart():

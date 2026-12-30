@@ -8,8 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -27,7 +27,8 @@ import (
 // `docker system df -v`). This rung removes an image ONLY when all of:
 //
 //  1. it is OURS: every one of its tags and repo digests is under a
-//     namespace the keep file names (the registries our locks pin from).
+//     namespace the keep file names (the registries our locks pin from) and
+//     that, on a controller, is the install's own (own_namespaces.go).
 //     An image with any foreign name — the operator's ollama/ollama:latest,
 //     a trading image, a local build — is never a candidate. An image with
 //     no tag and no digest is rung 1's, not this one's.
@@ -79,22 +80,55 @@ var (
 	imageIDRe   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
-// loadKeepFile reads and validates the keep file. Any doubt is an error, and
-// an error skips the rung.
-// resolveKeepArg turns `keep=spool` into this hostd's own spool's keep file.
-// The controller's gateway sees the spool only through its container mount
-// (/var/run/noo-spool), so it cannot name the host path; the token lets it
-// say "the keep file beside the commands" without one. Anything else is
-// passed through for loadKeepFile to judge (absolute path to image-keep.json
-// only). With no spool known, the bare token stays and is refused as not
-// absolute, so the rung skips with the reason.
-func resolveKeepArg(v, spool string) string {
-	if v == "spool" && spool != "" {
-		return filepath.Join(spool, imageKeepBasename)
+// maxImageKeepBytes bounds the keep file and each source it names. Real ones
+// are tens of kilobytes (an entry per kept image).
+const maxImageKeepBytes = 4 << 20
+
+// resolveKeepArg returns the one keep file a request may use: image-keep.json
+// in this hostd's own spool, in both modes. A request says so with
+// `keep=spool` (the controller's gateway sees the spool only through its
+// container mount, /var/run/noo-spool, so it cannot name the host path) or
+// with that file's own path, as a node's agent does. Any other value is an
+// error. The path returned is always built from spool, never from v.
+func resolveKeepArg(v, spool string) (string, error) {
+	if spool == "" {
+		return "", fmt.Errorf("keep=%q refused: this hostd has no spool", v)
 	}
-	return v
+	own := filepath.Join(spool, imageKeepBasename)
+	if v != "spool" && filepath.Clean(v) != own {
+		return "", fmt.Errorf("keep=%q refused: the only keep file is this hostd's own, %s (keep=spool)", v, own)
+	}
+	return own, nil
 }
 
+// errNodeSources is why a node's keep file that names sources is not used.
+var errNodeSources = errors.New("a node's keep file is judged by its age and names no sources")
+
+// readKeepOrSource returns loadKeepFile's reader. Both the keep file and a
+// source it names must be a regular file of at most maxImageKeepBytes. The
+// keep file is read through the spool's directory descriptor and no link is
+// followed, and it must come from one of its writers (keepWriters); a source is
+// read by its path, which may pass through one (an install's lock or image
+// store may live elsewhere).
+//
+// On a node no source is read: the agent there writes max_age_seconds and
+// never sources, so a file that has them is not the agent's and the rung is
+// skipped.
+func readKeepOrSource(mode, keepPath string) func(string) ([]byte, error) {
+	return func(p string) ([]byte, error) {
+		if p == keepPath {
+			dir, name := splitSpoolPath(p)
+			return spoolReadRequest(dir, name, mode, keepWriters, maxImageKeepBytes)
+		}
+		if mode == ModeWorker {
+			return nil, errNodeSources
+		}
+		return readRegularFile(p, maxImageKeepBytes)
+	}
+}
+
+// loadKeepFile reads and validates the keep file. Any doubt is an error, and
+// an error skips the rung.
 func loadKeepFile(path string, now time.Time, readFile func(string) ([]byte, error)) (*keepFile, error) {
 	if !filepath.IsAbs(path) || filepath.Base(path) != imageKeepBasename {
 		return nil, fmt.Errorf("keep file %q is not an absolute path to %s", path, imageKeepBasename)
@@ -423,9 +457,13 @@ func (e *Engine) usedImageIDs(ctx context.Context) (map[string]bool, error) {
 // supersededImages runs rung 5: classify, then (live) remove. It returns the
 // compact report line and the bytes it freed (or would free).
 func (e *Engine) supersededImages(ctx context.Context, keepPath string, dryRun bool) (string, int64) {
-	k, err := loadKeepFile(keepPath, time.Now(), os.ReadFile)
+	k, err := loadKeepFile(keepPath, time.Now(), readKeepOrSource(e.Mode, keepPath))
 	if err != nil {
 		return "rung5 superseded images: SKIPPED — " + err.Error(), 0
+	}
+	ignored := e.keepOwnNamespaces(k)
+	if len(k.Namespaces) == 0 {
+		return "rung5 superseded images: SKIPPED — the keep file names no namespace of this install" + ignored, 0
 	}
 	used, err := e.usedImageIDs(ctx)
 	if err != nil {
@@ -457,16 +495,24 @@ func (e *Engine) supersededImages(ctx context.Context, keepPath string, dryRun b
 			refused++
 		}
 	}
-	e.writeImageReport(keepPath, dryRun, verdicts, freed)
+	noReport := ""
+	if err := writeImageReport(filepath.Dir(keepPath), dryRun, verdicts, freed); err != nil {
+		noReport = " — the per-image report was not written: " + err.Error()
+		// Logged too: the result is cut at stderrCap.
+		e.logf("WARN image retention: the per-image report was not written: %v", err)
+	}
 	if dryRun {
-		return fmt.Sprintf("rung5 superseded images: would remove %d (%s), keep %d — per image in %s",
-			countRemove(verdicts), humanBytes(freed), kept, filepath.Join(filepath.Dir(keepPath), imageReportBasename)), freed
+		line := fmt.Sprintf("rung5 superseded images: would remove %d (%s), keep %d", countRemove(verdicts), humanBytes(freed), kept)
+		if noReport != "" {
+			return line + noReport + ignored, freed
+		}
+		return line + " — per image in " + filepath.Join(filepath.Dir(keepPath), imageReportBasename) + ignored, freed
 	}
 	line := fmt.Sprintf("rung5 superseded images: removed %d (%s), kept %d", removed, humanBytes(freed), kept)
 	if refused > 0 {
 		line += fmt.Sprintf(", %d refused by docker", refused)
 	}
-	return line, freed
+	return line + noReport + ignored, freed
 }
 
 func countRemove(vs []imageVerdict) int {
@@ -536,9 +582,12 @@ func firstLine(s string) string {
 	return s
 }
 
-// writeImageReport writes every verdict beside the keep file for the caller
-// (the roll summary, verify) to read. Best effort: the result line stands.
-func (e *Engine) writeImageReport(keepPath string, dryRun bool, vs []imageVerdict, total int64) {
+// writeImageReport writes every verdict into the spool, beside the keep file,
+// for the caller (the roll summary, verify) to read. It goes through
+// spoolWriteFile: the directory opened without following a link, a temp file
+// created exclusively in it, then a rename onto the report's name. The result
+// line stands either way; an error is added to it.
+func writeImageReport(spool string, dryRun bool, vs []imageVerdict, total int64) error {
 	rep := struct {
 		WrittenAt string         `json:"written_at"`
 		DryRun    bool           `json:"dry_run"`
@@ -547,13 +596,9 @@ func (e *Engine) writeImageReport(keepPath string, dryRun bool, vs []imageVerdic
 	}{time.Now().UTC().Format(time.RFC3339), dryRun, total, vs}
 	b, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
-	p := filepath.Join(filepath.Dir(keepPath), imageReportBasename)
-	tmp := p + ".tmp"
-	if os.WriteFile(tmp, b, 0o644) == nil {
-		_ = os.Rename(tmp, p)
-	}
+	return spoolWriteFile(spool, imageReportBasename, b, 0o644)
 }
 
 func humanBytes(n int64) string {

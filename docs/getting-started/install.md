@@ -58,7 +58,7 @@ Requirements: Linux (or WSL2), Docker Engine 28 or newer, Docker Compose v2, 2.3
 the wizard offers to install it: get.docker.com, uses sudo)
 (`docker compose version` must work — Ubuntu's `docker.io` ships without
 it, add `docker-compose-v2` from Ubuntu, or `docker-compose-plugin` from Docker's
-own apt repository, which is newer and preferred), and optionally an NVIDIA GPU. The services run from Docker
+own apt repository, which is newer and preferred), `openssl` (a CA rotation and an add-on's start verify certificates with it), and optionally an NVIDIA GPU. The services run from Docker
 images; nothing Python is needed on the host for the launcher itself (the installer's signature check needs `python3`, OpenSSL 3, or an already-installed `noo`) — the
 `noo` binary you just installed reads `noomesh.yaml` for it (compose_env,
 the add-on map, and the watched-folder/workspace mounts regenerated on

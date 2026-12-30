@@ -86,6 +86,10 @@ type Engine struct {
 	// gpuRecordWarn is the last thing the heartbeat logged about a record it
 	// could not read.
 	gpuRecordWarn string
+
+	// claimSaid is the requests whose failed claim is logged already
+	// (watch.go). Only the scan loop uses it.
+	claimSaid map[string]bool
 }
 
 func (e *Engine) logf(format string, args ...any) {
@@ -310,19 +314,29 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // ── restart / rebuild ──────────────────────────────────────────────────────
 
+// Both act on a container of this install only (own_containers.go).
+
 func opRestart(ctx context.Context, e *Engine, _ string, c *Command) (int, string) {
-	return e.Runner.Run(ctx, e.Root, nil, "docker", "restart", "--", c.Service)
+	id, err := e.ownContainer(ctx, c.Service)
+	if err != nil {
+		return 1, "restart: " + err.Error() + "; nothing was restarted"
+	}
+	return e.Runner.Run(ctx, e.Root, nil, "docker", "restart", "--", id)
 }
 
 // opRebuild is stop-then-start, not `docker restart`. The distinction is real:
 // a container recreated by compose with a new image needs a full stop/start to
 // pick it up, and `restart` on some Docker versions short-circuits.
 func opRebuild(ctx context.Context, e *Engine, _ string, c *Command) (int, string) {
-	rc, stderr := e.Runner.Run(ctx, e.Root, nil, "docker", "stop", "--", c.Service)
+	id, err := e.ownContainer(ctx, c.Service)
+	if err != nil {
+		return 1, "rebuild: " + err.Error() + "; nothing was stopped"
+	}
+	rc, stderr := e.Runner.Run(ctx, e.Root, nil, "docker", "stop", "--", id)
 	if rc != 0 {
 		return rc, stderr
 	}
-	return e.Runner.Run(ctx, e.Root, nil, "docker", "start", "--", c.Service)
+	return e.Runner.Run(ctx, e.Root, nil, "docker", "start", "--", id)
 }
 
 // ── backup ─────────────────────────────────────────────────────────────────
@@ -522,8 +536,9 @@ func isExecutable(p string) bool {
 // rebuildArgRe is the allowlist for stack-rebuild arguments. Anything outside
 // it aborts the op rather than being dropped: silently ignoring an argument
 // means running a DIFFERENT rebuild than the caller asked for, and reporting
-// success for it.
-var rebuildArgRe = regexp.MustCompile(`^(--quick|--no-cache|[a-z0-9._-]+)$`)
+// success for it. The two options are the ones `noo stack rebuild --background`
+// sends; any other word is a service name, which starts with a letter or digit.
+var rebuildArgRe = regexp.MustCompile(`^(--quick|--no-cache|[a-z0-9][a-z0-9._-]*)$`)
 
 // opStackRebuild runs the full-stack rebuild detached.
 //
@@ -601,6 +616,9 @@ func (e *Engine) runRebuildScript(ctx context.Context, logPath string, args []st
 // stack-rebuild's: here the safe default is dry_run=true, so a malformed
 // argument degrades to previewing instead of deleting. Erroring out on a
 // mangled watermark, by contrast, would leave a filling disk unattended.
+//
+// keep= is the exception: it names a file, and only the spool's own is
+// accepted (resolveKeepArg), whether or not the run is a dry one.
 func opDiskReclaim(ctx context.Context, e *Engine, _ string, c *Command) (int, string) {
 	dryRun := true
 	watermark := 85
@@ -623,9 +641,15 @@ func opDiskReclaim(ctx context.Context, e *Engine, _ string, c *Command) (int, s
 				capBytes = v
 			}
 		case strings.HasPrefix(a, "keep="):
-			// Rung 5's keep file; loadKeepFile refuses anything but an
-			// absolute path to image-keep.json.
-			keepPath = resolveKeepArg(strings.TrimPrefix(a, "keep="), e.Spool)
+			// Rung 5's keep file is the spool's own. The one argument
+			// that refuses the request: nothing has been read, run or
+			// written yet. Every keep= in a request must name it, so
+			// neither the first nor the last of several wins.
+			p, err := resolveKeepArg(strings.TrimPrefix(a, "keep="), e.Spool)
+			if err != nil {
+				return 1, "disk-reclaim: " + err.Error() + "; nothing was done"
+			}
+			keepPath = p
 		case a == "only=superseded-images":
 			// The post-roll step: rung 5 alone, whatever the watermark.
 			onlySuperseded = true

@@ -187,14 +187,23 @@ func spoolForMode(mode, root, override string) string {
 // systemd captures into the journal) AND to a file in the spool, because the
 // spool directory is the one place an operator is already looking when
 // something spool-shaped has gone wrong.
-func newEngine(root, spool string) (*hostd.Engine, func(), error) {
-	if err := os.MkdirAll(spool, 0o755); err != nil {
+//
+// Only the controller's spool is written by the gateway: a worker's stays
+// root's alone.
+func newEngine(mode, root, spool string) (*hostd.Engine, func(), error) {
+	var note string
+	var err error
+	if mode == hostd.ModeWorker {
+		err = os.MkdirAll(spool, 0o755)
+	} else {
+		note, err = hostd.EnsureControllerSpool(root, spool)
+	}
+	if err != nil {
 		return nil, nil, fmt.Errorf("cannot create spool %s: %w", spool, err)
 	}
-	logPath := filepath.Join(spool, "hostd.log")
 	var w io.Writer = os.Stderr
 	closer := func() {}
-	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+	if f, err := hostd.OpenSpoolLog(spool, "hostd.log"); err == nil {
 		w = io.MultiWriter(os.Stderr, f)
 		closer = func() { _ = f.Close() }
 	}
@@ -211,6 +220,9 @@ func newEngine(root, spool string) (*hostd.Engine, func(), error) {
 		Logf: func(format string, a ...any) {
 			fmt.Fprint(w, logLines(time.Now().UTC(), fmt.Sprintf(format, a...)))
 		},
+	}
+	if note != "" {
+		e.Logf("%s", note)
 	}
 	return e, closer, nil
 }
@@ -240,7 +252,7 @@ func cmdRun(argv []string) error {
 	mode := fs.String("mode", envOr("NOO_HOSTD_MODE", hostd.ModeController), "op table: controller|worker")
 	_ = fs.Parse(argv)
 
-	e, closeLog, err := newEngine(*root, spoolForMode(*mode, *root, *spool))
+	e, closeLog, err := newEngine(*mode, *root, spoolForMode(*mode, *root, *spool))
 	if err != nil {
 		return err
 	}
@@ -266,7 +278,7 @@ func cmdDrain(argv []string) error {
 	spool := fs.String("spool", "", "spool directory")
 	_ = fs.Parse(argv)
 
-	e, closeLog, err := newEngine(*root, spoolFor(*root, *spool))
+	e, closeLog, err := newEngine(hostd.ModeController, *root, spoolFor(*root, *spool))
 	if err != nil {
 		return err
 	}

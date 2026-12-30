@@ -2842,19 +2842,19 @@ async fn action_usage_rollup(
 /// for 17 days (see #247) — and returning `Ok` for a queued backup without
 /// `pending` would record success for work nobody has confirmed.
 async fn action_database_backup(_config: &Value) -> Result<NativeOutcome, String> {
-    let path = crate::routes::admin::host_spool_write_command(
+    let path = crate::routes::admin::host_spool_queue(
         "backup",
         "noo-postgres",
         &[],
         "database_backup",
     )
     .await
-    .ok_or_else(|| {
-        "Database backup FAILED to queue — the spool dir is unavailable or not \
-         writable by the gateway. Check that .noo-host-spool is writable by the \
-         gateway's uid and that noo-hostd is running \
-         (systemctl --user status noo-hostd)."
-            .to_string()
+    .map_err(|why| {
+        format!(
+            "Database backup FAILED to queue — the gateway cannot write the host spool ({why}). \
+             On the controller, `noo stack start` gives .noo-host-spool the gateway's group; \
+             the host spool row of `noo cluster verify --controller` judges it."
+        )
     })?;
 
     let cmd_path = std::path::PathBuf::from(&path);
@@ -4213,9 +4213,10 @@ async fn cert_rotation_check_in(
 /// Python filtered on `not name.endswith("ca.crt")`. Kept byte-compatible
 /// rather than switching to the richer `role` field: widening the filter here
 /// would nominate the trust root for rotation, and a cert named `.../ca.crt`
-/// anywhere under the PKI dir is exactly what must never be queued.
+/// anywhere under the PKI dir is exactly what must never be queued. The role
+/// only narrows it: a node's birth certificate is not a leaf either.
 fn is_rotatable_leaf(c: &crate::cert_expiry::CertInfo) -> bool {
-    !c.name.ends_with("ca.crt")
+    !c.name.ends_with("ca.crt") && c.role != "birth"
 }
 
 async fn action_cert_auto_rotate(config: &Value) -> Result<String, String> {
@@ -4491,6 +4492,23 @@ mod cert_action_tests {
         let names: Vec<&str> = leaves.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["nodes/late/node.crt"]);
         assert_eq!(leaves[0].role, "node");
+    }
+
+    // A birth certificate inside the window is reported by the check and
+    // never selected by the auto-rotate pre-scan: alone, it queues nothing.
+    #[tokio::test]
+    async fn a_birth_certificate_is_reported_and_never_selected_for_rotation() {
+        use crate::cert_expiry::test_pki;
+        let pki = test_pki::started("hb-birth", 3650);
+        test_pki::write(&pki.live.join("nodes/early/birth.crt"), &test_pki::cert_pem("noo-birth-early", 5));
+        let cands = vec![pki.staged.to_string_lossy().into_owned()];
+        let out = cert_rotation_check_in(&json!({}), &cands, pki.mount()).await.expect("checked");
+        assert!(out.contains("nodes/early/birth.crt"), "got: {out}");
+        let now = jiff::Timestamp::now().as_second();
+        assert!(auto_rotate_leaves(&cands[0], pki.mount(), 30, now).expect("pre-scan").is_empty());
+        pki.enrol_late("late", 5);
+        let leaves = auto_rotate_leaves(&cands[0], pki.mount(), 30, now).expect("pre-scan");
+        assert_eq!(leaves.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["nodes/late/node.crt"]);
     }
 
     #[test]
@@ -5974,6 +5992,8 @@ mod database_backup_tests {
             err.contains("FAILED to queue"),
             "error must name the queue failure, got: {err}"
         );
+        // ENOTDIR here: the cause is the system's own words.
+        assert!(err.contains("(os error ") && err.contains("noo stack start"), "error must name the cause and the command, got: {err}");
     }
 }
 

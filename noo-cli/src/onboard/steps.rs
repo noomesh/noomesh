@@ -6048,6 +6048,10 @@ pub fn services(ctx: &mut Ctx) {
             // alembic env live there) — without it the trellion migrations never
             // run, four of the six baseline tables never exist, and the gateway
             // fail-closes preflight in a crash-loop (sandbox rehearsal, defect #16).
+            // The gateway comes up next, with the same group on the host spool.
+            if !ctx.dry_run {
+                crate::host_spool::settle_env(&ctx.repo_root);
+            }
             ctx.progress("Starting postgres, redis, nats, node-agent, trellion...");
             let (code, out) = sh::run_compose(
                 ctx,

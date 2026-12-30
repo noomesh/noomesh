@@ -143,7 +143,7 @@ jobs:
         include:
           # glibc — cross-compiled on the runner (no QEMU, no third-party
           # actions): x86_64 with the host toolchain, aarch64 via Ubuntu's
-          # cross gcc as linker (CC/AR overrides cover ring's C/asm build).
+          # cross gcc as linker (CC/AR overrides cover the C/asm of ring and aws-lc-sys).
           # These link the runner's glibc, so targets need one at least as
           # new — the static musl assets are the universal fallback and the
           # installer default.
@@ -280,6 +280,11 @@ jobs:
           # rustup's own bin dir, stated for EVERY lane rather than trusted to
           # the runner image's PATH.
           export PATH="$HOME/.cargo/bin:$PATH"
+          # The CLI's crypto is built from the crate's bundled sources.
+          export AWS_LC_SYS_USE_SYSTEM=0
+          # Every arm but gnu-host, and the lines above, are also in
+          # noo-cli-static-build.yml, which builds them on pull requests. The
+          # two files must stay in step (tests/test_ci_public_safety.py).
           case "${{ matrix.kind }}" in
             gnu-host)
               (cd noo-cli && rustup target add x86_64-unknown-linux-gnu)
@@ -311,12 +316,14 @@ jobs:
               # embeds the standalone deploy slice (fu67) from the parent
               # tree — a crate-only mount builds an asset-less binary the
               # sentinel check below rejects.
+              # cmake/perl/make/g++: the tools for aws-lc-sys's C sources, as in the gateway lane.
               docker run --rm \
                 -e NOO_STACK_TAG="${NOO_STACK_TAG:-}" \
+                -e AWS_LC_SYS_USE_SYSTEM=0 \
                 -v "${PWD}":/build \
                 -w /build/noo-cli \
                 rust:1-alpine \
-                sh -c 'apk add -q musl-dev && cargo build --release --locked'
+                sh -c 'apk add -q musl-dev cmake perl make g++ && cargo build --release --locked'
               cp "noo-cli/target/release/noo" "dist/noo-${{ matrix.target }}"
               # target/ is root-owned (container writes as root) — reclaim so
               # the cache step can save it.
@@ -337,6 +344,9 @@ jobs:
               }
               export PATH="$HOME/.local/bin:$PATH"
               cargo-zigbuild --version
+              # cmake for aws-lc-sys, installed only when missing, as in the gateway lane.
+              command -v cmake >/dev/null \
+                || { sudo apt-get update -q && sudo apt-get install -y -q cmake; }
               (cd noo-cli && rustup target add aarch64-unknown-linux-musl)
               (cd noo-cli && NOO_STACK_TAG="${NOO_STACK_TAG:-}" \
                 cargo zigbuild --release --locked --target aarch64-unknown-linux-musl)
@@ -440,11 +450,10 @@ jobs:
   # binary, and an earlier change ships it to nodes over the rail like the
   # agent — as a release ASSET, not an image. So the gateway crate builds
   # here, beside the CLI, for the targets nodes run: Linux x86_64 and
-  # aarch64 (glibc — the crate's aws-lc-sys wants a real C toolchain and
-  # cmake, which the musl/zig lanes do not give it; musl is a followup),
-  # and macOS arm64 on the darwin runner. `provision` fetches
-  # `noo-gateway-<target>` the way it fetches the CLI asset and stages it
-  # as `harness-binary`.
+  # aarch64 (static musl; those lanes install the C toolchain and cmake the
+  # crate's aws-lc-sys builds with), and macOS arm64 on the darwin runner.
+  # `provision` fetches `noo-gateway-<target>` the way it fetches the CLI
+  # asset and stages it as `harness-binary`.
   #
   # Tag-neutral: no step here passes the tag, ref, commit or stack tag into
   # the build, so a final may re-publish the rc's bytes (reuse-plan above).

@@ -493,12 +493,75 @@ gateway cannot write, or hostd cannot read what it wrote, you see
 this.
 
 ```sh
-docker exec noo-gateway id            # expect groups=…,1000 (NOO_HOST_GID)
-ls -ld ~/.noo/.noo-host-spool         # expect drwxrwsr-x (2775)
+noo cluster verify --controller       # the `host spool` row judges it
+noo stack start                       # gives the spool the gateway's group and mode 3775
 ```
 
-The compose file gives the gateway `group_add: ["${NOO_HOST_GID:-1000}"]`;
-the spool must be `2775` and command files `0640`.
+The compose file gives the gateway `group_add: ["${NOO_HOST_GID:-1000}"]`.
+`noo stack start` and `noo upgrade` write `NOO_HOST_GID` into `.env` when the
+install owner's primary group is not `1000` (a value you set yourself stays; an
+empty one counts as not set), and give the spool that group and mode `3775`
+(`drwxrwsr-t`: only a file's owner and the spool's owner rename or remove a
+file in it); command files are `0644` or `0640`. noo-hostd runs as the install's
+owner and renames each command file to take it, so a spool of another account,
+such as root's, has `2775` instead. A spool with mode `2775` is used as it is
+until such a start gives it `3775`. `noo stack
+restart --force` does the same when it includes the gateway, and so does `noo
+stack rebuild` on a source install, where every rebuild ends by starting the
+whole stack. A plain `noo stack restart` writes nothing. Write for every account
+is always taken away, and the `host spool` row fails while it is there. Only the account that owns the spool changes it. When
+that is not the account running the start, root included, the start changes
+nothing and prints the `sudo chown` line to run once. A start of other services
+only (`noo stack restart <service>`) leaves the spool to the running gateway. On
+macOS the group does not matter and nothing is changed.
+
+A group counts as shared when another account is in it (listed in `/etc/group`,
+or with it as its own primary group in `/etc/passwd`), or when `/etc/group` has
+no line for it, as with a group from a directory service. While `NOO_HOST_GID`
+is not set:
+
+- A spool with write for a shared group moves to the install owner's primary
+  group at the next start, when that one is not shared.
+- When the owner's primary group is shared and the spool has no write for it,
+  the start does not add it. It says so, and the gateway cannot queue host
+  commands until you choose.
+- When the owner's primary group is shared and the spool has write for it
+  already, that stays, so backups and recovery go on (the start only adds the
+  sticky bit, the `t` above). Every start that
+  includes the gateway says so, and the `host spool` row warns, until you choose.
+
+To choose, set `NOO_HOST_GID` in `.env` and start again: to the number of a
+group only the install's owner is in, or to that same group to accept it. A
+value you set is used as it is, and accepts that one group: the row still warns
+while the spool is open to another shared one.
+
+`0`, or something that is not a number, cannot be used. Put nothing after the
+number: `noo stack` hands the rest of the line on, a comment included. An upgrade, and a start,
+restart or rebuild that includes the gateway, stop and name the value. A run of
+other services goes on with a warning, and the gateway keeps its current group
+until you correct the value.
+
+To look by hand:
+
+```sh
+docker inspect -f '{{.HostConfig.GroupAdd}}' noo-gateway
+ls -ldn ~/.noo/.noo-host-spool        # the same number in the group column
+```
+
+### `the request's writer is not one this helper takes requests from`
+
+noo-hostd takes a command file only when it is a regular file with one name
+(no second hard link), when it is not writable by every account, and when it
+belongs to a writer of this install: the spool directory's owner, the gateway
+(uid 65532), root, or the account noo-hostd runs as. On a node the writers are
+the spool directory's owner, the `noo-agent` account and root. A file with
+another owner, a second name or write for every account is refused with this
+result, nothing runs, and the noo-hostd log names the reason. For a command you
+queue by hand, write the file as the account that owns the spool.
+
+A command file that noo-hostd cannot take stays queued. The noo-hostd log says
+`cannot claim <file>` once, with the reason, and the `host spool` row warns when
+one has waited for more than two minutes.
 
 ### Scheduled backups fail while manual runs succeed
 

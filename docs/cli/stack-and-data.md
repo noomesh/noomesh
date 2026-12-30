@@ -82,7 +82,12 @@ A plain `restart` keeps the **old** container environment, so a rotated
 secret or a changed `compose_env` value never reaches the process;
 `--force` recreates the containers (`up -d --force-recreate`) instead.
 Name services to limit the blast radius; without names the whole stack
-recreates.
+recreates. With names, `restart` exits 1 and says `not running after the
+restart: ...` unless each one is up right after it. A running service counts
+as up, a one-shot still running included; a listed one-shot that has exited 0
+counts as done, and any other exit code of one is shown (`exited 3`). The list
+is `config/oneshot-services.txt`: it decides, not the restart policy, and an
+add-on's one-shot needs a line there too.
 
 ### Rebuild images from source
 

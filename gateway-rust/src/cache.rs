@@ -262,12 +262,14 @@ impl RedisCache {
                     .ok_or_else(|| anyhow::anyhow!("Failed to parse TLS key for Redis mTLS"))?;
 
                 tracing::info!("Redis mTLS enabled (client cert + CA)");
-                Some(rustls::ClientConfig::builder()
+                Some(rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                    .with_safe_default_protocol_versions()?
                     .with_root_certificates(root_store)
                     .with_client_auth_cert(client_certs, client_key)?)
             } else {
                 tracing::info!("Redis TLS enabled (CA only, no client cert)");
-                Some(rustls::ClientConfig::builder()
+                Some(rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                    .with_safe_default_protocol_versions()?
                     .with_root_certificates(root_store)
                     .with_no_client_auth())
             }

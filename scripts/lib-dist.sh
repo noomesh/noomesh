@@ -601,8 +601,8 @@ IMGS
 
 # release_image_namespace — the registry namespace release images are PULLED
 # from (`<this>/<service>:<tag>`), the shell twin of
-# noo-cli/src/registry.rs::IMAGE_NAMESPACE and node-agent-go/internal/docker/
-# registry.go::DefaultImagePrefix. ONE definition per language; the tests in
+# noo-cli/src/registry.rs::IMAGE_NAMESPACE and node-agent-go/internal/imageroot/
+# imageroot.go::Prefix. ONE definition per language; the tests in
 # tests/test_image_namespace_*.py fail if a literal of it appears anywhere else
 # outside internal/, or if the three disagree.
 #

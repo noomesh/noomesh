@@ -4533,7 +4533,7 @@ exec {real_install} "$@"
         use std::io::{Read as _, Write as _};
         use std::sync::{Arc, Mutex};
         let (cert, key) = leaf(ca);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions().unwrap()
             .with_no_client_auth()
@@ -4598,7 +4598,7 @@ exec {real_install} "$@"
         use std::io::{Read as _, Write as _};
         use std::sync::{Arc, Mutex};
         let (cert, key) = leaf(ca);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions().unwrap()
             .with_no_client_auth()

@@ -139,7 +139,7 @@ impl ServerCertVerifier for PinnedLeaf {
 /// `pinned_cert_pem` (this controller's copy of the node's leaf), under the
 /// CA in `ca_pem`. `Ok(())` only on a complete proof.
 pub(crate) fn prove_node_at(ca_pem: &[u8], pinned_cert_pem: &[u8], addr: &str, port: u16, timeout: Duration) -> Result<(), String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from(pem_to_der(ca_pem).map_err(|e| format!("the cluster CA: {e}"))?))
@@ -225,7 +225,7 @@ mod tests {
     /// `client_ca` it REQUIRES a client certificate from that CA, as the node
     /// agent does. Serves one connection. Returns the port.
     fn serve_once(cert_pem: Vec<u8>, key_pem: Vec<u8>, client_ca: Option<Vec<u8>>) -> u16 {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let chain = vec![CertificateDer::from(pem_to_der(&cert_pem).unwrap())];
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(pem_to_der(&key_pem).unwrap().into());
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -264,6 +264,25 @@ mod tests {
         let crt = read(ca.dir.join("nodes/node_a/node.crt"));
         let port = serve_once(crt.clone(), read(ca.dir.join("nodes/node_a/node.key")), Some(read(ca.ca_cert_path())));
         prove_node_at(&read(ca.ca_cert_path()), &crt, "127.0.0.1", port, T).expect("proven");
+    }
+
+    #[test]
+    fn the_provider_negotiates_the_hybrid_key_exchange() {
+        let ca = cluster("a", "node_a");
+        let port = serve_once(read(ca.dir.join("nodes/node_a/node.crt")), read(ca.dir.join("nodes/node_a/node.key")), None);
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(pem_to_der(&read(ca.ca_cert_path())).unwrap())).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut conn = rustls::ClientConnection::new(Arc::new(config), ServerName::try_from("127.0.0.1").unwrap()).unwrap();
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(T)).unwrap();
+        conn.complete_io(&mut sock).expect("handshake");
+        let group = conn.negotiated_key_exchange_group().expect("a key exchange").name();
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
     }
 
     #[test]
@@ -321,7 +340,7 @@ mod tests {
     }
 
     fn serve_mismatched_once(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> u16 {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let key = provider
             .key_provider
             .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(pem_to_der(&key_pem).unwrap().into()))

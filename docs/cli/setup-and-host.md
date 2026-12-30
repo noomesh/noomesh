@@ -244,7 +244,53 @@ stops instead of staging the last serving candidate of a class: the node and eve
 node after it are not staged (the nodes already staged are still waited for),
 and the roll names who is not serving what. Once it serves again,
 `noo upgrade --nodes` resumes. `noo upgrade --nodes --allow-unserved` (or
-`--all --allow-unserved`) stages the rest after the bound anyway, saying so. A node that is the only server of a class or embedding space cannot be covered while it restarts, so `--nodes` and `--all` refuse the roll before anything is staged (the stack included): exit 6, naming each such node and its groups, with `noo cluster class list` to find the model to place on a second node. `--json` prints one error object on stderr with `code: "sole_server"`, `sole_servers` (`node`, `groups`) and `next`. `--allow-sole-server` accepts the gap (`--allow-unserved`, which is wider, accepts it too): such a node is staged after every other node (the controller's own node last of all), the roll names it and its groups before the node phase, and at the end says how many seconds those groups had no candidate (from its staging until it was seen serving again), or that it does not serve them yet. A roll run by automation refuses the same way until a second server is placed or the flag is passed. `--seats` alone rolls no node and is not checked. Before it changes anything, `--stack`/`--nodes`/`--all` stat every network mount
+`--all --allow-unserved`) stages the rest after the bound anyway, saying so.
+
+A node that is the only server of a class or embedding space cannot be covered
+while it restarts. `--nodes` and `--all` roll it all the same, after every other
+node (the controller's own node last of all): the roll names it and its groups
+up front (`--all`: before the stack), and at the end says how many seconds those
+groups had no candidate (from its staging until it was seen serving again), or
+that it was not yet seen serving them. The gap does not change the exit code, and
+nothing asks for confirmation, so an unattended roll goes through it. The serving
+views are read before the stack stage (`--all`) and again before the first node;
+with `--json` the notice is one stdout line per read that names something new,
+with `sole_servers` (`node`, `groups`), and the gap is a `sole_gap` or
+`sole_unserved` row of `stagger`. When the gateway cannot say who serves what,
+the roll goes on and says so once (`unread` in the JSON line). A node that was
+named before the stack and is staged when the read before the first node does not
+show it as the only server of those groups has no gap to measure: the end of the
+node phase says so (a `sole_unmeasured` row, with `node` and `groups`).
+
+A gateway that has just restarted can answer before it sees any node serving. When
+the read before the first node shows no serving candidate in any class or space,
+and the roll has other nodes or named a node before the stack, the roll reads
+again for up to 120 s before it stages anything. If still nobody is seen serving,
+it says so once (`none_serving` in the JSON line) and goes on, with nothing it can
+hold a node back for.
+
+`--keep-served` refuses instead: exit 6, naming each such node and its groups,
+with `noo cluster class list` to find the model to place on a second node. The
+check is made before anything is staged (the stack included) and again before the
+first node is staged. A refusal at the second check says so: with `--all` the
+stack stage has already run, and no node was staged. `--json` prints one error
+object on stderr with `code: "sole_server"`, `sole_servers` (`node`, `groups`)
+and `next`; the code is `serving_unknown`, with `unread`, when a view could not be
+read (an expired login reads the same as a gateway that does not answer). The
+same code, with `none_serving: true` and an empty `unread`, refuses the roll when
+the read before the first node still shows nobody serving after the 120 s. The
+commands the roll prints to resume carry the flag. The flag is about models only:
+`--all` still restarts the gateway, so it does not mean no downtime. It applies to
+the node roll only (`--nodes` or `--all`) and cannot be combined with
+`--allow-unserved` or `--allow-sole-server`. `--allow-sole-server` is accepted in
+this release and does nothing; a later release removes it.
+
+A roll with `--version` set to an older release is run by that release, by its
+own rules: `--allow-sole-server` is not passed on to it, and `--keep-served` with
+a `--version` older than the CLI is a usage error. (A `--version` that does not
+read as a version number is not judged by this check.)
+
+Before it changes anything, `--stack`/`--nodes`/`--all` stat every network mount
 (NFS, SMB, sshfs) under `NOO_DATA_ROOT`, `MODELS_DIR` and `HF_CACHE_DIR`, and ask
 docker about the gateway, each with a deadline (5 s, 30 s); a hung mount stops the
 upgrade with one line naming it (the `network mount` row of `noo cluster verify`
@@ -400,7 +446,7 @@ the other nodes first: [Start over](../getting-started/start-over.md).
 ### `noo upgrade` — Self-update the CLI; --stack/--nodes/--controller roll the rest
 | Command | Arguments | What it does |
 |---|---|---|
-| `noo upgrade` | `[--check] [--version <X.Y.Z>] [--stack] [--nodes] [--seats\|--no-seats] [--all] [--tag <vX.Y.Z>] [--controller] [--allow-unsigned] [--force] [--skip-gateway-key-check] [--allow-downgrade] [--recreate] [--allow-unserved] [--allow-sole-server] [--stage2] [--channel <public\|rollback\|custom>] [--release-repo <owner/repo>] [--image-prefix <registry/path>] [--base-registry <registry/path>] [--yes]` | Self-update noo, optionally stack, nodes and kiosk seats; --channel moves release channel |
+| `noo upgrade` | `[--check] [--version <X.Y.Z>] [--stack] [--nodes] [--seats\|--no-seats] [--all] [--tag <vX.Y.Z>] [--controller] [--allow-unsigned] [--force] [--skip-gateway-key-check] [--allow-downgrade] [--recreate] [--allow-unserved] [--keep-served] [--stage2] [--channel <public\|rollback\|custom>] [--release-repo <owner/repo>] [--image-prefix <registry/path>] [--base-registry <registry/path>] [--yes]` | Self-update noo, optionally stack, nodes and kiosk seats; --channel moves release channel |
 
 ### `noo doctor` — Host-plane health checks with guided recovery
 | Command | Arguments | What it does |

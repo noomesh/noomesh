@@ -3008,20 +3008,47 @@ pub(crate) fn host_spool_dir() -> String {
     std::env::var("NOO_HOST_SPOOL_DIR").unwrap_or_else(|_| "/var/run/noo-spool".into())
 }
 
+/// Why the last write to the spool failed; `None` after one that did not. For
+/// the log only.
+static SPOOL_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Keep the outcome of a spool write. True = a failure that is not the one
+/// before it again: callers that retry on every look are logged once.
+fn note_spool_write(last: &std::sync::Mutex<Option<String>>, failure: Option<String>) -> bool {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    let new = failure.is_some() && *last != failure;
+    *last = failure;
+    new
+}
+
+/// Write a new file for a request to noo-hostd. The helper takes no request
+/// that every account can write, so the mode does not come from the umask,
+/// which can only take bits away from this one.
+async fn write_request_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut f = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(path).await?;
+    f.write_all(bytes).await?;
+    f.flush().await
+}
+
+/// [`host_spool_queue`] for callers that only ask whether it was written.
+pub(crate) async fn host_spool_write_command(op: &str, service: &str, args: &[String], requested_by: &str) -> Option<String> {
+    host_spool_queue(op, service, args, requested_by).await.ok()
+}
+
 /// Write a spool command file atomically, mirroring
 /// `host_spool.write_command`: payload schema
 /// `{op, service, health_check, rollback, args, requested_by, ts}`, filename
 /// `<time_ns>-<8 hex>.cmd.json` (nanos prefix keeps lexical sort
 /// chronological — the operations listing depends on it), temp-file +
 /// same-dir rename so the watcher never observes a half-written file.
-/// Returns the final path on success, None on any failure (never errors —
-/// a failed spool write must not crash the caller).
-pub(crate) async fn host_spool_write_command(
+/// Returns the final path on success, and on failure the cause.
+pub(crate) async fn host_spool_queue(
     op: &str,
     service: &str,
     args: &[String],
     requested_by: &str,
-) -> Option<String> {
+) -> Result<String, String> {
     let spool_dir = host_spool_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3050,25 +3077,28 @@ pub(crate) async fn host_spool_write_command(
 
     let write = async {
         tokio::fs::create_dir_all(&spool_dir).await?;
-        tokio::fs::write(&tmp_path, payload.to_string().as_bytes()).await?;
+        write_request_file(&tmp_path, payload.to_string().as_bytes()).await?;
         tokio::fs::rename(&tmp_path, &final_path).await?;
         Ok::<(), std::io::Error>(())
     };
     match write.await {
         Ok(()) => {
+            note_spool_write(&SPOOL_FAILURE, None);
             tracing::info!(
                 op = %op, service = %service, requested_by = %requested_by,
                 path = %final_path.display(), "host_spool_command_written"
             );
-            Some(final_path.to_string_lossy().into_owned())
+            Ok(final_path.to_string_lossy().into_owned())
         }
         Err(e) => {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            tracing::warn!(
-                op = %op, service = %service, spool_dir = %spool_dir,
-                error = %e, "host_spool_command_write_failed"
-            );
-            None
+            if note_spool_write(&SPOOL_FAILURE, Some(e.to_string())) {
+                tracing::warn!(
+                    op = %op, service = %service, spool_dir = %spool_dir,
+                    error = %e, "host_spool_command_write_failed"
+                );
+            }
+            Err(e.to_string())
         }
     }
 }
@@ -5804,5 +5834,56 @@ mod pki_status_live_nodes_tests {
         let admin = crate::test_src::own_code(include_str!("admin.rs"));
         let cancel = crate::test_src::fn_body(&admin, "async fn cancel_job(");
         assert!(cancel.contains("job_finished().notify_waiters()"), "cancel wakes the waits");
+    }
+}
+
+#[cfg(test)]
+mod spool_failure_tests {
+    use super::{note_spool_write, write_request_file};
+
+    /// The umask is the whole process's, so it is set in a child: this same
+    /// test, run alone.
+    #[tokio::test]
+    async fn a_request_file_is_not_writable_by_others_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "NOO_TEST_REQUEST_UMASK_DIR";
+        if let Some(d) = std::env::var_os(CHILD) {
+            // SAFETY: umask has no preconditions, and this process runs one test.
+            unsafe { libc::umask(0) };
+            let p = std::path::Path::new(&d).join("request");
+            write_request_file(&p, b"{}").await.unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777, 0o644);
+            assert_eq!(std::fs::read(&p).unwrap(), b"{}");
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("noo-request-umask-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&d).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "routes::admin::spool_failure_tests::a_request_file_is_not_writable_by_others_whatever_the_umask"])
+            .env(CHILD, &d)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_queued_request_is_written_with_that_mode() {
+        let own = crate::test_src::own_code(include_str!("admin.rs"));
+        let body = crate::test_src::fn_body(&own, "pub(crate) async fn host_spool_queue(");
+        assert!(body.contains("write_request_file(&tmp_path, ") && !body.contains("fs::write("), "{body}");
+    }
+
+    #[test]
+    fn a_repeated_failure_is_logged_once_until_it_changes_or_ends() {
+        let last = std::sync::Mutex::new(None);
+        let denied = || Some("Permission denied".to_string());
+        assert!(note_spool_write(&last, denied()));
+        assert!(!note_spool_write(&last, denied()), "the same one again");
+        assert!(note_spool_write(&last, Some("No space left on device".into())), "another one");
+        assert_eq!(last.lock().unwrap().as_deref(), Some("No space left on device"), "the one it is now");
+        assert!(!note_spool_write(&last, None), "a success is no failure");
+        assert!(note_spool_write(&last, Some("No space left on device".into())), "after a success it is new");
     }
 }

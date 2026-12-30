@@ -162,8 +162,7 @@ func TestParseHumanBytes(t *testing.T) {
 // of ours, by ref and then by ID, never with -f, and writes the report.
 func TestPostRollRemovesOnlyOursSupersededNeverForced(t *testing.T) {
 	e, fr := testEngine(t)
-	dir := t.TempDir()
-	keep := writeKeep(t, dir, keepFile{Version: 1, MaxAgeSeconds: 3600, WrittenAt: time.Now().UTC().Format(time.RFC3339),
+	keep := writeKeep(t, e.Spool, keepFile{Version: 1, MaxAgeSeconds: 3600, WrittenAt: time.Now().UTC().Format(time.RFC3339),
 		Namespaces: []string{nsNoo},
 		Keep:       []keepEntry{{Ref: nsNoo + "gateway@sha256:" + h64("1"), Why: "stack.lock (v0.6.24)"}}})
 	fr.stdout = map[string]string{
@@ -198,7 +197,7 @@ func TestPostRollRemovesOnlyOursSupersededNeverForced(t *testing.T) {
 	if !strings.Contains(r.Stderr, "removed 1") {
 		t.Errorf("report: %+v", r)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, imageReportBasename))
+	b, err := os.ReadFile(filepath.Join(e.Spool, imageReportBasename))
 	if err != nil || !strings.Contains(string(b), `"result": "removed"`) || !strings.Contains(string(b), "not ours (ollama/ollama:latest)") {
 		t.Errorf("report file: %v\n%s", err, b)
 	}
@@ -207,7 +206,7 @@ func TestPostRollRemovesOnlyOursSupersededNeverForced(t *testing.T) {
 func TestNoKeepFileRemovesNothingAndSaysWhy(t *testing.T) {
 	e, fr := testEngine(t)
 	r := queue(t, e, "c", Command{Op: "disk-reclaim", Service: "docker",
-		Args: []string{"dry_run=false", "only=superseded-images", "keep=" + filepath.Join(t.TempDir(), imageKeepBasename)}})
+		Args: []string{"dry_run=false", "only=superseded-images", "keep=" + filepath.Join(e.Spool, imageKeepBasename)}})
 	for _, c := range fr.joined() {
 		if strings.Contains(c, "image rm") || strings.Contains(c, "image ls") {
 			t.Errorf("acted without a keep file: %s", c)
@@ -222,16 +221,25 @@ func TestNoKeepFileRemovesNothingAndSaysWhy(t *testing.T) {
 	}
 }
 
-func TestKeepSpoolTokenResolvesToThisHostdsSpool(t *testing.T) {
-	if got := resolveKeepArg("spool", "/srv/noo/.noo-host-spool"); got != "/srv/noo/.noo-host-spool/image-keep.json" {
-		t.Fatalf("keep=spool must name the keep file in this hostd's spool, got %q", got)
+func TestKeepNamesOnlyThisHostdsOwnKeepFile(t *testing.T) {
+	const spool = "/srv/noo/.noo-host-spool"
+	const own = spool + "/image-keep.json"
+	for _, v := range []string{"spool", own, "/srv//noo/.noo-host-spool//image-keep.json", spool + "/./image-keep.json", own + "/"} {
+		if got, err := resolveKeepArg(v, spool); err != nil || got != own {
+			t.Errorf("keep=%s must name the keep file in this hostd's spool, got %q %v", v, got, err)
+		}
 	}
-	if got := resolveKeepArg("/x/image-keep.json", "/srv/noo/.noo-host-spool"); got != "/x/image-keep.json" {
-		t.Fatalf("an explicit path must pass through, got %q", got)
+	for _, v := range []string{"", "/x/image-keep.json", "image-keep.json", spool, spool + "/other.json",
+		spool + "/sub/image-keep.json", spool + "/../image-keep.json",
+		spool + "/../other/image-keep.json"} {
+		if got, err := resolveKeepArg(v, spool); err == nil {
+			t.Errorf("keep=%s was accepted as %q", v, got)
+		}
 	}
-	got := resolveKeepArg("spool", "")
-	if _, err := loadKeepFile(got, time.Now(), func(string) ([]byte, error) { return []byte("{}"), nil }); err == nil {
-		t.Fatalf("with no spool known the token must be refused, not read (%q)", got)
+	for _, v := range []string{"spool", "/image-keep.json", "image-keep.json"} {
+		if got, err := resolveKeepArg(v, ""); err == nil {
+			t.Errorf("with no spool known keep=%s was accepted as %q", v, got)
+		}
 	}
 }
 
@@ -308,8 +316,7 @@ func TestImageListingReadsDocker27To29(t *testing.T) {
 // A failed inspect skips the rung naming Docker's own error.
 func TestImageInspectFailureNamesDockersError(t *testing.T) {
 	e, fr := testEngine(t)
-	dir := t.TempDir()
-	keep := writeKeep(t, dir, keepFile{Version: 1, MaxAgeSeconds: 3600, WrittenAt: time.Now().UTC().Format(time.RFC3339),
+	keep := writeKeep(t, e.Spool, keepFile{Version: 1, MaxAgeSeconds: 3600, WrittenAt: time.Now().UTC().Format(time.RFC3339),
 		Namespaces: []string{nsNoo}, Keep: []keepEntry{{Ref: nsNoo + "gateway@sha256:" + h64("1")}}})
 	fr.stdout = map[string]string{"ps -aq --no-trunc": "", "image ls -aq --no-trunc": iid("a") + "\n"}
 	fr.rc = map[string]int{"--format {{.Id}}|{{json": 1}
@@ -477,8 +484,8 @@ func TestAnInspectThatFailsForAnotherReasonIsNotGone(t *testing.T) {
 // The "in use" set must be KNOWN before anything is judged: a failed, or
 // short, listing of the containers is never read as "nothing in use".
 func TestAnUnknownInUseSetSkipsTheRungAndRemovesNothing(t *testing.T) {
-	keepFor := func(t *testing.T) string {
-		return writeKeep(t, t.TempDir(), keepFile{Version: 1, MaxAgeSeconds: 3600, WrittenAt: time.Now().UTC().Format(time.RFC3339),
+	keepFor := func(t *testing.T, spool string) string {
+		return writeKeep(t, spool, keepFile{Version: 1, MaxAgeSeconds: 3600, WrittenAt: time.Now().UTC().Format(time.RFC3339),
 			Namespaces: []string{nsNoo}, Keep: []keepEntry{{Ref: nsNoo + "gateway@sha256:" + h64("1"), Why: "stack.lock"}}})
 	}
 	images := map[string]string{
@@ -506,7 +513,7 @@ func TestAnUnknownInUseSetSkipsTheRungAndRemovesNothing(t *testing.T) {
 		}
 		setup(fr)
 		r := queue(t, e, "c", Command{Op: "disk-reclaim", Service: "docker",
-			Args: []string{"dry_run=false", "only=superseded-images", "keep=" + keepFor(t)}})
+			Args: []string{"dry_run=false", "only=superseded-images", "keep=" + keepFor(t, e.Spool)}})
 		for _, c := range fr.joined() {
 			if strings.Contains(c, "image rm") {
 				t.Errorf("%s: removed with an unknown in-use set: %s", name, c)

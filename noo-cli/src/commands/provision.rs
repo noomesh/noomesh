@@ -2286,7 +2286,7 @@ pub(crate) const PULL_UNITS: &[(&str, &str)] = &[
     (SELF_BIRTH_CRT, "the birth cert"),
 ];
 /// The self node's birth cert (0644; the key beside it is root 0600).
-const SELF_BIRTH_CRT: &str = "/etc/noo/birth.crt";
+pub(crate) const SELF_BIRTH_CRT: &str = "/etc/noo/birth.crt";
 /// Where the gateway sees it: `<pki>/nodes/<self>/birth.crt`, mirrored into
 /// the certificate-only view it mounts read-only (`public/nodes`), the same
 /// path every node cert takes (gateway-rust `bootstrap::self_birth_cert_path`).
@@ -2325,19 +2325,79 @@ pub(crate) fn pull_units_missing(node: &str) -> Vec<String> {
 /// `<pki>/nodes/<node>/birth.crt` when it differs, then re-sync the PKI's
 /// certificate-only view, which the gateway mounts read-only. No sudo (the
 /// cert is 0644; the PKI is the operator's), no API, and the gateway cannot
-/// write it. Returns whether the copy changed.
+/// write it. Returns whether the copy changed, and says so when a leftover
+/// key went with it ([`place_birth_copy`]).
 pub(crate) fn sync_self_birth_cert(pki: &Path, node: &str, host_crt: &Path) -> Result<bool, String> {
+    check_node_component(node)?;
+    let done = place_birth_copy(pki, node, &read_host_birth(host_crt)?, unlink)?;
+    if let Some(line) = done.key_line(node) {
+        // Under --quiet/--json stdout stays clean; a removed key is still said.
+        if ui::quiet() { eprintln!("{line}") } else { nnote(&line) }
+    }
+    Ok(done.changed)
+}
+
+/// What setting the PKI's copy of the birth cert did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct BirthSync {
+    /// The copy was replaced (or written for the first time).
+    pub(crate) changed: bool,
+    /// `birth.key`, the key of the CA-issued certificate replaced, was removed.
+    pub(crate) key_removed: bool,
+    /// Why that key is still there, when removing it did not work.
+    pub(crate) key_note: Option<String>,
+}
+
+impl BirthSync {
+    /// What to say about the key, if anything happened to it.
+    pub(crate) fn key_line(&self, node: &str) -> Option<String> {
+        if self.key_removed {
+            return Some(format!("removed nodes/{node}/birth.key, the key of the CA-issued certificate that was replaced"));
+        }
+        self.key_note.clone()
+    }
+}
+
+/// `node` names a directory under `nodes/`: exactly one normal path
+/// component, or refused.
+fn check_node_component(node: &str) -> Result<(), String> {
+    let mut parts = Path::new(node).components();
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(n)), None) if n == std::ffi::OsStr::new(node) => Ok(()),
+        _ => Err(format!("refusing node name '{node}': not a single path component")),
+    }
+}
+
+/// The host's birth cert, which must at least be headed as a certificate.
+fn read_host_birth(host_crt: &Path) -> Result<Vec<u8>, String> {
     let pem = std::fs::read(host_crt).map_err(|e| format!("cannot read {} ({e})", host_crt.display()))?;
     if !String::from_utf8_lossy(&pem).trim_start().starts_with("-----BEGIN CERTIFICATE-----") {
         return Err(format!("{} is not a PEM certificate", host_crt.display()));
     }
+    Ok(pem)
+}
+
+/// Write `pem` as the copy when it differs, and sync the gateway's view.
+///
+/// After that, when the copy replaced was a CA-issued leaf, the `birth.key`
+/// that leaf was issued with goes too: nothing reads it, and the birth key is
+/// the host's. Any other `birth.key` stays (`pki::is_key_of_issued_leaf`).
+/// The key never decides the outcome: one already gone is fine, one that
+/// cannot be removed is a note. `remove` is [`unlink`]; a test passes its own.
+fn place_birth_copy(
+    pki: &Path,
+    node: &str,
+    pem: &[u8],
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<BirthSync, String> {
     let dir = pki.join("nodes").join(node);
     let dst = dir.join(SELF_BIRTH_CRT_PKI_NAME);
-    let changed = std::fs::read(&dst).ok().as_deref() != Some(pem.as_slice());
-    if changed {
+    let replaced = std::fs::read(&dst).ok();
+    let mut done = BirthSync { changed: replaced.as_deref() != Some(pem), ..BirthSync::default() };
+    if done.changed {
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {} ({e})", dir.display()))?;
         let tmp = dir.join(".birth.crt.next");
-        std::fs::write(&tmp, &pem)
+        std::fs::write(&tmp, pem)
             .and_then(|_| {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
@@ -2349,7 +2409,35 @@ pub(crate) fn sync_self_birth_cert(pki: &Path, node: &str, host_crt: &Path) -> R
     if let Some(e) = sync.errors.first() {
         return Err(format!("the PKI's public view did not sync ({e})"));
     }
-    Ok(changed)
+    let key = dst.with_extension("key");
+    if done.changed && replaced.is_some_and(|old| crate::pki::is_key_of_issued_leaf(&old, &key)) {
+        match remove(&key) {
+            Ok(()) => done.key_removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => done.key_note = Some(format!("{} is not used and could not be removed ({e})", key.display())),
+        }
+    }
+    Ok(done)
+}
+
+/// [`sync_self_birth_cert`] for a copy that is already there, and for runs
+/// nobody watches: nothing changes when the PKI holds no copy or the host has
+/// no birth cert (provisioning creates the first copy, nothing else does),
+/// and a host file that does not parse as a certificate is refused.
+pub(crate) fn restore_self_birth_cert(pki: &Path, node: &str, host_crt: &Path) -> Result<BirthSync, String> {
+    check_node_component(node)?;
+    if !host_crt.is_file() || !pki.join("nodes").join(node).join(SELF_BIRTH_CRT_PKI_NAME).is_file() {
+        return Ok(BirthSync::default());
+    }
+    let pem = read_host_birth(host_crt)?;
+    if !crate::pki::is_x509_pem(&pem) {
+        return Err(format!("{} does not parse as a certificate", host_crt.display()));
+    }
+    place_birth_copy(pki, node, &pem, unlink)
+}
+
+fn unlink(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
 }
 
 /// How the controller's own node is provisioned by the rail verb.
@@ -7069,6 +7157,218 @@ mod self_node_rail_tests {
         assert!(sync_self_birth_cert(&pki, "ctrl", &host).unwrap_err().contains("not a PEM"));
         assert!(sync_self_birth_cert(&pki, "ctrl", &base.join("nope")).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A copy that is a CA-issued leaf becomes the host's birth cert again,
+    /// in the PKI and in the gateway's view, and that leaf's key goes.
+    #[test]
+    fn a_copy_that_differs_from_the_host_is_restored_with_its_leaf_key_removed() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let ca = controller_pki("restore");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::copy(birth(&ca), &host).unwrap();
+        let want = std::fs::read(&host).unwrap();
+        let key = birth(&ca).with_extension("key");
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        assert!(key.is_file() && std::fs::read(birth(&ca)).unwrap() != want, "the fixture holds an issued copy");
+
+        let done = restore_self_birth_cert(&ca.dir, "ctrl", &host).unwrap();
+        assert_eq!(done, BirthSync { changed: true, key_removed: true, key_note: None });
+        assert!(done.key_line("ctrl").unwrap().contains("removed nodes/ctrl/birth.key"), "a removed key is said");
+        assert_eq!(std::fs::read(birth(&ca)).unwrap(), want);
+        assert_eq!(std::fs::read(ca.dir.join("public/nodes/ctrl/birth.crt")).unwrap(), want);
+        assert!(!key.exists(), "the issued leaf's key goes with it");
+        assert!(ca.dir.join("nodes/ctrl/node.key").is_file(), "the node's own key stays");
+        let again = restore_self_birth_cert(&ca.dir, "ctrl", &host).unwrap();
+        assert_eq!((again.key_line("ctrl"), again), (None, BirthSync::default()), "idempotent, nothing to say");
+    }
+
+    /// The key is removed last, after the gateway's view is in step, and
+    /// never decides the outcome: one another run already removed is fine,
+    /// one that cannot be removed is a note.
+    #[test]
+    fn the_view_is_synced_before_the_key_goes_and_the_key_never_decides_the_outcome() {
+        use crate::pki::test_birth::{birth, controller_pki, pair};
+        let ca = controller_pki("key-last");
+        let want = pair("ctrl", 3650).0;
+        let key = birth(&ca).with_extension("key");
+        let view = ca.dir.join("public/nodes/ctrl/birth.crt");
+
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        let done = place_birth_copy(&ca.dir, "ctrl", want.as_bytes(), |k| {
+            assert_eq!(std::fs::read_to_string(&view).unwrap(), want, "the view is in step first");
+            std::fs::remove_file(k).unwrap(); // another run got there first
+            std::fs::remove_file(k)
+        });
+        assert_eq!(done, Ok(BirthSync { changed: true, ..BirthSync::default() }));
+        assert_eq!(std::fs::read_to_string(&view).unwrap(), want);
+
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        let denied = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let done = place_birth_copy(&ca.dir, "ctrl", want.as_bytes(), denied).unwrap();
+        assert!(done.changed && !done.key_removed && key.is_file(), "{done:?}");
+        assert!(done.key_line("ctrl").unwrap().contains("could not be removed"), "{done:?}");
+        assert_eq!(std::fs::read_to_string(&view).unwrap(), want);
+    }
+
+    /// A host file cut short keeps its header but is no certificate: the
+    /// copy and the key beside it stay as they are.
+    #[test]
+    fn a_host_file_that_does_not_parse_is_refused_and_the_copy_stays() {
+        use crate::pki::test_birth::{birth, controller_pki, pair};
+        let ca = controller_pki("cut");
+        let key = birth(&ca).with_extension("key");
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        let before = std::fs::read(birth(&ca)).unwrap();
+        let whole = pair("ctrl", 3650).0;
+        let head: Vec<&str> = whole.lines().take(3).collect();
+        let host = ca.dir.join("host-birth.pem");
+        for cut in [head.join("\n"), format!("{}\n-----END CERTIFICATE-----\n", head.join("\n"))] {
+            std::fs::write(&host, &cut).unwrap();
+            let err = restore_self_birth_cert(&ca.dir, "ctrl", &host).unwrap_err();
+            assert!(err.contains("does not parse as a certificate"), "{err}");
+            assert_eq!(std::fs::read(birth(&ca)).unwrap(), before);
+            assert!(key.is_file());
+        }
+    }
+
+    /// The node name is one directory under `nodes/`, never a path.
+    #[test]
+    fn a_node_name_that_is_a_path_is_refused() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let ca = controller_pki("names");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::copy(birth(&ca), &host).unwrap();
+        // Each target exists and differs, so only the name check stands.
+        let outside = ca.dir.join("outside");
+        let targets = [ca.dir.join("birth.crt"), outside.join("birth.crt"), ca.dir.join("nodes/ctrl/services/birth.crt")];
+        for t in &targets {
+            std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+            std::fs::write(t, "as it was").unwrap();
+        }
+        for name in ["..", outside.to_str().unwrap(), "ctrl/services", "ctrl/", ".", ""] {
+            for err in [
+                sync_self_birth_cert(&ca.dir, name, &host).unwrap_err(),
+                restore_self_birth_cert(&ca.dir, name, &host).unwrap_err(),
+            ] {
+                assert!(err.contains("not a single path component"), "{name}: {err}");
+            }
+        }
+        for t in &targets {
+            assert_eq!(std::fs::read_to_string(t).unwrap(), "as it was", "{}", t.display());
+        }
+        assert!(!ca.dir.join("nodes/birth.crt").exists());
+    }
+
+    /// A `birth.key` that is not the replaced leaf's stays: another key, or
+    /// the key of an earlier self-signed identity.
+    #[test]
+    fn a_birth_key_that_is_not_the_replaced_leafs_stays() {
+        use crate::pki::test_birth::{birth, controller_pki, pair};
+        let ca = controller_pki("keep-key");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::copy(birth(&ca), &host).unwrap();
+        let key = birth(&ca).with_extension("key");
+        let (old_cert, old_key) = pair("ctrl", 3650);
+        let only_changed = Ok(BirthSync { changed: true, ..BirthSync::default() });
+
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        std::fs::write(&key, &old_key).unwrap();
+        assert_eq!(restore_self_birth_cert(&ca.dir, "ctrl", &host), only_changed);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), old_key, "another key stays");
+
+        std::fs::write(birth(&ca), &old_cert).unwrap();
+        assert_eq!(restore_self_birth_cert(&ca.dir, "ctrl", &host), only_changed);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), old_key, "an earlier identity's key stays");
+    }
+
+    /// A copy that did not change keeps the key beside it, also when the
+    /// copy is a CA-issued leaf and the key is that leaf's own.
+    #[test]
+    fn a_copy_that_did_not_change_keeps_the_key_beside_it() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let ca = controller_pki("same");
+        let key = birth(&ca).with_extension("key");
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        let cert = std::fs::read(birth(&ca)).unwrap();
+        let key_before = std::fs::read(&key).unwrap();
+        assert!(crate::pki::is_key_of_issued_leaf(&cert, &key), "the fixture holds an issued copy and its key");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::write(&host, &cert).unwrap();
+
+        assert_eq!(restore_self_birth_cert(&ca.dir, "ctrl", &host), Ok(BirthSync::default()));
+        assert_eq!(std::fs::read(&key).unwrap(), key_before, "the key stays as it is");
+        assert_eq!(std::fs::read(birth(&ca)).unwrap(), cert);
+    }
+
+    const CHILD_ENV: &str = "NOO_TEST_BIRTH_SYNC_CHILD";
+    const BEGIN: &str = "<<<birth-sync-begin>>>";
+    const END: &str = "<<<birth-sync-end>>>";
+    const CHILD: &str = "commands::provision::self_node_rail_tests::birth_sync_child";
+
+    /// The child half: runs only when the test below re-execs this binary
+    /// with CHILD_ENV set, so its prints reach a real stdout (libtest
+    /// captures them in-process).
+    #[test]
+    fn birth_sync_child() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let Ok(mode) = std::env::var(CHILD_ENV) else { return };
+        if mode == "quiet" {
+            crate::ui::set_silent(true);
+        }
+        let ca = controller_pki("sync-said");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::copy(birth(&ca), &host).unwrap();
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        println!("{BEGIN}");
+        let done = sync_self_birth_cert(&ca.dir, "ctrl", &host);
+        println!("{END}");
+        assert_eq!(done, Ok(true));
+        assert!(!birth(&ca).with_extension("key").exists(), "the key was removed");
+    }
+
+    fn child(mode: &str) -> (Vec<String>, String) {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", CHILD, "--nocapture", "--test-threads", "1"])
+            .env(CHILD_ENV, mode)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "child failed: {stdout}\n{stderr}");
+        let lines: Vec<String> = stdout.lines()
+            // libtest may print `test <name> ... ` ahead of the first line
+            .skip_while(|l| !l.ends_with(BEGIN)).skip(1)
+            .take_while(|l| !l.starts_with(END))
+            .map(str::to_string)
+            .collect();
+        assert!(stdout.contains(END), "the child never reached its end marker: {stdout}");
+        (lines, stderr)
+    }
+
+    /// The sync says that it removed a key: on stdout, and on stderr when
+    /// stdout is kept clean.
+    #[test]
+    fn a_removed_key_is_said_by_the_sync() {
+        let said = "removed nodes/ctrl/birth.key";
+        let (human, _) = child("human");
+        assert!(human.iter().any(|l| l.contains(said)), "human stdout: {human:?}");
+        let (quiet, err) = child("quiet");
+        assert!(!quiet.iter().any(|l| l.contains(said)), "quiet stdout: {quiet:?}");
+        assert!(err.contains(said), "quiet stderr: {err}");
+    }
+
+    #[test]
+    fn restoring_never_creates_the_first_copy() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let ca = controller_pki("no-copy");
+        let host = ca.dir.join("host-birth.pem");
+        let nothing = Ok(BirthSync::default());
+        assert_eq!(restore_self_birth_cert(&ca.dir, "ctrl", &host), nothing, "no host cert: the copy stays");
+        assert!(birth(&ca).is_file());
+        std::fs::copy(birth(&ca), &host).unwrap();
+        assert_eq!(restore_self_birth_cert(&ca.dir, "node_a", &host), nothing);
+        assert!(!ca.dir.join("nodes/node_a/birth.crt").exists());
     }
 
     /// F2 (0.6.3-rc.1): the first install RETURNS its errors — onboard warns

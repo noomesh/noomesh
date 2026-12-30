@@ -206,17 +206,34 @@ fn launcher_env(ctx: &Ctx, cmd: &mut Command) {
 /// the config could not be rendered (then `up` reports compose's own error).
 fn bind_sources_refusal(ctx: &Ctx, args: &[&str]) -> Option<String> {
     let (render, services, no_deps) = up_selection(args)?;
+    // Before the render, which reads NOO_HOST_GID. An `up` of other services
+    // writes nothing and goes on.
+    if services.is_empty() || services.iter().any(|s| s == "gateway") {
+        if let Some(why) = crate::host_spool::refused_here(&ctx.repo_root) {
+            return Some(format!("REFUSED: {why}\n"));
+        }
+        crate::host_spool::settle_env(&ctx.repo_root);
+    } else if let Some(why) = crate::host_spool::warned_here(&ctx.repo_root) {
+        ctx.warn(&why);
+    }
     let (code, out) = run_compose(ctx, &render);
     if code != 0 {
         return None;
     }
     // `out` is stdout then stderr; the config is the first JSON document.
     let cfg: serde_json::Value = serde_json::Deserializer::from_str(&out).into_iter().next()?.ok()?;
+    // The gateway, brought in as another service's dependency.
+    if let Some(text) = crate::commands::bind_sources::gateway_refusal(&cfg, &services, no_deps, &ctx.repo_root) {
+        return Some(text);
+    }
     let data_root = ctx.read_env("NOO_DATA_ROOT");
     let root = if data_root.is_empty() { crate::commands::data_root::DEFAULT_DATA_ROOT.to_string() } else { data_root };
     // No systemd = no hostd to create the host spool: make it here, as the
     // user, rather than refuse (and rather than let Docker make it root-owned).
     crate::commands::bind_sources::ensure_hostd_spool(&cfg, &services, no_deps, crate::commands::bind_sources::systemd_present());
+    for line in crate::commands::bind_sources::settle_hostd_spool(&cfg, &services, no_deps, &ctx.repo_root) {
+        ctx.info(&line);
+    }
     // The add-on declarations directories the launcher fills (i163): empty
     // is normal, so make them as the user rather than refuse.
     crate::commands::bind_sources::ensure_launcher_dirs(&cfg, &services, no_deps);
@@ -1064,6 +1081,17 @@ pub fn run_script_reporting(ctx: &Ctx, script: &str, args: &[&str], report: Opti
         ctx.dry(&format!("bash scripts/{script} {}", args.join(" ")));
         return 0;
     }
+    // As `noo stack` does before the same scripts (mesh.rs::run_script).
+    let gateway = crate::host_spool::gateway_in(script, args, ctx.read_env("NOO_INSTALL_MODE") == "dist");
+    if gateway != crate::host_spool::GatewayRun::Absent {
+        if let Some(why) = crate::host_spool::refused_here(&ctx.repo_root) {
+            ctx.error(&format!("{why} — nothing was changed"));
+            return 1;
+        }
+    }
+    if gateway == crate::host_spool::GatewayRun::Recreated {
+        crate::host_spool::settle_env(&ctx.repo_root);
+    }
     let mut cmd = Command::new("bash");
     cmd.arg(ctx.repo_root.join("scripts").join(script))
         .args(args)
@@ -1682,6 +1710,64 @@ mod bind_sources_tests {
         assert!(no_deps);
         // Not an `up`: no check (config/ps/pull never create a bind source).
         assert!(up_selection(&["--profile", "controller", "config", "--services"]).is_none());
+    }
+
+    /// Onboard's own `up` does what the launchers do for the host spool, in
+    /// their order. Between the steps it asks docker to render the config, so
+    /// the order is read, not run.
+    #[test]
+    fn an_up_settles_the_host_spool_around_the_render() {
+        let code = crate::test_src::own_code(include_str!("sh.rs"));
+        let body = crate::test_src::fn_body(&code, "fn bind_sources_refusal(");
+        let mut last = 0;
+        for step in [
+            "if services.is_empty() || services.iter().any(|s| s == \"gateway\") {",
+            "host_spool::refused_here(&ctx.repo_root)",
+            "host_spool::settle_env(&ctx.repo_root)",
+            "} else if let Some(why) = crate::host_spool::warned_here(&ctx.repo_root) {",
+            "run_compose(ctx, &render)",
+            "bind_sources::gateway_refusal(",
+            "bind_sources::ensure_hostd_spool(",
+            "bind_sources::settle_hostd_spool(",
+        ] {
+            let at = body.find(step).unwrap_or_else(|| panic!("{step} is not in bind_sources_refusal"));
+            assert!(at > last, "{step} is out of order");
+            last = at;
+        }
+    }
+
+    /// Onboard's first start of a source build brings other services on the
+    /// spool up before the gateway: the group is in `.env` for both.
+    #[test]
+    fn the_first_start_writes_the_host_gid_before_its_first_up() {
+        let code = crate::test_src::own_code(include_str!("steps.rs"));
+        let body = crate::test_src::fn_body(&code, "pub fn services(");
+        let mut last = 0;
+        for step in ["if !core_running {", "host_spool::settle_env(&ctx.repo_root)", "\"--force-recreate\", \"postgres\"", "if !gateway_running {", "\"--force-recreate\", \"gateway\""] {
+            let at = last + body[last..].find(step).unwrap_or_else(|| panic!("{step} is not in services, in this order"));
+            last = at;
+        }
+    }
+
+    /// Onboard's launcher runs go by the rule `noo stack` goes by.
+    #[test]
+    fn a_script_run_judges_and_writes_the_host_gid_by_what_it_does_with_the_gateway() {
+        let code = crate::test_src::own_code(include_str!("sh.rs"));
+        let body = crate::test_src::fn_body(&code, "pub fn run_script_reporting(");
+        let mut last = 0;
+        for step in [
+            "host_spool::gateway_in(script, args, ",
+            "if gateway != crate::host_spool::GatewayRun::Absent {",
+            "host_spool::refused_here(&ctx.repo_root)",
+            "return 1;",
+            "if gateway == crate::host_spool::GatewayRun::Recreated {",
+            "host_spool::settle_env(&ctx.repo_root)",
+            "Command::new(\"bash\")",
+        ] {
+            let at = body.find(step).unwrap_or_else(|| panic!("{step} is not in run_script_reporting"));
+            assert!(at > last, "{step} is out of order");
+            last = at;
+        }
     }
 }
 
