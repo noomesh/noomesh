@@ -181,6 +181,8 @@ fn ct_eq(a: &str, b: &str) -> bool {
 pub const ERROR_HEADER: &str = "x-noo-tunnel-error";
 /// The code for a tunnel that failed BEFORE the node's response head.
 pub const LOST: &str = "tunnel_lost";
+/// The code when the node holds no tunnel to this gateway at all.
+pub const UNAVAILABLE: &str = "tunnel_unavailable";
 
 /// Is this answer the door's own pre-head `tunnel_lost` 502? Then the node
 /// sent nothing back and the caller has received nothing: an inference
@@ -193,6 +195,14 @@ pub const LOST: &str = "tunnel_lost";
 pub fn lost_before_head(status: u16, headers: &axum::http::HeaderMap) -> bool {
     status == StatusCode::BAD_GATEWAY.as_u16()
         && headers.get(ERROR_HEADER).and_then(|v| v.to_str().ok()) == Some(LOST)
+}
+
+/// Is this answer the door's own "no tunnel to that node now"? By itself a
+/// node that is away; right after the node cut a call, its restart
+/// (node_restart). Keyed on the door's header, like [`lost_before_head`].
+pub fn no_live_tunnel(status: u16, headers: &axum::http::HeaderMap) -> bool {
+    status == StatusCode::BAD_GATEWAY.as_u16()
+        && headers.get(ERROR_HEADER).and_then(|v| v.to_str().ok()) == Some(UNAVAILABLE)
 }
 
 fn error_response(status: StatusCode, code: &str, detail: String) -> Response {
@@ -237,7 +247,7 @@ async fn door(State(secret): State<Arc<String>>, req: axum::extract::Request) ->
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(sess) = hub().live(&node) else {
-        return error_response(StatusCode::BAD_GATEWAY, "tunnel_unavailable", format!("node {node} has no live tunnel"));
+        return error_response(StatusCode::BAD_GATEWAY, UNAVAILABLE, format!("node {node} has no live tunnel"));
     };
     let headers: Vec<(String, String)> = parts
         .headers
@@ -307,6 +317,18 @@ mod tests {
         assert!(lost_before_head(502, &h));
         // A mid-stream drop's head is the node's 200: never this rule.
         assert!(!lost_before_head(200, &h));
+    }
+
+    /// The door's "no tunnel" is told from its loss, by its header on a 502.
+    #[test]
+    fn no_live_tunnel_is_the_doors_own_answer_and_not_a_loss() {
+        let none = error_response(StatusCode::BAD_GATEWAY, UNAVAILABLE, "node node_a has no live tunnel".into());
+        assert!(no_live_tunnel(none.status().as_u16(), none.headers()));
+        assert!(!lost_before_head(none.status().as_u16(), none.headers()));
+        assert!(!no_live_tunnel(503, none.headers()), "on a 502 only");
+        let lost = error_response(StatusCode::BAD_GATEWAY, LOST, "gone".into());
+        assert!(!no_live_tunnel(lost.status().as_u16(), lost.headers()));
+        assert!(!no_live_tunnel(502, &axum::http::HeaderMap::new()), "a plain 502 is the backend's own");
     }
 
     #[test]

@@ -5,7 +5,10 @@
 // On SIGTERM the agent drains before it exits:
 //   - streams this node's controller marked `X-Noo-Resend: whole` are cut
 //     at once: the gateway re-sends them whole, nothing of them has reached
-//     a caller;
+//     a caller. When the controller advertised the feature below, the cut
+//     carries ErrCutForResend, so the handler can answer node_restarting
+//     with how long to wait (CutForResend), and the drain waits up to
+//     CutAnswerMax for those answers to be written;
 //   - every other inference stream (a caller is reading its bytes) may
 //     finish, up to Bound;
 //   - a NEW inference call is refused with 503 node_restarting and a
@@ -24,6 +27,7 @@ package stopdrain
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"slices"
@@ -43,6 +47,27 @@ const (
 	// RestartAllowance is added to the remaining drain in Retry-After: the
 	// agent's own restart (0.7-3.5 s on the 0.6.26 roll).
 	RestartAllowance = 3 * time.Second
+	// CutAnswerMax is the longest a stop waits, from the cut, for the calls
+	// it cut to have their node_restarting answer written, so the process
+	// does not exit under it. A cut handler only writes a short error, which
+	// takes milliseconds: 1 s is ample, and a handler that hangs costs the
+	// restart no more. The wait runs beside the drain, not after it, and
+	// ends CutLastFrames after every cut call has returned.
+	CutAnswerMax = 1 * time.Second
+	// CutAnswerMin is what that wait keeps when the drain's bound is shorter
+	// still: a few scheduler turns and one network write on a loaded node,
+	// too short to be noticed in a restart.
+	CutAnswerMin = 250 * time.Millisecond
+	// CutLastFrames is how long the stop stays after the last cut call
+	// returned, inside CutAnswerMax: over the tunnel a flush only queues the
+	// answer's frames for the session's writer, and the frame that ends the
+	// stream is sent after the handler returns. Writing them takes a few
+	// milliseconds; 100 ms covers a loaded node.
+	CutLastFrames = 100 * time.Millisecond
+	// ResendWaitMax caps the time a cut call is told to wait. The drain
+	// usually ends well before its bound; a node that is still draining or
+	// starting when the call comes back has the controller wait again.
+	ResendWaitMax = 10 * time.Second
 	// Code is the refusal's error code; Feature is the desired-config
 	// gateway feature that allows it.
 	Code    = "node_restarting"
@@ -51,7 +76,38 @@ const (
 	// re-sends whole if it is cut.
 	ResendHeader = "X-Noo-Resend"
 	ResendWhole  = "whole"
+	// Message is what a call answered with Code is told.
+	Message = "this node's agent is restarting; send the request again after Retry-After"
 )
+
+// ErrCutForResend is the cause (context.Cause) of a marked call's
+// cancellation when the drain cut it and the controller reads Code.
+var ErrCutForResend = errors.New("cut by this node agent's stop; the controller sends the call again")
+
+// resendCut is ErrCutForResend with how long the caller should wait first.
+type resendCut struct{ retryAfter time.Duration }
+
+func (c *resendCut) Error() string { return ErrCutForResend.Error() }
+func (c *resendCut) Unwrap() error { return ErrCutForResend }
+
+// CutForResend says whether ctx, a request's context, was cancelled by the
+// drain so that the controller sends the call again, and how long it should
+// wait before it does. False for a caller that went away, for a stream cut at
+// the bound, and for every cut while the controller has not advertised
+// Feature.
+func CutForResend(ctx context.Context) (retryAfter time.Duration, ok bool) {
+	var c *resendCut
+	if !errors.As(context.Cause(ctx), &c) {
+		return 0, false
+	}
+	return c.retryAfter, true
+}
+
+// RetryAfterSecs is wait as a Retry-After value: whole seconds, rounded up,
+// at least 1.
+func RetryAfterSecs(wait time.Duration) int {
+	return max(int(math.Ceil(wait.Seconds())), 1)
+}
 
 // RecordFile is the last drain's record in the agent's state dir; the next
 // start reports it once in a heartbeat (heartbeat's last_stop) and removes it.
@@ -77,7 +133,7 @@ type Result struct {
 
 type stream struct {
 	marked  bool
-	cancel  context.CancelFunc
+	cancel  context.CancelCauseFunc
 	started time.Time
 }
 
@@ -124,7 +180,7 @@ func (g *Gate) Wrap(h http.Handler) http.Handler {
 			h.ServeHTTP(w, r)
 			return
 		}
-		ctx, cancel := context.WithCancel(r.Context())
+		ctx, cancel := context.WithCancelCause(r.Context())
 		id := g.next
 		g.next++
 		g.live[id] = &stream{marked: marked, cancel: cancel, started: g.now()}
@@ -133,23 +189,24 @@ func (g *Gate) Wrap(h http.Handler) http.Handler {
 			g.mu.Lock()
 			delete(g.live, id)
 			g.mu.Unlock()
-			cancel()
+			cancel(nil)
 		}()
 		h.ServeHTTP(w, r.WithContext(ctx))
+		if _, cut := CutForResend(ctx); cut {
+			// The server would send what it buffers only after this returns,
+			// when the drain no longer waits for the call.
+			_ = http.NewResponseController(w).Flush()
+		}
 	})
 }
 
 func refuse(w http.ResponseWriter, wait time.Duration) {
-	secs := int(math.Ceil(wait.Seconds()))
-	if secs < 1 {
-		secs = 1
-	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Retry-After", itoa(secs))
+	w.Header().Set("Retry-After", itoa(RetryAfterSecs(wait)))
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
 		"code":    Code,
-		"message": "this node's agent is restarting; send the request again after Retry-After",
+		"message": Message,
 	}})
 }
 
@@ -159,7 +216,9 @@ func itoa(n int) string {
 }
 
 // Drain starts the stop: cuts the marked streams, waits for the rest up to
-// bound (polling every step), cuts what is left, and says what it did.
+// bound (polling every step), cuts what is left, and says what it did. When
+// the controller reads Code it also waits, up to CutAnswerMax from the cut,
+// for the calls it cut to return and CutLastFrames more for their last frames.
 func (g *Gate) Drain(bound, step time.Duration) Result {
 	start := g.now()
 	g.mu.Lock()
@@ -168,28 +227,50 @@ func (g *Gate) Drain(bound, step time.Duration) Result {
 	res := Result{At: start.UTC().Format(time.RFC3339), AtUnix: start.Unix()}
 	waiting := 0
 	for _, s := range g.live {
-		if s.marked {
-			s.cancel()
-			res.CutMarked++
-		} else {
+		if !s.marked {
 			waiting++
 		}
 	}
+	// What a cut call is told to wait: the time this agent expects to be
+	// gone, which is the restart, after the rest of the drain when a stream
+	// is still being waited for, capped. nil is a plain cancel, for a
+	// controller that does not read Code: nothing waits for that call.
+	var cause error
+	cutEnds := start
+	if g.feature.Load() {
+		wait := RestartAllowance
+		if waiting > 0 {
+			wait += g.drainEnds.Sub(g.now())
+		}
+		cause = &resendCut{retryAfter: min(wait, ResendWaitMax)}
+	}
+	for _, s := range g.live {
+		if s.marked {
+			s.cancel(cause)
+			res.CutMarked++
+		}
+	}
+	if cause != nil && res.CutMarked > 0 {
+		cutEnds = start.Add(min(max(bound, CutAnswerMin), CutAnswerMax))
+	}
 	g.mu.Unlock()
-	for {
+	var returned time.Time // when the last cut call was seen to be over
+	for drained := false; ; time.Sleep(step) {
 		g.mu.Lock()
-		open := 0
+		open, answering := 0, 0
 		for _, s := range g.live {
-			if !s.marked {
+			if s.marked {
+				answering++
+			} else {
 				open++
 			}
 		}
-		if open == 0 {
-			g.mu.Unlock()
+		switch {
+		case drained: // only the cut calls' answers are waited for
+		case open == 0:
 			res.Drained = waiting
-			break
-		}
-		if !g.now().Before(g.drainEnds) {
+			drained = true
+		case !g.now().Before(g.drainEnds):
 			res.BoundHit = true
 			res.CutAtBound = open
 			res.Drained = waiting - open
@@ -198,14 +279,20 @@ func (g *Gate) Drain(bound, step time.Duration) Result {
 					if age := int(g.now().Sub(s.started).Seconds()); age > res.OldestAgeSecs {
 						res.OldestAgeSecs = age
 					}
-					s.cancel()
+					s.cancel(nil)
 				}
 			}
-			g.mu.Unlock()
-			break
+			drained = true
 		}
 		g.mu.Unlock()
-		time.Sleep(step)
+		now := g.now()
+		if answering == 0 && returned.IsZero() {
+			returned = now
+		}
+		written := answering == 0 && !now.Before(returned.Add(CutLastFrames))
+		if drained && (written || !now.Before(cutEnds)) {
+			break
+		}
 	}
 	res.DrainSecs = math.Round(g.now().Sub(start).Seconds()*10) / 10
 	return res

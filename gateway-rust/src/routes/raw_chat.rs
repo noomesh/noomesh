@@ -599,6 +599,11 @@ fn busy_text(body: &str, cand: &Candidate) -> String {
     format!("busy: {}/{} has every slot taken ({said})", cand.node_id, cand.backend)
 }
 
+/// The failure text for a candidate whose node agent is restarting.
+fn restarting_text(wait: Duration) -> String {
+    format!("the node agent is restarting (retry after {}s)", wait.as_secs())
+}
+
 /// What a successful attempt hands back.
 pub(crate) enum CoreBody {
     Stream(Box<reqwest::Response>),
@@ -645,6 +650,13 @@ where
     let mut all_restarting = true;
     let mut last_restart: Option<Duration> = None;
     let mut restart_waited = Duration::ZERO;
+    // The candidate that sent a response head for an aggregated call and then
+    // failed it, neither busy nor stalled. A node agent that predates the
+    // in-stream `node_restarting` cuts such a call at its stop without saying
+    // so: when the very next attempt there cannot connect, that is its
+    // restart, waited out once. A connect that fails without this is a node
+    // that is down, and is not waited for.
+    let mut cut_after_head: Option<usize> = None;
 
     // The order of attempts: each candidate once, and (interactive, the
     // expected-wait rule) the first choice once more after `retry_first`
@@ -716,6 +728,8 @@ where
         let mut stalled = false;
         let mut busy = false;
         let mut restarting: Option<Duration> = None;
+        let was_cut = cut_after_head.take() == Some(i);
+        let mut got_head = false;
         let failure = match sent {
             Err(_) if aggregate => {
                 stalled = true;
@@ -731,13 +745,19 @@ where
                 stalled = true;
                 stall_text("no response", header_limit.as_secs(), cand)
             }
-            Ok(Err(e)) => format!("unreachable: {e}"),
+            Ok(Err(e)) => {
+                if was_cut && e.is_connect() {
+                    restarting = Some(crate::node_restart::DEFAULT_WAIT);
+                }
+                format!("unreachable: {e}")
+            }
             Ok(Ok(resp)) if resp.status().is_success() => {
                 if stream {
                     guard.hold(ticket);
                     return Ok(CoreSuccess { index: i, attempts: tried, body: CoreBody::Stream(Box::new(resp)), guard });
                 }
                 if aggregate {
+                    got_head = true;
                     let first_wait = first_token.saturating_sub(window_start.elapsed());
                     match chat_aggregate::read_aggregated(resp, first_wait, timeouts.idle, deadline).await {
                         Ok(data) => return Ok(CoreSuccess { index: i, attempts: tried, body: CoreBody::Json(data), guard }),
@@ -752,6 +772,11 @@ where
                         Err(ReadFailure::Deadline) => "overall deadline reached while the answer was streaming".into(),
                         Err(ReadFailure::Transport(e)) => format!("the stream broke: {e}"),
                         Err(ReadFailure::Truncated) => "the stream ended before the answer was complete".into(),
+                        // Cut by the node agent's stop after its head went out.
+                        Err(ReadFailure::NodeRestarting(w)) => {
+                            restarting = Some(w);
+                            restarting_text(w)
+                        }
                         Err(ReadFailure::Backend(m)) => format!("the backend reported an error mid-answer: {}", crate::text::clip(&m, 200)),
                     }
                 } else {
@@ -781,10 +806,17 @@ where
                 // caller, so it is retried like a backend that is down.
                 let door_lost = crate::tunnel_door::lost_before_head(status.as_u16(), resp.headers());
                 let headers = resp.headers().clone();
+                // An answer the tunnel door made itself is not the node's.
+                got_head = aggregate && !headers.contains_key(crate::tunnel_door::ERROR_HEADER);
                 let text = resp.text().await.unwrap_or_default();
                 restarting = crate::node_restart::restart_wait(status.as_u16(), &headers, &text);
+                // Right after a cut, the door finding the tunnel dropped, or
+                // already gone, is that node's restart.
+                if was_cut && (door_lost || crate::tunnel_door::no_live_tunnel(status.as_u16(), &headers)) {
+                    restarting = Some(crate::node_restart::DEFAULT_WAIT);
+                }
                 if let Some(w) = restarting {
-                    format!("the node agent is restarting (retry after {}s)", w.as_secs())
+                    restarting_text(w)
                 } else if is_busy_reply(status.as_u16(), &text) {
                     busy = true;
                     busy_text(&text, cand)
@@ -800,6 +832,9 @@ where
         all_stalled &= stalled;
         all_busy &= busy;
         all_restarting &= restarting.is_some();
+        if got_head && !busy && !stalled {
+            cut_after_head = Some(i);
+        }
         if stalled {
             // Demote it for the next requests too, not only this one.
             classes::note_stall(&cand.url, &cand.backend);
@@ -1988,6 +2023,21 @@ mod tests {
         /// A node agent restarting (node_restart): its 503 `node_restarting`
         /// with `Retry-After: 1` on the first request, then an answer.
         RestartsFirst(&'static str),
+        /// The node agent's stop cutting a call after its head went out: the
+        /// stream's `node_restarting` event with `retry_after: 1` on the
+        /// first request, then an answer.
+        CutInStreamFirst(&'static str),
+        /// The tunnel door's pre-head loss on every request.
+        DoorLostAlways,
+        /// A node agent that predates that event: a `backend_error` event on
+        /// the first request, the door's pre-head loss on the second, then an
+        /// answer.
+        CutThenDoorLost(&'static str),
+        /// The same, but the door already knows the tunnel is gone on the
+        /// second request: its `tunnel_unavailable`.
+        CutThenNoTunnel(&'static str),
+        /// That agent's `backend_error` event on every request.
+        CutAlways,
         /// A plain JSON answer (no SSE: `n > 1`) cut part-way on the first
         /// request, then a whole one.
         JsonCutFirst,
@@ -2019,6 +2069,112 @@ mod tests {
 
     fn sse(v: Value) -> String {
         format!("data: {v}\n\n")
+    }
+
+    const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+
+    /// The node agent's event for a call its stop cut (admission.go).
+    const RESTARTING_EVENT: &str = r#"{"error":{"code":"node_restarting","message":"this node's agent is restarting; send the request again after Retry-After","retry_after":1,"status":503,"type":"node_agent_proxy_error"}}"#;
+    /// What an agent that predates it sends for the same cut.
+    const OLD_CUT_EVENT: &str = r#"{"error":{"code":"backend_error","message":"the caller went away while waiting for a slot on ollama","status":503,"type":"node_agent_proxy_error"}}"#;
+
+    /// A queued call's reply, cut: the head, the queue comment, the event.
+    fn cut_in_stream(event: &str) -> String {
+        let mut out = String::from(SSE_HEAD);
+        for part in [": queued ahead=0\n\n".to_string(), format!("data: {event}\n\n"), "data: [DONE]\n\n".to_string()] {
+            out.push_str(&String::from_utf8(chunk(&part)).unwrap());
+        }
+        out + "0\r\n\r\n"
+    }
+
+    /// A complete streamed reply saying `text`.
+    fn whole_answer(text: &str) -> String {
+        let mut out = String::from(SSE_HEAD);
+        for part in [
+            sse(json!({"id":"c","model":"m","choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]})),
+            "data: [DONE]\n\n".to_string(),
+        ] {
+            out.push_str(&String::from_utf8(chunk(&part)).unwrap());
+        }
+        out + "0\r\n\r\n"
+    }
+
+    // The node that stops listening and comes back on its port needs sockets
+    // that share a bound port the way Linux allows (SO_REUSEADDR while none of
+    // them listens): these helpers and their tests are Linux-only.
+
+    /// Read one request whole; its lower-cased head.
+    #[cfg(target_os = "linux")]
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            buf.extend_from_slice(&tmp[..n]);
+            let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+            let head = String::from_utf8_lossy(&buf[..head_end.unwrap_or(0)]).to_ascii_lowercase();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if n == 0 || head_end.is_some_and(|h| buf.len() >= h + len) {
+                return head;
+            }
+        }
+    }
+
+    /// A socket bound to `addr` that shares the port with the others here.
+    #[cfg(target_os = "linux")]
+    fn bound(addr: std::net::SocketAddr) -> tokio::net::TcpSocket {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.set_reuseaddr(true).unwrap();
+        s.bind(addr).unwrap();
+        s
+    }
+
+    /// A node whose agent stops during its first call: it stops listening,
+    /// sends `cut` and closes. After `back` (never, for `None`) it listens
+    /// again and answers "back". One more socket keeps the port bound without
+    /// listening, so a connect in between is refused and no other test can
+    /// take the port. `heads` has the requests it received; a refused connect
+    /// leaves none.
+    #[cfg(target_os = "linux")]
+    async fn stopping_node(cut: String, back: Option<Duration>) -> FakeBackend {
+        let held = bound("127.0.0.1:0".parse().unwrap());
+        let addr = held.local_addr().unwrap();
+        let listener = bound(addr).listen(16).unwrap();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let heads2 = heads.clone();
+        tokio::spawn(async move {
+            let _held = held;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let head = read_request(&mut sock).await;
+            heads2.lock().unwrap().push(head);
+            drop(listener);
+            let _ = sock.write_all(cut.as_bytes()).await;
+            drop(sock);
+            let Some(back) = back else { return std::future::pending::<()>().await };
+            tokio::time::sleep(back).await;
+            let listener = bound(addr).listen(16).unwrap();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let head = read_request(&mut sock).await;
+                heads2.lock().unwrap().push(head);
+                let _ = sock.write_all(whole_answer("back").as_bytes()).await;
+            }
+        });
+        FakeBackend { url: format!("http://{addr}"), seen: Arc::new(Mutex::new(Vec::new())), heads }
+    }
+
+    /// What an agent that predates the event sends for a cut call: queued
+    /// (an event in the stream), admitted and silent (a 502), and mid-answer
+    /// (the stream stops).
+    #[cfg(target_os = "linux")]
+    fn old_cuts() -> [String; 3] {
+        let body = r#"{"error":{"code":"backend_unreachable","message":"context canceled","type":"node_agent_proxy_error"}}"#;
+        let token = String::from_utf8(chunk(&sse(json!({"id":"c","choices":[{"index":0,"delta":{"content":"half "}}]})))).unwrap();
+        [
+            cut_in_stream(OLD_CUT_EVENT),
+            format!("HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()),
+            format!("{SSE_HEAD}{token}"),
+        ]
     }
 
     async fn fake_backend(mode: Fake) -> FakeBackend {
@@ -2068,8 +2224,39 @@ mod tests {
                     let delta = |t: &str| sse(json!({"id":"c","model":"m","choices":[{"index":0,"delta":{"content":t}}]}));
                     let fin = sse(json!({"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
                     let usage = sse(json!({"id":"c","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}));
-                    let first_request = seen.lock().unwrap().len() == 1;
+                    let nth = seen.lock().unwrap().len();
+                    let first_request = nth == 1;
+                    let door_lost = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\nx-noo-tunnel-error: tunnel_lost\r\ncontent-length: {}\r\n\r\n{DOOR_LOST_BODY}",
+                        DOOR_LOST_BODY.len()
+                    );
                     match mode {
+                        Fake::CutInStreamFirst(_) if first_request => {
+                            let _ = sock.write_all(cut_in_stream(RESTARTING_EVENT).as_bytes()).await;
+                        }
+                        Fake::CutAlways => {
+                            let _ = sock.write_all(cut_in_stream(OLD_CUT_EVENT).as_bytes()).await;
+                        }
+                        Fake::CutThenNoTunnel(_) if nth == 2 => {
+                            let body = r#"{"detail":"node node_a has no live tunnel","error":"tunnel_unavailable"}"#;
+                            let reply = format!(
+                                "HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\nx-noo-tunnel-error: tunnel_unavailable\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(reply.as_bytes()).await;
+                        }
+                        Fake::CutThenDoorLost(_) | Fake::CutThenNoTunnel(_) if first_request => {
+                            let _ = sock.write_all(cut_in_stream(OLD_CUT_EVENT).as_bytes()).await;
+                        }
+                        Fake::CutThenDoorLost(_) if nth == 2 => {
+                            let _ = sock.write_all(door_lost.as_bytes()).await;
+                        }
+                        Fake::DoorLostAlways => {
+                            let _ = sock.write_all(door_lost.as_bytes()).await;
+                        }
+                        Fake::CutInStreamFirst(text) | Fake::CutThenDoorLost(text) | Fake::CutThenNoTunnel(text) => {
+                            let _ = sock.write_all(whole_answer(text).as_bytes()).await;
+                        }
                         Fake::FailsFirst(_) if first_request => {
                             let body = r#"{"error":{"code":"backend_unreachable","message":"read tcp 172.18.0.1:45704->172.18.0.2:8000: read: connection reset by peer","type":"node_agent_proxy_error"}}"#;
                             let reply = format!("HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
@@ -2506,6 +2693,229 @@ mod tests {
         .await;
         assert_eq!(json_of(r).0, 1);
         assert!(t0.elapsed() < Duration::from_secs(1), "no wait with somewhere else to go: {:?}", t0.elapsed());
+    }
+
+    /// The only node cuts the call after its head went out and says it is
+    /// restarting: its `retry_after` is waited, not the retry rule's 100 ms,
+    /// and the call is answered.
+    #[tokio::test]
+    async fn a_call_cut_in_its_stream_by_a_restart_is_waited_out_and_answers() {
+        let node_a = fake_backend(Fake::CutInStreamFirst("hi")).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100))).await;
+        let (index, data) = json_of(r);
+        assert_eq!(index, 0);
+        assert_eq!(data.pointer("/choices/0/message/content").and_then(Value::as_str), Some("hi"));
+        assert!(t0.elapsed() >= Duration::from_secs(1), "the event's retry_after was waited, not the rule's 100 ms: {:?}", t0.elapsed());
+        assert_eq!(node_a.seen.lock().unwrap().len(), 2, "sent once more, not more");
+    }
+
+    #[tokio::test]
+    async fn a_call_cut_in_its_stream_with_another_candidate_fails_over_at_once() {
+        let node_a = fake_backend(Fake::CutInStreamFirst("never")).await;
+        let node_b = fake_backend(Fake::Answer("other")).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(
+            &[cand("node-a", "ollama", "m", &node_a.url), cand("node-b", "ollama", "m", &node_b.url)],
+            false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100)),
+        )
+        .await;
+        assert_eq!(json_of(r).0, 1);
+        assert!(t0.elapsed() < Duration::from_secs(1), "no wait with somewhere else to go: {:?}", t0.elapsed());
+        assert_eq!(node_a.seen.lock().unwrap().len(), 1, "not sent to the restarting node again");
+    }
+
+    /// Not interactive: no wait, and the caller gets the 503 with the time
+    /// the event gave, as for a refusal.
+    #[tokio::test]
+    async fn without_the_rule_a_call_cut_in_its_stream_is_a_503_naming_the_wait() {
+        let node_a = fake_backend(Fake::CutInStreamFirst("never")).await;
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(20), None).await;
+        let e = r.err().expect("no wait without the rule");
+        assert_eq!((e.status, e.kind, e.retry_after), (StatusCode::SERVICE_UNAVAILABLE, crate::node_restart::CODE, Some(1)));
+        assert_eq!(node_a.seen.lock().unwrap().len(), 1);
+    }
+
+    /// An agent that predates the event says nothing of a restart. The marked
+    /// call it cut, and a connect refused right after, say it: one wait, and
+    /// the call is answered.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cut_call_whose_node_then_refuses_connects_is_waited_out_once() {
+        let calls = old_cuts().map(|cut| async move {
+            let node_a = stopping_node(cut.clone(), Some(Duration::from_secs(3))).await;
+            let t0 = Instant::now();
+            let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(25), Some(Duration::from_millis(100))).await;
+            let took = t0.elapsed();
+            let data = r.map(|ok| json_of(Ok(ok)).1).unwrap_or_else(|e| panic!("{cut}: {} {}", e.status, e.detail));
+            assert_eq!(data.pointer("/choices/0/message/content").and_then(Value::as_str), Some("back"), "{cut}");
+            assert!(took >= crate::node_restart::DEFAULT_WAIT && took < crate::node_restart::DEFAULT_WAIT * 2, "one wait: {took:?} for {cut}");
+            let heads = node_a.heads.lock().unwrap();
+            assert_eq!(heads.len(), 2, "the cut call and the answered one: {cut}");
+            assert!(heads.iter().all(|h| h.contains("x-noo-resend: whole")), "{cut}");
+        });
+        futures::future::join_all(calls).await;
+    }
+
+    /// The same through the tunnel door: the attempt after the cut finds the
+    /// tunnel lost before a head, or already gone.
+    #[tokio::test]
+    async fn a_cut_call_whose_tunnel_is_then_lost_is_waited_out_once() {
+        let calls = [Fake::CutThenDoorLost("hi"), Fake::CutThenNoTunnel("hi")].map(|mode| async move {
+            let node_a = fake_backend(mode).await;
+            let t0 = Instant::now();
+            let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(25), Some(Duration::from_millis(100))).await;
+            let (_, data) = json_of(r);
+            assert_eq!(data.pointer("/choices/0/message/content").and_then(Value::as_str), Some("hi"));
+            assert!(t0.elapsed() >= crate::node_restart::DEFAULT_WAIT, "{:?}", t0.elapsed());
+            assert_eq!(node_a.seen.lock().unwrap().len(), 3);
+        });
+        futures::future::join_all(calls).await;
+    }
+
+    /// The cut is remembered for the node that made it only: the next
+    /// candidate refusing connects is a node that is down.
+    #[tokio::test]
+    async fn a_cut_by_one_node_says_nothing_of_another() {
+        let node_a = fake_backend(Fake::CutAlways).await;
+        // Bound, never listening: a connect is refused.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let down = format!("http://{}", held.local_addr().unwrap());
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(
+            &[cand("node-a", "ollama", "m", &node_a.url), cand("node-b", "ollama", "m", &down)],
+            false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100)),
+        )
+        .await;
+        assert_eq!(r.err().expect("neither answers").status, StatusCode::BAD_GATEWAY);
+        assert_eq!(node_a.seen.lock().unwrap().len(), 2, "cut on its last attempt, right before node-b's");
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+    }
+
+    /// An answer that stopped with its connection open is a stall, not a cut:
+    /// the refused connect after it is not read as a restart.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stalled_answer_and_then_a_refused_connect_is_not_waited() {
+        let held = bound("127.0.0.1:0".parse().unwrap());
+        let addr = held.local_addr().unwrap();
+        let listener = bound(addr).listen(16).unwrap();
+        tokio::spawn(async move {
+            let _held = held;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            read_request(&mut sock).await;
+            drop(listener);
+            let token = chunk(&sse(json!({"id":"c","choices":[{"index":0,"delta":{"content":"half "}}]})));
+            let _ = sock.write_all(SSE_HEAD.as_bytes()).await;
+            let _ = sock.write_all(&token).await;
+            std::future::pending::<()>().await;
+        });
+        let url = format!("http://{addr}");
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &url)], false, FAST, Duration::from_secs(20), Some(Duration::from_millis(100))).await;
+        let e = r.err().expect("the node is gone");
+        assert!(e.detail.contains("unreachable"), "the last attempt was the refused connect: {}", e.detail);
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+    }
+
+    /// A node that said how long and is not back by then: its refused connect
+    /// is still that restart, waited out once more.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_restart_longer_than_its_retry_after_is_waited_once_more() {
+        let node_a = stopping_node(cut_in_stream(RESTARTING_EVENT), Some(Duration::from_secs(3))).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(25), Some(Duration::from_millis(100))).await;
+        let (_, data) = json_of(r);
+        assert_eq!(data.pointer("/choices/0/message/content").and_then(Value::as_str), Some("back"));
+        assert!(t0.elapsed() >= Duration::from_secs(1) + crate::node_restart::DEFAULT_WAIT, "{:?}", t0.elapsed());
+    }
+
+    /// With somewhere else to go the refused connect fails over at once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cut_call_whose_node_then_refuses_connects_fails_over_at_once() {
+        let [cut, ..] = old_cuts();
+        let node_a = stopping_node(cut, None).await;
+        let node_b = fake_backend(Fake::Answer("other")).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(
+            &[cand("node-a", "ollama", "m", &node_a.url), cand("node-b", "ollama", "m", &node_b.url)],
+            false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100)),
+        )
+        .await;
+        assert_eq!(json_of(r).0, 1);
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+    }
+
+    /// The node never comes back: the call fails after the one wait, well
+    /// inside the bound, and its place among the node's waiters is free.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cut_call_whose_node_never_returns_fails_within_the_bound_and_frees_its_place() {
+        let [cut, ..] = old_cuts();
+        let node_a = stopping_node(cut, None).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(120), Some(Duration::from_millis(100))).await;
+        let took = t0.elapsed();
+        let e = r.err().expect("the node is gone");
+        assert_eq!((e.status, e.kind), (StatusCode::BAD_GATEWAY, "backend_unavailable"), "{}", e.detail);
+        assert!(took >= crate::node_restart::DEFAULT_WAIT && took < crate::node_restart::DEFAULT_WAIT * 2, "one wait, not more: {took:?}");
+        let places: Vec<_> = (0..crate::node_restart::MAX_WAITERS_PER_NODE).filter_map(|_| crate::node_restart::try_wait(&node_a.url)).collect();
+        assert_eq!(places.len(), crate::node_restart::MAX_WAITERS_PER_NODE, "every place is free again");
+    }
+
+    /// The bound on a node's waiters holds for this wait too: with no place
+    /// left the call fails at once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cut_call_with_no_place_to_wait_fails_at_once() {
+        let [cut, ..] = old_cuts();
+        let node_a = stopping_node(cut, None).await;
+        let _places: Vec<_> = (0..crate::node_restart::MAX_WAITERS_PER_NODE).filter_map(|_| crate::node_restart::try_wait(&node_a.url)).collect();
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100))).await;
+        assert_eq!(r.err().expect("the node is gone").status, StatusCode::BAD_GATEWAY);
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+    }
+
+    /// A node nothing was ever read from is down, not restarting: a refused
+    /// connect and the door's pre-head loss get the rule's one retry only.
+    #[tokio::test]
+    async fn a_call_that_never_got_a_head_is_not_waited() {
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let refused = format!("http://{}", held.local_addr().unwrap());
+        let door = fake_backend(Fake::DoorLostAlways).await;
+        for url in [&refused, &door.url] {
+            let t0 = Instant::now();
+            let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", url)], false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100))).await;
+            assert_eq!(r.err().expect("the node is down").status, StatusCode::BAD_GATEWAY);
+            assert!(t0.elapsed() < Duration::from_secs(3), "no wait for {url}: {:?}", t0.elapsed());
+        }
+        assert_eq!(door.seen.lock().unwrap().len(), 2, "the one retry, no more");
+    }
+
+    /// A call that is not marked (`n > 1`: a plain JSON answer) is not one an
+    /// agent's stop cuts at once: its short body and a refused connect are not
+    /// read as a restart.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unmarked_call_cut_part_way_is_not_waited() {
+        let node_a = stopping_node("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 400\r\n\r\n{\"id\":".into(), None).await;
+        let client = reqwest::Client::new();
+        let t0 = Instant::now();
+        let r = failover_core(
+            &client, "chat-default", &[cand("node-a", "vllm", "m", &node_a.url)], false, BUSY_WINDOW,
+            Instant::now() + Duration::from_secs(20), Some(Duration::from_millis(100)),
+            |c| (CHAT_PATH.to_string(), json!({"model": c.model, "n": 2, "messages": [{"role":"user","content":"hi"}]})),
+            |_, _| Box::pin(async {}),
+        )
+        .await;
+        assert_eq!(r.err().expect("the node is gone").status, StatusCode::BAD_GATEWAY);
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+        assert!(node_a.heads.lock().unwrap().iter().all(|h| !h.contains("x-noo-resend")));
     }
 
     /// Not interactive (no retry rule: a batch source, a strict pin): no

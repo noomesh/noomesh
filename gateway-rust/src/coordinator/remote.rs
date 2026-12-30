@@ -1186,6 +1186,93 @@ mod tests {
         }
     }
 
+    // ── a node agent's restart under the non-streaming loop ────────────
+
+    /// A model behind a node agent that stops during its first call: half an
+    /// answer, the agent's `node_restarting` event (`retry_after` 1) and a
+    /// clean end. Every later call is answered whole. `stop` is told of the
+    /// first call; a call without the resend marker is refused.
+    fn restarting_model(calls: Arc<std::sync::atomic::AtomicUsize>, stop: Arc<tokio::sync::Notify>) -> Router {
+        // A fallback, not a `.route` (the openapi drift check reads route strings).
+        Router::new().fallback(move |headers: axum::http::HeaderMap, _body: axum::body::Bytes| {
+            let (calls, stop) = (calls.clone(), stop.clone());
+            async move {
+                let marked = headers.get(crate::node_restart::RESEND_HEADER).is_some_and(|v| v == crate::node_restart::RESEND_WHOLE);
+                if !marked {
+                    return axum::response::Response::builder().status(400).body(axum::body::Body::from("not marked")).unwrap();
+                }
+                let frames = if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    stop.notify_one();
+                    let half = serde_json::json!({"choices": [{"index": 0, "delta": {"content": "half an answer"}}]});
+                    let event = serde_json::json!({"error": {"code": "node_restarting", "message": "m", "retry_after": 1, "status": 503, "type": "node_agent_proxy_error"}});
+                    format!("data: {half}\n\ndata: {event}\n\ndata: [DONE]\n\n")
+                } else {
+                    let whole = serde_json::json!({"choices": [{"index": 0, "delta": {"content": KB_ANSWER}, "finish_reason": "stop"}]});
+                    format!("data: {whole}\n\ndata: [DONE]\n\n")
+                };
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(frames))
+                    .unwrap()
+            }
+        })
+    }
+
+    /// The non-streaming loop's only node cuts its call and says so: the
+    /// event's wait is taken, the call goes out again, and only the whole
+    /// answer is the turn's.
+    #[tokio::test]
+    async fn a_call_cut_by_the_nodes_restart_is_waited_out_and_answered_whole() {
+        let gw = fake_gateway(Arc::new(Mutex::new(Vec::new()))).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = restarting_model(calls.clone(), Arc::new(tokio::sync::Notify::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let rt = RemoteRuntime::connect(&gw, "tok-123", reqwest::Client::new()).await.unwrap().pin_backend(openai_at(&format!("http://{addr}")));
+
+        let t0 = std::time::Instant::now();
+        let result = super::super::run_inner(&rt, "when is the launch window", "c1", "dashboard", 5, None, Some("alice"), None, false).await.unwrap();
+
+        assert_eq!(result.response, KB_ANSWER);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "sent once more, not more");
+        assert!(t0.elapsed() >= Duration::from_secs(1), "the event's retry_after was waited: {:?}", t0.elapsed());
+    }
+
+    /// The node is not back when that wait ends: the refused connect is still
+    /// its restart, waited out once more, and the call is answered.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_node_still_away_after_the_wait_is_waited_out_once_more() {
+        let bound = |addr: std::net::SocketAddr| {
+            let s = tokio::net::TcpSocket::new_v4().unwrap();
+            s.set_reuseaddr(true).unwrap();
+            s.bind(addr).unwrap();
+            s
+        };
+        let gw = fake_gateway(Arc::new(Mutex::new(Vec::new()))).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let app = restarting_model(calls.clone(), stop.clone());
+        // Keeps the port while nothing listens on it.
+        let _held = bound("127.0.0.1:0".parse().unwrap());
+        let addr = _held.local_addr().unwrap();
+        let listener = bound(addr).listen(16).unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app.clone()).with_graceful_shutdown(async move { stop.notified().await }).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            axum::serve(bound(addr).listen(16).unwrap(), app).await.unwrap()
+        });
+        let rt = RemoteRuntime::connect(&gw, "tok-123", reqwest::Client::new()).await.unwrap().pin_backend(openai_at(&format!("http://{addr}")));
+
+        let t0 = std::time::Instant::now();
+        let result = super::super::run_inner(&rt, "when is the launch window", "c1", "dashboard", 5, None, Some("alice"), None, false).await.unwrap();
+
+        assert_eq!(result.response, KB_ANSWER);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "the refused connect reached no handler");
+        assert!(t0.elapsed() >= Duration::from_secs(1) + crate::node_restart::DEFAULT_WAIT, "both waits: {:?}", t0.elapsed());
+    }
+
     // ── the knowledge-base tool on the first iteration ─────────────────
 
     /// What the scripted model says on one call.
