@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/noomesh/noomesh/node-agent-go/internal/stopdrain"
 )
 
 // OpenAI chat over Ollama's NATIVE /api/chat.
@@ -503,6 +505,9 @@ func (s *Server) proxyOllamaChat(w http.ResponseWriter, r *http.Request, body []
 		slog.Warn("inference proxy could not complete the upstream request",
 			"backend", "ollama", "target", targetURL, "error", err,
 			"first_byte_timeout_seconds", int(firstByte.Seconds()), "wire", "api/chat")
+		if answerCutForResend(w, r) {
+			return
+		}
 		jsonError(w, http.StatusBadGateway, "backend_unreachable", err.Error())
 		return
 	}
@@ -517,11 +522,16 @@ func (s *Server) proxyOllamaChat(w http.ResponseWriter, r *http.Request, body []
 		if retry, ok := withoutThinkOnRefusal(status, msg, req.body); ok {
 			slog.Info("inference proxy: the model has no thinking mode; answering without it", "backend", "ollama", "model", req.model)
 			resp.Body.Close()
-			resp, err = send(retry)
+			// resp stays the closed first answer when this fails: the
+			// deferred Close needs one.
+			again, err := send(retry)
 			if err != nil {
-				jsonError(w, http.StatusBadGateway, "backend_unreachable", err.Error())
+				if !answerCutForResend(w, r) {
+					jsonError(w, http.StatusBadGateway, "backend_unreachable", err.Error())
+				}
 				return
 			}
+			resp = again
 			if resp.StatusCode/100 != 2 {
 				status, msg = resp.StatusCode, ollamaErrorText(resp.Body)
 			}
@@ -536,7 +546,9 @@ func (s *Server) proxyOllamaChat(w http.ResponseWriter, r *http.Request, body []
 	if !req.stream {
 		raw, err := io.ReadAll(resp.Body)
 		if err != nil {
-			jsonError(w, http.StatusBadGateway, "backend_unreachable", err.Error())
+			if !answerCutForResend(w, r) {
+				jsonError(w, http.StatusBadGateway, "backend_unreachable", err.Error())
+			}
 			return
 		}
 		var reply ollamaReply
@@ -648,7 +660,8 @@ func (g *reservedTokenGuard) feed(content string, done bool) bool {
 // place. A stream that stops short of that (the request was cancelled, or
 // the upstream closed or failed before `done`) ends without the closing
 // frame, so its reader can tell it from a complete answer; an upstream read
-// failure is also said as an error event.
+// failure is also said as an error event, and so is a cut by this agent's
+// stop that the gateway sends again (node_restarting, with retry_after).
 func streamOllamaChat(ctx context.Context, w http.ResponseWriter, body io.Reader, c *ollamaChunker) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -667,7 +680,7 @@ func streamOllamaChat(ctx context.Context, w http.ResponseWriter, body io.Reader
 	ended := false
 	for sc.Scan() {
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -708,6 +721,11 @@ func streamOllamaChat(ctx context.Context, w http.ResponseWriter, body io.Reader
 	}
 	if !ended {
 		if ctx.Err() != nil {
+			if wait, ok := stopdrain.CutForResend(ctx); ok {
+				e, _ := json.Marshal(restartingEvent(stopdrain.Message, stopdrain.RetryAfterSecs(wait)))
+				fmt.Fprintf(w, "data: %s\n\n", e)
+				flush()
+			}
 			return
 		}
 		err := sc.Err()

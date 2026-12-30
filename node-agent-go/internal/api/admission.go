@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/noomesh/noomesh/node-agent-go/internal/occupancy"
+	"github.com/noomesh/noomesh/node-agent-go/internal/stopdrain"
 )
 
 // Admission: the proxy counts each inference request against the backend's
@@ -114,6 +115,10 @@ func admitWith(w http.ResponseWriter, r *http.Request, backend string, stream bo
 	release, err := occupancy.Admit(ctx, backend)
 	if err != nil {
 		lw.stopKeepAlive()
+		if answerCutForResend(lw, r) {
+			lw.close()
+			return nil
+		}
 		_, ahead = occupancy.Busy(backend)
 		msg := fmt.Sprintf("every slot on %s stayed taken for %ds (%d queued)", backend, int(bound.Seconds()), ahead)
 		if r.Context().Err() != nil {
@@ -128,6 +133,36 @@ func admitWith(w http.ResponseWriter, r *http.Request, backend string, stream bo
 	setOccupancyHeaders(w, backend)
 	lw.armEarlyHeaders()
 	return &admission{w: lw, release: release}
+}
+
+// answerCutForResend answers a call this agent's stop cut so that the
+// gateway sends it again (stopdrain.CutForResend): 503 node_restarting with
+// the wait in Retry-After. False, with nothing written, for any other call.
+func answerCutForResend(w http.ResponseWriter, r *http.Request) bool {
+	wait, ok := stopdrain.CutForResend(r.Context())
+	if ok {
+		restartingError(w, stopdrain.RetryAfterSecs(wait))
+	}
+	return ok
+}
+
+// restartingError is the 503 node_restarting answer. On a stream whose
+// headers are out, liveWriter carries it as the stream's error event.
+func restartingError(w http.ResponseWriter, secs int) {
+	if l, ok := w.(*liveWriter); ok {
+		l.setRetryAfter(secs)
+	} else {
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+	}
+	jsonError(w, http.StatusServiceUnavailable, stopdrain.Code, stopdrain.Message)
+}
+
+// restartingEvent is the same answer as an SSE error event, for a stream
+// whose headers are out: the wait is in retry_after.
+func restartingEvent(message string, secs int) map[string]any {
+	return map[string]any{"error": map[string]any{
+		"message": message, "type": "node_agent_proxy_error", "code": stopdrain.Code,
+		"status": http.StatusServiceUnavailable, "retry_after": secs}}
 }
 
 func setOccupancyHeaders(w http.ResponseWriter, backend string) {
@@ -246,6 +281,17 @@ func (l *liveWriter) startKeepAliveLocked() {
 	}()
 }
 
+// setRetryAfter sets the header under the lock the early-headers timer writes
+// the same headers under, and ends that timer: the answer comes next.
+func (l *liveWriter) setRetryAfter(secs int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.early != nil {
+		l.early.Stop()
+	}
+	l.ResponseWriter.Header().Set("Retry-After", strconv.Itoa(secs))
+}
+
 func (l *liveWriter) stopKeepAlive() {
 	l.stopOnce.Do(func() { close(l.stop) })
 	l.mu.Lock()
@@ -302,7 +348,9 @@ func (l *liveWriter) Write(p []byte) (int, error) {
 }
 
 // close ends the keep-alive and, when an engine refusal arrived after the
-// headers were out, writes it as the stream's error event.
+// headers were out, writes it as the stream's error event. The agent's own
+// node_restarting keeps its code there, and its Retry-After (which can no
+// longer be a header) becomes retry_after.
 func (l *liveWriter) close() {
 	l.stopKeepAlive()
 	l.mu.Lock()
@@ -318,6 +366,7 @@ func (l *liveWriter) close() {
 	var e struct {
 		Error struct {
 			Message string `json:"message"`
+			Code    any    `json:"code"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(l.failBody.Bytes(), &e) == nil && e.Error.Message != "" {
@@ -326,8 +375,12 @@ func (l *liveWriter) close() {
 	if len(msg) > 2000 {
 		msg = msg[:2000]
 	}
-	b, _ := json.Marshal(map[string]any{"error": map[string]any{
-		"message": msg, "type": "node_agent_proxy_error", "code": "backend_error", "status": l.failStatus}})
+	event := map[string]any{"error": map[string]any{
+		"message": msg, "type": "node_agent_proxy_error", "code": "backend_error", "status": l.failStatus}}
+	if secs, err := strconv.Atoi(l.ResponseWriter.Header().Get("Retry-After")); err == nil && e.Error.Code == stopdrain.Code {
+		event = restartingEvent(msg, secs)
+	}
+	b, _ := json.Marshal(event)
 	_, _ = fmt.Fprintf(l.ResponseWriter, "data: %s\n\ndata: [DONE]\n\n", b)
 	l.Flush()
 }

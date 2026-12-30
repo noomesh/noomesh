@@ -458,9 +458,14 @@ serve the call after that, the answer is `503 backend_unavailable` with a
 `Retry-After`. A class with nothing to serve for any other reason is refused
 at once, with no `Retry-After`, as before.
 
-A non-streamed answer the node cut while it stopped is sent again whole by
-the gateway (nothing of it had reached you). A streamed answer still open
-when the 30 s bound passes ends early; the roll names the node and the count.
+A non-streamed call the node cut while it stopped (nothing of it had reached
+you) is sent again whole by the gateway, by the same table: to another
+candidate at once, or to the same node after the wait the node gave: the time
+it expects to be gone, at most 10 s. A node not back by then is waited for
+again within the limits above. When the node gave none (an older node agent)
+and refuses connections right after the cut, the gateway waits 5 s once. A
+streamed answer still open when the 30 s bound passes ends early; the roll
+names the node and the count.
 
 `fallback: true` means the answering candidate was not the class's first
 choice. Nothing on this surface names a node, an address or a URL — the

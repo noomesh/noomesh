@@ -641,6 +641,10 @@ func (s *Server) handleInferenceProxy(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("inference proxy could not complete the upstream request",
 			"backend", backendType, "target", targetURL, "error", err,
 			"first_byte_timeout_seconds", int(firstByte.Seconds()))
+		if answerCutForResend(rw, req) {
+			answered = http.StatusServiceUnavailable
+			return
+		}
 		answered = http.StatusBadGateway
 		jsonError(rw, http.StatusBadGateway, "backend_unreachable", err.Error())
 	}

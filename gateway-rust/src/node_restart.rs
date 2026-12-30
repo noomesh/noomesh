@@ -12,12 +12,16 @@
 //! whole: nothing of them has reached a caller), and lets every other stream
 //! finish.
 //!
+//! A call it cuts is answered `node_restarting` too: as the same 503 while
+//! nothing was sent, and as the stream's error event once the response head
+//! is out (a call that queued for a slot, or whose engine was silent long).
+//!
 //! Here: the marker the gateway puts on those calls; the reading of a
-//! `node_restarting` answer ([`restart_wait`]); and the bound on how many
-//! calls may wait out one node's restart at once ([`Waiters`]), so a node
-//! that never comes back cannot absorb unbounded requests. The wait is an
-//! async sleep: no worker thread, no in-flight ticket, no busy slot is held,
-//! only the caller's own open request.
+//! `node_restarting` answer ([`restart_wait`], [`restart_wait_in_stream`]);
+//! and the bound on how many calls may wait out one node's restart at once
+//! ([`Waiters`]), so a node that never comes back cannot absorb unbounded
+//! requests. The wait is an async sleep: no worker thread, no in-flight
+//! ticket, no busy slot is held, only the caller's own open request.
 //!
 //! Never `backend_draining`: that code is Ollama's GPU-hold drain, read as
 //! BUSY (never retried, `raw_chat::is_busy_reply`), and a hold outlasts a
@@ -65,6 +69,19 @@ pub fn restart_wait(status: u16, headers: &axum::http::HeaderMap, body: &str) ->
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_WAIT);
+    Some(after.min(MAX_WAIT))
+}
+
+/// Is this stream frame a node agent's word that its stop cut the call? Then
+/// how long to wait before sending it again: the event's `retry_after`
+/// (seconds; the head, and so Retry-After, had already gone), else
+/// [`DEFAULT_WAIT`], never more than [`MAX_WAIT`]. Decided on `error.code`.
+pub fn restart_wait_in_stream(frame: &serde_json::Value) -> Option<Duration> {
+    let err = frame.get("error")?;
+    if err.get("code").and_then(|c| c.as_str()) != Some(CODE) {
+        return None;
+    }
+    let after = err.get("retry_after").and_then(|v| v.as_u64()).map(Duration::from_secs).unwrap_or(DEFAULT_WAIT);
     Some(after.min(MAX_WAIT))
 }
 
@@ -132,6 +149,33 @@ mod tests {
         assert_eq!(restart_wait(502, &h, BODY), None);
         assert_eq!(restart_wait(503, &h, "node_restarting"), None, "a word, not the code");
         assert_eq!(restart_wait(503, &h, r#"{"error":"node_restarting"}"#), None, "not error.code");
+    }
+
+    /// The same answer as a stream's error event, byte for byte as the node
+    /// agent writes it (admission.go).
+    #[test]
+    fn a_restart_event_in_a_stream_says_how_long_to_wait_capped() {
+        let sent = r#"{"error":{"code":"node_restarting","message":"this node's agent is restarting; send the request again after Retry-After","retry_after":3,"status":503,"type":"node_agent_proxy_error"}}"#;
+        assert_eq!(restart_wait_in_stream(&serde_json::from_str(sent).unwrap()), Some(Duration::from_secs(3)));
+        let with = |after: serde_json::Value| restart_wait_in_stream(&serde_json::json!({"error": {"code": CODE, "retry_after": after}}));
+        assert_eq!(with(120.into()), Some(MAX_WAIT), "never past the cap");
+        assert_eq!(with("soon".into()), Some(DEFAULT_WAIT), "an unreadable retry_after: the default");
+        assert_eq!(with(serde_json::Value::Null), Some(DEFAULT_WAIT));
+        assert_eq!(restart_wait_in_stream(&serde_json::json!({"error": {"code": CODE}})), Some(DEFAULT_WAIT), "no retry_after: the default");
+    }
+
+    #[test]
+    fn no_other_stream_frame_is_a_restart() {
+        for frame in [
+            serde_json::json!({"error": {"code": "backend_busy", "retry_after": 3, "status": 503}}),
+            serde_json::json!({"error": {"code": "backend_draining", "retry_after": 3, "status": 503}}),
+            serde_json::json!({"error": {"code": "backend_error", "message": "node_restarting", "status": 503}}),
+            serde_json::json!({"error": "node_restarting"}),
+            serde_json::json!({"code": "node_restarting"}),
+            serde_json::json!({"choices": []}),
+        ] {
+            assert_eq!(restart_wait_in_stream(&frame), None, "{frame}");
+        }
     }
 
     #[test]
