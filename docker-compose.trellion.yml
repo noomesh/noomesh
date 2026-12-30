@@ -405,7 +405,7 @@ services:
     pull_policy: ${NOO_PULL_POLICY:-build}
     container_name: ${NOO_CONTAINER_PREFIX:-noo}-trellion
     # Same host-gid trick as the gateway: the command spool + PKI dir are
-    # owned by the host operator (uid/gid 1000) and this container runs as
+    # owned by the host operator (gid NOO_HOST_GID) and this container runs as
     # nonroot (65532).
     group_add:
       - "${NOO_HOST_GID:-1000}"

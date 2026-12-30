@@ -1,5 +1,12 @@
 # Contract changes
 
+## 2026-12-29
+
+`POST /api/autonomy/locations/{name}/dry-run` takes an optional
+`"switch_on": true` with `{"dry_run": false}`: a switched-off rule is switched
+on, armed and taken out of preview in one update. Without it a switched-off
+rule still answers 409; with `{"dry_run": true}` it answers 400. Additive.
+
 ## 2026-12-23
 
 `POST /api/tasks/stop` cuts the loops in flight of the tasks it stopped and

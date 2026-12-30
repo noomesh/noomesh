@@ -187,10 +187,11 @@ apt_install() {
 if [ "$HAS_APT" = 1 ]; then
     # Names verified on Ubuntu 22.04 and 24.04. `netcat` is a virtual package
     # with no install candidate on 24.04; netcat-openbsd is the real one.
-    apt_install ca-certificates curl gnupg git jq unzip build-essential pkg-config \
+    # build-essential (C compiler, make, perl) and cmake build aws-lc-sys.
+    apt_install ca-certificates curl gnupg git jq unzip build-essential cmake pkg-config \
         netcat-openbsd lsb-release shellcheck
 elif [ "$IS_MAC" = 1 ]; then
-    for p in git jq shellcheck; do
+    for p in git jq shellcheck cmake; do
         if brew list --formula "$p" >/dev/null 2>&1; then ok "present: $p"; else run brew install "$p"; fi
     done
 fi

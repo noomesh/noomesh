@@ -237,8 +237,9 @@ func TestHostileCommandEntriesAreSkipped(t *testing.T) {
 
 	t.Run("control: a regular command does run", func(t *testing.T) {
 		e, fr := testEngine(t)
+		ownContainers(fr)
 		queue(t, e, "evil", Command{Op: "restart", Service: "gateway"})
-		if len(fr.calls) == 0 {
+		if len(acted(fr)) != 1 {
 			t.Fatal("control command did not run; the skip assertions above prove nothing")
 		}
 	})

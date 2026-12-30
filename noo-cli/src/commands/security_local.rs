@@ -37,9 +37,10 @@ use crate::ui::{self, Col, Glyph};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::commands::provision::{restore_self_birth_cert, self_node_name, BirthSync, SELF_BIRTH_CRT};
 use crate::host_exec::which;
 use crate::output::{fail, ExitCode};
-use crate::pki::{pki_dir, ClusterCa, RotateResult};
+use crate::pki::{addon_of_leaf, chains_to, check_anchor, first_pem_block, pki_dir, CertInfo, ClusterCa, RotateResult};
 use crate::{Globals, Unhandled};
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -3646,14 +3647,6 @@ fn teardown_one(g: &Globals, name: &str, host: &str, purge_data: bool, purge_ts:
     Ok(crate::commands::nats_users::teardown_exit(dismantled, &bus_report))
 }
 
-/// First PEM block of a (possibly concatenated) PEM file.
-fn first_pem_block(pem: &str) -> Option<String> {
-    let start = pem.find("-----BEGIN CERTIFICATE-----")?;
-    let end_marker = "-----END CERTIFICATE-----";
-    let end = pem[start..].find(end_marker)? + start + end_marker.len();
-    Some(pem[start..end].to_string() + "\n")
-}
-
 pub(crate) fn parse_rotate_ca_with(a: &mut Args) -> Result<(i64, i64, bool, bool), ArgError> {
     let ca_days = positive_days(a, &["--ca-days"], 3650)?;
     let leaf_days = positive_days(a, &["--leaf-days"], crate::pki::DEFAULT_DAYS)?;
@@ -3681,9 +3674,11 @@ pub(crate) fn parse_rotate_ca_with(a: &mut Args) -> Result<(i64, i64, bool, bool
 ///      NEW||OLD in, new key in, old pair backed up (+ pki/ca-old.crt kept
 ///      for --retire-old), local leaves re-issued under the new CA, local
 ///      consumers reloaded. Any node failing = NOTHING promotes; re-run.
+///      Add-on leaves are listed: each is re-issued at its add-on's next
+///      start (`addons::resources`).
 ///   4. Later, `--retire-old` ships a NEW-only anchor everywhere and drops
 ///      the old cert from the local anchor — after verifying every leaf on
-///      disk chains to the new CA alone.
+///      disk, the add-ons' included, chains to the new CA alone.
 pub fn pki_rotate_ca(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let (ca_days, leaf_days, yes, retire_old) = parse_rotate_ca_with(&mut Args::new(args))?;
 
@@ -3835,15 +3830,7 @@ pub fn pki_rotate_ca(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // the new CA: load_ca now reads the NEW cert (first in the anchor) with
     // the NEW key.
     let mut local_reissue_errs: Vec<String> = Vec::new();
-    for info in ca.list_certs() {
-        if info.role == "ca" || info.role == "other" {
-            continue;
-        }
-        if info.role == "node"
-            && cert_node_name(&info.name).is_some_and(|n| !n.eq_ignore_ascii_case(&hostname))
-        {
-            continue; // remote leaves were re-issued + delivered above
-        }
+    for info in local_leaves(&ca, &hostname) {
         // i11a: this host's node cert is the controller's own: keep (and
         // restore) the controller names across the CA rotation.
         let role = match ca.node_of_cert(&info.path) {
@@ -3855,6 +3842,9 @@ pub fn pki_rotate_ca(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         }
     }
     let _ = std::fs::remove_dir_all(&next.dir);
+    let addon_leaves = addon_stragglers(&ca, |cert| ca.leaf_is_current(cert).unwrap_or(false));
+    // A leaf that could not be checked is listed; this says why it could not.
+    let addon_check_err = if addon_leaves.is_empty() { None } else { ca.check_current_ca().err() };
 
     // Reload local consumers: systemd node-agent + every running container
     // consumer of any leaf (they ALL changed).
@@ -3920,6 +3910,8 @@ pub fn pki_rotate_ca(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             "nodes": outcomes.iter().map(|(n, d)| serde_json::json!({
                 "node": n, "delivered": d.ok(), "detail": d.label() })).collect::<Vec<_>>(),
             "local_reissue_errors": local_reissue_errs,
+            "addon_leaves_on_old_ca": addon_leaves.iter().map(AddonLeaf::json).collect::<Vec<_>>(),
+            "addon_leaves_check_error": addon_check_err,
             "reloaded": reloaded,
             "healthy": healthy,
             "backup": backup_dir.to_string_lossy(),
@@ -3936,10 +3928,118 @@ pub fn pki_rotate_ca(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         if !healthy {
             ui::warned(&format!("consumers unhealthy after reload ({health_detail}): investigate; old CA pair backed up at {}", backup_dir.display()));
         }
+        if !addon_leaves.is_empty() {
+            println!("  add-on leaves are re-issued at each add-on's next start, and --retire-old waits for them:");
+            println!("    {}", addon_leaf_list(&addon_leaves));
+            println!("  {RESTART_EVERY_ADDON}");
+        }
+        if let Some(e) = &addon_check_err {
+            ui::warned(&format!("the add-on leaves could not be checked, so all of them are listed: {e}"));
+        }
         println!("  {}", ui::muted("the old CA stays trusted (transition anchor) until you finish with"));
         ui::guide(&[("noo security pki rotate-ca --retire-old", "drops the old CA once every node has confirmed the new one")]);
     }
     Ok(if healthy && local_reissue_errs.is_empty() { 0 } else { 1 })
+}
+
+/// The leaves `rotate-ca` re-issues on this controller: every rotatable one
+/// except another node's, which was re-issued and delivered on its own.
+fn local_leaves(ca: &ClusterCa, hostname: &str) -> Vec<CertInfo> {
+    ca.list_certs()
+        .into_iter()
+        .filter(|c| {
+            c.rotatable()
+                && (c.role != "node" || cert_node_name(&c.name).is_none_or(|n| n.eq_ignore_ascii_case(hostname)))
+        })
+        .collect()
+}
+
+/// The mesh's own leaves that keep the old CA from being retired: every
+/// rotatable certificate that `chains` says does not verify against the new
+/// CA alone. The add-ons' are [`addon_stragglers`].
+fn retire_stragglers(ca: &ClusterCa, chains: impl Fn(&Path) -> bool) -> Vec<String> {
+    ca.list_certs().into_iter().filter(|c| c.rotatable() && !chains(&c.path)).map(|c| c.name).collect()
+}
+
+/// An add-on's leaf that a CA rotation waits for.
+struct AddonLeaf {
+    /// Its path under the PKI dir.
+    name: String,
+    /// The add-on it belongs to, when the path names one.
+    addon: Option<String>,
+}
+
+impl AddonLeaf {
+    fn new(name: String) -> Self {
+        let addon = addon_of_leaf(&name).map(str::to_string);
+        Self { name, addon }
+    }
+
+    /// What re-issues it. `None` without a plain add-on name: nothing else
+    /// from a path is put into a command.
+    fn command(&self) -> Option<String> {
+        self.addon.as_ref().map(|a| format!("noo stack restart {a} --force"))
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "leaf": self.name, "addon": self.addon, "command": self.command() })
+    }
+}
+
+/// The add-on leaves that keep the old CA from being retired: every
+/// certificate under `addons/` that `chains` says does not verify against
+/// the new CA alone.
+fn addon_stragglers(ca: &ClusterCa, chains: impl Fn(&Path) -> bool) -> Vec<AddonLeaf> {
+    ca.list_certs().into_iter().filter(|c| c.is_addon_leaf() && !chains(&c.path)).map(|c| AddonLeaf::new(c.name)).collect()
+}
+
+/// `<leaf> (<command>), <leaf>, …`
+fn addon_leaf_list(leaves: &[AddonLeaf]) -> String {
+    leaves
+        .iter()
+        .map(|l| match l.command() {
+            Some(c) => format!("{} ({c})", l.name),
+            None => l.name.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+const RESTART_EVERY_ADDON: &str = "restart every add-on: a running add-on uses its new certificate only after it is recreated";
+
+/// Why `--retire-old` does not retire yet: the message, and the JSON fields
+/// beside it. `None` when no leaf is waited for. `<addon>` in the message is
+/// a placeholder: only [`AddonLeaf::command`] puts a name into a command.
+fn retire_refusal(pki: &Path, mesh: &[String], addons: &[AddonLeaf]) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
+    let mut why = Vec::new();
+    if !mesh.is_empty() {
+        why.push(format!(
+            "{} leaf cert(s) do not chain to the new CA alone: {} — re-run \
+             `noo security pki rotate-all --warn-days 36500 --yes` (or rotate-ca) first",
+            mesh.len(),
+            mesh.join(", ")
+        ));
+    }
+    if !addons.is_empty() {
+        why.push(format!(
+            "{} add-on leaf cert(s) do not chain to the new CA alone: {}\n  \
+             each is re-issued when its add-on starts\n  \
+             for an add-on that was only provisioned, run `noo addons enable <addon> --provision-only`\n  \
+             for an add-on that is off and was not only provisioned, or a certificate its bundle no longer declares, \
+             remove that .crt and its .key under {}/<addon>/: an add-on that needs one gets a new one at its start\n  \
+             {RESTART_EVERY_ADDON}",
+            addons.len(),
+            addon_leaf_list(addons),
+            pki.join("addons").display()
+        ));
+    }
+    if why.is_empty() {
+        return None;
+    }
+    let mut extra = serde_json::Map::new();
+    extra.insert("leaves".into(), serde_json::json!(mesh));
+    extra.insert("addon_leaves".into(), addons.iter().map(AddonLeaf::json).collect());
+    Some((why.join("; "), extra))
 }
 
 /// The --retire-old finisher: verify every leaf chains to the new CA alone,
@@ -3961,29 +4061,16 @@ fn rotate_ca_retire(g: &Globals, ca: &ClusterCa, yes: bool) -> Result<i32, Unhan
         .unwrap_or_else(|e| fail(g.json, ExitCode::Generic, "retire_incomplete", &e, None));
     let new_only_path = work.join("ca-new-only.crt");
     let _ = std::fs::write(&new_only_path, &new_only);
-    let mut stragglers: Vec<String> = Vec::new();
-    for info in ca.list_certs() {
-        if info.role == "ca" || info.role == "other" {
-            continue;
-        }
-        let ok = Command::new("openssl")
-            .args(["verify", "-CAfile"])
-            .arg(&new_only_path)
-            .arg(&info.path)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !ok {
-            stragglers.push(info.name);
-        }
-    }
-    if !stragglers.is_empty() {
+    if let Err(e) = check_anchor(&new_only_path, &ca.ca_cert_path()) {
         let _ = std::fs::remove_dir_all(&work);
-        fail(g.json, ExitCode::Generic, "stragglers",
-            &format!("{} leaf cert(s) do not chain to the new CA alone: {} — re-run \
-                      `noo security pki rotate-all --warn-days 36500 --yes` (or rotate-ca) first",
-                stragglers.len(), stragglers.join(", ")),
-            None);
+        fail(g.json, ExitCode::Generic, "ca_check",
+            &format!("the leaves could not be checked against the new CA, so the old CA is not retired: {e}"), None);
+    }
+    // An add-on's leaf counts as one of them.
+    let chains = |cert: &Path| chains_to(&new_only_path, cert).unwrap_or(false);
+    if let Some((why, extra)) = retire_refusal(&ca.dir, &retire_stragglers(ca, chains), &addon_stragglers(ca, chains)) {
+        let _ = std::fs::remove_dir_all(&work);
+        crate::output::fail_with(g.json, ExitCode::Generic, "stragglers", &why, None, extra);
     }
     super::confirm_destructive(g, yes, "retire the OLD cluster CA from", "every trust anchor");
 
@@ -4028,6 +4115,7 @@ fn rotate_ca_retire(g: &Globals, ca: &ClusterCa, yes: bool) -> Result<i32, Unhan
         println!("{}", serde_json::json!({"status": "retired"}));
     } else {
         ui::done("old CA retired: single-CA trust everywhere");
+        println!("  add-ons take the new CA file when they are recreated (`noo stack restart <addon> --force`)");
     }
     Ok(0)
 }
@@ -5341,6 +5429,64 @@ pub(crate) fn parse_rotate_all_with(a: &mut Args) -> Result<(i64, i64, bool, boo
     Ok((warn_days, new_days, skip_confirm, !no_reload, !no_deliver))
 }
 
+/// The certificates inside the window that `rotate-all` leaves alone, on one
+/// line, an add-on's leaf with what renews it; `None` when there are none.
+fn not_rotated_line(skipped: &[CertInfo]) -> Option<String> {
+    use crate::addons::resources::LEAF_RENEW_DAYS;
+    let named: Vec<String> = skipped
+        .iter()
+        .map(|c| {
+            let by = crate::pki::addon_leaf_renewal(&c.name)
+                .map(|cmd| format!("; with {LEAF_RENEW_DAYS} or fewer left, `{cmd}` renews it"))
+                .unwrap_or_default();
+            format!("{} ({} days left{by})", c.name, c.days_left)
+        })
+        .collect();
+    (!named.is_empty()).then(|| format!("not rotated by this command: {}", named.join(", ")))
+}
+
+/// JSON `renewed_by`: the command that renews a `not_rotated` certificate,
+/// by its name. Only an add-on's leaf has one.
+fn renewed_by(skipped: &[CertInfo]) -> std::collections::BTreeMap<&str, String> {
+    skipped.iter().filter_map(|c| Some((c.name.as_str(), crate::pki::addon_leaf_renewal(&c.name)?))).collect()
+}
+
+/// Keep the PKI's copy of this controller's own node's birth certificate
+/// (`node`; `None` = this box names none) the host's, `host_crt`. Says what it
+/// changed, a removed key included. A failure is said and does not fail the
+/// rotation: `noo cluster provision` runs the same sync.
+fn restore_birth_copy(ca: &ClusterCa, node: Option<&str>, host_crt: &Path, json: bool) -> Result<BirthSync, String> {
+    let Some(me) = node else { return Ok(BirthSync::default()) };
+    let done = restore_self_birth_cert(&ca.dir, me, host_crt);
+    let host = host_crt.display();
+    match &done {
+        Ok(s) => {
+            if s.changed && !json {
+                ui::done(&format!("nodes/{me}/birth.crt set to this node's birth certificate ({host})"));
+            }
+            match s.key_line(me) {
+                // Under --quiet a removed key is still said, on stderr.
+                Some(line) if !s.key_removed || (ui::quiet() && !json) => eprintln!("{line}"),
+                Some(line) if !json => ui::done(&line),
+                _ => {}
+            }
+        }
+        Err(e) => eprintln!("nodes/{me}/birth.crt could not be set to {host}: {e}; run `noo cluster provision {me}`"),
+    }
+    done
+}
+
+/// What [`restore_birth_copy`] did, in the JSON summary. `birth_cert_error`
+/// is there only when it could not be done, so "not needed" reads apart.
+fn with_birth(mut summary: serde_json::Value, birth: &Result<BirthSync, String>) -> serde_json::Value {
+    summary["birth_cert_restored"] = serde_json::json!(birth.as_ref().is_ok_and(|b| b.changed));
+    summary["birth_key_removed"] = serde_json::json!(birth.as_ref().is_ok_and(|b| b.key_removed));
+    if let Err(e) = birth {
+        summary["birth_cert_error"] = serde_json::json!(e);
+    }
+    summary
+}
+
 /// Re-issues expiring CERTIFICATES only. The Grafana SSO pair under
 /// `pki/sso/` is not a certificate and is never rotated here — by
 /// construction (`list_certs` collects `*.crt`) and on purpose: a new SSO
@@ -5350,15 +5496,28 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     let (warn_days, new_days, skip_confirm, reload, deliver) = parse_rotate_all_with(&mut Args::new(args))?;
 
     let ca = ClusterCa::new(pki_dir());
-    let expiring = ca.expiring_certs(warn_days);
+    // JSON `expiring` is everything inside the window; `not_rotated` names
+    // the part of it this command leaves alone, `renewed_by` what renews
+    // the add-on leaves among those.
+    let window = ca.expiring_certs(warn_days);
+    let in_window: Vec<String> = window.iter().map(|c| c.name.clone()).collect();
+    let (expiring, skipped) = crate::pki::split_rotatable(window);
+    let not_rotated: Vec<&str> = skipped.iter().map(|c| c.name.as_str()).collect();
     if expiring.is_empty() {
+        if !g.json {
+            let none = if skipped.is_empty() { "no certificates expiring" } else { "no certificates to rotate" };
+            println!("{}", ui::status_line(Glyph::Ok, &format!("{none} within {warn_days} days")));
+            if let Some(line) = not_rotated_line(&skipped) {
+                println!("  {}", ui::muted(&line));
+            }
+        }
+        let birth = restore_birth_copy(&ca, self_node_name().as_deref(), Path::new(SELF_BIRTH_CRT), g.json);
         if g.json {
-            println!(
-                "{}",
-                serde_json::json!({ "expiring": [], "results": [], "reloaded": [] })
-            );
-        } else {
-            println!("{}", ui::status_line(Glyph::Ok, &format!("no certificates expiring within {warn_days} days")));
+            let summary = serde_json::json!({
+                "expiring": in_window, "not_rotated": not_rotated, "renewed_by": renewed_by(&skipped),
+                "results": [], "reloaded": [],
+            });
+            println!("{}", with_birth(summary, &birth));
         }
         return Ok(0);
     }
@@ -5368,6 +5527,9 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         println!("  {}", ui::muted(&format!("{} certificate(s) expiring within {warn_days} days", expiring.len())));
         for c in &expiring {
             println!("  {}  {}  {}", ui::glyph(Glyph::Warn), c.name, ui::muted(&format!("{} days left", c.days_left)));
+        }
+        if let Some(line) = not_rotated_line(&skipped) {
+            println!("  {}", ui::muted(&line));
         }
     }
 
@@ -5433,6 +5595,7 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             .collect();
         print!("{}", ui::table(&[Col::left(""), Col::left("certificate"), Col::left("role"), Col::left("status"), Col::left("detail")], &rows));
     }
+    let birth = restore_birth_copy(&ca, self_node_name().as_deref(), Path::new(SELF_BIRTH_CRT), g.json);
 
     let rotated: Vec<&RotateResult> = results.iter().filter(|r| r.status == "rotated").collect();
 
@@ -5493,8 +5656,10 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     }
 
     let json_summary = |reloaded: &[String], healthy: Option<bool>, reverted: bool| {
-        serde_json::json!({
-            "expiring": expiring.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+        with_birth(serde_json::json!({
+            "expiring": in_window,
+            "not_rotated": not_rotated,
+            "renewed_by": renewed_by(&skipped),
             "results": results.iter().map(|r| serde_json::json!({
                 "name": r.name, "role": r.role, "status": r.status,
                 "error": if r.error.is_empty() { serde_json::Value::Null }
@@ -5507,7 +5672,7 @@ pub fn pki_rotate_all(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
                 "node": n, "delivered": d.ok(), "detail": d.label(),
             })).collect::<Vec<_>>(),
             "backup": backup_dir.to_string_lossy(),
-        })
+        }), &birth)
     };
     // A rotation whose deliveries failed is NOT a success exit — the node
     // is still counting down on its old cert and someone must act.
@@ -7400,6 +7565,358 @@ none /mnt/c/deeper tmpfs rw 0 0
         assert_eq!(cert_node_name("gateway/gateway.crt"), None);
         assert_eq!(cert_node_name("services/nats/service.crt"), None);
         assert_eq!(cert_node_name("nodes/host5/services/vllm/service.crt"), Some("host5"));
+    }
+
+    /// `rotate-ca` re-issues this host's leaves: not another node's, not the
+    /// CA, not an add-on's, and not the node's birth certificate.
+    #[test]
+    fn rotate_ca_re_issues_this_hosts_leaves_only() {
+        let ca = crate::pki::test_birth::controller_pki("rotate-ca");
+        let names: Vec<String> = local_leaves(&ca, "CTRL").into_iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["nodes/ctrl/node.crt", "services/nats/service.crt"]);
+    }
+
+    /// `--retire-old` waits for the leaves of the cluster CA; a self-signed
+    /// birth certificate is not one, whatever the chain check answers.
+    #[test]
+    fn retire_old_waits_for_leaves_only() {
+        let ca = crate::pki::test_birth::controller_pki("retire");
+        assert_eq!(
+            retire_stragglers(&ca, |_| false),
+            vec!["nodes/ctrl/node.crt", "nodes/node_a/node.crt", "services/nats/service.crt"]
+        );
+        assert_eq!(retire_stragglers(&ca, |p| !p.ends_with("nats/service.crt")), vec!["services/nats/service.crt"]);
+        assert!(retire_stragglers(&ca, |p| !p.ends_with("birth.crt")).is_empty());
+        assert!(addon_stragglers(&ca, |p| !p.ends_with("birth.crt")).is_empty());
+    }
+
+    const RETIRE_CHILD_ENV: &str = "NOO_TEST_RETIRE_OLD_CHILD";
+    const RETIRE_CHILD: &str = "commands::security_local::tests::retire_old_child";
+
+    /// The child half: runs only when a test below re-execs this binary with
+    /// RETIRE_CHILD_ENV set to `<human|json>:<pki dir>`, because a refusal
+    /// ends the process.
+    #[test]
+    fn retire_old_child() {
+        let Ok(arg) = std::env::var(RETIRE_CHILD_ENV) else { return };
+        let (mode, dir) = arg.split_once(':').expect("<mode>:<dir>");
+        let g = Globals { json: mode == "json", verbose: false, gateway_override: None, timeout_secs: None, token: None, quiet: false };
+        assert!(matches!(rotate_ca_retire(&g, &ClusterCa::new(PathBuf::from(dir)), true), Ok(0)));
+    }
+
+    /// `(exit code, stdout, stderr)` of `--retire-old --yes` on `ca`.
+    fn retire_old(ca: &ClusterCa, mode: &str) -> (Option<i32>, String, String) {
+        retire_old_with(ca, mode, &[])
+    }
+
+    /// [`retire_old`] with more environment for the child.
+    fn retire_old_with(ca: &ClusterCa, mode: &str, env: &[(&str, &Path)]) -> (Option<i32>, String, String) {
+        let out = Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", RETIRE_CHILD, "--nocapture", "--test-threads", "1"])
+            .env(RETIRE_CHILD_ENV, format!("{mode}:{}", ca.dir.display()))
+            .envs(env.iter().copied())
+            .output()
+            .expect("re-exec the test binary");
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    /// The JSON object a refusal prints on stderr.
+    fn refusal_json(stderr: &str) -> serde_json::Value {
+        let line = stderr.lines().find(|l| l.starts_with('{')).unwrap_or_else(|| panic!("no JSON on stderr: {stderr}"));
+        serde_json::from_str(line).expect("one JSON object")
+    }
+
+    /// A PKI after `rotate-ca`, holding one add-on leaf of the previous CA
+    /// and the controller's birth certificate.
+    fn rotated_pki_with_an_addon_leaf(tag: &str) -> ClusterCa {
+        let ca = crate::pki::test_rotation::fresh(tag, "t");
+        crate::pki::test_rotation::issue(&ca);
+        crate::pki::test_rotation::promote_next(&ca);
+        let birth = crate::pki::test_birth::birth(&ca);
+        std::fs::create_dir_all(birth.parent().unwrap()).unwrap();
+        std::fs::write(birth, crate::pki::test_birth::pair("ctrl", 3650).0).unwrap();
+        ca
+    }
+
+    #[test]
+    fn retire_old_waits_for_an_addons_leaf_too() {
+        let ca = rotated_pki_with_an_addon_leaf("retire-addon");
+        let anchor = std::fs::read(ca.ca_cert_path()).unwrap();
+        let (code, _, err) = retire_old(&ca, "human");
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains("addons/rhaddon/db-client.crt (noo stack restart rhaddon --force)"), "{err}");
+        assert!(!err.contains("birth.crt") && !err.contains("rotate-all"), "{err}");
+        let mut rest = err.as_str();
+        for step in [
+            "each is re-issued when its add-on starts".to_string(),
+            "for an add-on that was only provisioned, run `noo addons enable <addon> --provision-only`".to_string(),
+            format!(
+                "for an add-on that is off and was not only provisioned, or a certificate its bundle no longer declares, \
+                 remove that .crt and its .key under {}/addons/<addon>/: an add-on that needs one gets a new one at its start",
+                ca.dir.display()
+            ),
+            RESTART_EVERY_ADDON.to_string(),
+        ] {
+            let (_, after) = rest.split_once(&step).unwrap_or_else(|| panic!("in this order: {step}\n{err}"));
+            rest = after;
+        }
+        assert!(ca.dir.join("ca-old.crt").is_file(), "the old CA is still on record");
+        assert_eq!(std::fs::read(ca.ca_cert_path()).unwrap(), anchor, "and still trusted");
+
+        let (code, _, err) = retire_old(&ca, "json");
+        assert_eq!(code, Some(1), "{err}");
+        let said = refusal_json(&err);
+        assert_eq!(said["code"], "stragglers");
+        assert!(said["error"].as_str().unwrap().contains("1 add-on leaf cert(s) do not chain to the new CA alone"), "{said}");
+        assert_eq!(said["leaves"], serde_json::json!([]));
+        assert_eq!(
+            said["addon_leaves"],
+            serde_json::json!([{"leaf": "addons/rhaddon/db-client.crt", "addon": "rhaddon", "command": "noo stack restart rhaddon --force"}])
+        );
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    #[test]
+    fn retire_old_waits_for_a_mesh_leaf_too() {
+        let ca = rotated_pki_with_an_addon_leaf("retire-mesh");
+        // The fixture's one leaf of the previous CA, moved to a mesh service's
+        // place: the path is what makes it a mesh leaf.
+        let mesh = ca.dir.join("services/nats/service.crt");
+        std::fs::create_dir_all(mesh.parent().unwrap()).unwrap();
+        std::fs::rename(ca.dir.join("addons/rhaddon/db-client.crt"), &mesh).unwrap();
+        let anchor = std::fs::read(ca.ca_cert_path()).unwrap();
+        let (code, _, err) = retire_old(&ca, "json");
+        assert_eq!(code, Some(1), "{err}");
+        let said = refusal_json(&err);
+        assert_eq!(said["code"], "stragglers");
+        assert_eq!(said["leaves"], serde_json::json!(["services/nats/service.crt"]));
+        assert_eq!(said["addon_leaves"], serde_json::json!([]));
+        assert!(ca.dir.join("ca-old.crt").is_file(), "the old CA is still on record");
+        assert_eq!(std::fs::read(ca.ca_cert_path()).unwrap(), anchor, "and still trusted");
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    #[test]
+    fn retire_old_counts_a_leaf_it_cannot_verify_as_waiting() {
+        // A source check: the case needs openssl to stop being runnable between two calls.
+        let code = crate::test_src::own_code(include_str!("security_local.rs"));
+        let body = crate::test_src::fn_body(&code, "fn rotate_ca_retire(");
+        assert!(body.contains("chains_to(&new_only_path, cert).unwrap_or(false)"), "{body}");
+    }
+
+    #[test]
+    fn retire_old_proceeds_once_the_addons_leaf_is_of_the_new_ca() {
+        let ca = rotated_pki_with_an_addon_leaf("retire-ready");
+        let new_only = first_pem_block(&std::fs::read_to_string(ca.ca_cert_path()).unwrap()).unwrap();
+        crate::addons::resources::db_client_leaf(&ca, "rhaddon").unwrap();
+        let (code, out, err) = retire_old(&ca, "json");
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(out.contains(r#"{"status":"retired"}"#), "{out}");
+        assert_eq!(std::fs::read_to_string(ca.ca_cert_path()).unwrap(), new_only);
+        assert!(!ca.dir.join("ca-old.crt").exists());
+
+        std::fs::write(ca.dir.join("ca-old.crt"), &new_only).unwrap();
+        let (code, out, err) = retire_old(&ca, "human");
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(out.contains("add-ons take the new CA file when they are recreated (`noo stack restart <addon> --force`)"), "{out}");
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    /// Without openssl nothing is retired, and the message is about openssl,
+    /// not about the leaves.
+    #[test]
+    fn retire_old_says_when_the_leaves_could_not_be_checked() {
+        let ca = rotated_pki_with_an_addon_leaf("retire-no-openssl");
+        crate::addons::resources::db_client_leaf(&ca, "rhaddon").unwrap();
+        let nowhere = ca.dir.join("no-programs");
+        let (code, _, err) = retire_old_with(&ca, "json", &[("PATH", nowhere.as_path())]);
+        assert_eq!(code, Some(1), "{err}");
+        let said = refusal_json(&err);
+        assert_eq!(said["code"], "ca_check");
+        assert!(said["error"].as_str().unwrap().contains("openssl could not be run"), "{said}");
+        assert!(ca.dir.join("ca-old.crt").is_file(), "the old CA is still on record");
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    /// A leaf whose path names no plain add-on is waited for all the same,
+    /// and nothing from its path is put into a command.
+    #[test]
+    fn a_leaf_without_a_plain_addon_name_is_waited_for_without_a_command() {
+        let ca = rotated_pki_with_an_addon_leaf("retire-odd");
+        let odd = ca.dir.join("addons/a;b");
+        std::fs::rename(ca.dir.join("addons/rhaddon"), &odd).unwrap();
+        let (code, _, err) = retire_old(&ca, "json");
+        assert_eq!(code, Some(1), "{err}");
+        let said = refusal_json(&err);
+        assert_eq!(said["addon_leaves"], serde_json::json!([{"leaf": "addons/a;b/db-client.crt", "addon": null, "command": null}]));
+        assert!(!said["error"].as_str().unwrap().contains("noo stack restart"), "{said}");
+        for name in ["addons/../db-client.crt", "addons/a/b/db-client.crt"] {
+            let leaf = AddonLeaf::new(name.to_string());
+            assert_eq!(leaf.command(), None, "{name}");
+            let (why, _) = retire_refusal(&ca.dir, &[], &[leaf]).expect("it is waited for");
+            assert!(why.contains(name) && !why.contains("noo stack restart"), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&ca.dir);
+    }
+
+    #[test]
+    fn a_refusal_names_the_mesh_leaves_and_the_addon_leaves_each_with_its_own_step() {
+        let pki = Path::new("/pki");
+        assert!(retire_refusal(pki, &[], &[]).is_none());
+        let mesh = vec!["services/nats/service.crt".to_string()];
+        let (why, extra) = retire_refusal(pki, &mesh, &[]).unwrap();
+        assert_eq!(
+            why,
+            "1 leaf cert(s) do not chain to the new CA alone: services/nats/service.crt — re-run \
+             `noo security pki rotate-all --warn-days 36500 --yes` (or rotate-ca) first"
+        );
+        assert_eq!(serde_json::Value::Object(extra), serde_json::json!({"leaves": ["services/nats/service.crt"], "addon_leaves": []}));
+        let (why, _) = retire_refusal(pki, &mesh, &[AddonLeaf::new("addons/rhaddon/db-client.crt".into())]).unwrap();
+        assert!(why.contains("rotate-all") && why.contains("noo stack restart rhaddon --force"), "{why}");
+    }
+
+    /// `rotate-ca` reads the add-on leaves after the promotion and says them
+    /// in both outputs.
+    #[test]
+    fn rotate_ca_lists_the_addon_leaves_after_the_promotion() {
+        let body = crate::test_src::fn_body(include_str!("security_local.rs"), "pub fn pki_rotate_ca(");
+        let promoted = body.find("local_leaves(&ca, &hostname)").expect("the local re-issue");
+        let listed = body.find("let addon_leaves = addon_stragglers(&ca, |cert| ca.leaf_is_current(cert).unwrap_or(false));").expect("the listing");
+        assert!(promoted < listed);
+        assert!(body.contains("\"addon_leaves_on_old_ca\": addon_leaves.iter().map(AddonLeaf::json)"));
+        assert!(body.contains("addon_leaf_list(&addon_leaves)"));
+        assert!(body.contains("println!(\"  {RESTART_EVERY_ADDON}\")"));
+        assert!(body.contains("else { ca.check_current_ca().err() };"));
+        assert!(body.contains("\"addon_leaves_check_error\": addon_check_err,"));
+        assert!(body.contains("if let Some(e) = &addon_check_err {"));
+    }
+
+    /// Guards the `by` clause of `not_rotated_line` and the filter in
+    /// `renewed_by`: only an add-on's leaf is given a command.
+    #[test]
+    fn only_an_add_on_leaf_is_named_with_what_renews_it() {
+        let cert = |name: &str, days_left: i64| CertInfo {
+            name: name.into(),
+            path: Path::new("/pki").join(name),
+            role: "other",
+            expires: String::new(),
+            days_left,
+        };
+        let skipped = [cert("addons/rhaddon/db-client.crt", 25), cert("addons/a b/x.crt", 7), cert("ca.crt", 9)];
+        assert_eq!(
+            not_rotated_line(&skipped).as_deref(),
+            Some(
+                "not rotated by this command: addons/rhaddon/db-client.crt (25 days left; with 30 or fewer left, \
+                 `noo stack restart rhaddon --force` renews it), addons/a b/x.crt (7 days left), ca.crt (9 days left)"
+            )
+        );
+        assert_eq!(
+            serde_json::json!(renewed_by(&skipped)),
+            serde_json::json!({"addons/rhaddon/db-client.crt": "noo stack restart rhaddon --force"})
+        );
+        assert_eq!(not_rotated_line(&[]), None);
+    }
+
+    /// Restored, not needed and could-not are three different answers in the
+    /// JSON summary, and a removed key is in it.
+    #[test]
+    fn the_summary_tells_restored_from_not_needed_from_failed() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let ca = controller_pki("summary");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::copy(birth(&ca), &host).unwrap();
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        let run = |node: Option<&str>| with_birth(serde_json::json!({"results": []}), &restore_birth_copy(&ca, node, &host, true));
+        let not_needed = serde_json::json!({"results": [], "birth_cert_restored": false, "birth_key_removed": false});
+
+        assert_eq!(run(None), not_needed, "a box with no node name");
+        assert_eq!(
+            run(Some("ctrl")),
+            serde_json::json!({"results": [], "birth_cert_restored": true, "birth_key_removed": true})
+        );
+        assert_eq!(std::fs::read(birth(&ca)).unwrap(), std::fs::read(&host).unwrap());
+        assert_eq!(run(Some("ctrl")), not_needed);
+        std::fs::write(&host, "garbage").unwrap();
+        let failed = run(Some("ctrl"));
+        assert_eq!(failed["birth_cert_restored"], false);
+        assert!(failed["birth_cert_error"].as_str().unwrap().contains("not a PEM certificate"), "{failed}");
+    }
+
+    const BIRTH_CHILD_ENV: &str = "NOO_TEST_ROTATE_ALL_BIRTH_CHILD";
+    const BIRTH_BEGIN: &str = "<<<rotate-all-birth-begin>>>";
+    const BIRTH_END: &str = "<<<rotate-all-birth-end>>>";
+    const BIRTH_CHILD: &str = "commands::security_local::tests::rotate_all_birth_child";
+
+    /// The child half: runs only when the test below re-execs this binary
+    /// with BIRTH_CHILD_ENV set, so its prints reach a real stdout (libtest
+    /// captures them in-process). The `json` mode leaves `ui` as it is, so
+    /// the `json` argument alone decides what stdout gets.
+    #[test]
+    fn rotate_all_birth_child() {
+        use crate::pki::test_birth::{birth, controller_pki};
+        let Ok(mode) = std::env::var(BIRTH_CHILD_ENV) else { return };
+        if mode == "quiet" {
+            crate::ui::set_silent(true);
+        }
+        let ca = controller_pki("rotate-said");
+        let host = ca.dir.join("host-birth.pem");
+        std::fs::copy(birth(&ca), &host).unwrap();
+        ca.reissue_in_place(&birth(&ca), 90, &crate::pki::NodeRole::Worker).unwrap();
+        println!("{BIRTH_BEGIN}");
+        let done = restore_birth_copy(&ca, Some("ctrl"), &host, mode == "json");
+        println!("{BIRTH_END}");
+        assert_eq!(done, Ok(BirthSync { changed: true, key_removed: true, key_note: None }));
+    }
+
+    fn birth_child(mode: &str) -> (Vec<String>, String) {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", BIRTH_CHILD, "--nocapture", "--test-threads", "1"])
+            .env(BIRTH_CHILD_ENV, mode)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "child failed: {stdout}\n{stderr}");
+        let lines: Vec<String> = stdout.lines()
+            // libtest may print `test <name> ... ` ahead of the first line
+            .skip_while(|l| !l.ends_with(BIRTH_BEGIN)).skip(1)
+            .take_while(|l| !l.starts_with(BIRTH_END))
+            .map(str::to_string)
+            .collect();
+        assert!(stdout.contains(BIRTH_END), "the child never reached its end marker: {stdout}");
+        (lines, stderr)
+    }
+
+    /// rotate-all says that it removed a key: on stdout, on stderr under
+    /// --quiet, and under --json in the summary only.
+    #[test]
+    fn a_removed_key_is_said_by_rotate_all() {
+        let (human, _) = birth_child("human");
+        // `ui::done` starts the sentence with a capital.
+        assert!(human.iter().any(|l| l.contains("Removed nodes/ctrl/birth.key")), "human stdout: {human:?}");
+        let (quiet, err) = birth_child("quiet");
+        assert!(!quiet.iter().any(|l| l.contains("nodes/ctrl/birth.key")), "quiet stdout: {quiet:?}");
+        assert!(err.contains("removed nodes/ctrl/birth.key"), "quiet stderr: {err}");
+        let (json, _) = birth_child("json");
+        assert!(json.is_empty(), "stdout is the caller's JSON alone: {json:?}");
+    }
+
+    /// rotate-all restores the copy on both of its paths: when there is
+    /// nothing to rotate, and after the re-issue. Each summary carries it.
+    #[test]
+    fn rotate_all_restores_the_birth_copy_on_both_paths() {
+        let body = crate::test_src::fn_body(include_str!("security_local.rs"), "pub fn pki_rotate_all(");
+        let call = "let birth = restore_birth_copy(&ca, self_node_name().as_deref(), Path::new(SELF_BIRTH_CRT), g.json);";
+        let calls: Vec<usize> = body.match_indices(call).map(|(at, _)| at).collect();
+        assert_eq!((calls.len(), body.matches("restore_birth_copy(").count()), (2, 2), "one call on each path");
+        let branch = body.find("if expiring.is_empty() {").expect("the nothing-to-rotate branch");
+        let leave = body[branch..].find("return Ok(0);").expect("it returns") + branch;
+        assert!(branch < calls[0] && calls[0] < leave, "before the early return");
+        let confirm = body.find("confirm_destructive(").expect("the confirmation");
+        let rotate = body.find("rotate_all_expiring(").expect("the re-issue");
+        let next = body.find("let rotated: Vec<&RotateResult>").expect("what follows it");
+        assert!(confirm < rotate && rotate < calls[1] && calls[1] < next, "right after the re-issue");
+        assert_eq!(body.matches("with_birth(").count(), 2, "both summaries carry the answer");
     }
 
     #[test]

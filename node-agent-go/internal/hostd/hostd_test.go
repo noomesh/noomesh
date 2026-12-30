@@ -219,22 +219,24 @@ func TestRecreateBuildsTheComposeInvocationTheLaunchersUse(t *testing.T) {
 
 func TestRebuildDoesNotStartAContainerWhoseStopFailed(t *testing.T) {
 	e, fr := testEngine(t)
+	ownContainers(fr)
 	fr.rc["docker stop"] = 1
 	r := queue(t, e, "c", Command{Op: "rebuild", Service: "noo-gateway"})
 	if r.OK {
 		t.Fatal("rebuild reported success despite a failed stop")
 	}
-	if len(fr.calls) != 1 {
+	if len(acted(fr)) != 1 {
 		t.Fatalf("expected to stop after the failed stop, ran: %v", fr.joined())
 	}
 }
 
 func TestRebuildIsStopThenStartNotRestart(t *testing.T) {
 	e, fr := testEngine(t)
+	ownContainers(fr)
 	if r := queue(t, e, "c", Command{Op: "rebuild", Service: "noo-gateway"}); !r.OK {
 		t.Fatalf("rebuild failed: %+v", r)
 	}
-	calls := fr.joined()
+	calls := acted(fr)
 	if len(calls) != 2 || !strings.Contains(calls[0], "docker stop") || !strings.Contains(calls[1], "docker start") {
 		t.Fatalf("rebuild must be stop-then-start, got: %v", calls)
 	}
@@ -580,6 +582,8 @@ func TestAnUnknownFieldFromANewerProducerIsIgnoredNotFatal(t *testing.T) {
 // backwards and leave the container down.
 func TestCommandsExecuteInTheOrderTheyWereQueued(t *testing.T) {
 	e, fr := testEngine(t)
+	ownContainers(fr)
+	fr.stdout["label=com.docker.compose.project=noomesh"] = cid("1") + "|svc1|one|\n" + cid("2") + "|svc2|two|\n" + cid("3") + "|svc3|three|\n"
 	for _, n := range []string{"3-c", "1-a", "2-b"} {
 		b, _ := json.Marshal(Command{Op: "restart", Service: "svc" + n[:1]})
 		if err := os.WriteFile(filepath.Join(e.Spool, n+".cmd.json"), b, 0o644); err != nil {
@@ -587,11 +591,11 @@ func TestCommandsExecuteInTheOrderTheyWereQueued(t *testing.T) {
 		}
 	}
 	e.ScanOnce(context.Background())
-	got := fr.joined()
+	got := acted(fr)
 	if len(got) != 3 {
 		t.Fatalf("expected 3 commands, ran %d: %v", len(got), got)
 	}
-	for i, want := range []string{"svc1", "svc2", "svc3"} {
+	for i, want := range []string{cid("1"), cid("2"), cid("3")} {
 		if !strings.Contains(got[i], want) {
 			t.Errorf("position %d = %q, want %s", i, got[i], want)
 		}

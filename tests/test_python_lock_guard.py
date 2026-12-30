@@ -206,8 +206,15 @@ def test_dependabot_watches_the_ml_lock() -> None:
     import yaml
 
     doc = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())
-    dirs = {u["directory"] for u in doc["updates"] if u["package-ecosystem"] == "pip"}
+    entries = [
+        set(u.get("directories") or [u["directory"]])
+        for u in doc["updates"] if u["package-ecosystem"] == "pip"
+    ]
+    dirs = set().union(*entries)
     assert "/docker/ml-lock" in dirs and "/docker/core-lock" in dirs
+    # One entry, so one PR moves both: a bump to one lock alone fails
+    # test_the_ml_lock_agrees_with_the_core_lock.
+    assert any({"/docker/core-lock", "/docker/ml-lock"} <= e for e in entries), entries
 
 
 # ── build backends are hashed, in every lock whose image builds a local package ──

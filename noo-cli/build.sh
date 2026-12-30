@@ -10,11 +10,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# cmake/perl/make/g++: the tools for aws-lc-sys's C sources, as in the release lanes.
 docker run --rm \
   -v "$PWD":/build \
   -v noo-cli-cargo-cache:/usr/local/cargo/registry \
   -w /build rust:1-alpine \
-  sh -c "apk add -q musl-dev && cargo build --release"
+  sh -c "apk add -q musl-dev cmake perl make g++ && cargo build --release"
 
 install -m 755 target/release/noo ~/.local/bin/noo
 echo "installed: $(command -v pai)"

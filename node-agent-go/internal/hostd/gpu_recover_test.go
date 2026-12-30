@@ -1483,6 +1483,17 @@ bash -c 'trap "" TERM; echo "$PGID_OF" > launcher.pid; while :; do sleep 0.2; do
 	t.Fatal("the launcher never got as far as its child")
 }
 
+// The launch check's refusal of a NOO_HOST_GID
+// (noo-cli/src/commands/bind_sources.rs, gateway_refusal) is the cause that is
+// kept, whatever the launcher printed before it.
+func TestARefusedHostGIDIsTheCauseThatIsKept(t *testing.T) {
+	said := "WARNING: NOO_HOST_GID=0 cannot be used\nan error in another step\n" +
+		"REFUSED, configuration error: NOO_HOST_GID=0 cannot be used: the value must be a number\n"
+	if why := gpuWhy(1, said); !strings.Contains(why, "REFUSED") || !strings.Contains(why, "NOO_HOST_GID=0") {
+		t.Errorf("got %q", why)
+	}
+}
+
 // aliveInGroup lists a process group's processes. One that has ended and waits
 // for its parent (state Z) is not alive, whoever that parent is.
 func aliveInGroup(t *testing.T, pgid string) (out []string) {

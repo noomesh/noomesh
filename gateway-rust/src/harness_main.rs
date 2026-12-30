@@ -342,6 +342,13 @@ pub async fn run() -> Result<()> {
             crate::nats_credentials::ALLOW_ANONYMOUS_VAR
         ),
     }
+    // Configured TLS material that cannot be used stops the harness here,
+    // naming the setting, before it connects to anything in the cluster; the
+    // service manager restarts it.
+    if let Err(e) = crate::tls::require_cluster_client_material() {
+        tracing::error!("harness: {e}");
+        return Err(e);
+    }
     let nats = crate::bus::connect(&nats_url, cred, &inbox_prefix(&node), Duration::from_secs(30), false).await?;
     tracing::info!(node = %node, gateway = %gateway, model = %model, endpoint = %model_url, "harness: online");
 

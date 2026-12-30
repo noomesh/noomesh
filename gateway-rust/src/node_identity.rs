@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn a_trellion_addon_leaf_is_accepted_as_that_service() {
         use rustls::pki_types::{CertificateDer, UnixTime};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -389,7 +389,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.der().clone()).unwrap();
         // The same builder tls.rs uses: optional client auth, cluster CA roots.
-        let verifier = rustls::server::WebPkiClientVerifier::builder(roots.into())
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), crate::tls::provider())
             .allow_unauthenticated()
             .build()
             .unwrap();

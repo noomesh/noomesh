@@ -616,7 +616,7 @@ def test_every_dependabot_update_targets_dev():
     assert doc.get("version") == 2
     updates = doc.get("updates") or []
     assert updates, "dependabot.yml declares no update entries — the parse found nothing to check"
-    off = [f"{u.get('package-ecosystem')} {u.get('directory')}: {u.get('target-branch')!r}"
+    off = [f"{u.get('package-ecosystem')} {u.get('directories') or u.get('directory')}: {u.get('target-branch')!r}"
            for u in updates if u.get("target-branch") != "dev"]
     assert not off, "update entries not targeting dev:\n" + "\n".join(off)
     ecosystems = {u.get("package-ecosystem") for u in updates}
@@ -628,11 +628,15 @@ def test_every_dependabot_directory_holds_a_manifest():
     manifests = {"npm": ["package.json"], "pip": ["pyproject.toml", "requirements.txt", "setup.py"],
                  "gomod": ["go.mod"], "cargo": ["Cargo.toml"]}
     for u in yaml.safe_load(DEPENDABOT.read_text())["updates"]:
-        eco, d = u["package-ecosystem"], REPO / u["directory"].lstrip("/")
+        eco = u["package-ecosystem"]
         if eco == "github-actions":
             assert (REPO / ".github" / "workflows").is_dir()
             continue
-        assert any((d / m).is_file() for m in manifests[eco]), f"{eco} {u['directory']}: no manifest"
+        listed = u.get("directories") or [u["directory"]]
+        assert listed, f"{eco}: an entry that lists no directory"
+        for name in listed:
+            d = REPO / name.lstrip("/")
+            assert any((d / m).is_file() for m in manifests[eco]), f"{eco} {name}: no manifest"
 
 
 # ---- user-visible strings name only paths that exist (followup i16) ----------
@@ -709,3 +713,68 @@ def test_f_the_closed_unmerged_notice_is_inert():
         assert "${{" not in step.get("run", ""), "expressions go through env:, not the script"
     assert "merged == false" in doc["jobs"]["notice"]["if"]
     assert "--body-file" in text
+
+
+# ---- (g) the CLI's static-build check: read-only, and the release lanes' own build ----
+
+STATIC_BUILD = "noo-cli-static-build.yml"
+CLI_RELEASE = "noo-cli-release.yml"
+
+
+def _code_lines(sh: str) -> list[str]:
+    return [ln for ln in sh.splitlines() if not ln.lstrip().startswith("#")]
+
+
+def _build_arms(wf: str, job: str) -> dict[str, tuple]:
+    """target -> (kind, want, the code before the build `case`, that kind's arm of it)."""
+    doc = _load(wf)["jobs"][job]
+    case = 'case "${{ matrix.kind }}" in'
+    runs = [s["run"] for s in doc["steps"] if case in s.get("run", "")]
+    assert len(runs) == 1, f"{wf}::{job}: expected one build step, found {len(runs)}"
+    before = _code_lines(runs[0].split(case)[0])
+    out = {}
+    for row in doc["strategy"]["matrix"]["include"]:
+        m = re.search(rf"^  {re.escape(row['kind'])}\)\n(.*?)^    ;;$", runs[0], re.S | re.M)
+        assert m, f"{wf}::{job}: no `{row['kind']})` arm"
+        out[row["target"]] = (row["kind"], row["want"], before, m.group(1))
+    return out
+
+
+def test_g_the_static_build_check_is_pull_request_only_and_read_only():
+    doc = _load(STATIC_BUILD)
+    assert _triggers(doc) == {"pull_request"}
+    paths = set((doc.get("on") or doc.get(True))["pull_request"]["paths"])
+    assert {"noo-cli/Cargo.lock", "noo-cli/Cargo.toml", "noo-cli/build.rs", "noo-cli/rust-toolchain.toml",
+            f".github/workflows/{CLI_RELEASE}", f".github/workflows/{STATIC_BUILD}"} <= paths
+    assert doc["permissions"] == {"contents": "read"}
+    for name, job in doc["jobs"].items():
+        assert "permissions" not in job and "environment" not in job, name
+        assert job.get("timeout-minutes"), name
+        used = [s["uses"].split("@")[0] for s in job["steps"] if "uses" in s]
+        assert used == ["actions/checkout"], f"{name}: no cache, upload or publish action, got {used}"
+        assert "secrets." not in _job_text(job) and "github.token" not in _job_text(job), name
+
+
+def test_g_the_static_build_check_builds_as_the_release_lanes_do():
+    """The check proves the release lanes only while it runs their exact commands."""
+    release, check = _build_arms(CLI_RELEASE, "build"), _build_arms(STATIC_BUILD, "static-build")
+    assert set(check) == {"x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"}
+    for target, arm in check.items():
+        assert arm == release[target], f"{target}: {STATIC_BUILD} and {CLI_RELEASE} build it differently"
+        assert "export AWS_LC_SYS_USE_SYSTEM=0" in arm[2], f"{target}: may link a system AWS-LC"
+    # `docker run` does not inherit the runner's environment.
+    assert "-e AWS_LC_SYS_USE_SYSTEM=0" in check["x86_64-unknown-linux-musl"][3]
+    for target in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
+        assert "cmake" in "\n".join(_code_lines(check[target][3])), f"{target}: aws-lc-sys's build tools are not installed"
+
+
+def test_g_the_static_build_check_uses_the_release_runners_and_its_static_assertion():
+    job, rel = _load(STATIC_BUILD)["jobs"]["static-build"], _load(CLI_RELEASE)["jobs"]["build"]
+    assert job["runs-on"] == "${{ matrix.runner }}"
+    assert rel["runs-on"] == "${{ matrix.kind == 'darwin-host' && 'macos-15' || 'ubuntu-latest' }}"
+    for row in job["strategy"]["matrix"]["include"]:
+        want = "macos-15" if row["kind"] == "darwin-host" else "ubuntu-latest"
+        assert row["runner"] == want, row
+    static = re.compile(r"^\s*static\)\s+file .*\| grep -E .*;;$", re.M)
+    found = [static.findall("\n".join(s.get("run", "") for s in j["steps"])) for j in (job, rel)]
+    assert found[0] and found[0] == found[1], found

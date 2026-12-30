@@ -72,12 +72,29 @@ fn run_script(g: &Globals, name: &str, args: &[String], json_action: Option<&str
     // one stderr line, and the launcher's bind-source check has the final
     // word on a missing directory.
     if ["start", "restart", "rebuild"].iter().any(|verb| name == format!("noomesh-{verb}.sh")) {
+        // First of all, before anything is written, stopped or removed. A run
+        // of other services goes on: the launcher's own check warns there, or
+        // this does where only the text this process exports is not a number.
+        let gateway = crate::host_spool::gateway_in(name, args, super::upgrade::install_mode(&root) == "dist");
+        if gateway != crate::host_spool::GatewayRun::Absent {
+            if let Some(why) = crate::host_spool::refused_here(&root) {
+                fail(g.json, ExitCode::Generic, "host_gid_invalid", &format!("{why} — nothing was changed"), None);
+            }
+        } else if let Some(why) = crate::host_spool::warned_before_script(&root) {
+            eprintln!("warning: {why}");
+        }
         let ca = crate::pki::ClusterCa::new(crate::pki::pki_dir());
         if ca.ca_cert_path().is_file() {
             for e in ca.sync_public_view().errors {
                 let why = super::pki::public_view_hint(&ca, &e).unwrap_or(e);
                 eprintln!("warning: gateway certificate view (pki/public/): {why} — then: noo security pki fix-modes");
             }
+        }
+        // The group the gateway writes the host spool with, before the
+        // launcher renders the compose config. Any other run leaves `.env` to
+        // what the gateway and the directory have.
+        if gateway == crate::host_spool::GatewayRun::Recreated {
+            crate::host_spool::settle_env(&root);
         }
     }
 
@@ -1277,11 +1294,11 @@ pub(crate) fn write_spool_command(op: &str, args: &[String], requested_by: &str)
         .unwrap_or(0);
     let name = format!("{nanos}-{}", random_hex8());
     let dir = spool_dir();
-    std::fs::create_dir_all(&dir)?;
+    crate::host_spool::create_dir(&dir)?;
     // Temp file in the SAME dir, then atomic rename — the watcher must
     // never observe a half-written command.
     let tmp = dir.join(format!(".{name}.tmp"));
-    let mut f = std::fs::File::create(&tmp)?;
+    let mut f = crate::host_spool::new_request_file(&tmp)?;
     f.write_all(payload.to_string().as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, dir.join(format!("{name}.cmd.json"))).inspect_err(|_| {
@@ -1921,6 +1938,37 @@ mod docker_gate_order_tests {
             assert!(!body.contains(m), "{m} in mesh_reset: {body}");
         }
         assert!(body.contains("run_script(g, \"noomesh-reset.sh\""), "{body}");
+    }
+}
+
+#[cfg(test)]
+mod host_spool_wiring_tests {
+    /// A run that includes the gateway is refused a `NOO_HOST_GID` it cannot be
+    /// given before anything else, and only one that makes the gateway again
+    /// writes the group into `.env`, before the script runs. Which run is
+    /// which is `host_spool::gateway_in`'s own test. `run_script` ends the
+    /// process or runs the real launcher, so the order is read, not run.
+    #[test]
+    fn a_launcher_runs_after_the_host_gid_is_judged_and_written() {
+        let own = crate::test_src::own_code(include_str!("mesh.rs"));
+        let body = crate::test_src::fn_body(&own, "fn run_script(");
+        let mut last = 0;
+        for step in [
+            "let gateway = crate::host_spool::gateway_in(name, args, super::upgrade::install_mode(&root) == \"dist\");",
+            "if gateway != crate::host_spool::GatewayRun::Absent {",
+            "host_spool::refused_here(&root)",
+            "fail(g.json, ExitCode::Generic, \"host_gid_invalid\"",
+            "} else if let Some(why) = crate::host_spool::warned_before_script(&root) {",
+            "sync_public_view()",
+            "if gateway == crate::host_spool::GatewayRun::Recreated {",
+            "host_spool::settle_env(&root)",
+            "Command::new(\"bash\")",
+        ] {
+            let at = body.find(step).unwrap_or_else(|| panic!("{step} is not in run_script"));
+            assert!(at > last, "{step} is out of order");
+            last = at;
+        }
+        assert_eq!(body.matches("settle_env(").count(), 1, "one place writes it");
     }
 }
 

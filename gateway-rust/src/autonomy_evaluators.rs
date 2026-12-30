@@ -5051,6 +5051,17 @@ mod late_node_expiry_tests {
         assert_eq!(names(&certs_expiring_in(&pki.staged, old, 30).await), vec!["node early"], "the old reader misses it");
     }
 
+    // The walk behind auto-rotate names a node's leaf, never its birth
+    // certificate, which no rotation re-issues.
+    #[tokio::test]
+    async fn a_birth_certificate_is_not_in_the_rotation_walk() {
+        let pki = test_pki::started("birth", 3650);
+        test_pki::write(&pki.live.join("nodes/early/birth.crt"), &test_pki::cert_pem("noo-birth-early", 5));
+        assert!(certs_expiring_in(&pki.staged, pki.mount(), 30).await.is_empty());
+        pki.enrol_late("late", 5);
+        assert_eq!(names(&certs_expiring_in(&pki.staged, pki.mount(), 30).await), vec!["node late"]);
+    }
+
     // Both call paths reach the live walk: the alert and auto-rotate each
     // call `certs_expiring_within` once, which resolves the dir and hands it
     // to `certs_expiring_in` with the container mount, which reads `nodes/`

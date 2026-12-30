@@ -125,7 +125,7 @@ fn server_leaf(pki: &Path) -> (CertificateDer<'static>, PrivateKeyDer<'static>) 
 /// posture and revoking all need the client certificate on the connection;
 /// the bound token is `bound-<cert>` and only it writes posture.
 fn start_gateway(pki: &Path) -> Gateway {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let (cert, key) = server_leaf(pki);
     let cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

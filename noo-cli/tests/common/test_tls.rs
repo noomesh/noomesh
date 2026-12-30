@@ -36,7 +36,7 @@ pub fn test_tls() -> &'static TestTls {
         std::fs::create_dir_all(&dir).unwrap();
         let ca_path = dir.join("ca.crt");
         std::fs::write(&ca_path, ca_cert.pem()).unwrap();
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

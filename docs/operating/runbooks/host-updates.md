@@ -476,7 +476,8 @@ then `noo stack start` starts the held services.
   (`counting_readings`, `card_lost`, `card_not_measured`, `card_lent_or_yielded`,
   `no_card_report`, `chat_open`, `embeds_in_use`, `no_other_embed_target`,
   `waiting_to_retry` with `retry_at`, `unfinished_move` with
-  `move_unresolved_since`, `left_alone`, `spool_unreadable`, `not_queued`),
+  `move_unresolved_since`, `left_alone`, `spool_unreadable`, `not_queued` with the cause in
+  `why_detail`: see verify's `host spool` row),
   `waiting_since` (since when the card is back and something else is in the way),
   `services`, `good_readings` in a row of `good_readings_needed`, `failed_tries`
   of `max_tries` and `failed_tries_24h` of `max_tries_24h` (both `null` when this
