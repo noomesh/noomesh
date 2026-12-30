@@ -505,12 +505,19 @@ fn others_on_spool(cfg: &Value, starting: &BTreeSet<String>, root: &Path) -> Vec
 /// group it was made with, so the directory keeps its own.
 pub fn settle_hostd_spool(cfg: &Value, services: &[String], no_deps: bool, root: &Path) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
+    settle_hostd_spool_given(cfg, services, no_deps, root, |p| std::fs::metadata(p).ok().map(|m| m.uid()))
+}
+
+/// [`settle_hostd_spool`] with the lookup of a path's owner as a parameter.
+/// The owner it asks for is the install directory's, never the spool's own.
+fn settle_hostd_spool_given(cfg: &Value, services: &[String], no_deps: bool, root: &Path, owner: impl Fn(&Path) -> Option<u32>) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
     let mut said = Vec::new();
     let starting = selected(cfg, services, no_deps);
     if !starting.contains("gateway") {
         return said;
     }
-    let Ok(install) = std::fs::metadata(root).map(|m| m.uid()) else { return said };
+    let Some(install) = owner(root) else { return said };
     let group = || std::fs::metadata(root.join(crate::host_spool::DIR)).ok().map(|m| m.gid());
     let before = group();
     for svc in &starting {
@@ -1244,6 +1251,36 @@ mod tests {
         assert_eq!(mode(), 0o775);
         assert!(!settle_hostd_spool(&cfg, &["gateway".to_string()], true, &d).is_empty());
         assert_eq!(mode(), 0o3775);
+    }
+
+    /// The sticky bit goes by the owner of the install directory: a spool of
+    /// another owner ends at 2775, one of the same owner at 3775.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_settle_step_takes_the_install_directorys_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = crate::private_tmp::Dir::new("noo-spool-settle-owner").unwrap();
+        let d = tmp.path();
+        let spool = d.join(".noo-host-spool");
+        std::fs::create_dir(&spool).unwrap();
+        let (me, gid) = match owner_of(&spool) {
+            (me, 0) => (me, 4242),
+            own => own,
+        };
+        std::fs::write(d.join(".env"), format!("NOO_HOST_GID={gid}\n")).unwrap();
+        let cfg = json!({"services": {"gateway": {"group_add": [gid.to_string()], "volumes": [
+            {"type": "bind", "source": spool.to_string_lossy(), "target": "/spool", "bind": {}}
+        ]}}});
+        for (install, want) in [(me + 1, 0o2775), (me, 0o3775)] {
+            std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o775)).unwrap();
+            let said = settle_hostd_spool_given(&cfg, &[], false, d, |p| Some(if p == d { install } else { me }));
+            let mode = std::fs::metadata(&spool).unwrap().mode() & 0o7777;
+            assert_eq!(mode, want, "install directory of {install}, spool of {me}: {mode:04o}, {said:?}");
+        }
+        // The public step hands on its own root and the owner on disk.
+        let own = crate::test_src::own_code(include_str!("bind_sources.rs"));
+        let step = crate::test_src::fn_body(&own, "pub fn settle_hostd_spool(");
+        assert!(step.contains("settle_hostd_spool_given(cfg, services, no_deps, root, |p| std::fs::metadata(p).ok().map(|m| m.uid()))"), "{step}");
     }
 
     /// A start of the gateway with a `NOO_HOST_GID` it cannot be given stops
