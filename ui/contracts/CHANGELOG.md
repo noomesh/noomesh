@@ -1,5 +1,10 @@
 # Contract changes
 
+## 2026-12-30
+
+`GET /api/cluster/engines` gains `constrained_choice` on each engine: whether
+it can hold a chat answer to a JSON schema. `schema` stays 1. Additive.
+
 ## 2026-12-29
 
 `POST /api/autonomy/locations/{name}/dry-run` takes an optional
