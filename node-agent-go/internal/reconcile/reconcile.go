@@ -93,7 +93,7 @@ type placement struct {
 	// the gateway at place time from the fit estimate (weights + KV +
 	// overhead) and capped by the node's usage profile. 0 = the spec default.
 	MemoryLimitBytes int64 `json:"memory_limit_bytes"`
-	// KeepWarm: `noo cluster place … --keep-warm` (ollama chat placements).
+	// KeepWarm: `noo cluster place … --keep-warm` (ollama chat and decision placements).
 	// The agent keeps THIS model loaded on whichever ollama serves it (agent
 	// run, brew, the adopted stack lane): it adds keep_alive -1 to the
 	// model's requests and preloads it (internal/keepwarm). Not part of the

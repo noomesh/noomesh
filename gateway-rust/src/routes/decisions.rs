@@ -10,14 +10,19 @@
 //!
 //! The contract (`crate::decision`) reads the request, builds the prompt and
 //! checks every reply. This module finds the models, asks them and records the
-//! call. Every answer comes from a chat class: a node has no decision role.
+//! call.
 //!
 //! WHICH MODEL. The request's `model` (a class, an alias or a model), else the
-//! purpose `decision`, which is `chat-default` until an operator points it
-//! somewhere. Only a model of this mesh on an engine that can hold an answer to
-//! a list of choices is asked. `served.fallback` is true when another model
-//! answered than was asked for: a stand-in for a class with nothing live, or
-//! the default chat class where `decision` names no model of its own.
+//! purpose `decision`: first the models placed with role `decision` that are
+//! serving (`noo cluster place <node> <engine> <model> --role decision`), then
+//! what the purpose means as a chat class, which is `chat-default` until an
+//! operator points it somewhere. A named class or model goes first, then the
+//! decision placements, then the rest of the mesh; a decision placement that
+//! stalled a moment ago goes last ([`in_order`]). Only a model
+//! of this mesh on an engine that can hold an answer to a list of choices is
+//! asked. `served.fallback` is true when another model answered than was asked
+//! for: a stand-in for a class with nothing live, or a chat model where no
+//! decision placement answered and `decision` names no model of its own.
 //!
 //! CONTENT RULE. Item text, the rule, option text and a model's reply are in no
 //! log line, no audit row and no error. This module records counts and codes,
@@ -43,7 +48,7 @@ use tokio::sync::Semaphore;
 
 use super::raw_chat::{self, Outcome, RawChatError};
 use crate::auth::RequesterCtx;
-use crate::coordinator::classes::{self, Candidate};
+use crate::coordinator::classes::{self, Candidate, DecisionPool};
 use crate::coordinator::{self, thinking};
 use crate::decision::{self, Confidence, Failure, Item, ItemResult, Prompt, Refusal, Request, Served, Usage};
 use crate::service_keys::{record_external_request, Consumer};
@@ -72,6 +77,9 @@ const FIRST_TOKEN_LEAST: Duration = Duration::from_secs(1);
 const FIRST_TOKEN_MOST: Duration = Duration::from_secs(10);
 /// How long the capabilities answer waits to learn which models there are.
 const CAPABILITY_WAIT: Duration = Duration::from_secs(3);
+/// How long a call that a decision placement can answer waits to learn which
+/// chat models stand behind it.
+const BEHIND_WAIT: Duration = Duration::from_secs(1);
 
 // ───────────────────────────── refusing a call ─────────────────────────────
 
@@ -144,7 +152,9 @@ fn read(body: Result<Bytes, BytesRejection>) -> Result<Value, Refused> {
 
 // ───────────────────────────── which models ─────────────────────────────
 
-type Found = BoxFuture<'static, Result<(String, Vec<Candidate>), RawChatError>>;
+/// A class and its candidates in routing order.
+type Ordered = Result<(String, Vec<Candidate>), RawChatError>;
+type Found = BoxFuture<'static, Ordered>;
 /// Finds the class a name means and its candidates in routing order.
 type Resolve = dyn Fn(Arc<AppState>, String) -> Found + Send + Sync;
 
@@ -152,19 +162,116 @@ fn is_default_class(asked: &str) -> bool {
     asked.eq_ignore_ascii_case(decision::DEFAULT_CLASS)
 }
 
-/// [`Resolve`] over the live class table.
+/// Whether a decision placement is what `asked` means: the purpose itself, or
+/// the placement's own model by name.
+fn means_placed(asked: &str, c: &Candidate) -> bool {
+    is_default_class(asked) || classes::same_model(&c.model, asked)
+}
+
+fn is_placed(c: &Candidate) -> bool {
+    c.class_label == classes::DECISION_PLACED
+}
+
+fn stands_in(c: &Candidate) -> bool {
+    c.rank.starts_with("fallback,")
+}
+
+/// [`Resolve`] over the live class table and the decision placements.
 fn live(state: Arc<AppState>, asked: String) -> Found {
     Box::pin(async move {
-        let hint = coordinator::model_hint(Some(&asked));
-        match raw_chat::resolve_candidates(&state, hint, None, false).await {
-            // With no class table there are no purposes either; the default
-            // class is then what an unnamed model means.
-            Err(e) if e.kind == raw_chat::MODEL_NOT_FOUND && is_default_class(&asked) => {
-                raw_chat::resolve_candidates(&state, None, None, false).await
-            }
-            found => found.map_err(|e| e.naming_model(hint)),
-        }
+        let pool = placed(&state).await;
+        find(&state, &asked, pool.map(|p| p.serving).unwrap_or_default()).await
     })
+}
+
+/// The decision placements; `None` when they could not be read.
+async fn placed(state: &AppState) -> Option<DecisionPool> {
+    match classes::load_decision_pool(state).await {
+        Ok(pool) => Some(pool),
+        Err(e) => {
+            tracing::warn!(error = %e, "decision_placements_unread");
+            None
+        }
+    }
+}
+
+/// What `asked` means as a chat class, with the decision placements in their
+/// place among its candidates.
+async fn find(state: &AppState, asked: &str, placed: Vec<Candidate>) -> Ordered {
+    behind(asked, placed, chat_class(state, asked)).await
+}
+
+/// [`in_order`] once `chat` has said what it holds. A chat class that is
+/// waiting for a node to come back does not hold a call that a placement can
+/// answer: past [`BEHIND_WAIT`] the placements answer alone. A placement that
+/// stalled a moment ago is no reason to go without the chat models.
+async fn behind(asked: &str, placed: Vec<Candidate>, chat: impl std::future::Future<Output = Ordered>) -> Ordered {
+    let chat = if placed.iter().any(|c| means_placed(asked, c) && !stalled(c)) {
+        tokio::time::timeout(BEHIND_WAIT, chat).await.unwrap_or_else(|_| {
+            tracing::warn!(waited_ms = BEHIND_WAIT.as_millis() as u64, placements = placed.len(), "decision_chat_models_left_out");
+            Err(no_chat_in_time())
+        })
+    } else {
+        chat.await
+    };
+    in_order(asked, placed, chat, &stalled)
+}
+
+fn stalled(c: &Candidate) -> bool {
+    classes::recently_stalled(&c.url, &c.backend)
+}
+
+fn no_chat_in_time() -> RawChatError {
+    RawChatError::new(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no chat class within the wait")
+}
+
+async fn chat_class(state: &AppState, asked: &str) -> Ordered {
+    let hint = coordinator::model_hint(Some(asked));
+    match raw_chat::resolve_candidates(state, hint, None, false).await {
+        // With no class table there are no purposes either; the default
+        // class is then what an unnamed model means.
+        Err(e) if e.kind == raw_chat::MODEL_NOT_FOUND && is_default_class(asked) => raw_chat::resolve_candidates(state, None, None, false).await,
+        found => found.map_err(|e| e.naming_model(hint)),
+    }
+}
+
+/// THE routing order of a decision call:
+///   1. the decision placements `asked` means: every one for the purpose
+///      `decision`, or the ones serving the model it names;
+///   2. the chat class's own candidates;
+///   3. the other decision placements;
+///   4. the rest of the mesh, which stands in for the class;
+///   5. the decision placements that `stalled` a moment ago, so a call spends
+///      its time on a chat model that answers and not on the silence again.
+///
+/// `placed` is in its own ranking and holds serving placements only, so with
+/// none the chat order stands as it was. A chat class with no candidate does
+/// not refuse a call that a decision placement can answer.
+fn in_order(asked: &str, placed: Vec<Candidate>, chat: Ordered, stalled: &dyn Fn(&Candidate) -> bool) -> Ordered {
+    if placed.is_empty() {
+        return chat;
+    }
+    let (class, chat) = chat.unwrap_or_else(|_| (classes::DECISION_ROLE.to_string(), Vec::new()));
+    let (late, ready): (Vec<Candidate>, Vec<Candidate>) = placed.into_iter().partition(stalled);
+    let (mut order, others): (Vec<Candidate>, Vec<Candidate>) = ready.into_iter().partition(|c| means_placed(asked, c));
+    let (mesh, own): (Vec<Candidate>, Vec<Candidate>) = chat.into_iter().partition(stands_in);
+    // One model placed for both roles is asked once.
+    let same = |a: &Candidate, b: &Candidate| a.url == b.url && a.backend == b.backend && a.model == b.model;
+    for c in own.into_iter().chain(others).chain(mesh) {
+        if !order.iter().any(|o| same(o, &c)) {
+            order.push(c);
+        }
+    }
+    for c in late {
+        match order.iter().position(|o| same(o, &c)) {
+            // The chat class ranked it already: it stays there, and answers
+            // as the decision placement it is.
+            Some(i) if means_placed(asked, &c) => order[i] = c,
+            Some(_) => {}
+            None => order.push(c),
+        }
+    }
+    Ok((class, order))
 }
 
 /// A model an engine of this mesh forwards to a hosted service: such an engine
@@ -175,10 +282,11 @@ fn is_hosted_elsewhere(model: &str) -> bool {
 
 /// The models one call may ask, in order.
 struct Lane {
+    /// What the call asked for.
+    asked: String,
+    /// The chat class it means; a decision placement answers as its own.
     class: String,
     candidates: Vec<Candidate>,
-    /// The call asked for `decision` and the default chat class stands in.
-    stand_in: bool,
 }
 
 impl Lane {
@@ -190,28 +298,27 @@ impl Lane {
         if candidates.is_empty() {
             return None;
         }
-        let stand_in = is_default_class(asked) && class == classes::CHAT_DEFAULT;
-        Some(Lane { class, candidates, stand_in })
+        Some(Lane { asked: asked.to_string(), class, candidates })
     }
 
     fn served(&self, model: &str, by: Option<&Candidate>) -> Served {
-        Served {
-            model: model.to_string(),
-            class: self.class.clone(),
-            fallback: self.stand_in || by.is_some_and(|c| c.rank.starts_with("fallback,")),
-        }
+        let (class, fallback) = match by.filter(|c| is_placed(c)) {
+            Some(c) => (classes::DECISION_ROLE, !means_placed(&self.asked, c)),
+            // A chat model: `decision` that names none of its own is answered
+            // by the default chat class as a stand-in.
+            None => (self.class.as_str(), (is_default_class(&self.asked) && self.class == classes::CHAT_DEFAULT) || by.is_some_and(stands_in)),
+        };
+        Served { model: model.to_string(), class: class.to_string(), fallback }
     }
 }
 
 fn no_constrained_engine() -> Refused {
-    let mut engines = crate::engine::known_engines();
-    engines.retain(|e| crate::engine::has_constrained_choice(e));
     Refused::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "no_constrained_engine",
         format!(
             "no live model of this class runs on an engine that can hold an answer to a list of choices (constrained_choice); place a chat model on {}",
-            crate::engine::or_list(&engines)
+            crate::engine::or_list(&crate::engine::constrained_choice_engines())
         ),
     )
 }
@@ -311,12 +418,26 @@ async fn judge(call: &Call<'_>, item: &Item) -> Judged {
     }
 }
 
+/// The candidates still to ask when a send over `candidates` ended in
+/// `failure`. The chat path ends at an answer such as 404 or 500 without
+/// asking further, and passes over a model on an engine that failed in the same
+/// send; so when decision placements were first, the chat models behind them
+/// get a send of their own. Otherwise none: the chat path's end is the item's.
+/// A prompt too long for this key was judged against every candidate already.
+fn behind_the_placed(candidates: &[Candidate], failure: Failure) -> &[Candidate] {
+    match candidates.iter().position(|c| !is_placed(c)) {
+        Some(chat) if chat > 0 && failure != Failure::ContextTooSmall => &candidates[chat..],
+        _ => &[],
+    }
+}
+
 /// Ask the lane's models. A reply that is not a listed option is asked of the
 /// next candidate once; the model that gave it is not asked again, since the
 /// same prompt at temperature 0 gives the same reply. A reply to a prompt the
 /// engine cut is no reply: every later candidate may be tried, since one of
-/// them may have the context for it. The item's failure is that of the last
-/// model asked.
+/// them may have the context for it. A decision placement that fails leaves the
+/// item to the chat models ([`behind_the_placed`]). The item's failure is that
+/// of the last model asked.
 async fn ask(call: &Call<'_>, item: &Item) -> Judged {
     let Ok(_slot) = call.gate.open.acquire().await else {
         return Judged::failed(item, Failure::Backend, None);
@@ -345,7 +466,8 @@ async fn ask(call: &Call<'_>, item: &Item) -> Judged {
                 // Without the detail: it can hold what a backend said.
                 tracing::warn!(status = e.status.as_u16(), kind = e.kind, reference = %e.reference, "decision_item_not_answered");
                 failure = failure_of(&e);
-                break;
+                candidates = behind_the_placed(candidates, failure);
+                continue;
             }
         };
         if let Some((p, c)) = crate::usage::usage_from_frame(&data) {
@@ -553,21 +675,75 @@ async fn decisions_user(State(state): State<Arc<AppState>>, ctx: Option<Extensio
 // ───────────────────────────── capabilities ─────────────────────────────
 
 /// The `decision` block of `GET /api/external/capabilities`: whether a call
-/// that names no model would be answered now, and by a stand-in or not.
-pub(super) async fn capability(state: &Arc<AppState>) -> Value {
+/// that names no model would be answered now, and by a stand-in or not; and,
+/// under `placement`, whether the models placed for it are serving. `named`:
+/// the caller may read which nodes and models those are ([`sees_placements`]).
+pub(super) async fn capability(state: &Arc<AppState>, named: bool) -> Value {
     let slots = state.config.inference.decision_slots();
-    let asked = decision::DEFAULT_CLASS;
-    let lane = match tokio::time::timeout(CAPABILITY_WAIT, live(state.clone(), asked.to_string())).await {
-        Ok(Ok((class, candidates))) => Lane::of(asked, class, candidates),
-        _ => None,
-    };
-    capability_of(slots, lane.as_ref())
+    // Each read has its own time: a slow chat class does not make the
+    // placements unreadable.
+    let pool = tokio::time::timeout(CAPABILITY_WAIT, placed(state)).await.unwrap_or_default();
+    let serving = pool.as_ref().map(|p| p.serving.clone()).unwrap_or_default();
+    let lane = answering_now(serving, chat_class(state, decision::DEFAULT_CLASS)).await;
+    let mut block = capability_of(slots, lane.as_ref(), named);
+    block["placement"] = placement_of(pool.as_ref(), lane.as_ref(), named);
+    block
 }
 
-fn capability_of(slots: usize, lane: Option<&Lane>) -> Value {
+/// The models a call that names none would be put to now. When `chat` takes
+/// longer than [`CAPABILITY_WAIT`], the serving placements alone.
+async fn answering_now(serving: Vec<Candidate>, chat: impl std::future::Future<Output = Ordered>) -> Option<Lane> {
+    let asked = decision::DEFAULT_CLASS;
+    let found = tokio::time::timeout(CAPABILITY_WAIT, behind(asked, serving.clone(), chat)).await;
+    let found = found.unwrap_or_else(|_| in_order(asked, serving, Err(no_chat_in_time()), &stalled));
+    found.ok().and_then(|(class, candidates)| Lane::of(asked, class, candidates))
+}
+
+/// Whether the capabilities name the nodes and models placed for decisions to
+/// this caller: an operator or above (by login, or the account its key is
+/// bound to), or a caller that may make decision calls.
+pub(super) fn sees_placements(consumer: Option<&Consumer>, requester: Option<&RequesterCtx>) -> bool {
+    crate::authz::operator_ok(requester)
+        || consumer.is_some_and(|c| c.has_scope(SCOPE) || c.user_role.is_some_and(|r| r >= crate::auth::Role::Operator))
+}
+
+/// Whether a model placed with role `decision` answers now: `ready`,
+/// `not_serving` (placed, and none can be asked), `none` or `unknown` (the
+/// placements could not be read). `reason` names nodes only, or how many when
+/// the caller may not read their names.
+fn placement_of(pool: Option<&DecisionPool>, lane: Option<&Lane>, named: bool) -> Value {
+    let Some(pool) = pool else {
+        return json!({"state": "unknown", "reason": "the placements could not be read"});
+    };
+    if lane.is_some_and(|l| l.candidates.iter().any(is_placed)) {
+        return json!({"state": "ready"});
+    }
+    let mut nodes: Vec<&str> = pool.serving.iter().map(|c| c.node_id.as_str()).chain(pool.waiting.iter().map(|(node, _, _)| node.as_str())).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    let now = if lane.is_some() { "a call now is answered by a chat model" } else { "no model answers a call now" };
+    if nodes.is_empty() {
+        return json!({"state": "none", "reason": format!("no model placed with role decision; {now}")});
+    }
+    for (node, model, why) in &pool.waiting {
+        tracing::debug!(node = %node, model = %model, why = %why, "decision_placement_not_serving");
+    }
+    let on = match (named, nodes.len()) {
+        (true, _) => nodes.join(", "),
+        (false, 1) => "1 node".to_string(),
+        (false, n) => format!("{n} nodes"),
+    };
+    json!({
+        "state": "not_serving",
+        "reason": format!("placed on {on}, not serving (its model is loading, its GPU is in use or its agent is not reachable); {now}")
+    })
+}
+
+/// `models` leaves out the models of the decision placements unless `named`.
+fn capability_of(slots: usize, lane: Option<&Lane>, named: bool) -> Value {
     let lane = lane.filter(|_| slots > 0);
     let mut models = vec![decision::DEFAULT_CLASS];
-    for c in lane.iter().flat_map(|l| &l.candidates) {
+    for c in lane.iter().flat_map(|l| &l.candidates).filter(|c| named || !is_placed(c)) {
         if !models.contains(&c.model.as_str()) {
             models.push(&c.model);
         }

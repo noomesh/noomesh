@@ -1224,7 +1224,11 @@ async fn do_chat_nonstream(
 
 // ──────────────────────────── capabilities ────────────────────────────
 
-async fn capabilities(State(state): State<Arc<AppState>>) -> Response {
+async fn capabilities(
+    State(state): State<Arc<AppState>>,
+    consumer: Option<Extension<Consumer>>,
+    requester: Option<Extension<crate::auth::RequesterCtx>>,
+) -> Response {
     // Configured-availability (not a live health probe): chat depends on a
     // resolvable backend; embeddings are a core controller service; rerank is
     // on iff a mesh node advertises it; classify rides the chat backend.
@@ -1298,7 +1302,8 @@ async fn capabilities(State(state): State<Arc<AppState>>) -> Response {
         mesh_targets(&state, "rerank", "rerank", 8).await.into_iter().map(|t| t.node_id).collect()
     };
     let rerank = rerank_capability(&advertising, &routable);
-    let decision = super::decisions::capability(&state).await;
+    let named = super::decisions::sees_placements(consumer.as_deref(), requester.as_deref());
+    let decision = super::decisions::capability(&state, named).await;
 
     Json(json!({
         "chat": {

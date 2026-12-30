@@ -102,8 +102,8 @@ The tier is derived from the facts a node reports; see
 Advisory. Three steps: pick a model with `noo models recommended` (it
 suggests models for the cluster's hardware tier, or `--tier <n>`), check it
 with `noo cluster fit <node> --with <backend> <model>`, then place it with
-`noo cluster place <node> <backend> <model>`; add `--role chat|embed|rerank`
-to choose the role, and see [../cli/fleet.md](../cli/fleet.md) for the
+`noo cluster place <node> <backend> <model>`; add
+`--role chat|embed|rerank|decision` to choose the role, and see [../cli/fleet.md](../cli/fleet.md) for the
 rest. A placement that is too big for the node is refused. Name a model:
 `auto` stands for a model only with the `harness` backend.
 

@@ -32,12 +32,14 @@ func rolePriority(role string) int {
 		return 1
 	case "rerank":
 		return 2
+	case "decision":
+		return 3
 	}
-	return 3
+	return 4
 }
 
-// orderPlacements returns a copy ordered chat, embed, rerank, then any other
-// role alphabetically (ties by model), so every decision below is
+// orderPlacements returns a copy ordered chat, embed, rerank, decision, then
+// any other role alphabetically (ties by model), so every decision below is
 // independent of the order the gateway happened to list the rows in.
 func orderPlacements(ps []placement) []placement {
 	out := append([]placement(nil), ps...)
@@ -101,7 +103,7 @@ var ollamaMaxKeys = map[string]bool{
 //     If any value for the key is not an integer, the key falls back to the
 //     priority rule below.
 //   - Every other key: the highest-priority role wins (chat > embed > rerank
-//     > other, alphabetical); keys are unioned across placements.
+//     > decision > other, alphabetical); keys are unioned across placements.
 //   - A key present in 2+ placements with differing values yields a warning,
 //     e.g. "OLLAMA_NUM_PARALLEL: chat=1 embed=4 -> 4 (max)".
 //   - With n > 1 placements: OLLAMA_MAX_LOADED_MODELS = max(merged or 0, n)

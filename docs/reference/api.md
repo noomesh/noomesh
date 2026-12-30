@@ -1194,7 +1194,7 @@ are `400 not_available`: they are not served.
   "results": [
     {"id": "t-1", "state": "done", "choice": "question", "confidence": null,
      "confidence_source": "none", "reason": null,
-     "served": {"model": "...", "class": "chat-default", "fallback": true}}
+     "served": {"model": "...", "class": "decision", "fallback": false}}
   ],
   "counts": {"total": 1, "done": 1, "failed": 0},
   "spec_id": "ticket-triage@3",
@@ -1213,13 +1213,26 @@ model asked. `retry_safe` is true for `deadline`, and for `backend_error` unless
 the server turned the request down. `confidence` is always null today.
 
 **Which model.** `model` is a class, an alias or a served model. Absent, it is
-the purpose `decision`: any live chat model, until you point it at one with `noo
-cluster prefer decision <model>`. Only models of this mesh on an engine that can
-hold an answer to a JSON schema are asked (`constrained_choice` in `GET
-/api/cluster/engines`), never a cloud one. `served.fallback` is true when
-another model answered than was asked for: a stand-in for a class with nothing
-live, or the default chat class while `decision` points at no model. A model
-that is silent for a third of the time left (1 to 10 s) is left for the next one.
+the purpose `decision`, asked in this order:
+
+1. the models placed for decisions that are serving (`noo cluster place <node>
+   <engine> <model> --role decision`, see
+   [Place a decision model](../cli/fleet.md#place-a-decision-model)):
+   `served.class` is `decision`, `served.fallback` false;
+2. with none serving, or none that could answer, a chat model: the one `noo
+   cluster prefer decision <model>` names (`served.fallback` false), else any
+   live one (`chat-default`, `served.fallback` true).
+
+A call that names a model or class gets that one first, then the placed decision
+models, then any live chat model; naming a placed decision model is asking for
+that placement. `served.fallback` is true whenever another model answered than
+was asked for. Only models of this mesh on an engine that can hold an answer to
+a JSON schema are asked (`constrained_choice` in `GET /api/cluster/engines`),
+never a cloud one.
+
+A model that is silent for a third of the time left (1 to 10 s) is left for the
+next one. After a silence of 5 s or more, later calls ask a placed decision model
+after the chat models for a while.
 
 **Limits**
 
@@ -1262,8 +1275,16 @@ text, the rule, option text and model replies are in no log line, audit row or
 error.
 
 `GET /api/external/capabilities` has a `decision` block: `available`, `state`
-(`ready`, `none` or `off`), `models`, `fallback`, the item and option limits,
-and `escalate`, `image`, `questions` and `probabilities`, all false.
+(`ready`, `none` or `off`), `models`, `fallback` (would a call that names no
+model be answered by a fallback now), the item and option limits, and
+`escalate`, `image`, `questions` and `probabilities`, all false. Its `placement`
+says whether a model placed for decisions serves: `state` is `ready`,
+`not_serving` (placed, and none can be asked now), `none` or `unknown`, with a
+`reason` naming the nodes when it is not `ready`. A service key without the
+`decision` scope, unless its account is an operator or above, reads how many
+nodes instead of their names, and `models` without the models placed for
+decisions. `noo cluster verify`'s
+`decision model` row reads it: none placed is OK, `not_serving` a warning.
 
 ## Memory and conversations (`routes/memory.rs`)
 

@@ -213,6 +213,12 @@ pub fn has_constrained_choice(key: &str) -> bool {
     Engine::from_key(key).is_some_and(|e| e.descriptor().constrained_choice)
 }
 
+/// The engines a placement may name whose answers can be held to a list of
+/// choices: what a refusal for want of one lists.
+pub fn constrained_choice_engines() -> Vec<&'static str> {
+    names_where(|d| d.placeable && !d.removed && d.constrained_choice)
+}
+
 /// The candidates whose engine can hold an answer to a list of choices, in the
 /// order given. `key` reads a candidate's backend key.
 pub fn with_constrained_choice<T>(mut candidates: Vec<T>, key: impl Fn(&T) -> &str) -> Vec<T> {

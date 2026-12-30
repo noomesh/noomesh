@@ -604,7 +604,8 @@ the only one: an item goes to the same models as chat, does not pass chat
 admission (`inference.chat_slots`), and counts toward the in-flight load those
 models are ranked by. No slot is kept free for chat as the batch gate keeps one,
 so set `decision_slots` below the slots of the engine that answers decisions, or
-point the purpose at a model of its own (`noo cluster prefer decision <model>`).
+point the purpose at a model of its own (`noo cluster prefer decision <model>`,
+or [place one for it](../cli/fleet.md#place-a-decision-model)).
 When another model can be asked, a model that is silent for a third of a call's
 remaining time (1 to 10 s) is left for the next one. If that time was 5 s or
 more, the model also counts as stalled: later requests, chat included, try it

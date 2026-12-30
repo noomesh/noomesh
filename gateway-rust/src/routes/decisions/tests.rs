@@ -233,6 +233,308 @@ fn fallback_says_when_another_model_answered_than_was_asked_for() {
     assert!(flag("small", "small", stand_in(own)), "the class has nothing live");
 }
 
+/// A serving decision placement, as the class table hands it over.
+fn placed_on(name: &str, url: &str) -> Candidate {
+    let mut c = candidate("vllm", name, url);
+    c.class_label = classes::DECISION_PLACED.to_string();
+    c
+}
+
+/// A resolver over these placements and what the chat class `class` holds,
+/// through the routing order the live one uses.
+fn ordered(placed: Vec<Candidate>, class: &'static str, chat: Vec<Candidate>) -> Box<Resolve> {
+    Box::new(move |_: Arc<AppState>, asked: String| {
+        let placed = placed.clone();
+        let chat: Ordered = Ok((class.to_string(), chat.clone()));
+        Box::pin(async move { behind(&asked, placed, async move { chat }).await }) as Found
+    })
+}
+
+fn names(found: Ordered) -> Vec<String> {
+    found.expect("an order").1.into_iter().map(|c| c.model).collect()
+}
+
+fn no_chat() -> Ordered {
+    Err(RawChatError::new(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "nothing"))
+}
+
+/// With a decision placement serving, it answers a call that names no model,
+/// and is no fallback; the chat model is asked only when it cannot answer.
+#[tokio::test]
+async fn a_decision_placement_answers_before_chat() {
+    let (small, small_seen) = model(|_| chooses("A")).await;
+    let (chat, chat_seen) = model(|_| chooses("B")).await;
+    let behind = || vec![candidate("vllm", "chat", &chat)];
+    let (v, _) = call(&request(&["x"]), &*ordered(vec![placed_on("small-decider", &small)], classes::CHAT_DEFAULT, behind())).await;
+    assert_eq!(v["results"][0]["choice"], "first");
+    assert_eq!(v["results"][0]["served"], json!({"model": "small-decider", "class": "decision", "fallback": false}));
+    assert_eq!((small_seen.asked(), chat_seen.asked()), (1, 0));
+    // It gives an answer outside the list: the chat model is asked, labelled.
+    let (wrong, _) = model(|_| chooses("Z")).await;
+    let (v, _) = call(&request(&["x"]), &*ordered(vec![placed_on("small-decider", &wrong)], classes::CHAT_DEFAULT, behind())).await;
+    assert_eq!(v["results"][0]["served"], json!({"model": "chat", "class": "chat-default", "fallback": true}));
+    // It is down: the same.
+    let (down, _) = model(|_| fails(503, "backend_unreachable".to_string())).await;
+    let (v, _) = call(&request(&["x"]), &*ordered(vec![placed_on("small-decider", &down)], classes::CHAT_DEFAULT, behind())).await;
+    assert_eq!(v["results"][0]["served"], json!({"model": "chat", "class": "chat-default", "fallback": true}));
+}
+
+/// An answer the chat path does not fail over on (500, 404, 400) leaves the
+/// item to the chat model, labelled.
+#[tokio::test]
+async fn a_placement_that_refuses_leaves_the_item_to_chat() {
+    for status in [500, 404, 400] {
+        let (small, small_seen) = model(move |_| fails(status, "no".to_string())).await;
+        let (chat, chat_seen) = model(|_| chooses("B")).await;
+        let resolve = ordered(vec![placed_on("small-decider", &small)], classes::CHAT_DEFAULT, vec![candidate("vllm", "chat", &chat)]);
+        let (v, _) = call(&request(&["x"]), &*resolve).await;
+        assert_eq!(v["results"][0]["choice"], "second", "{status}: {v}");
+        assert_eq!(v["results"][0]["served"], json!({"model": "chat", "class": "chat-default", "fallback": true}), "{status}");
+        assert_eq!((small_seen.asked(), chat_seen.asked()), (1, 1), "{status}");
+    }
+}
+
+/// One engine may hold both models: the chat model is asked there although the
+/// decision model on it failed.
+#[tokio::test]
+async fn a_chat_model_on_the_engine_of_a_failed_placement_is_asked() {
+    let (both, seen) = model(|b| if b["model"] == "small-decider" { fails(503, "backend_unreachable".to_string()) } else { chooses("B") }).await;
+    let resolve = ordered(vec![placed_on("small-decider", &both)], classes::CHAT_DEFAULT, vec![candidate("vllm", "chat", &both)]);
+    let (v, _) = call(&request(&["x"]), &*resolve).await;
+    assert_eq!(v["results"][0]["served"], json!({"model": "chat", "class": "chat-default", "fallback": true}), "{v}");
+    let asked: Vec<String> = seen.bodies.lock().unwrap().iter().map(|b| b["model"].as_str().unwrap().to_string()).collect();
+    assert_eq!(asked, ["small-decider", "chat"]);
+}
+
+/// The chat path's end is the item's where no chat model is left behind a
+/// placement, or where the prompt was judged against every candidate.
+#[tokio::test]
+async fn only_the_chat_models_behind_a_placement_are_asked_after_a_failure() {
+    let placed = || placed_on("small-decider", "http://a");
+    let chat = || candidate("vllm", "chat", "http://b");
+    let left = |of: &[Candidate], failure: Failure| -> Vec<String> { behind_the_placed(of, failure).iter().map(|c| c.model.clone()).collect() };
+    assert_eq!(left(&[placed(), placed(), chat(), placed()], Failure::BackendRefused), ["chat", "small-decider"]);
+    assert_eq!(left(&[placed(), chat()], Failure::Backend), ["chat"]);
+    for (of, failure) in [
+        (vec![placed(), chat()], Failure::ContextTooSmall),
+        (vec![placed(), placed()], Failure::Backend),
+        (vec![chat(), placed()], Failure::BackendRefused),
+        (vec![], Failure::Backend),
+    ] {
+        assert!(left(&of, failure).is_empty(), "{failure:?} {of:?}");
+    }
+    // Both turn the request down: the caller's to change, not to send again.
+    let (no, seen) = model(|_| fails(400, "no".to_string())).await;
+    let (v, _) = call(&request(&["x"]), &*ordered(vec![placed_on("small-decider", &no)], classes::CHAT_DEFAULT, vec![candidate("vllm", "chat", &no)])).await;
+    assert_eq!((&v["results"][0]["error"]["code"], &v["results"][0]["error"]["retry_safe"]), (&json!("backend_error"), &json!(false)), "{v}");
+    assert_eq!(seen.asked(), 2, "each once");
+}
+
+/// With none serving, the chat class answers as it did and says so; with no
+/// chat model either, its refusal stands.
+#[tokio::test]
+async fn no_decision_placement_falls_back_and_says_so() {
+    let (chat, _) = model(|_| chooses("B")).await;
+    let (v, _) = call(&request(&["x"]), &*ordered(Vec::new(), classes::CHAT_DEFAULT, vec![candidate("vllm", "chat", &chat)])).await;
+    assert_eq!(v["results"][0]["choice"], "second");
+    assert_eq!(v["results"][0]["served"], json!({"model": "chat", "class": "chat-default", "fallback": true}));
+    assert!(in_order("decision", Vec::new(), no_chat(), &|_| false).is_err());
+}
+
+/// A decision placement that stalled is not asked first again: the chat model
+/// answers the next call, and the placement is asked when no other can answer.
+#[tokio::test]
+async fn a_decision_placement_that_stalled_goes_behind_the_chat_models() {
+    let (small, small_seen) = model(|_| chooses("A")).await;
+    let (chat, chat_seen) = model(|_| chooses("B")).await;
+    classes::note_stall(&small, "vllm");
+    let placed = || vec![placed_on("small-decider", &small)];
+    let (v, _) = call(&request(&["x"]), &*ordered(placed(), classes::CHAT_DEFAULT, vec![candidate("vllm", "chat", &chat)])).await;
+    assert_eq!(v["results"][0]["served"], json!({"model": "chat", "class": "chat-default", "fallback": true}));
+    assert_eq!((small_seen.asked(), chat_seen.asked()), (0, 1));
+    let (v, _) = call(&request(&["x"]), &*ordered(placed(), classes::CHAT_DEFAULT, Vec::new())).await;
+    assert_eq!(v["results"][0]["served"], json!({"model": "small-decider", "class": "decision", "fallback": false}));
+}
+
+/// The stalled one goes behind the whole chat class, stand-ins too; the other
+/// placements keep their place.
+#[test]
+fn only_the_stalled_placement_moves() {
+    let placed = || vec![placed_on("stuck", "http://a"), placed_on("ready", "http://b")];
+    let chat = |own: Candidate| -> Ordered { Ok((classes::CHAT_DEFAULT.to_string(), vec![own, stand_in(candidate("vllm", "mesh", "http://d"))])) };
+    let stuck = |c: &Candidate| c.url == "http://a";
+    let own = || candidate("vllm", "own", "http://c");
+    assert_eq!(names(in_order("decision", placed(), chat(own()), &stuck)), ["ready", "own", "mesh", "stuck"]);
+    assert_eq!(names(in_order("stuck", placed(), chat(own()), &stuck)), ["own", "ready", "mesh", "stuck"], "by its name as well");
+    assert_eq!(names(in_order("decision", placed(), no_chat(), &stuck)), ["ready", "stuck"]);
+    // Placed for chat too, it keeps the place chat gave it and is no fallback.
+    let (class, order) = in_order("decision", placed(), chat(candidate("vllm", "stuck", "http://a")), &stuck).expect("an order");
+    let lane = Lane::of("decision", class, order).expect("a lane");
+    assert_eq!(lane.candidates.iter().map(|c| c.model.as_str()).collect::<Vec<_>>(), ["ready", "stuck", "mesh"]);
+    assert!(!lane.served("stuck", Some(&lane.candidates[1])).fallback);
+}
+
+/// A call a placement can answer waits [`BEHIND_WAIT`] for the chat class and
+/// no longer; one that names a class waits for that class.
+#[tokio::test(start_paused = true)]
+async fn a_slow_chat_class_holds_only_the_calls_that_need_it() {
+    let slow = |after: Duration| async move {
+        tokio::time::sleep(after).await;
+        let found: Ordered = Ok(("small".to_string(), vec![candidate("vllm", "own", "http://c")]));
+        found
+    };
+    let placed = || vec![placed_on("small-decider", "http://a")];
+    let long = Duration::from_secs(20);
+    for (asked, after, waited, order) in [
+        ("decision", long, BEHIND_WAIT, &["small-decider"][..]),
+        ("small-decider", long, BEHIND_WAIT, &["small-decider"][..]),
+        ("decision", BEHIND_WAIT / 2, BEHIND_WAIT / 2, &["small-decider", "own"][..]),
+        ("small", long, long, &["own", "small-decider"][..]),
+    ] {
+        let from = tokio::time::Instant::now();
+        assert_eq!(names(behind(asked, placed(), slow(after)).await), order, "{asked} {after:?}");
+        let took = from.elapsed();
+        assert!(took >= waited && took < waited + Duration::from_millis(100), "{asked} {after:?}: {took:?}");
+    }
+    assert_eq!(names(behind("decision", Vec::new(), slow(long)).await), ["own"], "with none placed the chat class is waited for");
+    // A placement that stalled is no reason to go without the chat models; one
+    // more that did not stall is.
+    classes::note_stall("http://stalled-before-behind", "vllm");
+    let stuck = || placed_on("stuck", "http://stalled-before-behind");
+    let from = tokio::time::Instant::now();
+    assert_eq!(names(behind("decision", vec![stuck()], slow(long)).await), ["own", "stuck"]);
+    assert!(from.elapsed() >= long);
+    let (lines, _guard) = capture();
+    let from = tokio::time::Instant::now();
+    assert_eq!(names(behind("decision", vec![stuck(), placed_on("small-decider", "http://a")], slow(long)).await), ["small-decider", "stuck"]);
+    assert!(from.elapsed() < long);
+    assert_eq!(lines.text().matches("decision_chat_models_left_out").count(), 1, "{}", lines.text());
+}
+
+/// The capabilities keep what the placements say while the chat class is slow
+/// to answer.
+#[tokio::test(start_paused = true)]
+async fn a_slow_chat_class_does_not_hide_the_placements() {
+    async fn never() -> Ordered {
+        std::future::pending().await
+    }
+    let from = tokio::time::Instant::now();
+    let waiting = DecisionPool { serving: Vec::new(), waiting: vec![("node-a".to_string(), "small-decider".to_string(), "lane loading".to_string())] };
+    let lane = answering_now(waiting.serving.clone(), never()).await;
+    assert!(lane.is_none());
+    assert_eq!(placement_of(Some(&waiting), lane.as_ref(), true)["state"], "not_serving");
+    assert!(from.elapsed() < CAPABILITY_WAIT + Duration::from_millis(100));
+    // One that stalled waits for the chat class in a call, and serves still.
+    classes::note_stall("http://stalled-before-capability", "vllm");
+    let pool = DecisionPool { serving: vec![placed_on("small-decider", "http://stalled-before-capability")], waiting: Vec::new() };
+    let lane = answering_now(pool.serving.clone(), never()).await;
+    assert_eq!(placement_of(Some(&pool), lane.as_ref(), true), json!({"state": "ready"}));
+}
+
+/// The order, by what the call names. A trailing `~` marks an answer that is
+/// labelled a fallback.
+#[test]
+fn a_named_class_goes_first_and_the_decision_placements_follow_it() {
+    let order = |asked: &str, chat: Ordered| -> Vec<String> {
+        let placed = vec![placed_on("small-decider:4b", "http://a"), placed_on("other-decider", "http://b")];
+        let (class, candidates) = in_order(asked, placed, chat, &|_| false).expect("an order");
+        let lane = Lane::of(asked, class, candidates).expect("a lane");
+        lane.candidates.iter().map(|c| format!("{}{}", c.model, if lane.served(&c.model, Some(c)).fallback { "~" } else { "" })).collect()
+    };
+    let chat = |class: &str| -> Ordered { Ok((class.to_string(), vec![candidate("vllm", "own", "http://c"), stand_in(candidate("vllm", "mesh", "http://d"))])) };
+    // The purpose: every placement, then the default class, which stands in.
+    assert_eq!(order("decision", chat(classes::CHAT_DEFAULT)), ["small-decider:4b", "other-decider", "own~", "mesh~"]);
+    // The operator pointed the purpose at a class: its own models are no fallback.
+    assert_eq!(order("decision", chat("small")), ["small-decider:4b", "other-decider", "own", "mesh~"]);
+    // A named class wins; the placements come before the rest of the mesh.
+    assert_eq!(order("small", chat("small")), ["own", "small-decider:4b~", "other-decider~", "mesh~"]);
+    // A placement's own model by name is that placement.
+    assert_eq!(order("Small-Decider:4b", chat("small")), ["small-decider:4b", "own", "other-decider~", "mesh~"]);
+    // No chat model anywhere: the placements answer alone.
+    assert_eq!(order("decision", no_chat()), ["small-decider:4b", "other-decider"]);
+    // One model placed for both roles is asked once.
+    let both = Ok((classes::CHAT_DEFAULT.to_string(), vec![candidate("vllm", "other-decider", "http://b")]));
+    assert_eq!(order("decision", both), ["small-decider:4b", "other-decider"]);
+}
+
+/// The live resolver reads the placements and orders them with the chat class.
+#[test]
+fn the_live_resolver_and_the_capabilities_read_the_placements() {
+    let own = crate::test_src::own_code(include_str!("../decisions.rs"));
+    let live = crate::test_src::fn_body(&own, "fn live(");
+    assert!(live.contains("placed(&state).await") && live.contains("find(&state, &asked,"), "{live}");
+    assert!(crate::test_src::fn_body(&own, "async fn placed(").contains("classes::load_decision_pool(state)"));
+    assert!(crate::test_src::fn_body(&own, "async fn find(").contains("behind(asked, placed, chat_class(state, asked))"));
+    let block = crate::test_src::fn_body(&own, "async fn capability(");
+    assert!(block.contains("timeout(CAPABILITY_WAIT, placed(state))") && block.contains("answering_now(serving, chat_class(state, decision::DEFAULT_CLASS))"), "{block}");
+    assert!(block.contains("block[\"placement\"] = placement_of("), "{block}");
+    let external = crate::test_src::own_code(include_str!("../external.rs"));
+    let handler = crate::test_src::fn_body(&external, "async fn capabilities(");
+    assert!(handler.contains("sees_placements(consumer.as_deref(), requester.as_deref())") && handler.contains("capability(&state, named)"), "{handler}");
+}
+
+/// Who reads the names of the nodes and models placed for decisions, and what
+/// everyone else reads in their place.
+#[test]
+fn only_a_decision_caller_or_an_operator_reads_the_placements_names() {
+    let key = |scope: &str, bound: Option<Role>| {
+        let mut k = Consumer::all("tester");
+        k.scopes = vec![scope.to_string()];
+        k.user_role = bound;
+        k
+    };
+    for (scope, bound, sees) in [
+        ("chat", None, false),
+        ("chat", Some(Role::User), false),
+        ("chat", Some(Role::Operator), true),
+        ("chat", Some(Role::Admin), true),
+        ("decision", None, true),
+    ] {
+        assert_eq!(sees_placements(Some(&key(scope, bound)), None), sees, "{scope} {bound:?}");
+    }
+    let login = |role: Role| RequesterCtx { sub: "alice".to_string(), scopes: Vec::new(), role, harness: None, act: None };
+    // An add-on's exchanged token: the key's scopes and a User context.
+    assert!(!sees_placements(Some(&key("chat", None)), Some(&login(Role::User))));
+    assert!(sees_placements(Some(&key("chat", None)), Some(&login(Role::Operator))));
+    assert!(!sees_placements(None, None));
+
+    let waiting = |node: &str| (node.to_string(), "small-decider".to_string(), "lane loading".to_string());
+    let chat = candidate("vllm", "m1", "http://x");
+    let lane = |c: Vec<Candidate>| Lane::of("decision", classes::CHAT_DEFAULT.to_string(), c).expect("a lane");
+    let pool = DecisionPool { serving: Vec::new(), waiting: vec![waiting("node-b"), waiting("node-a")] };
+    let v = placement_of(Some(&pool), Some(&lane(vec![chat.clone()])), false);
+    let reason = v["reason"].as_str().unwrap();
+    assert!(v["state"] == "not_serving" && reason.starts_with("placed on 2 nodes, not serving") && !reason.contains("node-"), "{reason}");
+    let one = DecisionPool { serving: Vec::new(), waiting: vec![waiting("node-a")] };
+    assert!(placement_of(Some(&one), None, false)["reason"].as_str().unwrap().starts_with("placed on 1 node, not serving"));
+    let both = lane(vec![placed_on("small-decider", "http://a"), chat]);
+    assert_eq!(capability_of(8, Some(&both), true)["models"], json!(["decision", "small-decider", "m1"]));
+    let v = capability_of(8, Some(&both), false);
+    assert_eq!((&v["models"], &v["available"], &v["fallback"]), (&json!(["decision", "m1"]), &json!(true), &json!(false)));
+}
+
+/// The capabilities say whether a placed model serves, and name nodes only.
+#[test]
+fn the_capability_block_says_whether_a_placement_serves() {
+    let waiting = |node: &str| (node.to_string(), "small-decider".to_string(), "heartbeat 901s old".to_string());
+    let chat = Lane::of("decision", classes::CHAT_DEFAULT.to_string(), vec![candidate("vllm", "m1", "http://x")]).expect("a lane");
+    let serving = placed_on("small-decider", "http://a");
+    let both = Lane::of("decision", classes::CHAT_DEFAULT.to_string(), vec![serving.clone(), candidate("vllm", "m1", "http://x")]).expect("a lane");
+    assert_eq!(capability_of(8, Some(&both), true)["fallback"], false, "the placement would answer");
+
+    let pool = DecisionPool { serving: vec![serving], waiting: vec![waiting("node-b")] };
+    assert_eq!(placement_of(Some(&pool), Some(&both), true), json!({"state": "ready"}));
+    let pool = DecisionPool { serving: Vec::new(), waiting: vec![waiting("node-b"), waiting("node-a"), waiting("node-b")] };
+    for (lane, now) in [(Some(&chat), "a call now is answered by a chat model"), (None, "no model answers a call now")] {
+        let v = placement_of(Some(&pool), lane, true);
+        assert_eq!(v["state"], "not_serving");
+        let reason = v["reason"].as_str().unwrap();
+        assert!(reason.starts_with("placed on node-a, node-b, not serving") && reason.ends_with(now), "{reason}");
+    }
+    assert_eq!(placement_of(Some(&DecisionPool::default()), Some(&chat), true)["state"], "none");
+    assert_eq!(placement_of(None, Some(&chat), true)["state"], "unknown");
+}
+
 #[tokio::test]
 async fn an_answer_outside_the_list_is_asked_of_the_next_model_once() {
     let (bad, bad_seen) = model(|_| chooses("Z")).await;
@@ -513,13 +815,13 @@ async fn a_part_not_served_yet_is_refused_by_name() {
 #[test]
 fn the_capability_block_says_what_is_served() {
     let lane = |asked: &str, class: &str| Lane::of(asked, class.to_string(), vec![candidate("vllm", "m1", "http://x")]).expect("a lane");
-    let v = capability_of(8, Some(&lane("decision", classes::CHAT_DEFAULT)));
+    let v = capability_of(8, Some(&lane("decision", classes::CHAT_DEFAULT)), true);
     assert_eq!((&v["available"], &v["state"], &v["fallback"]), (&json!(true), &json!("ready"), &json!(true)));
     assert_eq!(v["models"], json!(["decision", "m1"]));
-    assert_eq!(capability_of(8, Some(&lane("decision", "small")))["fallback"], false);
+    assert_eq!(capability_of(8, Some(&lane("decision", "small")), true)["fallback"], false);
     for (slots, state) in [(8, "none"), (0, "off")] {
         let some = lane("decision", "small");
-        let v = capability_of(slots, (slots == 0).then_some(&some));
+        let v = capability_of(slots, (slots == 0).then_some(&some), true);
         assert_eq!((&v["available"], &v["state"], &v["fallback"]), (&json!(false), &json!(state), &Value::Null));
         assert_eq!(v["models"], json!([]));
     }

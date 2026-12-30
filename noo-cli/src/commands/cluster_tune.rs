@@ -331,6 +331,12 @@ pub fn ctx_for(weights_gb: Option<f64>, free_gb: Option<f64>, parallel: u64, kv:
     (ctx, format!("half of the {free:.1} GB left after the declared models, at ~{:.0} KB/token ({basis}) x {parallel} slot(s)", per_token_gb * 1e6))
 }
 
+/// Whether the placement's context is sized here: a role asked over the chat
+/// API, whose requests carry no context of their own.
+fn sizes_context(role: &str) -> bool {
+    matches!(role, "chat" | "decision")
+}
+
 /// The tuned values for a placement (before `--env` and stored keys are
 /// applied - see [`apply_choices`]).
 pub fn tune(i: &TuneInput) -> Vec<Choice> {
@@ -346,7 +352,7 @@ pub fn tune(i: &TuneInput) -> Vec<Choice> {
             let (p, why) = parallel_for(i.usage, i.role, i.target);
             out.push(Choice { key: "N_PARALLEL", value: p.to_string(), why });
             let mut ctx = None;
-            if i.role == "chat" {
+            if sizes_context(i.role) {
                 let (c, why) = ctx_for(i.weights_gb, i.free_gb, p, i.kv.clone());
                 out.push(Choice { key: "N_CTX", value: c.to_string(), why });
                 ctx = Some(c);
@@ -362,8 +368,8 @@ pub fn tune(i: &TuneInput) -> Vec<Choice> {
             // An outside tester's qwen3:4b measured 7.1 GB resident on a 6 GB
             // GPU unpinned (the 32768 tier's size), 3.2 GB at 4096 (0.6.21
             // retest, finding 126). Embed and rerank requests carry their own
-            // num_ctx, so only a chat row pins it.
-            if i.role == "chat" {
+            // num_ctx, so only a chat or decision row pins it.
+            if sizes_context(i.role) {
                 let (c, why) = ctx_for(i.weights_gb, i.free_gb, p, i.kv.clone());
                 let (c, why) = if c < OLLAMA_MIN_CHAT_CTX {
                     (OLLAMA_MIN_CHAT_CTX, format!("{why}; raised to the {OLLAMA_MIN_CHAT_CTX} floor for an ollama chat model (fit judges it)"))
@@ -662,6 +668,12 @@ mod tests {
         for role in ["embed", "rerank"] {
             let e = TuneInput { role, ..i.clone() };
             assert!(tune(&e).iter().all(|c| c.key != "OLLAMA_CONTEXT_LENGTH"), "{role}");
+        }
+        // A decision model is asked over the chat API: sized as chat is.
+        for backend in ["ollama", "llamacpp"] {
+            let chat = TuneInput { backend, ..i.clone() };
+            let decision = TuneInput { role: "decision", ..chat.clone() };
+            assert_eq!(tune(&decision), tune(&chat), "{backend}");
         }
     }
 

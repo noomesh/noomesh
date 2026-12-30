@@ -21,6 +21,8 @@
 
 use serde_json::Value;
 
+use crate::coordinator::classes::DECISION_ROLE;
+
 /// The contexts tried below the declared one, largest first.
 pub const STEPS: [u64; 3] = [16384, 8192, 4096];
 /// The floor: Ollama's own default on a small box. Nothing is decided below it.
@@ -121,7 +123,8 @@ fn slots(env: &Value) -> u64 {
     n.filter(|n| *n > 0).unwrap_or(DEFAULT_SLOTS)
 }
 
-/// The node's fit inputs for `model` on an Ollama chat placement with `env`,
+/// The node's fit inputs for `model` on its Ollama placement (chat, else
+/// decision: both are asked over the chat API) with `env`,
 /// judged with the node's running placements `specs` (this one's env
 /// replaced by `env`, or added when only the tier profile declares it) on
 /// the declared basis. `own_node`: the controller's own box, whose stack
@@ -131,9 +134,15 @@ pub fn fit_inputs(node: &Value, env: &Value, model: &str, specs: &[crate::placem
     node["controller_stack"] = Value::Bool(own_node);
     let mut specs = specs.to_vec();
     let env_map = env.as_object().cloned().unwrap_or_default();
-    let name = match specs.iter_mut().find(|s| s.backend == "ollama" && s.role == "chat" && same_model(&s.model, model)) {
-        Some(s) => {
+    let found = specs.iter().position(|s| s.backend == "ollama" && s.role == "chat" && same_model(&s.model, model)).or_else(|| {
+        specs.iter().position(|s| s.backend == "ollama" && s.role == DECISION_ROLE && same_model(&s.model, model))
+    });
+    let mut role = "chat".to_string();
+    let name = match found {
+        Some(i) => {
+            let s = &mut specs[i];
             s.env = env_map;
+            role = s.role.clone();
             s.model.clone()
         }
         None => {
@@ -144,7 +153,7 @@ pub fn fit_inputs(node: &Value, env: &Value, model: &str, specs: &[crate::placem
         }
     };
     let report = crate::placement_fit::evaluate(&node, &specs, crate::embedding_client::EMBED_NUM_CTX);
-    let (room_gb, kv) = match crate::placement_fit::declared_kv_room_gb(&report, "ollama", "chat", &name) {
+    let (room_gb, kv) = match crate::placement_fit::declared_kv_room_gb(&report, "ollama", &role, &name) {
         Some((room, row)) => (room, row.kv_per_token_bytes.map(|k| (k, row.kv_basis))),
         None => (0.0, None),
     };
@@ -371,16 +380,17 @@ fn same_model(a: &str, b: &str) -> bool {
     latest(a) == latest(b)
 }
 
-/// The env of the running Ollama chat placement that serves `model`: the one
-/// naming it, else the node's first running Ollama chat placement (the
-/// daemon's env is the daemon's, whatever model it loads), else none.
+/// The env of the running Ollama placement that serves `model` over the chat
+/// API: the chat one naming it, else the decision one naming it, else the
+/// node's first running Ollama chat placement (the daemon's env is the
+/// daemon's, whatever model it loads), else none.
 pub(crate) fn chat_env(placements: &[crate::routes::cluster::StoredPlacement], model: &str) -> Value {
-    let chats: Vec<&crate::routes::cluster::StoredPlacement> =
-        placements.iter().filter(|p| p.backend == "ollama" && p.role == "chat" && p.desired_state == "running").collect();
-    chats
-        .iter()
-        .find(|p| p.model.as_deref().is_some_and(|m| same_model(m, model)))
-        .or_else(|| chats.first())
+    let running = |role: &'static str| placements.iter().filter(move |p| p.backend == "ollama" && p.role == role && p.desired_state == "running");
+    let names_it = |p: &&crate::routes::cluster::StoredPlacement| p.model.as_deref().is_some_and(|m| same_model(m, model));
+    running("chat")
+        .find(names_it)
+        .or_else(|| running(DECISION_ROLE).find(names_it))
+        .or_else(|| running("chat").next())
         .map(|p| p.env.clone())
         .unwrap_or_else(|| Value::Object(Default::default()))
 }
@@ -1113,6 +1123,31 @@ mod tests {
         assert_eq!(chat_env(&rows, "gemma4")["OLLAMA_CONTEXT_LENGTH"], json!("5"), "the one naming it (`:latest` the same)");
         assert_eq!(chat_env(&rows, "llama3.2:3b")["OLLAMA_CONTEXT_LENGTH"], json!("4"), "else the daemon's first running chat placement");
         assert_eq!(chat_env(&rows[..3], "gemma4"), json!({}), "no running ollama chat placement: no env");
+        // A decision placement is asked over the chat API: its own model reads
+        // its own env, and no other model does.
+        let rows = vec![
+            p("ollama", "decision", Some("small-decider:4b"), "6", "running"),
+            p("ollama", "decision", Some("local-both:4b"), "7", "running"),
+            p("ollama", "chat", Some("local-chat:12b"), "4", "running"),
+            p("ollama", "chat", Some("local-both:4b"), "5", "running"),
+        ];
+        assert_eq!(chat_env(&rows, "small-decider:4b")["OLLAMA_CONTEXT_LENGTH"], json!("6"));
+        assert_eq!(chat_env(&rows, "not-placed:3b")["OLLAMA_CONTEXT_LENGTH"], json!("4"));
+        assert_eq!(chat_env(&rows, "local-both:4b")["OLLAMA_CONTEXT_LENGTH"], json!("5"), "placed for both: the chat placement's");
+    }
+
+    /// The decision placement's own row is judged, not a second copy of the
+    /// model beside it.
+    #[test]
+    fn a_decision_placement_is_counted_once_in_its_own_fit() {
+        let env = json!({"OLLAMA_CONTEXT_LENGTH": "32768", "OLLAMA_NUM_PARALLEL": "1"});
+        let node = json!({"ram_gb": 15.6, "model_stats": [{"name": "small-decider:4b", "size_bytes": 4_000_000_000u64, "context_length": 131072}]});
+        let mut specs = one_box_specs();
+        specs[0].model = "small-decider:4b".into();
+        let chat = fit_inputs(&node, &env, "small-decider:4b", &specs, true);
+        assert!(chat.room_gib > 0.0, "{chat:?}");
+        specs[0].role = "decision".into();
+        assert_eq!(fit_inputs(&node, &env, "small-decider:4b", &specs, true), chat);
     }
 
     #[test]
