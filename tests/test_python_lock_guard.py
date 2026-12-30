@@ -215,6 +215,17 @@ def test_dependabot_watches_the_ml_lock() -> None:
     # One entry, so one PR moves both: a bump to one lock alone fails
     # test_the_ml_lock_agrees_with_the_core_lock.
     assert any({"/docker/core-lock", "/docker/ml-lock"} <= e for e in entries), entries
+    # A version bump outside every group gets one PR per directory, so majors
+    # are grouped too.
+    lock = next(u for u in doc["updates"] if "/docker/ml-lock" in (u.get("directories") or []))
+    groups = lock["groups"].values()
+    version = [g for g in groups if g.get("applies-to", "version-updates") == "version-updates"]
+    covered = {t for g in version for t in g.get("update-types", [])}
+    assert {"major", "minor", "patch"} <= covered, covered
+    # Majors: one PR per package across both locks, so one that cannot be
+    # taken does not hold the others.
+    majors = [g for g in version if "major" in g.get("update-types", [])]
+    assert [g.get("group-by") for g in majors] == ["dependency-name"], majors
 
 
 # ── build backends are hashed, in every lock whose image builds a local package ──

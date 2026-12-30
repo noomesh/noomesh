@@ -17,8 +17,8 @@
 #     pip-lock-minor-patch group is named too: it carries core-lock and ml-lock
 #     in one PR, whichever directory fetch-metadata reports for it.
 # Grouped updates: `update-type` is the HIGHEST change in the PR, so a group
-# is auto-merged only when every member is a minor or a patch (the configured
-# groups hold only minor/patch updates; a major arrives as its own PR).
+# is auto-merged only when every member is a minor or a patch (a group that
+# holds a major, pip-lock-major always, is left for a person).
 #
 # Trigger is `pull_request`, never `pull_request_target`: the job runs the
 # PR's own (Dependabot-authored) workflow definition with a token limited to
