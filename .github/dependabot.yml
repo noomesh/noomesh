@@ -5,9 +5,14 @@
 # branch and the only one that takes pull requests; staging and main change
 # by promotion only (tests/test_ci_public_safety.py holds every entry to it).
 # Minor and patch bumps are grouped per manifest so one PR carries them;
-# majors arrive one per PR. The two Rust crates are separate manifests (no
-# Cargo workspace), so each has its own entry. Security updates follow the
-# same target branch.
+# majors arrive one per PR (in the two Python locks, one per package across
+# both). The two Rust crates are separate manifests (no
+# Cargo workspace), so each has its own entry. Security updates do not follow
+# target-branch: GitHub's options reference says that when it is set, "Options
+# defined for this `package-ecosystem` no longer apply to security updates
+# because security updates always use the default branch for the repository."
+# So they open there, one per directory; such a PR is ported by hand to dev,
+# with both Python locks regenerated when it touches either.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -40,10 +45,15 @@ updates:
   # --require-hashes: docker/core-lock/requirements.txt, and the ML tier's
   # docker/ml-lock/requirements.txt (Dockerfile.deps-base). The ML lock holds
   # deps-core's pins at the same versions (tests/test_python_lock_guard.py), so
-  # a bump that lands in one lock alone fails CI: they are one entry, and one
-  # group carries both. Regenerate the hashes with scripts/regen-ml-lock.sh and
-  # the command in core-lock's header before merging a bump (a pin without
-  # matching hashes fails the image build, which is the point).
+  # a bump that lands in one lock alone fails CI: they are one entry, and every
+  # version bump is in a group, so that one PR carries both locks (an update
+  # outside every group gets one PR per directory). Minor and patch bumps share
+  # a PR; majors get one PR per package (`group-by: dependency-name`). Security
+  # updates use the default branch and so arrive one per directory: such a PR is
+  # ported by hand to dev with both locks regenerated. Regenerate the hashes
+  # with scripts/regen-ml-lock.sh and the command in core-lock's header before
+  # merging a bump (a pin without matching hashes fails the image build, which
+  # is the point).
   - package-ecosystem: pip
     directories:
       - "/docker/core-lock"
@@ -59,6 +69,10 @@ updates:
         update-types:
           - minor
           - patch
+      pip-lock-major:
+        group-by: dependency-name
+        update-types:
+          - major
     # thinc is pinned by spaCy (spacy 3.8.x requires thinc>=8.3.12,<8.4.0), so a
     # thinc major cannot resolve until spaCy declares support for it (checked
     # against spacy 3.8.16, the latest at the time). Drop this when it does.
