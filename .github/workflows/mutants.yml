@@ -7,12 +7,16 @@
 # A mutant is a branch whose ONE commit breaks a check on top of its fix (its
 # parent). Each mutant gets its own job: the PARENT is tested first in the same
 # lanes with the same filter, then the mutant in the same target dir (only the
-# changed crate recompiles). Verdicts, as ops/batch/noo-batch.sh prints them:
-#   red       a test failed on the mutant, the parent was green  -> job passes
-#   green     nothing failed: SURVIVED                           -> job fails
-#   error     it did not build, or no test ran: proves nothing   -> job fails
-#   base-red  the parent itself is not green: NO VERDICT         -> job fails
-# The run is green only when every mutant was caught.
+# changed crate recompiles). Verdicts, as the summary shows them:
+#   ✅ caught                       a test failed on the mutant, the parent
+#                                   was green                        -> job passes
+#   ❌ SURVIVED (no test failed)    nothing caught it                -> job fails
+#   ⚠️ error                        it did not build, or no test ran:
+#                                   proves nothing                   -> job fails
+#   ⛔ base-red                     the tests already fail without the
+#                                   mutation: NO VERDICT             -> job fails
+# The run is green only when every mutant was caught, so a red `mutants` run
+# always means attention is needed.
 #
 # Lanes come from the mutant commit's own diff (noo-batch's crates_for: paths,
 # include_str!/include_bytes! inputs, crates/), or from the `lanes` input. The
@@ -64,6 +68,7 @@
 # cannot wait on one group's base, and each mutant job rebuilds the parent
 # anyway), so it is left out until minutes matter.
 name: mutants
+run-name: "mutant check: ${{ github.ref_name }}"
 
 on:
   push:

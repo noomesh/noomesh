@@ -231,6 +231,43 @@ def test_summary_is_green_only_when_every_mutant_was_caught(tmp_path, monkeypatc
     assert cm.cmd_summary(str(tmp_path)) == 1
 
 
+@pytest.mark.parametrize("verdict, shown, rc", [
+    ("red", "✅ caught", 0),
+    ("green", "❌ SURVIVED (no test failed)", 1),
+    ("error", "⚠️ error (did not build or run)", 1),
+    ("base-red", "⛔ base-red (tests already fail without the mutation)", 1),
+])
+def test_the_summary_says_what_each_verdict_means(tmp_path, monkeypatch, verdict, shown, rc):
+    import json
+    (tmp_path / "verdict.json").write_text(
+        json.dumps({"branch": "wt/m-0", "sha": "abcdef12", "verdict": verdict, "detail": "x"}))
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("EXPECTED", "1")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert cm.cmd_summary(str(tmp_path)) == rc
+    text = summary.read_text()
+    assert text.startswith("## Mutants\n\n" + cm.INTRO + "\n")
+    assert f"| `wt/m-0` | `abcdef12` | {shown} | x |" in text
+    assert f"  wt/m-0 abcdef12 {shown}  x\n" in text
+
+
+def test_a_tests_output_is_grouped_and_cannot_annotate_the_run(tmp_path, monkeypatch, capsys):
+    import subprocess
+    out = "::error::printed by a test\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n"
+    monkeypatch.setattr(cm.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 101, out))
+    res = cm.run_phase("mutant", ["noo-cli"], [], False, tmp_path)
+    assert res["lanes"]["noo-cli"]["failed"] == 1
+    assert (tmp_path / "mutant-noo-cli.log").read_text() == out
+    shown = capsys.readouterr().out
+    assert shown.startswith("::group::expected failure output: noo-cli: ")
+    token = re.search(r"^::stop-commands::(\w+)$", shown, re.M).group(1)
+    assert shown.index("::stop-commands::") < shown.index("::error::") < shown.index(f"::{token}::\n::endgroup::")
+
+
+def test_a_run_is_named_for_its_branch():
+    assert WF["run-name"] == "mutant check: ${{ github.ref_name }}"
+
+
 # ---- the push trigger (2026-11-11) ----------------------------------------------
 # A dispatched workflow is looked up on the default branch (main), so dispatch
 # 404s until a promotion carries this file there; a push runs it from the
