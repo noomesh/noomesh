@@ -5,6 +5,7 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -351,6 +352,155 @@ func TestOllamaChatWholeReplyAndErrorsKeepOpenAIShape(t *testing.T) {
 	rec = call(`not json`)
 	if rec.Code != 400 {
 		t.Fatalf("bad body status %d", rec.Code)
+	}
+}
+
+// A stream whose request is cancelled while Ollama is still generating (the
+// agent's stop does this to a stream its caller will send again) ends with
+// the frames it relayed and no closing frame: the closing frame says "this
+// is the whole answer", and it is not.
+func TestACutOllamaStreamNeverEndsWithDone(t *testing.T) {
+	release := make(chan struct{})
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprintln(w, `{"model":"m","message":{"role":"assistant","content":"first"},"done":false}`)
+		w.(http.Flusher).Flush()
+		select { // still generating: nothing more until the request goes away
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer mock.Close()
+
+	cut := make(chan context.CancelFunc, 1)
+	s := &Server{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The request's context is cancelled while its connection stays
+		// open, so whatever the handler writes after the cut reaches the caller.
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		cut <- cancel
+		body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		s.proxyOllamaChat(w, r.WithContext(ctx), body, mock.URL, "http", 5*time.Second)
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	rd := bufio.NewReader(resp.Body)
+	var seen strings.Builder
+	for {
+		line, err := rd.ReadString('\n')
+		seen.WriteString(line)
+		if err != nil {
+			t.Fatalf("the stream ended before its first frame: %v: %q", err, seen.String())
+		}
+		if strings.HasPrefix(line, "data: ") {
+			break
+		}
+	}
+	(<-cut)()
+	rest, _ := readAllLines(rd)
+	body := seen.String() + rest
+	if !strings.Contains(body, `"content":"first"`) {
+		t.Fatalf("the relayed frame is missing: %q", body)
+	}
+	if strings.Contains(body, "[DONE]") {
+		t.Fatalf("a cut stream ended with the closing frame: %q", body)
+	}
+	if n := strings.Count(body, "data: "); n != 1 {
+		t.Fatalf("want the one relayed frame and nothing after the cut, got %d: %q", n, body)
+	}
+}
+
+// Ollama closing its stream before the final `done` object is not an
+// answer's end either: the frames relayed so far, no finish reason, no
+// closing frame.
+func TestAnOllamaStreamThatStopsBeforeDoneNeverEndsWithDone(t *testing.T) {
+	lines := strings.SplitAfter(ollamaLines, "\n")
+	whole := httptest.NewRecorder()
+	streamOllamaChat(t.Context(), whole, strings.NewReader(ollamaLines), &ollamaChunker{id: "chatcmpl-x", model: "auto", created: 1})
+	rec := httptest.NewRecorder()
+	streamOllamaChat(t.Context(), rec, strings.NewReader(strings.Join(lines[:3], "")), &ollamaChunker{id: "chatcmpl-x", model: "auto", created: 1})
+	body := rec.Body.String()
+	if strings.Contains(body, "[DONE]") {
+		t.Fatalf("a stream without Ollama's final object ended with the closing frame: %q", body)
+	}
+	if strings.Contains(body, `"error"`) {
+		t.Fatalf("a plain end is not an error event: %q", body)
+	}
+	chunks := sseData(t, body)
+	if len(chunks) != 3 {
+		t.Fatalf("want the 3 relayed chunks, got %d: %q", len(chunks), body)
+	}
+	for _, ch := range chunks {
+		if fr := ch["choices"].([]any)[0].(map[string]any)["finish_reason"]; fr != nil {
+			t.Fatalf("no finish reason without Ollama's final object: %v", ch)
+		}
+	}
+	// What was relayed is what the complete stream starts with.
+	if !strings.HasPrefix(whole.Body.String(), body) || body == "" {
+		t.Fatalf("relayed frames differ from the complete stream's:\n%q\n%q", body, whole.Body.String())
+	}
+}
+
+// The upstream connection dropping mid-answer is said in the stream as the
+// proxy's backend_error event, and the stream ends there: no closing frame.
+func TestAnOllamaStreamReadErrorIsAnErrorEventWithoutDone(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprintln(w, `{"model":"m","message":{"role":"assistant","content":"first"},"done":false}`)
+		w.(http.Flusher).Flush()
+		// The connection drops with the chunked body unfinished.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		conn.Close()
+	}))
+	defer mock.Close()
+	s := &Server{}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	s.proxyOllamaChat(rec, req, []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`), mock.URL, "http", 5*time.Second)
+	body := rec.Body.String()
+	if strings.Contains(body, "[DONE]") {
+		t.Fatalf("an upstream stream that failed mid-answer ended with the closing frame: %q", body)
+	}
+	chunks := sseData(t, body)
+	if len(chunks) != 2 {
+		t.Fatalf("want the relayed chunk and the error event, got %d: %q", len(chunks), body)
+	}
+	if !strings.Contains(body, `"content":"first"`) {
+		t.Fatalf("the relayed frame is missing: %q", body)
+	}
+	e, _ := chunks[1]["error"].(map[string]any)
+	if e["code"] != "backend_error" || e["type"] != "node_agent_proxy_error" || e["message"] == "" || len(e) != 3 {
+		t.Fatalf("error event shape: %q", body)
+	}
+}
+
+// A completed stream: its frames byte for byte, then the closing frame, once.
+func TestACompletedOllamaStreamEndsWithExactlyOneDone(t *testing.T) {
+	in := `{"model":"m","message":{"role":"assistant","content":"Hel"},"done":false}
+{"model":"m","message":{"role":"assistant","content":"lo"},"done":false}
+{"model":"m","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":2}
+`
+	want := `data: {"choices":[{"delta":{"content":"Hel","role":"assistant"},"finish_reason":null,"index":0}],"created":1,"id":"chatcmpl-x","model":"m","object":"chat.completion.chunk"}` + "\n\n" +
+		`data: {"choices":[{"delta":{"content":"lo"},"finish_reason":null,"index":0}],"created":1,"id":"chatcmpl-x","model":"m","object":"chat.completion.chunk"}` + "\n\n" +
+		`data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":1,"id":"chatcmpl-x","model":"m","object":"chat.completion.chunk","usage":{"completion_tokens":2,"prompt_tokens":3,"total_tokens":5}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	rec := httptest.NewRecorder()
+	streamOllamaChat(t.Context(), rec, strings.NewReader(in), &ollamaChunker{id: "chatcmpl-x", model: "auto", created: 1})
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("completed stream:\n got %q\nwant %q", got, want)
+	}
+	if n := strings.Count(rec.Body.String(), "[DONE]"); n != 1 {
+		t.Fatalf("want exactly one closing frame, got %d", n)
 	}
 }
 
