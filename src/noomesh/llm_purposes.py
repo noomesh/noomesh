@@ -21,6 +21,8 @@ import os
 KNOWLEDGE = "knowledge"
 #: the worker's conversation (temporal) extraction.
 GRAPH = "graph"
+#: a decision call that names no model (`POST /api/inference/decisions`).
+DECISION = "decision"
 
 
 def gateway_url() -> str:

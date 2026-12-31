@@ -176,6 +176,60 @@ class PaiInferenceBatchCancel(ToolDef):
 
 
 @register
+class PaiDecide(ToolDef):
+    """Choose one of your listed options for each of many items, under one rule.
+
+    Use it to sort, label, route or screen: the same short question about up to 64 texts, where
+    the answer must be one of a fixed list. For free text use noo_inference; for different prompts
+    per item use noo_inference_batch. Each item is judged alone: it does not see the other items.
+
+    `spec` holds the `rule` (what to decide, in plain words) and the `options` (2 to 20, each an
+    `id` and, better, a `description` of when it applies). Add an option such as `unclear` when an
+    item may fit none: the model has to choose one of the list. An answer is always the `id` of a
+    listed option, never other text.
+
+    The answer has `results` in the order sent. Each has `id`, `state` (done or failed), `choice`
+    (the option's id, null when failed), `reason` (one short sentence when you asked with
+    `reason: true`), `served` and, when failed, an `error` with `code`, `message` and `retry_safe`:
+    invalid_choice (the model's reply was not a listed option), context_too_small (send a shorter
+    item), deadline (`timeout_s` ran out) or backend_error (no model answered). One item failing
+    never fails the others: send the failed ones with `retry_safe` true again. `counts` has total,
+    done and failed. `confidence` is null: no probability is given.
+
+    `served` names the model that answered. `served.fallback` true means another model answered
+    than was asked for, usually a general chat model because no decision model is serving. The
+    choice is still one of your options; check a sample if it matters which model judged.
+
+    Limits: 1-64 items, 16 KiB of text per item, 8 KiB of rule, 500 characters per option
+    description, `timeout_s` 1-60 for the whole call. This door carries at most 256 KiB per call:
+    split a larger set into several calls, or send it to the HTTP route. Not available inside an
+    agent loop yet: a run started with noo_agentic_inference cannot call it."""
+
+    name: ClassVar[str] = "noo_decide"
+    description: ClassVar[str] = __doc__
+    method: ClassVar[HttpMethod] = HttpMethod.POST
+    path: ClassVar[str] = "/api/inference/decisions"
+    tags: ClassVar[List[str]] = ["inference", "decision", "external"]
+    risk_level: ClassVar[RiskLevel] = RiskLevel.MEDIUM
+    # The route answers within `timeout_s` (<= 60 s); outlast it.
+    timeout_secs: ClassVar[int] = 75
+
+    items: List[Dict[str, Any]] = Field(description=(
+        "The items to judge, 1-64. Each: id (required, unique, 1-128 characters) and text (required, at most 16 KiB)."
+    ))
+    spec: Dict[str, Any] = Field(description=(
+        "What to decide: rule (required, at most 8 KiB), options (required, 2-20 of {id, description}: id 1-64 "
+        "characters and not a single letter, description at most 500 characters) and optionally id, your own label for "
+        "this spec, returned as spec_id."
+    ))
+    model: Optional[str] = Field(default=None, description=(
+        "A model class, alias or served model. Leave it out for the mesh's decision model"
+    ))
+    reason: Optional[bool] = Field(default=None, description="Add one short sentence per answer saying why (default false; slower)")
+    timeout_s: Optional[int] = Field(default=None, ge=1, le=60, description="Seconds for the whole call (1-60, default 30)")
+
+
+@register
 class PaiAgenticInference(ToolDef):
     """Run a prompt through the coordinator's agentic loop. The coordinator plans,
     calls tools, and iterates until it has a complete answer. Returns the final

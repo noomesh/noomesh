@@ -149,7 +149,7 @@ pub fn classify_tool_risk(tool_name: &str, args: &Value) -> RiskLevel {
         // Medium: side effects, external communication, inference
         "noo_python_exec" | "python_tool"
         | "noo_browser" | "browser"
-        | "noo_inference" | "noo_agentic_inference"
+        | "noo_inference" | "noo_agentic_inference" | "noo_decide"
         | "noo_inference_batch" | "noo_inference_batch_cancel"
         | "noo_task_delegate"
         | "noo_job_submit" | "noo_job_cancel" | "noo_job_reprioritize"
@@ -843,6 +843,7 @@ mod tests {
     fn test_inference_tools_are_medium_risk() {
         let args = json!({});
         assert_eq!(classify_tool_risk("noo_inference", &args), RiskLevel::Medium);
+        assert_eq!(classify_tool_risk("noo_decide", &args), RiskLevel::Medium);
         // A batch submit and cancel spend inference capacity; reading one does not.
         assert_eq!(classify_tool_risk("noo_inference_batch", &args), RiskLevel::Medium);
         assert_eq!(classify_tool_risk("noo_inference_batch_cancel", &args), RiskLevel::Medium);

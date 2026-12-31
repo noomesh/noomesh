@@ -174,7 +174,7 @@ noo cluster stop-backend ctrl ollama        # removes the agent's old container 
 
 An ollama unloads an idle model after its keep_alive (5 minutes by
 default) and loads it again, cold, on the next request. `--keep-warm`
-declares an ollama chat model warm on any ollama runtime (agent-run,
+declares an ollama chat or decision model warm on any ollama runtime (agent-run,
 brew, Ollama.app, the controller's own): the agent preloads it and keeps
 it loaded; `--no-keep-warm` hands it back to the daemon's expiry. Only
 that model is pinned, a GPU yield or hold unloads it, and `noo cluster
@@ -416,6 +416,43 @@ stack) and every other node is `shared` (a worker is often someone's
 desktop or laptop). `noo cluster show` and `noo cluster desired` print the
 profile and where it came from, and each placement's target.
 
+### Place a decision model
+
+A decision call ([Decisions](../reference/api.md#decisions-routesdecisionsrs))
+is answered by a chat model until you place one for it:
+
+```sh
+noo cluster place gpu-2 ollama <model> --role decision
+noo cluster verify                     # the `decision model` row
+```
+
+Place it on an engine that can hold an answer to a list of choices: `vllm`,
+`vllm-secondary`, `ollama` or `llamacpp` (`constrained_choice` in `GET
+/api/cluster/engines`). Any other engine is refused, and the message names those.
+The model must be able to follow a chat prompt.
+
+On `ollama`, add `--keep-warm` (see
+[Declare what a node should run](#declare-what-a-node-should-run)): the agent
+then keeps the model loaded. Without it the next decision call loads an idle
+model again. When that call moves on after 5 s or more of waiting, the whole
+`ollama`, its chat models included, counts as stalled for a while.
+
+- While it serves, it is asked first for every decision call that names no
+  model, and its answers say `served.class: decision` and `served.fallback:
+  false`.
+- While none serves (none placed, its model loading, its GPU in use, its node
+  away), or it fails or gives no usable answer, a chat model answers: the one `noo cluster
+  prefer decision` names, else any live one, labelled `served.fallback: true`.
+- One that stalled a moment ago is asked after the chat models for a while.
+- It takes no ordinary chat: it is in no model class and not in `chat-default`.
+  To use one model for both, place it for both roles on `ollama`, which serves
+  several placements.
+
+On one `ollama`, each role is its own placement: `noo cluster unplace gpu-2
+ollama --role decision` removes this one and leaves the others. `vllm` and
+`llamacpp` run one model each: a node with a chat placement on the same backend
+keeps running the chat model, so use another node or a vLLM lane.
+
 ### Place the harness
 
 `place` also places the **harness** — the agent loop itself — next to a
@@ -505,9 +542,12 @@ missing is judged at once.
 
 **Purposes.** Stack services name a purpose instead of a model:
 trellion's answers and ingestion send `knowledge`, conversation
-extraction sends `graph`. `class list` shows them as `(purpose)` aliases.
-Undeclared, a purpose means `chat-default` (any live chat node) and is not
-a fallback. To prefer a model for one, point the purpose at it; the mesh
+extraction sends `graph`, a decision call that names no model `decision`.
+`class list` shows them as `(purpose)` aliases. Undeclared, a purpose means
+`chat-default` (any live chat node) and is not a fallback (a decision's own
+answer does label it one). A model [placed for
+decisions](#place-a-decision-model) is asked before what `decision` points at.
+To prefer a model for one, point the purpose at it; the mesh
 still answers behind it when that model cannot:
 
 ```sh
@@ -1372,13 +1412,13 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo cluster proposals` | `[--status <s>] [--limit <n>]` | List the enrollment proposals agents filed, with each host in full |
 | `noo cluster show` | `<node>` | Show one node in full: hardware, agent version, tier drift, bus principal, roles |
 | `noo cluster forget` | `<node> [--purge-tailscale] [-y\|--yes]` | Remove a dead node's row, KV entry and enrollments; --purge-tailscale drops its device |
-| `noo cluster place` | `<node> <backend\|harness> <model\|auto> [--on cpu\|gpu] [--keep-warm\|--no-keep-warm] [--env KEY=VALUE]... [--kind noo\|claude-code\|copilot\|codex] [--role chat\|embed\|rerank] [--gpus <n>] [--lane <name>] [--gpu <index\|uuid>[,...]]... [--port <port>] [--tls] [--image <image>] [--stopped] [--force] [--retune]` | Declare a backend and model on a node (cpu or gpu), auto-tuned; model auto: harness only |
-| `noo cluster unplace` | `<node> <backend> [--lane <name>] [--role chat\|embed\|rerank] [--model <model>]` | Remove a placement or one embed model; the agent then stops and removes what it ran |
+| `noo cluster place` | `<node> <backend\|harness> <model\|auto> [--on cpu\|gpu] [--keep-warm\|--no-keep-warm] [--env KEY=VALUE]... [--kind noo\|claude-code\|copilot\|codex] [--role chat\|embed\|rerank\|decision] [--gpus <n>] [--lane <name>] [--gpu <index\|uuid>[,...]]... [--port <port>] [--tls] [--image <image>] [--stopped] [--force] [--retune]` | Declare a backend and model on a node (cpu or gpu), auto-tuned; model auto: harness only |
+| `noo cluster unplace` | `<node> <backend> [--lane <name>] [--role chat\|embed\|rerank\|decision] [--model <model>]` | Remove a placement or one embed model; the agent then stops and removes what it ran |
 | `noo cluster fit` | `<node> [--with <backend> <model> [--on cpu\|gpu] [--role <role>] [--gpus <n>] [--env KEY=VALUE]...]` | Show whether placements fit a node's GPU memory and RAM, with or without one more |
 | `noo cluster class list` | — | Show the model classes consumers may send as `model`, with candidate placement and health |
 | `noo cluster class set` | `<class> <node>/<backend>[=<model>]... [--degraded <node>/<backend>[=<model>]]... [--alias <name>]... [--pool]` | Declare a model class: failover order, or --pool to share the load; --degraded ones last |
 | `noo cluster class unset` | `<class>` | Forget a declared model class and its aliases; the derived class of its model takes over |
-| `noo cluster prefer` | `[<purpose> <model\|class> \| <purpose> --clear]` | Show or set which model a stack purpose (knowledge, graph) tries first |
+| `noo cluster prefer` | `[<purpose> <model\|class> \| <purpose> --clear]` | Show or set which model a stack purpose (knowledge, graph, decision) tries first |
 | `noo cluster embedding-space list` | — | Show each embedding space, its model and the nodes serving it |
 | `noo cluster embedding-space set` | `<space> <model> [--dims <n>]` | Declare an embedding space: a purpose bound to one embedding model |
 | `noo cluster embedding-space unset` | `<space>` | Forget an embedding space; the default (knowledge) cannot be removed |
@@ -1424,7 +1464,7 @@ drain_started, drained_at}`, plus `workload` for a reservation and
 | `noo cluster push-secrets` | `[<node>...] [--dry-run] [--explain] [--gateway-container <name>] [--sops-file <path>] [-y\|--yes]` | Stage fleet-wide secrets from env.sops as a bundle each node collects |
 | `noo cluster nats-users render` | `[--rotate] [--drop-legacy] [--dry-run] [-y\|--yes]` | Mint per-principal NATS passwords from the gateway registry and render users.conf |
 | `noo cluster nats-creds rotate` | `<node\|gateway\|worker\|trellion\|trellion_intel>... [--mint-only] [--restart] [-y\|--yes]` | Rotate a bus credential: nodes deliver over the rail; others re-render + recreate |
-| `noo cluster import-model` | `<node> <name> [--place] [--role chat\|embed\|rerank] [-b\|--backend <backend>]` | Import into the node's running ollama (container; Mac: native); --place only after success |
+| `noo cluster import-model` | `<node> <name> [--place] [--role chat\|embed\|rerank\|decision] [-b\|--backend <backend>]` | Import into the node's running ollama (container; Mac: native); --place only after success |
 | `noo cluster ship-model` | `<hf_id> <node> [--name <name>] [--quant <quant>] [--place] [-b\|--backend <backend>]` | Convert an HF model to GGUF and have a node import it; needs a source checkout |
 | `noo cluster clean` | `<node>\|all [--deep] [-y\|--yes]` | Remove this stack's containers on node(s) through their agents; --deep removes images too |
 | `noo cluster seed` | `[-f\|--file <path>] [--export] [--dry-run]` | Apply (or export) the cluster desired state from config/cluster-seed.yaml |

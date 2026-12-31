@@ -25,6 +25,8 @@ pub struct MetricsState {
     counters: RwLock<HashMap<String, Arc<AtomicU64>>>,
     /// Point-in-time gauges. Key = "name{sorted_labels}".
     gauges: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    /// What decision calls count: label values from a fixed set, histograms.
+    pub(crate) decisions: crate::decision_metrics::DecisionMetrics,
 }
 
 impl MetricsState {
@@ -116,6 +118,7 @@ impl MetricsState {
             }
         }
 
+        out.push_str(&self.decisions.render());
         out
     }
 }

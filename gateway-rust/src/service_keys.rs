@@ -63,13 +63,13 @@ pub struct Consumer {
 }
 
 impl Consumer {
-    /// A consumer granted all four operations — used for internal callers
+    /// A consumer granted every inference operation — used for internal callers
     /// (JWT subject / cluster HMAC) and the legacy env bootstrap key. Internal
     /// callers are never rate-capped per-consumer.
     pub fn all(name: &str) -> Self {
         Self {
             name: name.to_string(),
-            scopes: ["chat", "embeddings", "rerank", "classify"]
+            scopes: ["chat", "embeddings", "rerank", "classify", "decision"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),

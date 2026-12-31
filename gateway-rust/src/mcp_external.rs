@@ -190,6 +190,9 @@ async fn door_get(
 /// every call through this door is attributable to a `noo_users` account.
 struct Caller {
     consumer: String,
+    /// The key's own scopes, read again on this request: a tool may need one
+    /// besides `mcp` (`mcp_tool_access`).
+    scopes: Vec<String>,
     user: String,
     user_scopes: Vec<String>,
     /// The bound account's CURRENT role, resolved by
@@ -224,26 +227,9 @@ fn unknown_key() -> Response {
 /// authority than any human account on the system. A machine that needs MCP
 /// gets its own `noo_users` account and a key bound to it.
 async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, Response> {
-    let bearer = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(missing_bearer)?;
-
-    // An unreadable key store is a 503 naming it, not "unknown key" (i437).
-    let consumer = crate::service_keys::resolve(&state.db, bearer)
-        .await
-        .map_err(|u| rpc_http_error(StatusCode::SERVICE_UNAVAILABLE, &u.message()))?
-        .ok_or_else(unknown_key)?;
-    // The door checks its own key (the auth layer lets /mcp/* through), so
-    // it tells the request trace who called: without this the door's own
-    // call left no trace row, and its overhead could not be measured.
-    crate::request_trace::note_principal(&crate::bus_principal::for_consumer(&consumer));
-
     let redis = state.redis.as_ref();
-    admit(consumer, |name, limit| async move {
+    let lookup = |bearer: String| async move { crate::service_keys::resolve(&state.db, &bearer).await };
+    authenticate_with(headers, lookup, |name, limit| async move {
         // Redis absent or erroring: meter in-process instead of not at all.
         let Some(redis) = redis else {
             return crate::service_keys::local_quota_exceeded(&name, limit);
@@ -255,6 +241,36 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, R
         }
     })
     .await
+}
+
+/// [`authenticate`] with the key lookup and the quota counter handed in. It
+/// runs for every request, so the scopes in the [`Caller`] are the key's now.
+async fn authenticate_with<L, Found, F, Fut>(headers: &HeaderMap, lookup: L, charge: F) -> Result<Caller, Response>
+where
+    L: FnOnce(String) -> Found,
+    Found: std::future::Future<Output = Result<Option<crate::service_keys::Consumer>, crate::service_keys::KeyStoreUnavailable>>,
+    F: FnOnce(String, i64) -> Fut,
+    Fut: std::future::Future<Output = Option<i64>>,
+{
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(missing_bearer)?;
+
+    // An unreadable key store is a 503 naming it, not "unknown key" (i437).
+    let consumer = lookup(bearer.to_string())
+        .await
+        .map_err(|u| rpc_http_error(StatusCode::SERVICE_UNAVAILABLE, &u.message()))?
+        .ok_or_else(unknown_key)?;
+    // The door checks its own key (the auth layer lets /mcp/* through), so
+    // it tells the request trace who called: without this the door's own
+    // call left no trace row, and its overhead could not be measured.
+    crate::request_trace::note_principal(&crate::bus_principal::for_consumer(&consumer));
+
+    admit(consumer, charge).await
 }
 
 /// Decide whether a resolved key may use the user door. `charge` is the quota
@@ -310,6 +326,7 @@ where
 
     Ok(Caller {
         consumer: consumer.name,
+        scopes: consumer.scopes,
         user,
         user_scopes: consumer.user_scopes,
         user_role,
@@ -997,7 +1014,7 @@ async fn handle_rpc(
                 arr.extend(crate::mcp_user_tasks::tool_list());
                 arr.extend(bridged);
             }
-            env.tools_list(tools, SERVER_NAME)
+            env.tools_list(crate::mcp_tool_access::visible(&caller.scopes, tools), SERVER_NAME)
         }
 
         "tools/call" => {
@@ -1009,6 +1026,13 @@ async fn handle_rpc(
                 .get("arguments")
                 .and_then(Value::as_object)
                 .unwrap_or(&empty);
+
+            // A tool that needs a scope of its own, judged by the scopes the
+            // key has on this request.
+            if let Some(scope) = crate::mcp_tool_access::lacks(&caller.scopes, name) {
+                let refused = refuse_tool(state, &caller, name, scope, &env).await;
+                return env.tool_result(started, refused, SERVER_NAME);
+            }
 
             // External MCP tool: the bridge checks the
             // caller's audience and runs it on the hosting node.
@@ -1093,6 +1117,24 @@ async fn handle_rpc(
     }
 }
 
+/// Record and answer a call to a tool this key lacks the scope for. The
+/// arguments are not read.
+async fn refuse_tool(state: &AppState, caller: &Caller, name: &str, scope: &str, env: &Envelope) -> Value {
+    tracing::info!(consumer = %caller.consumer, user = %caller.user, tool = %name, scope, "mcp_external_tool_refused");
+    state.metrics.decisions.lacked(scope);
+    crate::audit::record(&state.db, refused_event(caller, name, scope, env.era.as_str())).await;
+    json!({ "content": [{"type": "text", "text": crate::mcp_tool_access::refusal(scope)}], "isError": true })
+}
+
+/// The audit row of a refused call: a call's row, with outcome `denied` and
+/// the scope that is missing.
+fn refused_event(caller: &Caller, name: &str, scope: &str, era: &str) -> AuditEvent {
+    let actor = crate::audit::key_actor(&caller.consumer, &caller.user);
+    AuditEvent::new(AuditKind::McpToolCall, &actor, name)
+        .outcome("denied")
+        .details(json!({ "door": "user", "consumer": caller.consumer, "user": caller.user, "tool": name, "era": era, "lacks": scope }))
+}
+
 /// What this door tells every client (`server/discover`, legacy
 /// `initialize`): what it is, then how agent mail works, which a client
 /// with no hook can learn nowhere else.
@@ -1136,7 +1178,8 @@ mod tests {
     #[test]
     fn the_user_door_authenticate_uses_those_two_refusals() {
         let own = crate::test_src::own_code(include_str!("mcp_external.rs"));
-        let body = crate::test_src::fn_body(&own, "async fn authenticate(");
+        assert!(crate::test_src::fn_body(&own, "async fn authenticate(").contains("authenticate_with(headers, lookup, "));
+        let body = crate::test_src::fn_body(&own, "async fn authenticate_with<");
         assert!(body.contains("ok_or_else(missing_bearer)") && body.contains("ok_or_else(unknown_key)"));
     }
 
@@ -1557,7 +1600,7 @@ mod tests {
         use crate::auth::Role;
         std::env::set_var("NOO_JWT_SECRET", "test-secret-mcp-door");
         for (stored, sub) in [("laptop", "alice/laptop"), ("operator:laptop", "alice/operator-laptop")] {
-            let caller = Caller { consumer: stored.into(), user: "alice".into(), user_scopes: Vec::new(), user_role: Role::Admin };
+            let caller = Caller { consumer: stored.into(), scopes: vec!["mcp".into()], user: "alice".into(), user_scopes: Vec::new(), user_role: Role::Admin };
             let t = user_door_jwt(&caller, None).unwrap();
             let c = crate::auth::verify_token(&t, "test-secret-mcp-door").unwrap();
             assert_eq!(c.sub, sub);
@@ -1971,7 +2014,7 @@ mod bridged_call_limit_tests {
         let mut first = gate.admit("svc:k1", Some(100), door, most).expect("a small request");
         first.bridged_call().expect("the key's one call");
         let mut ticket = gate.admit("svc:k1", Some(100), door, most).expect("a small request");
-        let caller = Caller { consumer: "svc:k1".into(), user: "alice".into(), user_scopes: Vec::new(), user_role: crate::auth::Role::User };
+        let caller = Caller { consumer: "svc:k1".into(), scopes: vec!["mcp".into()], user: "alice".into(), user_scopes: Vec::new(), user_role: crate::auth::Role::User };
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::CONTENT_TYPE, "application/json".parse().unwrap());
         let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": format!("mcp_{server}_t"), "arguments": {}}}).to_string();
@@ -1983,5 +2026,215 @@ mod bridged_call_limit_tests {
         assert_eq!(v["error"]["code"], json!(crate::mcp_inflight::ERR_BRIDGE_BUSY), "{v}");
         assert_eq!(v["error"]["data"]["limit"], json!("calls_per_key"), "{v}");
         drop(first);
+    }
+}
+
+/// `noo_decide` needs the key's `decision` scope besides `mcp`
+/// (`mcp_tool_access`), in the list, in a search and on the call.
+#[cfg(test)]
+mod decide_tool_tests {
+    use super::*;
+
+    const TOOL: &str = "noo_decide";
+    const LACKS: &str = "key lacks the 'decision' scope";
+
+    /// The door's caller for a key with these scopes, through the key check.
+    async fn admitted(scopes: &[&str]) -> Result<Caller, Response> {
+        let mut key = crate::service_keys::Consumer::all("k");
+        key.scopes = scopes.iter().map(|s| s.to_string()).collect();
+        key.user = Some("alice".into());
+        key.user_role = Some(crate::auth::Role::User);
+        admit(key, |_, _| async { None }).await
+    }
+
+    async fn caller(scopes: &[&str]) -> Caller {
+        match admitted(scopes).await {
+            Ok(c) => c,
+            Err(r) => panic!("refused at the door: {}", r.status()),
+        }
+    }
+
+    async fn json_of(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_key_without_decision_neither_sees_nor_runs_noo_decide() {
+        for (scopes, sees) in [(&["mcp"][..], false), (&["mcp", "chat"][..], false), (&["mcp", "decision"][..], true)] {
+            let caller = caller(scopes).await;
+            let list = crate::mcp_tool_access::visible(&caller.scopes, tools_list());
+            let listed = list.as_array().unwrap().iter().any(|t| t["name"] == TOOL);
+            assert_eq!(listed, sees, "{scopes:?}");
+            assert_eq!(search_tools(&list, TOOL, 50).contains(TOOL), sees, "{scopes:?}");
+            assert_eq!(crate::mcp_tool_access::lacks(&caller.scopes, TOOL).is_none(), sees, "{scopes:?}");
+            // Nothing else the key is listed says that the tool exists.
+            assert_eq!(list.to_string().contains(TOOL), sees, "{scopes:?}");
+            let hidden = usize::from(!sees);
+            assert_eq!(list.as_array().unwrap().len() + hidden, MANIFEST.tools.len(), "only that one is left out");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_with_only_decision_cannot_open_the_door() {
+        let Err(refused) = admitted(&["decision"]).await else { panic!("the door opened without mcp") };
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(json_of(refused).await, json!({"error": "key lacks the 'mcp' scope"}));
+    }
+
+    /// The listing and the call ask the one function, and the call asks it
+    /// before it looks the tool up, takes the mailbox step or runs anything.
+    #[test]
+    fn the_list_and_the_call_ask_the_same_table() {
+        let own = crate::test_src::own_code(include_str!("mcp_external.rs"));
+        let handle = crate::test_src::fn_body(&own, "async fn handle_rpc(");
+        let (list, call) = handle.split_at(handle.find("\"tools/call\" =>").expect("tools/call arm"));
+        assert!(list.contains("env.tools_list(crate::mcp_tool_access::visible(&caller.scopes, tools), SERVER_NAME)"), "{list}");
+        let asked = call.find("crate::mcp_tool_access::lacks(&caller.scopes, name)").expect("the call asks the table");
+        for later in ["crate::mcp_bridge::PREFIX", "tool(name).is_none()", "agent_mailbox::door_step(", "call_tool("] {
+            assert!(asked < call.find(later).unwrap_or_else(|| panic!("no {later}")), "asked before {later}");
+        }
+    }
+
+    #[test]
+    fn a_refused_call_is_recorded_as_denied_without_its_arguments() {
+        let caller = Caller { consumer: "k".into(), scopes: vec!["mcp".into()], user: "alice".into(), user_scopes: Vec::new(), user_role: crate::auth::Role::User };
+        let row = format!("{:?}", refused_event(&caller, TOOL, "decision", "legacy"));
+        for part in ["McpToolCall", "key:k:alice", "Denied", "noo_decide", "decision"] {
+            assert!(row.contains(part), "{part}: {row}");
+        }
+    }
+
+    /// The key is looked up on every request: with the scope taken from it
+    /// after a listing, the next request neither lists nor allows the tool.
+    /// The same as the handler test below, with a key store of the test's own.
+    #[tokio::test]
+    async fn the_scopes_are_those_the_key_has_on_the_request() {
+        let stored = std::sync::Mutex::new(vec!["mcp".to_string(), "decision".to_string()]);
+        let looked_up = std::sync::atomic::AtomicUsize::new(0);
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer nk-door-test".parse().unwrap());
+        let request = || {
+            authenticate_with(
+                &headers,
+                |bearer| {
+                    assert_eq!(bearer, "nk-door-test");
+                    looked_up.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut key = crate::service_keys::Consumer::all("k");
+                    key.scopes = stored.lock().unwrap().clone();
+                    key.user = Some("alice".into());
+                    key.user_role = Some(crate::auth::Role::User);
+                    async move { Ok(Some(key)) }
+                },
+                |_, _| async { None },
+            )
+        };
+        let sees = |c: &Caller| crate::mcp_tool_access::visible(&c.scopes, tools_list()).to_string().contains(TOOL);
+
+        let Ok(listing) = request().await else { panic!("refused at the door") };
+        assert!(sees(&listing) && crate::mcp_tool_access::lacks(&listing.scopes, TOOL).is_none());
+        stored.lock().unwrap().retain(|s| s != "decision");
+        let Ok(call) = request().await else { panic!("refused at the door") };
+        assert!(!sees(&call));
+        let scope = crate::mcp_tool_access::lacks(&call.scopes, TOOL).expect("the call is refused");
+        assert_eq!(crate::mcp_tool_access::refusal(scope), LACKS);
+        // Without `mcp` the door itself is closed on the next request.
+        stored.lock().unwrap().clear();
+        assert!(request().await.is_err());
+        assert_eq!(looked_up.load(std::sync::atomic::Ordering::Relaxed), 3, "one lookup per request");
+        // A denied call is counted where it is refused.
+        let own = crate::test_src::own_code(include_str!("mcp_external.rs"));
+        assert!(crate::test_src::fn_body(&own, "async fn refuse_tool(").contains("state.metrics.decisions.lacked(scope);"));
+    }
+
+    /// Through the key check and the door's own call handler, with no database:
+    /// a key with `mcp` only is told the scope it lacks and nothing is run. The
+    /// audit row then goes to the process-wide queue, so this holds the queue's
+    /// test lock and empties it; it is not async, so no lock is held over an
+    /// await.
+    #[test]
+    fn the_call_handler_refuses_a_key_without_the_scope() {
+        let _g = crate::audit_spool::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(async {
+            // The values the router harness sets, whichever test is first.
+            unsafe { std::env::set_var("NOO_JWT_SECRET", "router-harness-signing-key-not-a-secret-0001") };
+            unsafe { std::env::set_var("NOO_CLUSTER_SECRET", "router-harness-fleet-secret-not-a-secret-0001") };
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let db = crate::ops::tests::dead_pool();
+            let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db).await.expect("state"));
+            let gate = crate::mcp_inflight::Gate::new(&crate::config::McpBridgeConfig::default());
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::AUTHORIZATION, "Bearer nk-door-test".parse().unwrap());
+            headers.insert(axum::http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+            // An argument the tool does not declare: a call that gets past the
+            // scope ends at the door as well, with another text.
+            let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": TOOL, "arguments": {"nope": 1}}}).to_string();
+            let call = |scopes: &'static [&'static str]| {
+                let (state, gate, headers, body) = (&state, &gate, &headers, &body);
+                async move {
+                    let lookup = |_: String| async move {
+                        let mut key = crate::service_keys::Consumer::all("k");
+                        key.scopes = scopes.iter().map(|s| s.to_string()).collect();
+                        key.user = Some("alice".into());
+                        key.user_role = Some(crate::auth::Role::User);
+                        Ok(Some(key))
+                    };
+                    let Ok(caller) = authenticate_with(headers, lookup, |_, _| async { None }).await else { panic!("refused at the door") };
+                    let mut ticket = gate.admit("k", Some(100), 256 << 10, 16 << 20).expect("a small request");
+                    json_of(handle_rpc(state, headers, caller, body.as_bytes(), &mut ticket).await).await
+                }
+            };
+            let refused = call(&["mcp"]).await;
+            assert_eq!(refused["result"]["isError"], json!(true), "{refused}");
+            assert_eq!(refused["result"]["content"], json!([{"type": "text", "text": LACKS}]), "{refused}");
+            let forbidden = "noo_decision_calls_total{outcome=\"forbidden\"} 1\n";
+            assert!(state.metrics.render().await.contains(forbidden), "counted once");
+            // The control: with the scope the same call gets past the check.
+            let passed = call(&["mcp", "decision"]).await;
+            assert!(!passed.to_string().contains(LACKS), "{passed}");
+            assert!(state.metrics.render().await.contains(forbidden), "and is not counted as denied");
+        });
+        drop(rt);
+        crate::audit_spool::reset_for_test();
+    }
+
+    /// Through the door's own handler, on a real catalogue (`NOO_TEST_DSN`):
+    /// listed and callable with the scope; with the scope gone from the key
+    /// between the list and the call, the call is refused.
+    #[tokio::test]
+    async fn a_scope_removed_after_the_list_refuses_the_call() {
+        let Some(db) = crate::repo::node_model_set_retry::test_pool().await else {
+            eprintln!("NOO_TEST_DSN unset: the user door's per-tool scope not exercised through its handler");
+            return;
+        };
+        let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db).await.expect("state"));
+        let gate = crate::mcp_inflight::Gate::new(&crate::config::McpBridgeConfig::default());
+        let ask = |scopes: &'static [&'static str], method: &'static str, params: Value| {
+            let (state, gate) = (state.clone(), gate.clone());
+            async move {
+                let mut ticket = gate.admit("k", Some(100), 256 << 10, 16 << 20).expect("a small request");
+                let mut headers = HeaderMap::new();
+                headers.insert(axum::http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+                let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+                json_of(handle_rpc(&state, &headers, caller(scopes).await, body.as_bytes(), &mut ticket).await).await
+            }
+        };
+        let lists = |v: &Value| v["result"]["tools"].as_array().expect("tools").iter().any(|t| t["name"] == TOOL);
+        assert!(lists(&ask(&["mcp", "decision"], "tools/list", json!({})).await));
+        assert!(!lists(&ask(&["mcp"], "tools/list", json!({})).await));
+        // An argument the tool does not declare ends the call at the door,
+        // past the scope, before any request to the route.
+        let params = json!({"name": TOOL, "arguments": {"nope": 1}});
+        let ran = ask(&["mcp", "decision"], "tools/call", params.clone()).await;
+        let text = ran["result"]["content"][0]["text"].as_str().expect("text");
+        assert!(text.contains("unknown argument 'nope'") || text.contains("cannot mint caller credential"), "{ran}");
+        let refused = ask(&["mcp"], "tools/call", params).await;
+        assert_eq!((&refused["result"]["isError"], &refused["result"]["content"][0]["text"]), (&json!(true), &json!(LACKS)), "{refused}");
+        let scrape = state.metrics.render().await;
+        assert!(scrape.contains("noo_decision_calls_total{outcome=\"forbidden\"} 1\n"), "the denied call is counted once");
+        // A name no tool has is still told so.
+        let unknown = ask(&["mcp"], "tools/call", json!({"name": "noo_no_such_tool"})).await;
+        assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
     }
 }

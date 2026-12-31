@@ -39,7 +39,8 @@ mod tests {
             assert_eq!(row["agent_probed"], d.agent_probed, "{}", d.name);
             assert_eq!(row["exposes_vllm_metrics"], d.exposes_vllm_metrics, "{}", d.name);
             assert_eq!(row["harness_probe_wire"], d.harness_probe_wire, "{}", d.name);
-            assert_eq!(row.as_object().unwrap().len(), 8, "{}: name plus seven capabilities", d.name);
+            assert_eq!(row["constrained_choice"], d.constrained_choice, "{}", d.name);
+            assert_eq!(row.as_object().unwrap().len(), 9, "{}: name plus eight capabilities", d.name);
         }
     }
 

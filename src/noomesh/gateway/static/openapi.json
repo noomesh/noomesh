@@ -16316,7 +16316,7 @@
           "admin"
         ],
         "summary": "List service-key scopes",
-        "description": "[native] Every word a service key may be issued with and the route each opens, derived from the issuer's own tables: `plain` (SERVICE_KEY_SCOPES, the default for a key issued without scopes), `control` (auth::CONTROL_SCOPE_ROUTES, never a default), `config` (`config:<section>` opens `PUT /api/config/<section>`; `gated_sections` are never issuable) and `operator_only`. `noo security service-key provision` reads it to show an add-on's declared grant before minting and to refuse a word the issuer would reject. Operator only.",
+        "description": "[native] Every word a service key may be issued with and the route each opens, derived from the issuer's own tables: `plain` (SERVICE_KEY_SCOPES; `default` says whether a key issued without scopes gets the word), `control` (auth::CONTROL_SCOPE_ROUTES, never a default), `config` (`config:<section>` opens `PUT /api/config/<section>`; `gated_sections` are never issuable) and `operator_only`. `noo security service-key provision` reads it to show an add-on's declared grant before minting and to refuse a word the issuer would reject. Operator only.",
         "operationId": "security_service_key_scopes",
         "responses": {
           "200": {
@@ -23208,6 +23208,74 @@
           },
           "404": {
             "description": "No active key with this id."
+          }
+        }
+      }
+    },
+    "/api/external/decisions": {
+      "post": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Create decisions",
+        "description": "[native] Choose one of the caller's listed options for each item (service key, scope `decision`): 1 to 64 items, one rule, 2 to 20 options. Every answer is a listed option; an item without one carries its own error (`invalid_choice`, `context_too_small`, `deadline` or `backend_error`) and the call still answers 200.",
+        "operationId": "decisions_external",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inference/decisions": {
+      "post": {
+        "tags": [
+          "other"
+        ],
+        "summary": "Create decisions",
+        "description": "[native] Choose one of the caller's listed options for each item (User tier and up): 1 to 64 items, one rule, 2 to 20 options. Every answer is a listed option; an item without one carries its own error (`invalid_choice`, `context_too_small`, `deadline` or `backend_error`) and the call still answers 200.",
+        "operationId": "decisions_user",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
           }
         }
       }

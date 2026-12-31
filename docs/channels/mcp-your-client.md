@@ -441,6 +441,59 @@ What applies through the door:
 - The status tool's pages are the route's own (`truncated`, `returned`, `total`,
   `next` in the answer); the door does not cut them again.
 
+### Decisions
+
+`noo_decide {items, spec, model?, reason?, timeout_s?}` chooses one of your
+listed options for each of up to 64 items, under one rule. It calls
+`POST /api/inference/decisions` as your account, so the fields, the limits and
+the answer are those of [API → Decisions](../reference/api.md#decisions-routesdecisionsrs).
+
+```json
+{
+  "items": [
+    {"id": "t-1", "text": "How do I export a report?"},
+    {"id": "t-2", "text": "Could you add a dark theme?"}
+  ],
+  "spec": {
+    "rule": "Decide what kind of ticket this is.",
+    "options": [
+      {"id": "question", "description": "Asks how something works"},
+      {"id": "feature", "description": "A request for something new"},
+      {"id": "unclear", "description": "Neither, or not enough text to tell"}
+    ]
+  }
+}
+```
+
+Each item comes back with the `id` of one of the options as its `choice`, or
+with an `error` of its own. `served.fallback: true` means another model answered
+than was asked for, usually a chat model because no decision model is serving.
+
+**On the user door the key needs the `decision` scope besides `mcp`.** Without
+it the tool is not in `tools/list`, and a call by name answers
+`key lacks the 'decision' scope`. The scope is given by name only, so a key you
+mint for yourself does not carry it: an operator issues one bound to your
+account.
+
+```bash
+noo security service-key issue alice-triage --scopes mcp,decision --user alice
+```
+
+The scopes are judged on every call, not when the tool was listed. A scope taken
+from a key takes effect within 5 s; a rotated-out key keeps its scopes until it
+is retired. A client that connected before its key had the scope keeps its old
+list, so reconnect it (`/mcp` in Claude Code).
+
+The operator door lists the tool for every `mcp:operator` key, like its other
+inference tools.
+
+**Not available inside an agent loop yet.** A run started with
+`noo_agentic_inference`, a chat turn or a task cannot call `noo_decide`,
+whichever key or person started it. Call it from your own client.
+
+The door takes at most 256 KiB per call. Split a larger set, or send it to the
+HTTP route, which takes 1.5 MiB.
+
 ### Knowledge-base visibility
 
 Documents carry audience tags. You see the union of the tiers you belong to:
@@ -492,6 +545,7 @@ a key act with more authority than any human account.
 | `403 unknown or revoked key` | user door: key wrong, revoked or rotated out by a later `self` issue (allow up to 5 s after a change) |
 | `503 the service-key store could not be read` | the gateway cannot read its database and holds no key snapshot from the last minute. The key itself was not judged: retry, check the gateway's database, and do not rotate the key |
 | `403 key lacks the 'mcp' scope` | an operator-issued key without `--scopes mcp` |
+| a tool answers `key lacks the 'decision' scope`, or `noo_decide` is not listed | the key opens the door and does not carry the scope that tool needs: see [Decisions](#decisions) |
 | `403 this key is not bound to a user` | machine key, or the bound account is disabled — reissue with `--user` |
 | `UNABLE_TO_VERIFY_LEAF_SIGNATURE` | the direct `:8080` URL presents the cluster CA and this client does not trust it. For a **Node** client (Claude Code included) `noo security trust-ca` alone does nothing — Node ignores the OS store. Set `NODE_EXTRA_CA_CERTS` to the CA file, or use the `tailscale serve` URL on 443, which needs no CA |
 | `ENOTFOUND <controller>.<tailnet>.ts.net` | this machine is not resolving through Tailscale: `tailscaled` down, not logged in, or `/etc/resolv.conf` overwritten so `100.100.100.100` is gone. `tailscale status` and `grep nameserver /etc/resolv.conf` separate the three; `sudo tailscale set --accept-dns=true` fixes the last |

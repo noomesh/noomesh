@@ -853,7 +853,7 @@ fn classify_one(tok: &str) -> Option<RawTok> {
 /// Classify the content of one `[...]` optional group. May itself hold an
 /// optional positional (`[<x>]`), a boolean flag (`[--a]`), a flag
 /// alternation (`[--merge | --push]`), a flag with a value
-/// (`[--task-id <id>]`, `[--role chat|embed|rerank]`), or a bare literal
+/// (`[--task-id <id>]`, `[--role chat|embed|rerank|decision]`), or a bare literal
 /// (`[heads]`).
 fn classify_bracket_inner(inner: &str) -> Option<Vec<ArgSpec>> {
     let inner = inner.trim();
@@ -1508,7 +1508,7 @@ mod tests {
             _ => panic!("expected a flag"),
         }
         // value enum (no spaces around |)
-        let s = classify_synopsis("[--role chat|embed|rerank]").unwrap();
+        let s = classify_synopsis("[--role chat|embed|rerank|decision]").unwrap();
         assert!(matches!(&s[0][0], ArgSpec::Flag { value: ValueKind::Required, .. }));
         // repeatable optional flag group
         let s = classify_synopsis("[--san <name>]...").unwrap();

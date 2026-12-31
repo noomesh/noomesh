@@ -324,7 +324,7 @@ pub fn cluster_class_unset(g: &Globals, args: &[String]) -> Result<i32, Unhandle
 
 /// `noo cluster prefer [<purpose> <model|class> | <purpose> --clear]` —
 /// the purpose preferences (i145): which model a stack purpose (`knowledge`,
-/// `graph`) tries first. Bare, it lists them; with a target it points the
+/// `graph`, `decision`) tries first. Bare, it lists them; with a target it points the
 /// purpose's alias there (the mesh still answers behind it); `--clear` puts
 /// the purpose back on every live chat node.
 pub fn cluster_prefer(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
