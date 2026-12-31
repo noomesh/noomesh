@@ -272,7 +272,9 @@ func TestWarmupLeavesOtherStatesAlone(t *testing.T) {
 		t.Fatalf("orphan container held: %v", vllmLife(m))
 	}
 	m = map[string]any{"vllm": map[string]any{"running": true, "started_at": int64(5), "health": "unhealthy"}}
-	w.gate(context.Background(), m)
+	// This one starts a warmup nobody waits for: it ends with the test, not
+	// after its health budget on a port another test's server may have by then.
+	w.gate(t.Context(), m)
 	if vllmLife(m)["health"] != "unhealthy" {
 		t.Fatalf("unhealthy rewritten: %v", vllmLife(m))
 	}
