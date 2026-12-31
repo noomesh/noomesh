@@ -7,6 +7,8 @@
     "scripts/release-retag-plan.py",
     "scripts/release-retag-image.sh",
     "scripts/retry-registry.sh",
+    "scripts/pushed-digest.sh",
+    "scripts/check-stack-lock.sh",
     "scripts/hub-mirror.py",
     "scripts/infra-staged.py"
   ],
