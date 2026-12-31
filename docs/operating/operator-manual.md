@@ -199,15 +199,22 @@ noo upgrade --all                   # both
 The node phase restarts nodes that share a model class or embedding space
 one at a time, and stages the next only once the previous one serves again
 (placed, healthy, lane serving, as `noo cluster class list` shows it). If it
-does not within 10 min to apply plus 15 min to serve, the phase stops rather
-than leave a class with nothing serving, names the node, and
-`noo upgrade --nodes` resumes; `--allow-unserved` rolls on without waiting
-([details](../cli/setup-and-host.md)). A node that is the only server of a class
+does not within 10 min to apply plus 15 min to serve, the next node is upgraded
+anyway and the roll goes on: the end of the phase names the node that is not back,
+and says for how long a class had no candidate. With `--keep-served` the phase stops
+there instead, and `noo upgrade --nodes --keep-served` resumes
+([details](../cli/setup-and-host.md)). So with the default, a release whose agents do
+not serve again is rolled through the fleet with a bounded wait at each held node;
+`--keep-served` stops at the first. A node that is the only server of a class
 or embedding space rolls last: the roll names it up front and says at the end how
-long that class had no candidate. If the gateway shows nobody serving when the
-node phase starts (it has just restarted), the roll reads again for up to 120 s,
-then says so and goes on; `--keep-served` refuses there instead. An unattended `noo upgrade --all` goes through
-that gap without asking. To have it refuse instead (exit 6, naming the node and
+long that class had no candidate. After the stack stage the gateway has just
+restarted: while it shows nobody serving, or fewer servers of a class than before,
+the roll reads again for up to 120 s, then says so and goes on. A node still missing
+counts as a server of its class, so the last node serving that class waits for it, up
+to the same limits and with the same outcome; `--allow-unserved` skips that wait.
+With `--keep-served`, nobody serving refuses the roll instead, before the stack
+stage or at the node phase. An unattended `noo upgrade --all` restarts a class's
+only server without asking. To have it refuse instead (exit 6, naming the node and
 its groups; checked before the stack stage and again before the first node), pass
 `--keep-served`, and place the model on a second node. A full roll still restarts
 the gateway, with or without the flag.
