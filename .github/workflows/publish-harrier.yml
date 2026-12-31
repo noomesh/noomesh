@@ -63,6 +63,11 @@ jobs:
           re='^v[0-9]+$'
           [[ $IMAGE_TAG =~ $re ]] || {
             printf '::error::image_tag %q refused: must be exactly v<N>\n' "$IMAGE_TAG"; exit 1; }
+      # For scripts/pushed-digest.sh, which the push step reads its digest with.
+      - name: Checkout   # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Fetch the release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -113,8 +118,7 @@ jobs:
           cd harrier
           docker build -t "$REF" .
           docker push "$REF"
-          digest="$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::could not read the pushed digest of $REF"; exit 1; }
+          digest="$("$GITHUB_WORKSPACE/scripts/pushed-digest.sh" "$REF")"
           gguf="$(awk '$2 == "harrier-Q4_K_M.gguf" || $2 == "*harrier-Q4_K_M.gguf" {print $1}' harrier.sha256)"
           echo "Published $REF"
           echo "  digest:      $digest"

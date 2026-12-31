@@ -371,7 +371,7 @@ jobs:
         run: |
           set -eu
           mkdir -p bases
-          d="$(docker buildx imagetools inspect "$REGISTRY/$DHI_OWNER/deps-core:$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          d="$(scripts/pushed-digest.sh "$REGISTRY/$DHI_OWNER/deps-core:$TAG")"
           echo "deps-core@$d" | tee bases/deps-core
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -576,7 +576,7 @@ jobs:
         run: |
           set -eu
           mkdir -p bases
-          d="$(docker buildx imagetools inspect "$REGISTRY/$DHI_OWNER/deps-base:$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          d="$(scripts/pushed-digest.sh "$REGISTRY/$DHI_OWNER/deps-base:$TAG")"
           echo "deps-base@$d" | tee bases/deps-base
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -965,7 +965,7 @@ jobs:
         run: |
           set -eu
           mkdir -p digests
-          d="$(docker buildx imagetools inspect "$REGISTRY/$OWNER/${{ matrix.image }}:$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          d="$(scripts/pushed-digest.sh "$REGISTRY/$OWNER/${{ matrix.image }}:$TAG")"
           echo "${{ matrix.image }}@$d" | tee "digests/${{ matrix.image }}"
           echo "PUSHED_DIGEST=$d" >> "$GITHUB_ENV"
 
@@ -1360,12 +1360,15 @@ jobs:
             || { echo "::error::agent-shas.txt is not two node-agent-sha256 rows plus, with a previous final, two @v<prev> rows of one tag"; cat agent-shas.txt; exit 1; }
           { echo "# stack $TAG"; echo "# mesh-migration-head $head"; cat storage-dirs.txt; cat agent-shas.txt; cat digests/* | sort; } > "stack-$TAG.lock"
           echo "== stack-$TAG.lock =="; cat "stack-$TAG.lock"
-          ./noo-x86_64-unknown-linux-gnu security release-sign "stack-$TAG.lock"
-          ./noo-x86_64-unknown-linux-gnu security release-verify "stack-$TAG.lock"
           # The shared bases' digests, for a later final to verify a re-tag of
           # them against. Signed like the lock; never read by the launcher.
           cat bases/* | sort > "stack-$TAG.bases"
           echo "== stack-$TAG.bases =="; cat "stack-$TAG.bases"
+          # Every image line of both files carries a full digest, or neither
+          # file is signed.
+          scripts/check-stack-lock.sh "stack-$TAG.lock" "stack-$TAG.bases"
+          ./noo-x86_64-unknown-linux-gnu security release-sign "stack-$TAG.lock"
+          ./noo-x86_64-unknown-linux-gnu security release-verify "stack-$TAG.lock"
           ./noo-x86_64-unknown-linux-gnu security release-sign "stack-$TAG.bases"
           ./noo-x86_64-unknown-linux-gnu security release-verify "stack-$TAG.bases"
       - name: Publish the lock on the stack tag

@@ -31,8 +31,9 @@ delay="${RETRY_DELAY:-20}"
 [[ "$delay" =~ ^[0-9]+$ ]] || delay=20
 
 # The transient classes. Each one is a registry or transport answer, never a
-# property of the thing being built.
-TRANSIENT='unknown blob|blob unknown|unauthorized: authentication required|toomanyrequests|429 Too Many Requests|50[234] (Bad Gateway|Service Unavailable|Gateway Time-?out)|TLS handshake timeout|connection reset by peer|i/o timeout|unexpected EOF'
+# property of the thing being built. The last one is a manifest the registry
+# does not yet serve by digest right after a push.
+TRANSIENT='unknown blob|blob unknown|unauthorized: authentication required|toomanyrequests|429 Too Many Requests|50[234] (Bad Gateway|Service Unavailable|Gateway Time-?out)|TLS handshake timeout|connection reset by peer|i/o timeout|unexpected EOF|failed open: content at [^ ]+/manifests/sha256:[^ ]+ not found'
 # A build step that failed: the build is wrong, a retry would only repeat it.
 REAL='did not complete successfully'
 
