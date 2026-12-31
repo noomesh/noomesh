@@ -164,6 +164,10 @@ pub fn config_set(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         }
         return Ok(0);
     }
+    // The CLI is the only reader of this section, so it holds the ranges.
+    if let Some(why) = crate::commands::roll_timing::write_refused(section, &parsed) {
+        fail(g.json, ExitCode::Generic, "invalid_value", &why, None);
+    }
     let resp = put_json(g, &format!("/api/config/{section}"), &parsed, true, 10);
     if g.json {
         println!("{resp}");

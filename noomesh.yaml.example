@@ -217,6 +217,16 @@ heartbeat:
 #   leftover_grace_secs: 600    # 120 to 86400
 #   reconcile_every_secs: 300   # 30 to 300
 
+# How long the node phase of `noo upgrade --nodes` / `--all` holds a node back
+# for the others of its model classes and embedding spaces, and how long the
+# staged nodes then have to report. Read by the CLI at each roll, no restart.
+# Out of range, or another key, refuses the roll before it changes anything.
+# These are the defaults (docs/reference/config.md, `roll_timing`).
+# roll_timing:
+#   apply_wait_secs: 600   # 120 to 7200
+#   serve_wait_secs: 900   # 180 to 7200
+#   report_wait_secs: 600  # 180 to 7200
+
 cluster:
   default_backend: vllm
   backends:

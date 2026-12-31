@@ -5416,8 +5416,8 @@ fn wait_applied_timed_via(
     let started = std::time::Instant::now();
     let names: Vec<&str> = pending.iter().map(|p| p.node.as_str()).collect();
     let wait_msg = format!(
-        "waiting for {} {noun}(s) to pull, apply and report (up to {}m): {}",
-        pending.len(), budget_secs / 60, names.join(", "));
+        "waiting for {} {noun}(s) to pull, apply and report (up to {}): {}",
+        pending.len(), super::roll_timing::wait_short(budget_secs), names.join(", "));
     // On a terminal: one STEPS line (k of n applied, the node being read),
     // each node's result line above it. Anywhere else: the `→` line, the
     // per-minute `still waiting`, and the same result lines, unchanged.

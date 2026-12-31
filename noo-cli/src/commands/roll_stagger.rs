@@ -35,8 +35,9 @@
 //! not yet back) are counted, N excluded. N is staged when every group
 //! keeps at least [`keep_for`] of them: one, or two for a group of four or
 //! more, so one surprise failure does not empty it. Otherwise the roll waits
-//! for a pending node to serve again, bounded: [`APPLY_BUDGET_SECS`] for it
-//! to apply, then [`SERVING_BUDGET_SECS`] to serve. A group N was the only
+//! for a pending node to serve again, bounded: `apply_wait_secs` for it to
+//! apply, then `serve_wait_secs` to serve ([`RollTiming`]; the defaults are
+//! [`APPLY_BUDGET_SECS`] and [`SERVING_BUDGET_SECS`]). A group N was the only
 //! candidate of cannot be protected. Such a node ([`sole_groups`]) is staged
 //! after every other rail node ([`sole_last`]), so every other node rolls
 //! while it still serves. With [`KEEP_SERVED`] the roll is refused instead
@@ -100,10 +101,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use super::roll_timing::{wait_words, RollTiming};
 use crate::Globals;
 use crate::ui::{self, Glyph};
 
-/// How long a staging waits for pending nodes to serve again, counted from
+/// How long a staging waits for pending nodes to serve again when
+/// `roll_timing.serve_wait_secs` does not say otherwise, counted from
 /// the first of them reporting it applied. An agent restart leaves its
 /// engines running, and an image pull leaves the old engine serving until
 /// the new image is in (the agent's start ensures the image before it
@@ -112,7 +115,8 @@ use crate::ui::{self, Glyph};
 /// engine recreated after a long pull over the rail (20 min on the 0.6.29-rc.4
 /// rehearsal's disk), then a model load from a slow disk. 15 min.
 pub(crate) const SERVING_BUDGET_SECS: u64 = 900;
-/// How long a staging waits for a pending node to report applying at all.
+/// How long a staging waits for a pending node to report applying at all when
+/// `roll_timing.apply_wait_secs` does not say otherwise.
 pub(crate) const APPLY_BUDGET_SECS: u64 = 600;
 /// How long the read the node phase starts from is repeated while the views
 /// do not show the nodes serving that they should ([`Notice::awaited`]): one
@@ -458,6 +462,8 @@ pub(crate) struct Stagger {
     unmeasured: BTreeMap<String, Vec<String>>,
     /// The roll clock's origin.
     origin: std::time::Instant,
+    /// How long a staging waits.
+    pub timing: RollTiming,
     /// `--allow-unserved`: no wait for a carried node.
     allow_unserved: bool,
     /// `--keep-served`: a bound that is hit stops the node phase, and the
@@ -498,6 +504,7 @@ impl Stagger {
         let mut st = Stagger::from_groups(groups_now(classes, spaces), &short, rail, self_node);
         st.keep_served = notice.keep_served;
         st.allow_unserved = notice.allow_unserved;
+        st.timing = notice.timing;
         let seen = SoleView { sole: st.sole_servers(), unread };
         let none = none_serving(classes, spaces) && notice.expects_servers(rail);
         if let Some(r) = notice.refusal(&seen, true).or_else(|| notice.refusal_none(none)) {
@@ -568,6 +575,7 @@ impl Stagger {
             named_before: BTreeMap::new(),
             unmeasured: BTreeMap::new(),
             origin: std::time::Instant::now(),
+            timing: RollTiming::default(),
             allow_unserved: false,
             keep_served: false,
             notes: Vec::new(),
@@ -607,6 +615,7 @@ impl Stagger {
 
     /// [`Stagger::before`] against any [`Probe`].
     pub(crate) fn wait(&mut self, p: &mut dyn Probe, node: &str) -> Release {
+        let RollTiming { apply_wait_secs, serve_wait_secs, .. } = self.timing;
         let mut first_applied: Option<u64> = None;
         let mut said = false;
         let mut said_serving = false;
@@ -651,7 +660,7 @@ impl Stagger {
             }
             if !said && !live.live() {
                 ui::say(&ui::sub(&ui::status_line(Glyph::Step, &format!(
-                    "{node}: waiting before staging: {} (up to {APPLY_BUDGET_SECS}s for it to apply, then {SERVING_BUDGET_SECS}s to serve)",
+                    "{node}: waiting before staging: {} (up to {apply_wait_secs}s for it to apply, then {serve_wait_secs}s to serve)",
                     describe(&b)))));
                 said = true;
                 last_line = secs;
@@ -670,34 +679,34 @@ impl Stagger {
             let back = back.into_iter().collect::<Vec<_>>().join(", ");
             if live.live() {
                 said = true; // the outcome line and the json row follow it
-                let limit = first_applied.map_or(APPLY_BUDGET_SECS, |t| t + SERVING_BUDGET_SECS);
+                let limit = first_applied.map_or(apply_wait_secs, |t| t + serve_wait_secs);
                 live.set_msg(&format!("{node}: waiting for {groups} to be served again by {back}"));
                 live.set_limit(limit);
                 live.set_reason(&describe(&b));
                 live.tick(secs);
             } else if first_applied.is_some() && !said_serving {
                 ui::say(&ui::sub(&ui::status_line(Glyph::Step, &format!(
-                    "{node}: waiting for {groups} to be served again by {back} (applied after {secs}s; up to {SERVING_BUDGET_SECS}s more to serve) …"))));
+                    "{node}: waiting for {groups} to be served again by {back} (applied after {secs}s; up to {serve_wait_secs}s more to serve) …"))));
                 said_serving = true;
                 last_line = secs;
             } else if secs.saturating_sub(last_line) >= PROGRESS_SECS {
                 let (limit, phase) = match first_applied {
-                    Some(t) => (t + SERVING_BUDGET_SECS, "to serve"),
-                    None => (APPLY_BUDGET_SECS, "to apply"),
+                    Some(t) => (t + serve_wait_secs, "to serve"),
+                    None => (apply_wait_secs, "to apply"),
                 };
                 ui::say(&ui::sub(&ui::status_line(Glyph::Step, &format!(
                     "{node}: still waiting after {secs}s of {limit}s ({phase}): {}", describe(&b)))));
                 last_line = secs;
             }
             let over = match first_applied {
-                Some(t) => secs.saturating_sub(t) >= SERVING_BUDGET_SECS,
-                None => secs >= APPLY_BUDGET_SECS,
+                Some(t) => secs.saturating_sub(t) >= serve_wait_secs,
+                None => secs >= apply_wait_secs,
             };
             if over {
                 let why = match first_applied {
-                    Some(_) => format!("{back} is not serving {groups} {} min after it applied", SERVING_BUDGET_SECS / 60),
-                    None if none_restarting => format!("{back} is not seen serving {groups} after {} min", APPLY_BUDGET_SECS / 60),
-                    None => format!("{back} has not applied its bundle after {} min", APPLY_BUDGET_SECS / 60),
+                    Some(_) => format!("{back} is not serving {groups} {} after it applied", wait_words(serve_wait_secs)),
+                    None if none_restarting => format!("{back} is not seen serving {groups} after {}", wait_words(apply_wait_secs)),
+                    None => format!("{back} has not applied its bundle after {}", wait_words(apply_wait_secs)),
                 };
                 live.clear();
                 if !self.keep_served {
@@ -1130,6 +1139,8 @@ pub(crate) struct Notice {
     before_none: bool,
     /// The rail nodes this roll does not stage: offline before it.
     skipped: BTreeSet<String>,
+    /// The waits of this roll, handed to its [`Stagger`].
+    pub timing: RollTiming,
     /// `--allow-unserved`.
     allow_unserved: bool,
     /// The last answer each view gave to the reads the node phase starts
@@ -1150,9 +1161,19 @@ impl Notice {
             before_tells: false,
             before_none: false,
             skipped: BTreeSet::new(),
+            timing: RollTiming::default(),
             allow_unserved: false,
             readable: None,
         }
+    }
+
+    /// Takes this roll's waits from the noomesh.yaml at `path`. The line to
+    /// print when one is not the default (a row with `json`), or why the roll
+    /// is refused; the caller prints and ends the roll.
+    pub(crate) fn read_timing(&mut self, path: &std::path::Path, json: bool) -> Result<Option<String>, String> {
+        let (timing, said) = super::roll_timing::for_roll(path, json)?;
+        self.timing = timing;
+        Ok(said)
     }
 
     /// The read before the stack stage: the sole servers among the nodes to
@@ -1242,8 +1263,8 @@ impl Notice {
                 ", and is then staged even if they still do not serve"
             };
             format!(
-                "the roll goes on, and a node such a group cannot spare waits for them (up to {} min to apply, then {} min to serve){end}",
-                APPLY_BUDGET_SECS / 60, SERVING_BUDGET_SECS / 60)
+                "the roll goes on, and a node such a group cannot spare waits for them (up to {} to apply, then {} to serve){end}",
+                wait_words(self.timing.apply_wait_secs), wait_words(self.timing.serve_wait_secs))
         };
         let rows: Vec<Value> = short.iter().map(|(grp, nodes)| serde_json::json!({"group": grp, "missing": nodes})).collect();
         ToSay {
@@ -3084,6 +3105,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The waits a roll was given are the ones its stagings wait, whichever
+    /// phase runs out and with or without `--keep-served`, and the lines name
+    /// them. Mutations: in `wait`, compare with a default constant instead of
+    /// the setting; in `begin`, do not hand the notice's timing on.
+    #[test]
+    fn a_roll_waits_as_long_as_its_timing_says() {
+        let a_down = classes_with(PAIR, &[("chat-pair", "node_a")]);
+        let rail = names(&["node_a", "node_b"]);
+        for (applied, secs, why) in [
+            (true, 200, "node_a is not serving chat-pair 200 s after it applied"),
+            (false, 120, "node_a has not applied its bundle after 2 min"),
+        ] {
+            for keep_served in [false, true] {
+                let mut notice = Notice::new(false, keep_served);
+                notice.timing = RollTiming { apply_wait_secs: 120, serve_wait_secs: 200, ..RollTiming::default() };
+                let mut st = Stagger::begin(&quiet_json(), &(classes(PAIR), spaces(&[])), &rail, None, &mut notice).expect("nothing to refuse");
+                st.staged(&pend("node_a"));
+                let mut p = Fake::new(vec![a_down.clone()], 20);
+                p.applied = applied;
+                let r = st.wait(&mut p, "node_b");
+                assert_eq!((matches!(r, Release::Stop(_)), p.t), (keep_served, secs), "{r:?}");
+                let said = match &r {
+                    Release::Stop(line) => line,
+                    Release::Stage => &st.notes[0],
+                };
+                assert!(said.contains(why), "{said}");
+            }
+        }
+        // A member that is away without having been staged: the apply wait.
+        let mut st = Stagger::from_views(&classes(PAIR), &Value::Null, &rail, None);
+        st.timing = RollTiming { apply_wait_secs: 120, serve_wait_secs: 200, ..RollTiming::default() };
+        let mut p = Fake::new(vec![a_down], 20);
+        assert_eq!((st.wait(&mut p, "node_b"), p.t), (Release::Stage, 120));
+        let mut notice = Notice::new(true, false);
+        notice.timing = st.timing;
+        let line = notice.short_line(&[("chat-pair".to_string(), names(&["node_a"]))]).lines.remove(0);
+        assert!(line.contains("(up to 2 min to apply, then 200 s to serve)"), "{line}");
+    }
+
+    /// From the file to the wait: what noomesh.yaml sets is said once, handed
+    /// to the stagger and waited for; a value that is refused gives the line
+    /// the roll ends with, and leaves the waits as they were. Mutation: drop
+    /// `self.timing = timing` in `read_timing`.
+    #[test]
+    fn a_roll_takes_its_waits_from_the_file() {
+        let path = std::env::temp_dir().join(format!("noo-roll-timing-{}.yaml", std::process::id()));
+        let read = |text: &str, json: bool| {
+            std::fs::write(&path, text).unwrap();
+            let mut n = Notice::new(false, false);
+            let said = n.read_timing(&path, json);
+            (n, said)
+        };
+        let (n, said) = read("cluster:\n  monitoring: lean\n", false);
+        assert_eq!((n.timing, said), (RollTiming::default(), Ok(None)), "the defaults say nothing");
+        let (n, said) = read("roll_timing:\n  serve_wait_secs: 60\n", true);
+        assert_eq!(said, Err("roll refused: roll_timing.serve_wait_secs out of range: 60 (allowed 180 to 7200 whole seconds)".to_string()));
+        assert_eq!(n.timing, RollTiming::default());
+
+        let set = "roll_timing:\n  serve_wait_secs: 200\n  report_wait_secs: 180\n";
+        let (_, said) = read(set, true);
+        let row: Value = serde_json::from_str(&said.unwrap().expect("a row")).expect("one JSON line");
+        assert_eq!(row["roll_timing"]["not_default"], json!(["serve_wait_secs", "report_wait_secs"]));
+        let (mut n, said) = read(set, false);
+        assert_eq!(said.unwrap().as_deref(), Some("roll_timing in noomesh.yaml sets this roll's waits: serve_wait_secs 200 s (default 900 s), report_wait_secs 180 s (default 600 s)"));
+        assert_eq!(n.timing.report_wait_secs, 180);
+        let _ = std::fs::remove_file(&path);
+
+        let mut st = Stagger::begin(&quiet_json(), &(classes(PAIR), spaces(&[])), &names(&["node_a", "node_b"]), None, &mut n).expect("nothing to refuse");
+        st.staged(&pend("node_a"));
+        let mut p = Fake::new(vec![classes_with(PAIR, &[("chat-pair", "node_a")])], 20);
+        assert_eq!((st.wait(&mut p, "node_b"), p.t), (Release::Stage, 200));
     }
 
     /// `--allow-unserved`: the bound stages anyway, said (the 0.6.27 shape).
