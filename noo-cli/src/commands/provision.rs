@@ -1843,11 +1843,12 @@ pub(crate) fn applier_first_due(legacy: bool, darwin: bool, applier_present: boo
 }
 
 /// [`applier_first_due`] for `node`, from the records the child reads.
-/// Read BEFORE staging, as `node_never_reported_apply` must be.
-pub(crate) fn applier_first_for(g: &Globals, node: &str) -> bool {
-    let darwin = enrolled_os(redemption_record(g, node).as_ref()) == "macos";
-    applier_first_due(node_never_reported_apply(g, node), darwin, !super::enroll::asset_apply().is_empty())
-        && std::env::var(FULL_BUNDLE_ENV).as_deref() != Ok("1")
+/// Read BEFORE staging, as `node_never_reported_apply` must be. `Err` when
+/// the enrollment cannot be read: a roll fails this node and goes on.
+pub(crate) fn applier_first_for(g: &Globals, node: &str) -> Result<bool, EnrollmentUnread> {
+    let darwin = enrolled_os(redemption_record_try(g, node)?.as_ref()) == "macos";
+    Ok(applier_first_due(node_never_reported_apply(g, node), darwin, !super::enroll::asset_apply().is_empty())
+        && std::env::var(FULL_BUNDLE_ENV).as_deref() != Ok("1"))
 }
 
 /// The applier-only bundle of a node's first roll: the applier and, when
@@ -2775,7 +2776,50 @@ pub(crate) struct Redemption {
 
 /// Latest redemption wins, same as the script.
 pub(crate) fn redemption_record(g: &Globals, node: &str) -> Option<Redemption> {
-    let doc = crate::http::get_json(g, "/api/security/bootstrap-tokens", true, 15);
+    redemption_in(&crate::http::get_json(g, ENROLLMENTS_PATH, true, 15), node)
+}
+
+const ENROLLMENTS_PATH: &str = "/api/security/bootstrap-tokens";
+
+/// Why [`redemption_record_try`] has no answer, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EnrollmentUnread {
+    /// The gateway did not accept the sign-in (401).
+    SignIn(String),
+    /// Any other status, no answer, or an answer that is not JSON.
+    Other(String),
+}
+
+/// [`redemption_record`] for a caller that goes on without the answer (the
+/// nodes stage of a roll): a failed read is returned, never an exit.
+/// `Ok(None)`: the gateway answered and holds no redemption of `node`.
+pub(crate) fn redemption_record_try(g: &Globals, node: &str) -> Result<Option<Redemption>, EnrollmentUnread> {
+    enrollment_answer(crate::http::request_try(g, "GET", ENROLLMENTS_PATH, None, true, 15), node).map_err(|e| match e {
+        EnrollmentUnread::SignIn(mut why) => {
+            why.push_str(&format!("; sent {}", crate::auth::source(g).describe()));
+            if let Some(refresh) = crate::auth::refresh_failure() {
+                why.push_str(&format!("; the automatic refresh also failed: {refresh}"));
+            }
+            EnrollmentUnread::SignIn(why)
+        }
+        other => other,
+    })
+}
+
+/// What an answer of the enrollments route says about `node`.
+fn enrollment_answer(answer: Result<(u16, String), String>, node: &str) -> Result<Option<Redemption>, EnrollmentUnread> {
+    let (status, text) = answer.map_err(EnrollmentUnread::Other)?;
+    match status {
+        200..=299 => serde_json::from_str::<serde_json::Value>(&text)
+            .map(|doc| redemption_in(&doc, node))
+            .map_err(|_| EnrollmentUnread::Other("the gateway's answer is not JSON".into())),
+        401 => Err(EnrollmentUnread::SignIn(crate::http::unauthenticated_sentence(status, &text)
+            .unwrap_or_else(|| "the gateway rejected the credentials (401)".into()))),
+        _ => Err(EnrollmentUnread::Other(crate::http::remote_error_message(status, ENROLLMENTS_PATH, &text))),
+    }
+}
+
+fn redemption_in(doc: &serde_json::Value, node: &str) -> Option<Redemption> {
     let toks = doc.get("tokens")?.as_array()?;
     let t = latest_redemption(toks, node)?;
     Some(Redemption {
@@ -8126,6 +8170,28 @@ mod bundle_status_judgement_tests {
 }
 
 #[cfg(test)]
+mod enrollment_read_tests {
+    use super::{enrolled_os, enrollment_answer, EnrollmentUnread};
+
+    /// Every way the read can fail comes back as a value, a refused sign-in
+    /// told from the rest; an answer without the node is not a failure.
+    #[test]
+    fn a_failed_enrollment_read_is_returned_with_its_kind() {
+        let toks = r#"{"tokens": [{"node_name": "node_a", "used_at": "2026-01-01T00:00:00Z", "used_by_ip": "100.64.0.1", "facts": {"os": "macos"}}]}"#;
+        let read = |status: u16, body: &str, node: &str| enrollment_answer(Ok((status, body.to_string())), node);
+        let os = |r: Result<Option<super::Redemption>, EnrollmentUnread>| r.map(|r| r.map(|r| enrolled_os(Some(&r))));
+        assert_eq!(os(read(200, toks, "node_a")), Ok(Some("macos".to_string())));
+        assert_eq!(os(read(200, toks, "node_b")), Ok(None));
+        let refused = r#"{"code": "unauthenticated", "error": "Sign in again."}"#;
+        assert_eq!(os(read(401, refused, "node_a")), Err(EnrollmentUnread::SignIn("Sign in again.".into())));
+        assert!(matches!(read(401, "", "node_a"), Err(EnrollmentUnread::SignIn(w)) if w.contains("401")));
+        assert!(matches!(read(503, "", "node_a"), Err(EnrollmentUnread::Other(w)) if w.contains("503")));
+        assert!(matches!(read(200, "<html>", "node_a"), Err(EnrollmentUnread::Other(_))));
+        assert_eq!(os(enrollment_answer(Err("timed out".into()), "node_a")), Err(EnrollmentUnread::Other("timed out".into())));
+    }
+}
+
+#[cfg(test)]
 mod upgrade_stages_every_node_before_waiting_tests {
     /// `noo upgrade --nodes` must stage+poke every node before it blocks on
     /// any apply, and the self node (staged last) still comes after the
@@ -8136,7 +8202,7 @@ mod upgrade_stages_every_node_before_waiting_tests {
         let up = crate::test_src::own_code(up);
         let f = crate::test_src::fn_body(&up, "fn upgrade_nodes(");
         let stage = f.find(r#"provision_one(g, n, &["--stage-only"])"#).expect("remote nodes are staged with --stage-only");
-        let me = f.rfind("upgrade_self_node(g, me, &mut failed, &mut pending)").expect("the self node is staged into the same pending list");
+        let me = f.rfind("upgrade_self_node(g, me, &mut failed, &mut pending, &mut reads)").expect("the self node is staged into the same pending list");
         let wait = f.rfind("wait_and_settle_nodes(g, &pending").expect("the combined wait");
         let mac = f.find("mac_leaves_pass(").expect("the mac pass");
         assert!(stage < me && me < wait && wait < mac, "stage remotes, stage self node, one wait, then the Mac pass");

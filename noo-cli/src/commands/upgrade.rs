@@ -139,9 +139,8 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // an older signed version with it. Refused by default (add-ons may carry
     // database migrations).
     let mut allow_downgrade = false;
-    // The node phase: a node whose group would be left with nothing serving
-    // is staged anyway after the stagger's bound, instead of stopping the
-    // phase (roll_stagger::Release).
+    // The node phase: a node held for a group does not wait for a member
+    // that has been missing since the stack stage (roll_stagger).
     let mut allow_unserved = false;
     // The node phase: a node that is the only server of a model class or
     // embedding space refuses the roll before anything is staged. Without it
@@ -961,16 +960,22 @@ fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_over
 {
     // i1521a: before anything is staged (the stack too), the nodes to be
     // rolled that are the only server of a model class or embedding space are
-    // named; with --keep-served they refuse the roll, and so does a view that
-    // cannot be read. `--nodes` alone names them from the stagger's own read,
+    // named; with --keep-served they refuse the roll, and so do a view that
+    // cannot be read and views that show nobody serving. Who serves what is
+    // kept for the node phase, which starts on a gateway that has just
+    // restarted. `--nodes` alone names them from the stagger's own read,
     // which every roll makes, and which refuses too before a node is staged.
     let mut notice = super::roll_stagger::Notice::new(stack, keep_served);
     if nodes && (stack || keep_served) {
         let rail = crate::http::get_json_opt(g, "/api/security/bootstrap-tokens", true, 15)
             .and_then(|doc| doc.get("tokens").and_then(|t| t.as_array()).map(|toks| rail_names_of(toks)));
         let me = rail.as_deref().and_then(local_agent_node);
-        let seen = super::roll_stagger::sole_view(g, rail.as_deref(), me.as_deref());
+        let seen = notice.read_before(g, rail.as_deref(), me.as_deref());
         if let Some(r) = notice.refusal(&seen, false) {
+            r.print(g);
+            return Ok(super::roll_stagger::REFUSED);
+        }
+        if let Some(r) = notice.refusal_none_before() {
             r.print(g);
             return Ok(super::roll_stagger::REFUSED);
         }
@@ -3482,6 +3487,7 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
         *slot = crate::commands::kiosk_seat::stage_seats_early(g);
     }
 
+    let mut reads = EnrollmentReads::new(notice.keep_served);
     if names.is_empty() {
         let platforms = asset_platforms(toks, std::env::consts::OS, std::env::consts::ARCH);
         let list = platforms.iter()
@@ -3496,13 +3502,13 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
             let mut pending: Vec<super::provision::PendingApply> = Vec::new();
             // No other node to wait for: the stagger only names what this
             // node serves alone, and times it.
-            let Some(mut stagger) = super::roll_stagger::Stagger::start(g, &names, Some(&me), allow_unserved, notice) else {
+            let Some(mut stagger) = super::roll_stagger::Stagger::start(g, &names, Some(&me), &[], allow_unserved, notice) else {
                 return Ok(super::roll_stagger::REFUSED);
             };
             ui::blank();
             let before = [(me.clone(), super::provision::live_node_record(g, &me))];
             stagger.note_probe(&me, before[0].1.as_ref());
-            upgrade_self_node(g, &me, &mut failed, &mut pending);
+            upgrade_self_node(g, &me, &mut failed, &mut pending, &mut reads);
             if let Some(p) = pending.iter().find(|p| p.node == me) {
                 stagger.staged(p);
             }
@@ -3533,9 +3539,6 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
     }
     if !g.json { println!("{}", ui::phase("Nodes")); }
     ui::say(&ui::note(&format!("restaging provision bundles for {} node(s): {}", names.len(), names.join(", "))));
-    let mut failed: Vec<String> = Vec::new();
-    // Nodes staged with --stage-only, waiting for their apply report.
-    let mut pending: Vec<super::provision::PendingApply> = Vec::new();
     // Nodes already offline BEFORE the roll cannot fetch anything: staging
     // for them only burns the wait window and fails the whole stage
     // (host8-ma, v0.2.93 roll). Skip them loudly, with the one command that
@@ -3579,71 +3582,61 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
     // anything is staged; the rail is staged in an order that keeps a pair
     // apart, and each staging first waits (bounded) for every earlier-staged
     // node sharing a group with it to apply and SERVE again. A bound that is
-    // hit stops the phase here (unless --allow-unserved): this node and every
-    // later one are held, the staged ones are waited for as usual.
+    // hit is said and the node is staged; only with --keep-served does it
+    // stop the phase here: this node and every later one are held, the staged
+    // ones are waited for as usual. No node waits for one skipped as offline,
+    // nor for a missing one whose staging failed.
+    let skipped_names: Vec<String> = skipped.iter().map(|(n, _)| n.clone()).collect();
     let me = local_agent_node(&names);
     if let Some(me) = &me {
         before.push((me.clone(), super::provision::live_node_record(g, me)));
     }
-    let Some(mut stagger) = super::roll_stagger::Stagger::start(g, &names, me.as_deref(), allow_unserved, notice) else {
+    let Some(mut stagger) = super::roll_stagger::Stagger::start(g, &names, me.as_deref(), &skipped_names, allow_unserved, notice) else {
         return Ok(super::roll_stagger::REFUSED);
     };
     let rail_order: Vec<String> = stagger.order.iter().filter(|n| Some(n.as_str()) != me.as_deref()).cloned().collect();
-    let mut stopped: Option<String> = None;
-    let mut held: Vec<String> = Vec::new();
-    for n in &rail_order {
-        if let Some((_, why)) = skipped.iter().find(|(s, _)| s == n) {
-            ui::blank();
+    let RailOutcome { mut failed, mut pending, mut held, mut stopped } = stage_rail(
+        &rail_order, &skipped, &mut stagger, &mut reads,
+        &mut |n: &str| {
+            // Whether this node ever reported an apply is read BEFORE the
+            // staging replaces its row; the combined wait needs it for the
+            // legacy fallback (the child judged the same fact for its own steps).
+            let legacy = super::provision::node_never_reported_apply(g, n);
+            // A node that needs the applier first gets ONLY that bundle now;
+            // the combined wait restages the full one when it is in.
+            let read = super::provision::applier_first_for(g, n);
+            read.map(|applier_first| (legacy, applier_first))
+        },
+        &mut |stagger: &mut super::roll_stagger::Stagger, n: &str, (legacy, applier_first): (bool, bool)| {
+            if let super::roll_stagger::Release::Stop(line) = stagger.before(g, n) {
+                return RailStep::Stop(line);
+            }
+            // `--stage-only`: stage and poke, return at once. The apply is
+            // waited for below, for every node together, so one slow node no
+            // longer holds up staging the rest.
+            if !matches!(provision_one(g, n, &["--stage-only"]), Ok(0)) {
+                return RailStep::Failed;
+            }
+            // The staged sha is read back from the status route rather than
+            // parsed from the child's `--json` output: the child's stdout is
+            // inherited (its step lines stream to the operator live), and the
+            // route is the same record the wait judges against. If the route
+            // has no sha the node cannot be waited on and is reported failed
+            // here instead of silently counted as staged.
+            match super::provision::staged_sha_of(g, n) {
+                Some(sha) => RailStep::Staged(super::provision::PendingApply { node: n.to_string(), sha, legacy, applier_first }),
+                None => {
+                    ui::say_err(&ui::sub(&ui::status_line(Glyph::Err,
+                        &format!("{n}: staged, but the gateway reports no staged bundle to wait on"))));
+                    RailStep::Failed
+                }
+            }
+        },
+        &mut |n: &str, line: &str| {
             ui::say(&ui::item(n));
-            ui::say(&ui::sub(&ui::status_line(Glyph::Warn,
-                &format!("{n}: skipped — offline before the roll ({why}); nothing to wait for"))));
-            continue;
-        }
-        if stopped.is_some() {
-            held.push(n.clone());
-            continue;
-        }
-        // Each node is an item; cluster provision prints the `ui::item`
-        // label and its indented steps. A blank line separates nodes.
-        ui::blank();
-        // Whether this node ever reported an apply is read BEFORE the
-        // staging replaces its row; the combined wait needs it for the
-        // legacy fallback (the child judged the same fact for its own steps).
-        let legacy = super::provision::node_never_reported_apply(g, n);
-        // A node that needs the applier first gets ONLY that bundle now;
-        // the combined wait restages the full one when it is in.
-        let applier_first = super::provision::applier_first_for(g, n);
-        if let super::roll_stagger::Release::Stop(line) = stagger.before(g, n) {
-            held.push(n.clone());
-            stopped = Some(line);
-            continue;
-        }
-        // `--stage-only`: stage and poke, return at once. The apply is
-        // waited for below, for every node together, so one slow node no
-        // longer holds up staging the rest.
-        if !matches!(provision_one(g, n, &["--stage-only"]), Ok(0)) {
-            failed.push(n.clone());
-            continue;
-        }
-        // The staged sha is read back from the status route rather than
-        // parsed from the child's `--json` output: the child's stdout is
-        // inherited (its step lines stream to the operator live), and the
-        // route is the same record the wait judges against. If the route
-        // has no sha the node cannot be waited on and is reported failed
-        // here instead of silently counted as staged.
-        match super::provision::staged_sha_of(g, n) {
-            Some(sha) => {
-                let p = super::provision::PendingApply { node: n.clone(), sha, legacy, applier_first };
-                stagger.staged(&p);
-                pending.push(p);
-            }
-            None => {
-                ui::say_err(&ui::sub(&ui::status_line(Glyph::Err,
-                    &format!("{n}: staged, but the gateway reports no staged bundle to wait on"))));
-                failed.push(n.clone());
-            }
-        }
-    }
+            ui::say_err(&ui::sub(&ui::status_line(Glyph::Err, line)));
+        },
+    );
     // The controller's OWN node, last, over the same rail (i67): staged after
     // the remote nodes have been STAGED (not applied). It is staged with
     // --stage-only like the rest and waited for in the combined wait below,
@@ -3658,10 +3651,11 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
             held.push(me.clone());
             stopped = Some(line);
         } else {
-            upgrade_self_node(g, me, &mut failed, &mut pending);
+            upgrade_self_node(g, me, &mut failed, &mut pending, &mut reads);
             if let Some(p) = pending.iter().find(|p| p.node == *me) {
                 stagger.staged(p);
             }
+            stopped = reads.stop_line();
         }
     }
     let waited = if pending.is_empty() { Vec::new() } else { wait_and_settle_nodes(g, &pending, me.as_deref(), &mut failed) };
@@ -3693,7 +3687,6 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
             }
         }
     }
-    let skipped_names: Vec<String> = skipped.iter().map(|(n, _)| n.clone()).collect();
     if g.json && !skipped.is_empty() {
         println!("{}", serde_json::json!({
             "skipped_offline": skipped.iter().map(|(n, why)| serde_json::json!({"node": n, "reason": why})).collect::<Vec<_>>(),
@@ -3701,7 +3694,8 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
     }
     let staged_failed: Vec<String> = failed.iter().filter(|n| !remaining.contains(n)).cloned().collect();
     let (rc, msg) = match &stopped {
-        // The stagger's own line: who does not serve what, and how to resume.
+        // The stagger's own line (who does not serve what) or the refused
+        // sign-in's, each with how to resume.
         Some(line) => (1, line.clone()),
         None => nodes_outcome(names.len(), &skipped_names, &staged_failed, &remaining),
     };
@@ -3732,11 +3726,153 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
         let why = "stages the backend door leaves once the Mac reports the new CLI";
         ui::guide(&cmds.iter().map(|c| (c.as_str(), why)).collect::<Vec<_>>());
     }
-    if stopped.is_some() && !g.json {
-        let guide = super::roll_stagger::stop_guide(notice.keep_served);
+    if reads.stop_line().is_some() {
+        // To stderr under --quiet/--json, like the failure it belongs to.
+        let hint = crate::auth::source(g).fix_hint();
+        if ui::quiet() {
+            ui::say_err(&ui::note(hint));
+        } else {
+            ui::guide(&[(crate::http::SIGN_IN_STEP, hint), (reads.resume.as_str(), "resumes once signed in: restages every node")]);
+        }
+    } else if stopped.is_some() && !g.json {
+        let guide = super::roll_stagger::stop_guide();
         ui::guide(&guide.iter().map(|(c, why)| (c.as_str(), *why)).collect::<Vec<_>>());
     }
     Ok(rc)
+}
+
+/// How the staging of one rail node ended.
+enum RailStep {
+    /// Staged: what the combined wait waits on.
+    Staged(super::provision::PendingApply),
+    /// Not staged (said by the step); the roll goes on.
+    Failed,
+    /// The stagger stopped the node phase before this node.
+    Stop(String),
+}
+
+/// What [`stage_rail`] leaves for the rest of the nodes stage.
+#[derive(Default)]
+struct RailOutcome {
+    failed: Vec<String>,
+    /// Nodes staged with --stage-only, waiting for their apply report.
+    pending: Vec<super::provision::PendingApply>,
+    /// Nodes not touched because the staging stopped before them.
+    held: Vec<String>,
+    /// Why the staging stopped, and how to resume.
+    stopped: Option<String>,
+}
+
+/// Stage the rail nodes in the order `rail`, one after the other. `read` is
+/// made before each staging: one that fails costs its node only (`say_unread`
+/// gets the node and the reason), and two sign-ins refused in a row stop the
+/// staging; the staged nodes are still waited for. `stage` stages one node
+/// with what `read` returned.
+fn stage_rail<R>(
+    rail: &[String],
+    skipped: &[(String, String)],
+    stagger: &mut super::roll_stagger::Stagger,
+    reads: &mut EnrollmentReads,
+    read: &mut dyn FnMut(&str) -> Result<R, super::provision::EnrollmentUnread>,
+    stage: &mut dyn FnMut(&mut super::roll_stagger::Stagger, &str, R) -> RailStep,
+    say_unread: &mut dyn FnMut(&str, &str),
+) -> RailOutcome {
+    let mut out = RailOutcome::default();
+    for n in rail {
+        if let Some((_, why)) = skipped.iter().find(|(s, _)| s == n) {
+            ui::blank();
+            ui::say(&ui::item(n));
+            ui::say(&ui::sub(&ui::status_line(Glyph::Warn,
+                &format!("{n}: skipped — offline before the roll ({why}); nothing to wait for"))));
+            continue;
+        }
+        if out.stopped.is_some() {
+            out.held.push(n.clone());
+            continue;
+        }
+        // Each node is an item; cluster provision prints the `ui::item`
+        // label and its indented steps. A blank line separates nodes.
+        ui::blank();
+        let facts = match reads.take(n, read(n)) {
+            Ok(facts) => facts,
+            Err(line) => {
+                say_unread(n, &line);
+                out.failed.push(n.clone());
+                stagger.staging_failed(n);
+                out.stopped = reads.stop_line();
+                continue;
+            }
+        };
+        match stage(stagger, n, facts) {
+            RailStep::Staged(p) => {
+                stagger.staged(&p);
+                out.pending.push(p);
+            }
+            RailStep::Failed => {
+                out.failed.push(n.clone());
+                stagger.staging_failed(n);
+            }
+            RailStep::Stop(line) => {
+                out.held.push(n.clone());
+                out.stopped = Some(line);
+            }
+        }
+    }
+    out
+}
+
+/// The enrollment read before each staging of a roll. A read that fails
+/// fails its node, and the roll goes on; [`EnrollmentReads::REFUSALS`]
+/// sign-ins refused in a row stop the staging, since every later node would
+/// meet the same.
+struct EnrollmentReads {
+    /// The command that resumes the roll.
+    resume: String,
+    /// Sign-ins refused since the last read that ended otherwise.
+    refused: u32,
+    /// A refused sign-in was said in full.
+    said: bool,
+}
+
+impl EnrollmentReads {
+    const REFUSALS: u32 = 2;
+
+    fn new(keep_served: bool) -> EnrollmentReads {
+        EnrollmentReads { resume: super::roll_stagger::roll_command("--nodes", keep_served), refused: 0, said: false }
+    }
+
+    /// The read's value, or the line that says why `node` is not staged. A
+    /// refused sign-in is explained once.
+    fn take<T>(&mut self, node: &str, read: Result<T, super::provision::EnrollmentUnread>) -> Result<T, String> {
+        use super::provision::EnrollmentUnread;
+        let resume = self.resume.as_str();
+        match read {
+            Ok(v) => {
+                self.refused = 0;
+                Ok(v)
+            }
+            Err(EnrollmentUnread::Other(why)) => {
+                self.refused = 0;
+                Err(format!("{node}: not staged: its enrollment could not be read from the gateway ({why}); `{resume}` resumes"))
+            }
+            Err(EnrollmentUnread::SignIn(why)) => {
+                self.refused += 1;
+                if !std::mem::replace(&mut self.said, true) {
+                    return Err(format!("{node}: not staged: its enrollment could not be read, the sign-in was refused ({why}); after `{}`, `{resume}` resumes",
+                        crate::http::SIGN_IN_STEP));
+                }
+                let then = if self.refused >= Self::REFUSALS { "; no further node is staged" } else { "" };
+                Err(format!("{node}: not staged: the sign-in was refused again{then}"))
+            }
+        }
+    }
+
+    /// The closing line once the staging stopped for the sign-in.
+    fn stop_line(&self) -> Option<String> {
+        (self.refused >= Self::REFUSALS).then(|| format!(
+            "the gateway refused the sign-in for {} nodes in a row, so no further node was staged; after `{}`, `{}` resumes",
+            Self::REFUSALS, crate::http::SIGN_IN_STEP, self.resume))
+    }
 }
 
 /// What the stagger recorded, after the table: its rows with --json, and one
@@ -4551,13 +4687,21 @@ const LOCAL_AGENT_BIN: &str = "/usr/local/bin/noo-node-agent";
 /// same prep path onboard uses, then rides the rail. When that sudo would
 /// prompt with nobody at a terminal the child refuses with the remedy
 /// (`noo onboard --only services`). There is no sudo agent install here.
-fn upgrade_self_node(g: &Globals, me: &str, failed: &mut Vec<String>, pending: &mut Vec<super::provision::PendingApply>) {
+fn upgrade_self_node(g: &Globals, me: &str, failed: &mut Vec<String>, pending: &mut Vec<super::provision::PendingApply>, reads: &mut EnrollmentReads) {
     // Same child-process isolation as the rail nodes: `cluster provision`
     // reports its failures through `fail`, and an exit here would drop the
     // summary line for every node staged before it. Read BEFORE the staging
     // replaces the row (see the nodes loop).
     let legacy = super::provision::node_never_reported_apply(g, me);
-    let applier_first = super::provision::applier_first_for(g, me);
+    let applier_first = match reads.take(me, super::provision::applier_first_for(g, me)) {
+        Ok(first) => first,
+        Err(line) => {
+            ui::say(&ui::item(me));
+            ui::say_err(&ui::sub(&ui::status_line(Glyph::Err, &line)));
+            failed.push(format!("{me} (self node)"));
+            return;
+        }
+    };
     if !matches!(provision_one(g, me, &["--stage-only"]), Ok(0)) {
         failed.push(format!("{me} (self node)"));
         return;
@@ -8115,6 +8259,26 @@ mod keyless_tests {
         assert_eq!(pre_roll_key_verdict(&none, db.as_deref(), false, down), PreRollKeys::Missing(worker.clone()));
     }
 
+    /// The controller's own node, with the live read: a gateway that does not
+    /// answer, or refuses the sign-in, comes back as a failed node (the read
+    /// never ends the process), and two refusals in a row are a stop.
+    #[test]
+    fn the_own_nodes_failed_enrollment_read_is_a_failed_staging() {
+        let _ca = crate::test_tls::trust();
+        use super::{upgrade_self_node, EnrollmentReads};
+        let port = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+        let (mut failed, mut pending) = (Vec::new(), Vec::new());
+        let mut reads = EnrollmentReads::new(false);
+        upgrade_self_node(&probe_globals(format!("https://127.0.0.1:{port}")), "ctrl", &mut failed, &mut pending, &mut reads);
+        assert_eq!(failed, ["ctrl (self node)"]);
+        assert!(pending.is_empty() && reads.stop_line().is_none());
+        for stops in [false, true] {
+            upgrade_self_node(&probe_globals(one_shot_gateway(401, "{}")), "ctrl", &mut failed, &mut pending, &mut reads);
+            assert_eq!(reads.stop_line().is_some(), stops);
+        }
+        assert_eq!((failed.len(), pending.len()), (3, 0));
+    }
+
     #[test]
     fn the_partial_stack_exit_is_named_and_not_retried() {
         use super::{stuck_stack_message, LAUNCHER_EXIT_STACK_PARTIAL};
@@ -8983,6 +9147,39 @@ mod json_stdout_tests {
         assert_eq!(v["code"], "sole_server");
     }
 
+    const NONE_CHILD: &str = "commands::upgrade::json_stdout_tests::none_serving_child";
+
+    /// The child half for the line that nobody is seen serving, as
+    /// [`settle_end_child`].
+    #[test]
+    fn none_serving_child() {
+        let Ok(mode) = std::env::var(CHILD_ENV) else { return };
+        let json = mode == "json";
+        if json {
+            crate::ui::set_silent(true);
+        }
+        let g = crate::Globals {
+            json, verbose: false, gateway_override: None, timeout_secs: None, token: None, quiet: false,
+        };
+        println!("{BEGIN}");
+        crate::commands::roll_stagger::Notice::new(true, false).say_none(&g);
+        println!("{END}");
+    }
+
+    /// Nobody seen serving is said on stdout in both modes: one JSON line
+    /// with --json, and nothing on stderr.
+    #[test]
+    fn the_none_serving_line_goes_to_stdout() {
+        let (out, err) = child_of(NONE_CHILD, "human");
+        assert!(out.iter().any(|l| l.to_lowercase().contains("the gateway shows no node serving any model class")), "stdout: {out:?}");
+        assert!(!err.contains("no node serving"), "stderr: {err}");
+        let (out, err) = child_of(NONE_CHILD, "json");
+        assert_eq!(out.len(), 1, "one stdout line: {out:?}");
+        let v: serde_json::Value = serde_json::from_str(&out[0]).unwrap();
+        assert_eq!(v, serde_json::json!({"sole_servers": null, "none_serving": true}));
+        assert!(!err.contains("none_serving"), "stderr: {err}");
+    }
+
     fn child(mode: &str) -> (Vec<String>, String) {
         child_of(CHILD, mode)
     }
@@ -9268,8 +9465,117 @@ mod embedder_after_roll_tests {
 /// that ctrl then upgraded fine.
 #[cfg(test)]
 mod nodes_stage_nonblocking_tests {
-    use super::{full_bundle_follows, node_outcome_lines, node_outcome_rows, outcome_of, NodeOutcome, Outcome};
-    use crate::commands::provision::{applier_first_due, ApplyEnd};
+    use super::{full_bundle_follows, node_outcome_lines, node_outcome_rows, nodes_outcome, outcome_of, stage_rail, EnrollmentReads, NodeOutcome, Outcome, RailOutcome, RailStep};
+    use crate::commands::provision::{applier_first_due, ApplyEnd, EnrollmentUnread, PendingApply};
+    use crate::commands::roll_stagger::Stagger;
+
+    /// A stagger that holds no node: no view shows anybody serving.
+    fn no_groups() -> Stagger {
+        Stagger::from_views(&serde_json::Value::Null, &serde_json::Value::Null, &[], None)
+    }
+
+    fn pend(n: &str) -> PendingApply {
+        PendingApply { node: n.to_string(), sha: "sha-1".into(), legacy: false, applier_first: false }
+    }
+
+    /// [`stage_rail`] over one node per entry of `reads`, in order, each
+    /// staged node applying: (table, (node, line) said, what it left).
+    #[allow(clippy::type_complexity)]
+    fn roll(reads: Vec<Result<bool, EnrollmentUnread>>) -> (Vec<(String, Outcome)>, Vec<(String, String)>, RailOutcome) {
+        let order: Vec<String> = (0..reads.len()).map(|i| format!("node_{i}")).collect();
+        let mut answers = reads.into_iter();
+        let mut said: Vec<(String, String)> = Vec::new();
+        let out = stage_rail(
+            &order, &[], &mut no_groups(), &mut EnrollmentReads::new(false),
+            &mut |_: &str| answers.next().expect("one read per node"),
+            &mut |_: &mut Stagger, n: &str, _: bool| RailStep::Staged(pend(n)),
+            &mut |n: &str, line: &str| said.push((n.to_string(), line.to_string())),
+        );
+        let waited: Vec<NodeOutcome> = out.pending.iter().map(|p| row(&p.node, Outcome::Applied, 30)).collect();
+        let rows = node_outcome_rows(&order, &[], &waited, &out.failed);
+        (rows.into_iter().map(|r| (r.node, r.outcome)).collect(), said, out)
+    }
+
+    fn signed_out() -> Result<bool, EnrollmentUnread> {
+        Err(EnrollmentUnread::SignIn("Sign in again.".into()))
+    }
+
+    /// One node's read fails: that node is failed, with the cause and the
+    /// command that resumes, and the others are staged.
+    #[test]
+    fn a_failed_enrollment_read_costs_that_node_only() {
+        for unread in [Err(EnrollmentUnread::Other("HTTP 503".into())), signed_out()] {
+            let why = match &unread {
+                Err(EnrollmentUnread::Other(w) | EnrollmentUnread::SignIn(w)) => w.clone(),
+                Ok(_) => unreachable!("both reads fail"),
+            };
+            let (rows, said, out) = roll(vec![Ok(false), unread, Ok(false)]);
+            assert_eq!(rows, [
+                ("node_0".to_string(), Outcome::Applied),
+                ("node_1".to_string(), Outcome::NotStaged),
+                ("node_2".to_string(), Outcome::Applied),
+            ], "the roll goes on after node_1");
+            assert_eq!((out.stopped, out.held.len(), said.len()), (None, 0, 1));
+            let (node, line) = &said[0];
+            assert_eq!(node, "node_1");
+            assert!(line.starts_with("node_1: not staged: its enrollment could not be read") && line.contains(&why), "{line}");
+            assert!(line.ends_with("`noo upgrade --nodes` resumes"), "{line}");
+            let (rc, msg) = nodes_outcome(3, &[], &out.failed, &[]);
+            assert_eq!((rc, msg.as_str()), (1, "staging failed for: node_1"));
+        }
+    }
+
+    /// Two sign-ins refused in a row: nothing more is staged, the node
+    /// staged before them keeps its row, and the cause is explained once.
+    #[test]
+    fn two_refused_sign_ins_in_a_row_stop_the_staging() {
+        let (rows, said, out) = roll(vec![Ok(false), signed_out(), signed_out(), Ok(false)]);
+        assert_eq!(rows, [
+            ("node_0".to_string(), Outcome::Applied),
+            ("node_1".to_string(), Outcome::NotStaged),
+            ("node_2".to_string(), Outcome::NotStaged),
+        ], "node_3 was not touched");
+        assert_eq!(out.held, ["node_3"]);
+        assert_eq!(said.iter().filter(|(_, l)| l.contains("Sign in again.")).count(), 1, "{said:?}");
+        assert_eq!(said[1].1, "node_2: not staged: the sign-in was refused again; no further node is staged");
+        let stop = out.stopped.expect("stopped");
+        assert!(stop.contains("`noo auth login`") && stop.ends_with("`noo upgrade --nodes` resumes"), "{stop}");
+        // Not in a row: a read that ended otherwise is between them.
+        for between in [Ok(false), Err(EnrollmentUnread::Other("timed out".into()))] {
+            let (rows, said, out) = roll(vec![signed_out(), between, signed_out(), Ok(false)]);
+            assert_eq!((rows.len(), rows[3].1, out.stopped), (4, Outcome::Applied, None));
+            assert!(said.last().unwrap().1.ends_with("the sign-in was refused again"), "{said:?}");
+        }
+        assert!(EnrollmentReads::new(true).resume.ends_with("--keep-served"));
+    }
+
+    /// A staging that fails goes on to the next node; a stop of the stagger
+    /// holds its node and every later one; a node skipped as offline is
+    /// neither read nor staged, before the stop or after it.
+    #[test]
+    fn a_failed_staging_goes_on_and_a_stop_holds_the_rest() {
+        let order: Vec<String> = (0..6).map(|i| format!("node_{i}")).collect();
+        let skipped = [("node_0".to_string(), "last seen 3 h ago".to_string()), ("node_5".to_string(), "last seen 3 h ago".to_string())];
+        let mut read: Vec<String> = Vec::new();
+        let out = stage_rail(
+            &order, &skipped, &mut no_groups(), &mut EnrollmentReads::new(false),
+            &mut |n: &str| {
+                read.push(n.to_string());
+                Ok(())
+            },
+            &mut |_: &mut Stagger, n: &str, _: ()| match n {
+                "node_1" => RailStep::Failed,
+                "node_3" => RailStep::Stop("stopped before node_3".into()),
+                _ => RailStep::Staged(pend(n)),
+            },
+            &mut |_: &str, line: &str| panic!("no read failed: {line}"),
+        );
+        assert_eq!(read, ["node_1", "node_2", "node_3"]);
+        assert_eq!(out.failed, ["node_1"]);
+        assert_eq!(out.pending.iter().map(|p| p.node.as_str()).collect::<Vec<_>>(), ["node_2"]);
+        assert_eq!(out.held, ["node_3", "node_4"]);
+        assert_eq!(out.stopped.as_deref(), Some("stopped before node_3"));
+    }
 
     #[test]
     fn the_applier_goes_first_only_for_a_legacy_non_mac_node_with_an_applier_to_send() {
@@ -9383,7 +9689,7 @@ mod nodes_stage_nonblocking_tests {
         assert!(set < child && child < unset, "{r}");
         let nodes = crate::test_src::fn_body(&up, "fn upgrade_nodes(");
         assert_eq!(nodes.matches("print_node_outcomes(g, &node_outcome_rows(").count(), 2, "both waits print the table");
-        assert!(nodes.find("let applier_first = super::provision::applier_first_for(g, n);").unwrap()
+        assert!(nodes.find("let read = super::provision::applier_first_for(g, n);").unwrap()
             < nodes.find("provision_one(g, n, &[\"--stage-only\"])").unwrap(), "read before staging");
     }
 }
@@ -9701,7 +10007,7 @@ mod gpu_lost_nodes_tests {
         let body = crate::test_src::fn_body(code, "fn upgrade_nodes(");
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} not in upgrade_nodes"));
         let own_before = at("let before = [(me.clone(), super::provision::live_node_record(g, &me))];");
-        let own_stage = at("upgrade_self_node(g, &me, &mut failed, &mut pending);");
+        let own_stage = at("upgrade_self_node(g, &me, &mut failed, &mut pending, &mut reads);");
         let own_table = at("print_node_outcomes(g, &node_outcome_rows(std::slice::from_ref(&me), &[], &waited, &failed));");
         let own_report = at("print_node_reports(g, std::slice::from_ref(&me), roll_started, &before);");
         assert!(own_before < own_stage && own_stage < own_table && own_table < own_report);
