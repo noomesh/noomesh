@@ -6,7 +6,10 @@
 //! | lane | route | who |
 //! |---|---|---|
 //! | service key (scope `decision`) | `POST /api/external/decisions`, and `POST /api/external/inference` with `kind: "decision"` | the key |
-//! | JWT (User tier and up) | `POST /api/inference/decisions` | the account; an exchanged add-on token needs `decision` (`auth::account_inference_scope`) |
+//! | JWT (User tier and up) | `POST /api/inference/decisions` | the account; an exchanged add-on token and a user-door call need `decision` |
+//!
+//! Every lane asks `mcp_tool_access::may_decide` before it judges the input,
+//! also where the door or the auth layer has asked already.
 //!
 //! The contract (`crate::decision`) reads the request, builds the prompt and
 //! checks every reply. This module finds the models, asks them and records the
@@ -59,6 +62,7 @@ use crate::auth::RequesterCtx;
 use crate::coordinator::classes::{self, Candidate, DecisionPool};
 use crate::coordinator::{self, thinking};
 use crate::decision::{self, Confidence, Failure, Item, ItemResult, Prompt, Refusal, Request, Served, Usage};
+use crate::mcp_tool_access::may_decide;
 use crate::service_keys::{record_external_request, Consumer};
 use crate::state::AppState;
 use crate::usage::UsageActor;
@@ -70,7 +74,7 @@ pub fn router() -> Router<Arc<AppState>> {
 }
 
 const EXTERNAL: &str = "/api/external/decisions";
-const SCOPE: &str = "decision";
+const SCOPE: &str = crate::mcp_tool_access::DECISION;
 /// The `source` of a decision's usage rows and log lines. It is not an
 /// interactive source: an item takes no chat slot and is not reordered.
 pub(crate) const SOURCE: &str = "decision";
@@ -656,10 +660,11 @@ async fn for_key(
 async fn decisions_external(
     State(state): State<Arc<AppState>>,
     Extension(consumer): Extension<Consumer>,
+    who: Option<Extension<RequesterCtx>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let started = Instant::now();
-    if !consumer.has_scope(SCOPE) {
+    if !may_decide(Some(&consumer), who.as_deref()) {
         return super::external::forbidden(&state, &consumer, EXTERNAL, SCOPE, started);
     }
     for_key(&state, &consumer, EXTERNAL, read(body), started, &live).await
@@ -690,8 +695,15 @@ async fn decisions_user(State(state): State<Arc<AppState>>, ctx: Option<Extensio
     for_account(&state, &who, read(body), started, &live).await
 }
 
-/// An account's call, its own or one an MCP door makes for it: decide, answer.
+/// An account's call, its own or one an MCP door makes for it: check that its
+/// token may make one, decide, answer. A call the door or the auth layer
+/// refused does not come here, so a refusal is counted once.
 async fn for_account(state: &Arc<AppState>, who: &RequesterCtx, input: Result<Value, Refused>, started: Instant, resolve: &Resolve) -> Response {
+    if !may_decide(None, Some(who)) {
+        tracing::warn!(sub = %who.sub, scope = SCOPE, "decision call refused: its token lacks the scope");
+        state.metrics.decisions.lacked(SCOPE);
+        return crate::auth::direct_key_forbidden(SCOPE);
+    }
     let outcome = match input {
         Ok(input) => {
             let (_, actor) = super::inference::bind_identity(Some(&who.sub), None, None, None, SOURCE);

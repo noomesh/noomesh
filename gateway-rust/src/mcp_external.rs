@@ -647,11 +647,13 @@ pub(crate) fn body_payload(
 
 /// The self-call token of a user-door caller. The door is named by
 /// `person_gate::user_door_consumer`; the connection label still comes from
-/// the key's own stored name.
-fn user_door_jwt(caller: &Caller, session: Option<&str>) -> Option<String> {
+/// the key's own stored name. When `tool` needs a scope of its own and the key
+/// holds it, the token says so: the route asks for it again.
+fn user_door_jwt(caller: &Caller, session: Option<&str>, tool: &str) -> Option<String> {
     let label = session.map(str::to_string).or_else(|| crate::auth::connection_label(&caller.consumer));
     let consumer = crate::person_gate::user_door_consumer(&caller.consumer);
-    mint_caller_jwt(&caller.user, caller.user_role, &caller.user_scopes, &consumer, label.as_deref())
+    let scopes = crate::mcp_tool_access::token_scopes(&caller.scopes, &caller.user_scopes, tool);
+    mint_caller_jwt(&caller.user, caller.user_role, &scopes, &consumer, label.as_deref())
 }
 
 /// Execute one tool: manifest → HTTP request against this gateway, carrying
@@ -664,7 +666,7 @@ async fn call_tool(
 ) -> Result<(Value, Option<crate::door_limits::Truncation>), String> {
     let spec = tool(name).ok_or_else(|| format!("unknown tool: {name}"))?;
 
-    let token = user_door_jwt(caller, session).ok_or_else(|| {
+    let token = user_door_jwt(caller, session, name).ok_or_else(|| {
         // Fail closed. Falling back to the cluster credential here would run
         // a named user's call with operator rights at exactly the moment the
         // safer path is unavailable.
@@ -1601,7 +1603,7 @@ mod tests {
         std::env::set_var("NOO_JWT_SECRET", "test-secret-mcp-door");
         for (stored, sub) in [("laptop", "alice/laptop"), ("operator:laptop", "alice/operator-laptop")] {
             let caller = Caller { consumer: stored.into(), scopes: vec!["mcp".into()], user: "alice".into(), user_scopes: Vec::new(), user_role: Role::Admin };
-            let t = user_door_jwt(&caller, None).unwrap();
+            let t = user_door_jwt(&caller, None, "noo_inference").unwrap();
             let c = crate::auth::verify_token(&t, "test-secret-mcp-door").unwrap();
             assert_eq!(c.sub, sub);
             let r = crate::auth::RequesterCtx { sub: c.sub, scopes: c.scopes, role: Role::Admin, act: c.act, harness: c.harness };
@@ -1609,7 +1611,28 @@ mod tests {
         }
         let own = crate::test_src::own_code(include_str!("mcp_external.rs"));
         let call = crate::test_src::fn_body(&own, "async fn call_tool(");
-        assert!(call.contains("user_door_jwt(caller, session)") && !call.contains("mint_caller_jwt("), "{call}");
+        assert!(call.contains("user_door_jwt(caller, session, name)") && !call.contains("mint_caller_jwt("), "{call}");
+    }
+
+    /// The signed token of a `noo_decide` call says whether the key holds the
+    /// scope; the token of any other call does not carry it.
+    #[test]
+    fn the_token_of_a_decide_call_carries_the_keys_scope() {
+        let _guard = env_guard();
+        std::env::set_var("NOO_JWT_SECRET", "test-secret-mcp-door");
+        let signed = |held: &[&str], tool: &str| {
+            let caller = Caller {
+                consumer: "laptop".into(),
+                scopes: held.iter().map(|s| s.to_string()).collect(),
+                user: "alice".into(),
+                user_scopes: vec!["read".into(), "ingest".into()],
+                user_role: crate::auth::Role::User,
+            };
+            crate::auth::verify_token(&user_door_jwt(&caller, None, tool).unwrap(), "test-secret-mcp-door").unwrap().scopes
+        };
+        assert_eq!(signed(&["mcp", "decision"], "noo_decide"), ["read", "ingest", "decision"]);
+        assert_eq!(signed(&["mcp"], "noo_decide"), ["read", "ingest"]);
+        assert_eq!(signed(&["mcp", "decision"], "noo_agentic_inference"), ["read", "ingest"]);
     }
 
     /// 0.6.24: a stated mailbox changes only `sub`. The provenance a

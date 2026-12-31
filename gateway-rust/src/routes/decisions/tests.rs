@@ -1069,9 +1069,33 @@ async fn no_item_text_reaches_audit_or_logs() {
 
 // ───────────────────────────── the MCP doors ─────────────────────────────
 
+/// The claims the user door signs for a `noo_decide` call of a key with these
+/// scopes, bound to `account`.
+fn door_claims_for(account: &str, key_scopes: &[&str], now: u64) -> Value {
+    let held: Vec<String> = key_scopes.iter().map(|s| s.to_string()).collect();
+    let scopes = crate::mcp_tool_access::token_scopes(&held, &["read".to_string()], "noo_decide");
+    crate::mcp_external::caller_claims(account, Role::User, &scopes, "mcp-bot", None, now)
+}
+
+/// [`door_claims_for`] `alice`, for a call that no token check comes before.
+fn door_claims(key_scopes: &[&str]) -> Value {
+    door_claims_for("alice", key_scopes, 0)
+}
+
+/// The requester the auth layer makes of these claims.
+fn requester_of(claims: &Value) -> RequesterCtx {
+    RequesterCtx {
+        sub: claims["sub"].as_str().expect("a subject").to_string(),
+        scopes: serde_json::from_value(claims["scopes"].clone()).expect("scopes"),
+        role: claims["role"].as_str().expect("a role").parse().expect("a known role"),
+        harness: claims["harness"].as_str().map(str::to_string),
+        act: serde_json::from_value(claims["act"].clone()).expect("an actor or none"),
+    }
+}
+
 /// What the user door sends the route for a `noo_decide` call with these
 /// arguments, and the requester its token stands for: the door's own argument
-/// check, request building and claims.
+/// check, request building and claims. The key holds the scope.
 fn from_the_door(args: &Value) -> (Result<Bytes, BytesRejection>, RequesterCtx) {
     let spec = crate::mcp_external::tool("noo_decide").expect("on the user door");
     let args = args.as_object().expect("arguments");
@@ -1079,15 +1103,7 @@ fn from_the_door(args: &Value) -> (Result<Bytes, BytesRejection>, RequesterCtx) 
     let (path, consumed) = crate::mcp_external::build_path(spec, args).expect("a path");
     assert_eq!((spec.method.as_str(), path.as_str()), ("POST", "/api/inference/decisions"));
     let body = Value::Object(crate::mcp_external::remaining_args(spec, args, &consumed)).to_string();
-    let claims = crate::mcp_external::caller_claims("alice", Role::User, &[], "mcp-bot", None, 0);
-    let who = RequesterCtx {
-        sub: claims["sub"].as_str().expect("a subject").to_string(),
-        scopes: vec!["read".to_string()],
-        role: Role::User,
-        harness: claims["harness"].as_str().map(str::to_string),
-        act: serde_json::from_value(claims["act"].clone()).ok(),
-    };
-    (Ok(Bytes::from(body)), who)
+    (Ok(Bytes::from(body)), requester_of(&door_claims(&["mcp", "decision"])))
 }
 
 async fn answered(resp: Response) -> (u16, String) {
@@ -1276,18 +1292,63 @@ async fn decision_metrics_carry_only_fixed_labels() {
 
 // ───────────────────────────── who may call ─────────────────────────────
 
+/// One call of the account route by `who`, and how the call was counted:
+/// status, body, `forbidden`, and every other outcome together.
+async fn account_call(who: &RequesterCtx) -> (u16, Value, f64, f64) {
+    let (url, _) = model(|_| chooses("A")).await;
+    let resolve = finds("small", vec![candidate("vllm", "small", &url)]);
+    let state = state_on(dead_pool()).await;
+    let (status, text) = answered(for_account(&state, who, Ok(request(&["one"])), Instant::now(), &*resolve).await).await;
+    let scrape = state.metrics.render().await;
+    let count = |outcome: &str| series(&scrape, &format!("noo_decision_calls_total{{outcome=\"{outcome}\"}}"));
+    let others = count("answered") + count("refused") + count("unavailable");
+    (status, serde_json::from_str(&text).expect("json"), count("forbidden"), others)
+}
+
+/// The door's request put to the route directly, with no door to ask first:
+/// the route reads the key's scope from the token, and counts a refusal once.
+#[tokio::test]
+async fn the_account_route_judges_a_door_call_by_its_keys_scope() {
+    for held in [&["mcp"][..], &["mcp", "chat"][..]] {
+        let got = account_call(&requester_of(&door_claims(held))).await;
+        assert_eq!(got, (403, lacks("decision"), 1.0, 0.0), "{held:?}");
+    }
+    let (status, v, forbidden, others) = account_call(&requester_of(&door_claims(&["mcp", "decision"]))).await;
+    assert_eq!((status, &v["results"][0]["choice"]), (200, &json!("first")), "{v}");
+    assert_eq!((forbidden, others), (0.0, 1.0));
+}
+
+#[tokio::test]
+async fn the_account_route_refuses_an_agent_runs_token() {
+    let alice = crate::bus_principal::Principal::user("alice", Role::User, vec!["read".to_string(), "decision".to_string()]);
+    let claims = crate::worker_delegation::claims(&alice, "run-1", 150, JWT_SECRET).expect("claims");
+    assert_eq!(account_call(&requester_of(&claims)).await, (403, lacks("decision"), 1.0, 0.0));
+}
+
+/// A person's own call and the operator door's need no scope.
+#[tokio::test]
+async fn an_account_and_the_operator_door_decide_without_the_scope() {
+    let person = RequesterCtx { sub: "alice".to_string(), scopes: vec!["read".to_string()], role: Role::User, harness: None, act: None };
+    let operator = requester_of(&crate::mcp_external::caller_claims("root", Role::Admin, &[], "operator:laptop", None, 0));
+    for who in [person, operator] {
+        let (status, v, forbidden, others) = account_call(&who).await;
+        assert_eq!((status, &v["results"][0]["choice"]), (200, &json!("first")), "{}: {v}", who.sub);
+        assert_eq!((forbidden, others), (0.0, 1.0), "{}", who.sub);
+    }
+}
+
 /// Both service-key handlers ask for the scope before they read the input.
 #[test]
 fn the_scope_is_asked_for_before_the_body_is_read() {
     let own = crate::test_src::own_code(include_str!("../decisions.rs"));
     let handler = crate::test_src::fn_body(&own, "async fn decisions_external(");
-    let asked = handler.find("if !consumer.has_scope(SCOPE)").expect("the decision route does not ask for the scope");
+    let asked = handler.find("if !may_decide(Some(&consumer), who.as_deref())").expect("the decision route does not ask for the scope");
     assert!(asked < handler.find("read(body)").expect("reads the body"));
     assert_eq!(SCOPE, "decision");
     let external = crate::test_src::own_code(include_str!("../external.rs"));
     let typed = crate::test_src::fn_body(&external, "async fn typed_inference(");
     let arm = &typed[typed.find("\"decision\" => {").expect("the typed arm")..];
-    let asked = arm.find("if !consumer.has_scope(\"decision\")").expect("the typed arm does not ask for the scope");
+    let asked = arm.find("if !crate::mcp_tool_access::may_decide(Some(&consumer), requester.as_deref())").expect("the typed arm does not ask for the scope");
     assert!(asked < arm.find("super::decisions::typed(").expect("serves it"));
 }
 
@@ -1460,8 +1521,8 @@ async fn a_key_with_only_decision_cannot_chat() {
     up.server.abort();
 }
 
-/// The account route: a person needs no scope, an exchanged add-on token
-/// needs `decision`, and `decision` alone opens no chat there.
+/// The account route: a person needs no scope, an exchanged add-on token and
+/// a user-door call need `decision`, and `decision` alone opens no chat there.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_account_route_asks_an_addon_token_for_decision() {
     let _g = DB_LOCK.lock().await;
@@ -1478,6 +1539,16 @@ async fn the_account_route_asks_an_addon_token_for_decision() {
         let (status, v) = up.post(path, token, b"{}".to_vec()).await;
         assert_eq!((status, &v["error"]["code"]), (400, &json!("missing_field")), "{v}");
     }
+    // The door's own signed token, sent without the door. The auth layer looks
+    // its account up through a cache every test shares, so the account has a
+    // name no other test uses.
+    let bound = account(&db, "decision-door-owner", Role::User).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_secs();
+    let door = |held: &[&str]| crate::auth::sign_hs256(&door_claims_for(&bound.sub, held, now), JWT_SECRET).expect("sign");
+    let (status, v) = up.post(path, &door(&["mcp"]), b"{}".to_vec()).await;
+    assert_eq!((status, v), (403, lacks("decision")));
+    let (status, v) = up.post(path, &door(&["mcp", "decision"]), b"{}".to_vec()).await;
+    assert_eq!((status, &v["error"]["code"]), (400, &json!("missing_field")), "{v}");
     let (status, v) = up.post("/api/inference", &addon("decision"), b"{}".to_vec()).await;
     assert_eq!((status, v), (403, lacks("chat")));
     up.server.abort();
