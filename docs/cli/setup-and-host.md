@@ -239,7 +239,10 @@ on demand, as `noo cluster class list` shows it; being listed in the class
 is not enough. A node staged earlier counts again once it has applied, serves
 in every class it served before, and the controller's reachability probe has
 reached it since it restarted. The wait is bounded: 10 min for that node to
-apply, then 15 min for it to serve. A bound that runs out does not stop the roll,
+apply, then 15 min for it to serve, unless
+[`roll_timing`](../reference/config.md#roll_timing--how-long-a-node-roll-waits-cli)
+in `noomesh.yaml` sets other bounds (the roll then says so when it starts; `--json`:
+a `roll_timing` line). A bound that runs out does not stop the roll,
 whatever keeps the other node away (it never came back from its restart, its GPU is
 held, it dropped out): the waiting node is staged, and no later node waits for the
 same absent one until it is back or is staged itself. The end of the node phase says

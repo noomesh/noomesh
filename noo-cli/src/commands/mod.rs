@@ -115,6 +115,7 @@ pub mod systems;
 pub mod test;
 pub mod tools;
 pub mod roll_stagger;
+pub mod roll_timing;
 pub mod upgrade;
 pub mod usage;
 pub mod recall;

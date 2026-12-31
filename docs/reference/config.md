@@ -420,6 +420,57 @@ Writing the section needs only write scope: it tunes timing and is not a
 security gate. Only the two keys above are ever delivered, whatever else the
 file's section holds.
 
+### `roll_timing` — how long a node roll waits (CLI)
+
+The node phase of `noo upgrade --nodes` and `--all` holds a node back while the
+others of its model classes and embedding spaces are not back in service
+([how it decides](../cli/setup-and-host.md)), and once every node is staged it
+waits for them to report. These settings bound those waits.
+`noo upgrade` reads them on the controller, once, when the roll starts: no
+restart is needed, and a roll under way keeps the values it started with.
+
+```bash
+noo config set roll_timing '{"apply_wait_secs": 1200}'
+noo config set roll_timing '{"apply_wait_secs": null}'    # back to the default
+```
+
+| Key | Default | Range | What it is |
+|---|---|---|---|
+| `apply_wait_secs` | `600` | 120 to 7200 | how long a node is held back until a node staged before it reports applying its bundle. Also how long it is held back for a member of its groups that stopped serving with nothing staged on it |
+| `serve_wait_secs` | `900` | 180 to 7200 | how long it is held back after that report, until the group is served again |
+| `report_wait_secs` | `600` | 180 to 7200 | how long the staged nodes have to fetch, apply and report, counted from when the last one was staged. The same again for the second round of nodes that first take a new applier, and for Macs staged a second time with their backend door leaves |
+
+- **When `apply_wait_secs` or `serve_wait_secs` runs out**, the held node is staged
+  and the roll goes on; with `--keep-served` the node phase stops there. Both apply
+  either way.
+- **When `report_wait_secs` runs out**, each node that has not reported counts as
+  failed and the roll exits 1. The node still applies the bundle when it fetches it.
+- **The trade-off.** A short wait to apply or serve gives up on a node that is only
+  pulling a large image or loading a model: its partner then restarts too, and the
+  class they share can be left with nothing serving. A long one holds the roll
+  longer for a node that does not come back.
+- **The lowest values** leave a node that is well the time to come back. The
+  controller asks it to fetch as soon as its bundle is staged, and it counts as
+  back only once the controller's reachability probe, which runs every 120 s, has
+  reached it after its restart. A node that request does not reach fetches on its
+  own timer, about every 5 minutes: a `report_wait_secs` under that can count it as
+  failed.
+- **A value outside its range**, one that is not a whole number, or a key that is
+  not one of these is refused, naming it (`roll_timing.apply_wait_secs out of
+  range: 60 (allowed 120 to 7200 whole seconds)`): by `noo config set` before
+  anything is written, and by `noo upgrade` before the stack stage when the file
+  already holds it.
+- **See it applied.** A roll with a value that is not the default says so once,
+  when it starts; `--json` prints one line with `roll_timing` (every wait in
+  force, and `not_default`, the keys that differ). At the defaults nothing is
+  printed.
+
+The other waits of a roll are not settings here: the 120 s the serving views are
+read again after the stack stage, the 90 s for heartbeats after a gateway restart,
+and the 10 minutes the kiosk seats have to report. How long a roll waits for a Mac
+to report the new CLI is
+[`NOO_UPGRADE_MAC_LEAVES_WAIT_SECS`](env.md).
+
 ### `cluster` — backends and placement (gateway + workers)
 
 | Key | Default | Purpose |

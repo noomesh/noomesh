@@ -199,7 +199,9 @@ noo upgrade --all                   # both
 The node phase restarts nodes that share a model class or embedding space
 one at a time, and stages the next only once the previous one serves again
 (placed, healthy, lane serving, as `noo cluster class list` shows it). If it
-does not within 10 min to apply plus 15 min to serve, the next node is upgraded
+does not within 10 min to apply plus 15 min to serve (the defaults of
+[`roll_timing`](../reference/config.md#roll_timing--how-long-a-node-roll-waits-cli)),
+the next node is upgraded
 anyway and the roll goes on: the end of the phase names the node that is not back,
 and says for how long a class had no candidate. With `--keep-served` the phase stops
 there instead, and `noo upgrade --nodes --keep-served` resumes

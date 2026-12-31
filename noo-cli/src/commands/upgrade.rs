@@ -966,6 +966,17 @@ fn run_fleet_stages(g: &Globals, stack: bool, nodes: bool, seats: bool, tag_over
     // restarted. `--nodes` alone names them from the stagger's own read,
     // which every roll makes, and which refuses too before a node is staged.
     let mut notice = super::roll_stagger::Notice::new(stack, keep_served);
+    if nodes {
+        // The node phase's waits, read once and before the stack stage: a
+        // value that is refused stops the roll with nothing changed.
+        match notice.read_timing(&crate::commands::addons::config_path(), g.json) {
+            Ok(Some(row)) if g.json => println!("{row}"),
+            Ok(Some(line)) => ui::say(&ui::note(&line)),
+            Ok(None) => {}
+            Err(why) => fail(g.json, ExitCode::Generic, "invalid_value", &why,
+                Some("correct it in noomesh.yaml, or take the section out to roll with the default waits")),
+        }
+    }
     if nodes && (stack || keep_served) {
         let rail = crate::http::get_json_opt(g, "/api/security/bootstrap-tokens", true, 15)
             .and_then(|doc| doc.get("tokens").and_then(|t| t.as_array()).map(|toks| rail_names_of(toks)));
@@ -3458,6 +3469,8 @@ fn rail_names(mut names: Vec<String>, is_self: impl Fn(&str) -> bool, on_control
 fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Option<crate::commands::kiosk_seat::EarlySeats>>, notice: &mut super::roll_stagger::Notice) -> Result<i32, Unhandled> {
     // A node agent's stop during THIS roll is reported (drain_bound_hits).
     let roll_started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    // How long the staged nodes have to report applying, for every wait below.
+    let report_wait = notice.timing.report_wait_secs;
     // The gateway wait is the caller's Gateway phase (run_fleet_stages).
     let doc = crate::http::get_json(g, "/api/security/bootstrap-tokens", true, 15);
     let Some(toks) = doc.get("tokens").and_then(|t| t.as_array()) else {
@@ -3512,7 +3525,7 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
             if let Some(p) = pending.iter().find(|p| p.node == me) {
                 stagger.staged(p);
             }
-            let waited = if pending.is_empty() { Vec::new() } else { wait_and_settle_nodes(g, &pending, Some(&me), &mut failed) };
+            let waited = if pending.is_empty() { Vec::new() } else { wait_and_settle_nodes(g, &pending, Some(&me), &mut failed, report_wait) };
             stagger.finish(g);
             print_node_outcomes(g, &node_outcome_rows(std::slice::from_ref(&me), &[], &waited, &failed));
             print_stagger(g, &stagger);
@@ -3658,7 +3671,7 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
             stopped = reads.stop_line();
         }
     }
-    let waited = if pending.is_empty() { Vec::new() } else { wait_and_settle_nodes(g, &pending, me.as_deref(), &mut failed) };
+    let waited = if pending.is_empty() { Vec::new() } else { wait_and_settle_nodes(g, &pending, me.as_deref(), &mut failed, report_wait) };
     // A group's only server staged last: say how long the group had none.
     stagger.finish(g);
     // One line per node, whatever the others did (0.6.21: "stopped at the
@@ -3674,7 +3687,7 @@ fn upgrade_nodes(g: &Globals, allow_unserved: bool, early_seats: Option<&mut Opt
         .filter(|n| !failed.contains(n) && !held.contains(n) && !skipped.iter().any(|(s, _)| s == n)).collect();
     let mut remaining: Vec<String> = Vec::new();
     if !waiting.is_empty() {
-        let outcomes = mac_leaves_pass(g, &waiting, leaf_budget);
+        let outcomes = mac_leaves_pass(g, &waiting, leaf_budget, report_wait);
         if g.json {
             println!("{}", serde_json::json!({
                 "mac_leaves": outcomes.iter().map(|(n, o)| serde_json::json!({"node": n, "outcome": o.word()})).collect::<Vec<_>>(),
@@ -3935,10 +3948,6 @@ fn parse_roll(text: &str) -> Option<i64> {
     text.trim().parse::<i64>().ok().filter(|t| *t > 0)
 }
 
-/// The longest the combined wait gives a staged fleet to pull, apply and
-/// report, measured from when the last node was staged (the single-node
-/// `cluster provision` wait is the same 600 s).
-const NODES_APPLY_BUDGET_SECS: u64 = 600;
 /// One cheap SELECT per node per round (the status route), so five seconds
 /// costs nothing and a node's verdict shows up that much sooner.
 const NODES_APPLY_POLL_SECS: u64 = 5;
@@ -4026,10 +4035,12 @@ fn restage_full_bundle(g: &Globals, n: &str, legacy: bool) -> Option<super::prov
 /// node; once its applier is in, its full bundle is staged and waited for
 /// in a second round. No node's handshake holds up another's (0.6.21).
 /// Works on any subset of nodes, and returns one [`NodeOutcome`] per node
-/// in `pending`, in order.
-fn wait_and_settle_nodes(g: &Globals, pending: &[super::provision::PendingApply], self_node: Option<&str>, failed: &mut Vec<String>) -> Vec<NodeOutcome> {
+/// in `pending`, in order. `report_wait` (`roll_timing.report_wait_secs`) is
+/// the longest each round gives the nodes to pull, apply and report, measured
+/// from when the last of them was staged.
+fn wait_and_settle_nodes(g: &Globals, pending: &[super::provision::PendingApply], self_node: Option<&str>, failed: &mut Vec<String>, report_wait: u64) -> Vec<NodeOutcome> {
     ui::blank();
-    let first = super::provision::wait_nodes_applied_timed(g, pending, NODES_APPLY_BUDGET_SECS, NODES_APPLY_POLL_SECS);
+    let first = super::provision::wait_nodes_applied_timed(g, pending, report_wait, NODES_APPLY_POLL_SECS);
     let mut settled: Vec<Option<(super::provision::ApplyEnd, u64)>> = Vec::new();
     let mut second: Vec<super::provision::PendingApply> = Vec::new();
     let mut second_at: Vec<(usize, u64)> = Vec::new();
@@ -4055,7 +4066,7 @@ fn wait_and_settle_nodes(g: &Globals, pending: &[super::provision::PendingApply]
     }
     if !second.is_empty() {
         ui::blank();
-        for ((i, before), (_, end, took)) in second_at.into_iter().zip(super::provision::wait_nodes_applied_timed(g, &second, NODES_APPLY_BUDGET_SECS, NODES_APPLY_POLL_SECS)) {
+        for ((i, before), (_, end, took)) in second_at.into_iter().zip(super::provision::wait_nodes_applied_timed(g, &second, report_wait, NODES_APPLY_POLL_SECS)) {
             settled[i] = Some((end, before + took));
         }
     }
@@ -4081,7 +4092,7 @@ fn wait_and_settle_nodes(g: &Globals, pending: &[super::provision::PendingApply]
             continue;
         };
         let (outcome, why) = outcome_of(&end);
-        let (row, s) = settle_end(g, &n, end, is_self, seen[i].take());
+        let (row, s) = settle_end(g, &n, end, is_self, seen[i].take(), report_wait);
         json_rows.push(row);
         match s {
             Settled::Applied => applied += 1,
@@ -4300,6 +4311,16 @@ fn node_outcome_lines(rows: &[NodeOutcome]) -> Vec<String> {
     }).collect()
 }
 
+/// The line for a node that did not report within `report_wait` seconds.
+fn not_reported_line(n: &str, fetched: bool, report_wait: u64) -> String {
+    let within = super::roll_timing::wait_short(report_wait);
+    if fetched {
+        format!("{n}: fetched the bundle but reported no apply outcome within {within}")
+    } else {
+        format!("{n}: bundle staged but the node never fetched it within {within}")
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Settled {
     Applied,
@@ -4313,7 +4334,8 @@ enum Settled {
 ///
 /// `seen` is the node's record when its heartbeat wait already ran (see
 /// `wait_and_settle_nodes`); `None` waits here, judged from the same instant.
-fn settle_end(g: &Globals, n: &str, end: super::provision::ApplyEnd, is_self: bool, seen: Option<super::cluster_verify::RecordSeen>) -> (serde_json::Value, Settled) {
+/// `report_wait` is how long the node was given to report.
+fn settle_end(g: &Globals, n: &str, end: super::provision::ApplyEnd, is_self: bool, seen: Option<super::cluster_verify::RecordSeen>, report_wait: u64) -> (serde_json::Value, Settled) {
     use super::provision::ApplyEnd;
     match end {
         ApplyEnd::Applied { rc: 0, msg, at, .. } => {
@@ -4350,11 +4372,7 @@ fn settle_end(g: &Globals, n: &str, end: super::provision::ApplyEnd, is_self: bo
         ApplyEnd::NotReported { fetched } => {
             ui::blank();
             ui::say(&ui::item(n));
-            ui::say_err(&ui::sub(&ui::status_line(Glyph::Err, &if fetched {
-                format!("{n}: fetched the bundle but reported no apply outcome within {}m", NODES_APPLY_BUDGET_SECS / 60)
-            } else {
-                format!("{n}: bundle staged but the node never fetched it within {}m", NODES_APPLY_BUDGET_SECS / 60)
-            })));
+            ui::say_err(&ui::sub(&ui::status_line(Glyph::Err, &not_reported_line(n, fetched, report_wait))));
             if !g.json {
                 ui::guide(&[(&format!("noo cluster provision {n} --wait"),
                     if fetched { "re-stage once the apply error is fixed (on the node: journalctl -u noo-fetch -n 20)" }
@@ -4564,13 +4582,13 @@ fn mac_leaves_outcome(end: &super::provision::ApplyEnd) -> MacLeaves {
 /// The "Mac leaves" phase: wait (one shared budget) for each leafless Mac
 /// to report the new CLI, stage it as soon as it has (`--stage-only`, this
 /// bundle carries the leaves), then wait for every staged Mac's apply
-/// together. The apply wait is the 600 s the single-node verb always gave
-/// (`NODES_APPLY_BUDGET_SECS`), not the leaf-floor budget: that one is how
+/// together. The apply wait is `report_wait`, the one every staged node gets,
+/// not the leaf-floor budget: that one is how
 /// long a Mac may take to report a new CLI, and `0` means "do not wait", which
 /// must not also mean "do not wait for the apply of a Mac that already
 /// reports the new CLI".
 /// Not unit-tested (network loop); its decisions are the pure fns above.
-fn mac_leaves_pass(g: &Globals, nodes: &[String], budget: u64) -> Vec<(String, MacLeaves)> {
+fn mac_leaves_pass(g: &Globals, nodes: &[String], budget: u64, report_wait: u64) -> Vec<(String, MacLeaves)> {
     if !g.json { println!("{}", ui::phase("Mac Leaves")); }
     let floor = floor_str();
     if !g.json {
@@ -4634,9 +4652,9 @@ fn mac_leaves_pass(g: &Globals, nodes: &[String], budget: u64) -> Vec<(String, M
     }
     if !pending.is_empty() {
         ui::blank();
-        for (n, end) in super::provision::wait_nodes_applied(g, &pending, NODES_APPLY_BUDGET_SECS, NODES_APPLY_POLL_SECS) {
+        for (n, end) in super::provision::wait_nodes_applied(g, &pending, report_wait, NODES_APPLY_POLL_SECS) {
             let outcome = mac_leaves_outcome(&end);
-            settle_end(g, &n, end, false, None);
+            settle_end(g, &n, end, false, None, report_wait);
             out.push((n, outcome));
         }
     }
@@ -6978,6 +6996,13 @@ mod tests {
         assert!(!super::reached_leaf_floor("dev"));
     }
 
+    /// The line names the wait the node was given. Mutation: a fixed `10m`.
+    #[test]
+    fn a_node_that_did_not_report_is_said_with_the_wait_it_was_given() {
+        assert_eq!(super::not_reported_line("node_a", true, 600), "node_a: fetched the bundle but reported no apply outcome within 10m");
+        assert_eq!(super::not_reported_line("node_a", false, 200), "node_a: bundle staged but the node never fetched it within 200s");
+    }
+
     #[test]
     fn a_restaged_macs_end_maps_onto_the_existing_outcomes() {
         use super::super::provision::ApplyEnd;
@@ -9097,7 +9122,7 @@ mod json_stdout_tests {
             ApplyEnd::Applied { rc: 2, msg: "applier: refused the bundle".to_string(), refusal: None, at: None },
             ApplyEnd::LegacyUnconfirmed,
         ] {
-            rows.push(super::settle_end(&g, "rh-node", end, false, None).0);
+            rows.push(super::settle_end(&g, "rh-node", end, false, None, 600).0);
         }
         if json {
             // what wait_and_settle_nodes prints under --json
@@ -10137,8 +10162,8 @@ mod roll_settle_tests {
     fn the_early_waits_sit_before_the_mac_leaves_wait() {
         let up = up_src();
         let n = crate::test_src::fn_body(&up, "fn upgrade_nodes(");
-        let settle = n.find("wait_and_settle_nodes(g, &pending, me.as_deref(), &mut failed)").expect("the combined wait");
-        let leaves = n.find("mac_leaves_pass(g, &waiting, leaf_budget)").expect("the leaves wait");
+        let settle = n.find("wait_and_settle_nodes(g, &pending, me.as_deref(), &mut failed, report_wait)").expect("the combined wait");
+        let leaves = n.find("mac_leaves_pass(g, &waiting, leaf_budget, report_wait)").expect("the leaves wait");
         assert!(settle < leaves, "the nodes settle, then the Mac leaves wait");
         let w = crate::test_src::fn_body(&up, "fn wait_and_settle_nodes(");
         assert!(!w.contains("mac_leaves_pass("), "the early waits do not reach into the leaves pass");
@@ -10156,7 +10181,7 @@ mod roll_settle_tests {
         let w = crate::test_src::fn_body(&up, "fn wait_and_settle_nodes(");
         let pre = w.find("prefetch_post_apply_records(").expect("the early waits");
         let loop_at = w.find("for (i, p) in pending.iter().enumerate() {\n        let n = p.node.clone();").expect("the print loop walks pending in order");
-        let settle = w.find("settle_end(g, &n, end, is_self, seen[i].take())").expect("one settle per node, in the loop");
+        let settle = w.find("settle_end(g, &n, end, is_self, seen[i].take(), report_wait)").expect("one settle per node, in the loop");
         assert!(pre < loop_at && loop_at < settle, "{w}");
         assert!(w.find("wait_nodes_applied_timed(g, &second").unwrap() < pre, "after the second round too");
         let pf = crate::test_src::fn_body(&up, "fn prefetch_post_apply_records(");
