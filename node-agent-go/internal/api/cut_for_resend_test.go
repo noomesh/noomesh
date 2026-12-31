@@ -6,11 +6,13 @@ package api
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,19 @@ const (
 	doneFrame       = "data: [DONE]\n\n"
 )
 
+// ownServer serves h under a path only this test knows and returns its base
+// URL. A loopback port is used again after its server closes, so a client of
+// an earlier server can still dial this one: it gets a 404 and h never sees
+// it. These tests stop the agent when their own call arrives, and count what
+// is live then.
+func ownServer(t *testing.T, h http.Handler) string {
+	t.Helper()
+	prefix := "/" + rand.Text()
+	srv := httptest.NewServer(http.StripPrefix(prefix, h))
+	t.Cleanup(srv.Close)
+	return srv.URL + prefix
+}
+
 // busyEngine is an ollama that accepts a request, sends `first` (nothing when
 // empty) and then stays silent until the request goes away. Each accepted
 // request is told on the channel.
@@ -45,7 +60,7 @@ func busyEngine(t *testing.T, first string) (string, chan struct{}) {
 	t.Helper()
 	accepted := make(chan struct{}, 4)
 	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	base := ownServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/tags":
 			fmt.Fprint(w, `{"models":[]}`)
@@ -65,9 +80,8 @@ func busyEngine(t *testing.T, first string) (string, chan struct{}) {
 		case <-release:
 		}
 	}))
-	t.Cleanup(srv.Close)
-	t.Cleanup(func() { close(release) })
-	return srv.URL, accepted
+	t.Cleanup(func() { close(release) }) // before the server's Close, which waits for its requests
+	return base, accepted
 }
 
 // drainGate takes every caller for the controller, which reads
@@ -82,9 +96,7 @@ func drainGate(feature bool) *stopdrain.Gate {
 
 func serve(t *testing.T, g *stopdrain.Gate, h http.HandlerFunc) string {
 	t.Helper()
-	srv := httptest.NewServer(g.Wrap(h))
-	t.Cleanup(srv.Close)
-	return srv.URL
+	return ownServer(t, g.Wrap(h))
 }
 
 // inferenceOn is the agent's inference route in front of the ollama at url.
@@ -189,6 +201,39 @@ func fullOllama(t *testing.T) {
 	t.Cleanup(hold)
 }
 
+// A request from outside the test, to the same host and port, is not taken for
+// the test's call at the engine and is not a live stream at the agent.
+func TestOnlyTheTestsOwnCallsAreCounted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	engine, accepted := busyEngine(t, "")
+	entered := make(chan struct{}, 4)
+	agent := serve(t, drainGate(true), func(http.ResponseWriter, *http.Request) { entered <- struct{}{} })
+	for name, base := range map[string]string{"engine": engine, "agent": agent} {
+		u, err := url.Parse(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{"/health", completePath} {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+u.Host+path, strings.NewReader(wholeBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s %s: %v", name, path, err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Errorf("%s %s: status %d, want 404", name, path, resp.StatusCode)
+			}
+		}
+	}
+	if len(accepted) != 0 || len(entered) != 0 {
+		t.Fatalf("counted %d at the engine and %d at the agent, want none", len(accepted), len(entered))
+	}
+}
+
 // Admitted, the engine still silent, nothing sent yet: the status can say it.
 func TestACallCutBeforeItsHeadersIs503NodeRestarting(t *testing.T) {
 	for name, c := range map[string]struct{ path, body string }{
@@ -230,7 +275,7 @@ func TestAnOllamaCallCutWhileAskedAgainWithoutThinkIsNodeRestarting(t *testing.T
 			t.Cleanup(occupancy.Reset)
 			busy, accepted := busyEngine(t, "")
 			asks := make(chan bool, 4)
-			engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			engine := ownServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/api/chat" {
 					body, _ := io.ReadAll(r.Body)
 					var ask struct{ Think bool }
@@ -254,9 +299,8 @@ func TestAnOllamaCallCutWhileAskedAgainWithoutThinkIsNodeRestarting(t *testing.T
 				defer resp.Body.Close()
 				_, _ = io.Copy(w, resp.Body)
 			}))
-			t.Cleanup(engine.Close)
 			g := drainGate(feature)
-			url := serve(t, g, inferenceOn(t, engine.URL))
+			url := serve(t, g, inferenceOn(t, engine))
 			out := sendInBackground(markedCall(t, url+chatPath, `{"model":"m","think":true,"messages":[{"role":"user","content":"hi"}]}`))
 			waitAccepted(t, accepted)
 			if first, second := <-asks, <-asks; !first || second {
