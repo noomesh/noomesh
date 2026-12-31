@@ -302,7 +302,7 @@ def test_publish_pushes_one_new_tag_and_never_latest():
 def test_publish_names_the_digest_to_pin():
     push = _publish_step("Build + push")
     assert "bump the pinned harrier digest in scripts/harrier-artifact.json to this" in push
-    assert push.index("imagetools inspect") < push.index("bump the pinned harrier digest")
+    assert push.index("scripts/pushed-digest.sh") < push.index("bump the pinned harrier digest")
 
 
 def test_publish_keeps_the_sum_check():
