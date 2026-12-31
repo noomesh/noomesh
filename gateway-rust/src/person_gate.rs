@@ -63,7 +63,7 @@ pub(crate) const NODE_ENROLMENT_AGENTS: AgentAllowance =
 
 /// The `harness` claim every MCP door token carries: `mcp-external:<consumer>`
 /// (`mcp_external::caller_claims`).
-const DOOR_HARNESS_PREFIX: &str = "mcp-external:";
+pub(crate) const DOOR_HARNESS_PREFIX: &str = "mcp-external:";
 
 /// The consumer prefix the OPERATOR door mints under (`mcp_local`'s
 /// `format!("operator:{consumer}")`); the user door mints the bare consumer.
@@ -84,7 +84,7 @@ pub(crate) fn user_door_consumer(consumer: &str) -> std::borrow::Cow<'_, str> {
 /// A token the operator MCP door minted for its own self-call: harness
 /// `mcp-external:operator:<c>` and actor `key:operator:<c>`, the same `<c>`.
 /// Both claims are signed by the gateway; no client sets them.
-fn operator_door_token(r: &RequesterCtx) -> bool {
+pub(crate) fn operator_door_token(r: &RequesterCtx) -> bool {
     let (Some(harness), Some(act)) = (r.harness.as_deref(), r.act.as_ref()) else {
         return false;
     };

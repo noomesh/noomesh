@@ -664,6 +664,21 @@ mod tests {
         );
     }
 
+    /// `mcp:operator` acts for an admin over the whole catalogue, and no
+    /// inference tool here asks for an inference scope: `noo_decide` is listed
+    /// and found like the others, and the user door's table is not read.
+    #[test]
+    fn an_operator_key_needs_no_inference_scope_for_noo_decide() {
+        let key = consumer(&[OPERATOR_SCOPE], Some("root"), Some(crate::auth::Role::Admin));
+        assert!(operator_key_check(&key).is_ok());
+        let list = operator_catalog_with(Vec::new());
+        for name in ["noo_inference", "noo_decide"] {
+            assert!(list.as_array().unwrap().iter().any(|t| t["name"] == name), "{name}");
+            assert!(crate::mcp_external::search_tools(&list, name, 5).contains(name), "{name}");
+        }
+        assert!(!crate::test_src::own_code(include_str!("mcp_local.rs")).contains("mcp_tool_access"));
+    }
+
     #[test]
     fn operator_caller_actor_labels() {
         assert_eq!(

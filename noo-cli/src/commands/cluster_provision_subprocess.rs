@@ -80,8 +80,8 @@ pub fn cluster_import_model(g: &Globals, args: &[String]) -> Result<i32, Unhandl
     let ImportModelArgs { node, name, place, role, backend } = parse_import_model_with(&mut Args::new(args))?;
     let (node, name) = (&node, &name);
     if let Some(r) = &role {
-        if !matches!(r.as_str(), "chat" | "embed" | "rerank") {
-            fail(g.json, ExitCode::Usage, "bad_role", "--role must be chat, embed or rerank", None);
+        if let Err(why) = super::cluster::check_model_role(r) {
+            fail(g.json, ExitCode::Usage, "bad_role", why, None);
         }
     }
     // `-b reranker` serves rerank only, as `noo cluster place` says.

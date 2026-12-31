@@ -129,11 +129,24 @@ pub struct RawChatError {
     /// What the caller does instead (`next` steps); with it the body also
     /// carries `code`. Set by the inline-media refusals.
     pub next: Option<Value>,
+    /// Every candidate was asked, and each turned the prompt down as longer
+    /// than its context. Status and `kind` stay those of a failed class; a
+    /// caller that tells the two apart reads this.
+    pub too_long_for_all: bool,
 }
 
 impl RawChatError {
     pub fn new(status: StatusCode, kind: &'static str, detail: impl Into<String>) -> Self {
-        Self { status, kind, detail: detail.into(), public: None, reference: crate::egress::new_ref(), retry_after: None, next: None }
+        Self {
+            status,
+            kind,
+            detail: detail.into(),
+            public: None,
+            reference: crate::egress::new_ref(),
+            retry_after: None,
+            next: None,
+            too_long_for_all: false,
+        }
     }
 
     /// A content part named a remote media URL, or inline media that is not
@@ -540,11 +553,19 @@ pub struct Timeouts {
     pub first_token: Duration,
     /// Between chunks of a non-streaming request after the first.
     pub idle: Duration,
+    /// The shortest `first_token` window whose silence says something about
+    /// the engine. A caller in a hurry asks with a shorter one: its call moves
+    /// on, but other requests' order is unchanged and no alert is sent.
+    pub stall_counts_from: Duration,
 }
 
 impl Timeouts {
-    pub const PRODUCTION: Timeouts =
-        Timeouts { header: STREAM_HEADER_TIMEOUT, first_token: FIRST_TOKEN_TIMEOUT, idle: STREAM_IDLE_TIMEOUT };
+    pub const PRODUCTION: Timeouts = Timeouts {
+        header: STREAM_HEADER_TIMEOUT,
+        first_token: FIRST_TOKEN_TIMEOUT,
+        idle: STREAM_IDLE_TIMEOUT,
+        stall_counts_from: Duration::from_secs(5),
+    };
 }
 
 const CHAT_PATH: &str = "/v1/chat/completions";
@@ -599,6 +620,42 @@ fn busy_text(body: &str, cand: &Candidate) -> String {
     format!("busy: {}/{} has every slot taken ({said})", cand.node_id, cand.backend)
 }
 
+/// The failure text for a candidate whose node agent is restarting.
+fn restarting_text(wait: Duration) -> String {
+    format!("the node agent is restarting (retry after {}s)", wait.as_secs())
+}
+
+/// Whether what a failing backend said may go into the log line, the alert
+/// and the error's detail. A backend's error can repeat the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackendText {
+    Quote,
+    /// The status and the kind of failure only.
+    Withhold,
+}
+
+/// Stands where the backend's own words would.
+const WITHHELD: &str = "(text withheld)";
+
+impl BackendText {
+    /// Decision calls promise that no item text is logged
+    /// (`routes::decisions`); every other source quotes the backend.
+    fn for_source(source: &str) -> BackendText {
+        if source == super::decisions::SOURCE {
+            BackendText::Withhold
+        } else {
+            BackendText::Quote
+        }
+    }
+
+    fn shown(self, said: &str) -> &str {
+        match self {
+            BackendText::Quote => said,
+            BackendText::Withhold => WITHHELD,
+        }
+    }
+}
+
 /// What a successful attempt hands back.
 pub(crate) enum CoreBody {
     Stream(Box<reqwest::Response>),
@@ -615,7 +672,7 @@ pub(crate) struct CoreSuccess {
 /// The failover loop without the gateway's state: the client, the timeouts
 /// and the alert are passed in, so it runs against fake backends in a test.
 /// `on_failover(failed_url, detail)` is called when a candidate failed and
-/// another will be tried.
+/// another will be tried. `said` decides whether a failure quotes the backend.
 pub(crate) async fn failover_core<'a, F, A>(
     client: &reqwest::Client,
     class: &str,
@@ -626,6 +683,7 @@ pub(crate) async fn failover_core<'a, F, A>(
     retry_first: Option<Duration>,
     mut build: F,
     mut on_failover: A,
+    said: BackendText,
 ) -> Result<CoreSuccess, RawChatError>
 where
     F: FnMut(&Candidate) -> (String, Value),
@@ -639,12 +697,21 @@ where
     let mut all_stalled = true;
     // Every failure so far was a full backend: if so, the answer is a 503.
     let mut all_busy = true;
+    // Every failure so far was the prompt's length ([`RawChatError::too_long_for_all`]).
+    let mut all_too_long = true;
     // Every failure so far was a node agent restarting: if so, the answer is
     // its 503 with the Retry-After it gave (the bounded wait ran out or had
     // no place). `restart_waited` is what this call already waited in all.
     let mut all_restarting = true;
     let mut last_restart: Option<Duration> = None;
     let mut restart_waited = Duration::ZERO;
+    // The candidate that sent a response head for an aggregated call and then
+    // failed it, neither busy nor stalled. A node agent that predates the
+    // in-stream `node_restarting` cuts such a call at its stop without saying
+    // so: when the very next attempt there cannot connect, that is its
+    // restart, waited out once. A connect that fails without this is a node
+    // that is down, and is not waited for.
+    let mut cut_after_head: Option<usize> = None;
 
     // The order of attempts: each candidate once, and (interactive, the
     // expected-wait rule) the first choice once more after `retry_first`
@@ -714,8 +781,13 @@ where
             Ok(req.send().await)
         };
         let mut stalled = false;
+        // The window was too short to call its silence a stall of the engine.
+        let mut too_soon = aggregate && !last && timeouts.first_token < timeouts.stall_counts_from;
         let mut busy = false;
+        let mut too_long = false;
         let mut restarting: Option<Duration> = None;
+        let was_cut = cut_after_head.take() == Some(i);
+        let mut got_head = false;
         let failure = match sent {
             Err(_) if aggregate => {
                 stalled = true;
@@ -731,13 +803,19 @@ where
                 stalled = true;
                 stall_text("no response", header_limit.as_secs(), cand)
             }
-            Ok(Err(e)) => format!("unreachable: {e}"),
+            Ok(Err(e)) => {
+                if was_cut && e.is_connect() {
+                    restarting = Some(crate::node_restart::DEFAULT_WAIT);
+                }
+                format!("unreachable: {e}")
+            }
             Ok(Ok(resp)) if resp.status().is_success() => {
                 if stream {
                     guard.hold(ticket);
                     return Ok(CoreSuccess { index: i, attempts: tried, body: CoreBody::Stream(Box::new(resp)), guard });
                 }
                 if aggregate {
+                    got_head = true;
                     let first_wait = first_token.saturating_sub(window_start.elapsed());
                     match chat_aggregate::read_aggregated(resp, first_wait, timeouts.idle, deadline).await {
                         Ok(data) => return Ok(CoreSuccess { index: i, attempts: tried, body: CoreBody::Json(data), guard }),
@@ -747,12 +825,19 @@ where
                         }
                         Err(ReadFailure::Idle) => {
                             stalled = true;
+                            // Judged by the idle window, not the first-token one.
+                            too_soon = false;
                             stall_text("the answer stopped", timeouts.idle.as_secs(), cand)
                         }
                         Err(ReadFailure::Deadline) => "overall deadline reached while the answer was streaming".into(),
                         Err(ReadFailure::Transport(e)) => format!("the stream broke: {e}"),
                         Err(ReadFailure::Truncated) => "the stream ended before the answer was complete".into(),
-                        Err(ReadFailure::Backend(m)) => format!("the backend reported an error mid-answer: {}", crate::text::clip(&m, 200)),
+                        // Cut by the node agent's stop after its head went out.
+                        Err(ReadFailure::NodeRestarting(w)) => {
+                            restarting = Some(w);
+                            restarting_text(w)
+                        }
+                        Err(ReadFailure::Backend(m)) => format!("the backend reported an error mid-answer: {}", crate::text::clip(said.shown(&m), 200)),
                     }
                 } else {
                     // Read whole, then parsed: reqwest's json() reports a body
@@ -781,26 +866,40 @@ where
                 // caller, so it is retried like a backend that is down.
                 let door_lost = crate::tunnel_door::lost_before_head(status.as_u16(), resp.headers());
                 let headers = resp.headers().clone();
+                // An answer the tunnel door made itself is not the node's.
+                got_head = aggregate && !headers.contains_key(crate::tunnel_door::ERROR_HEADER);
                 let text = resp.text().await.unwrap_or_default();
                 restarting = crate::node_restart::restart_wait(status.as_u16(), &headers, &text);
+                // Right after a cut, the door finding the tunnel dropped, or
+                // already gone, is that node's restart.
+                if was_cut && (door_lost || crate::tunnel_door::no_live_tunnel(status.as_u16(), &headers)) {
+                    restarting = Some(crate::node_restart::DEFAULT_WAIT);
+                }
                 if let Some(w) = restarting {
-                    format!("the node agent is restarting (retry after {}s)", w.as_secs())
+                    restarting_text(w)
                 } else if is_busy_reply(status.as_u16(), &text) {
                     busy = true;
-                    busy_text(&text, cand)
+                    busy_text(said.shown(&text), cand)
                 } else {
                     if !door_lost && !coordinator::is_retryable_llm_http_error(status.as_u16(), &text) {
                         let st = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-                        return Err(RawChatError::upstream(st, &text, &cand.model, &cand.url));
+                        return Err(RawChatError::upstream(st, said.shown(&text), &cand.model, &cand.url));
                     }
-                    format!("HTTP {status}: {}", crate::text::clip(&text, 200))
+                    too_long = status.as_u16() == 400 && coordinator::is_context_overflow_body(&text);
+                    format!("HTTP {status}: {}", crate::text::clip(said.shown(&text), 200))
                 }
             }
         };
         all_stalled &= stalled;
         all_busy &= busy;
+        all_too_long &= too_long;
         all_restarting &= restarting.is_some();
-        if stalled {
+        if got_head && !busy && !stalled {
+            cut_after_head = Some(i);
+        }
+        // Only a stall is excused: a backend that is down is reported as ever.
+        let too_soon = stalled && too_soon;
+        if stalled && !too_soon {
             // Demote it for the next requests too, not only this one.
             classes::note_stall(&cand.url, &cand.backend);
         }
@@ -861,14 +960,16 @@ where
                 tracing::info!(class, busy_node = %cand.node_id, next_node = %next.node_id, next_model = %next.model, "raw_chat_busy_moved_on");
             } else if guard.may_retry(tried) {
                 tracing::info!(class, failed_node = %cand.node_id, next_node = %next.node_id, next_model = %next.model, "raw_chat_failover");
-                on_failover(
-                    cand.url.clone(),
-                    format!(
-                        "class {class}: failed {}/{} at {}; reason: {failure}; next {}/{} ({}) at {}",
-                        cand.node_id, cand.backend, cand.url, next.node_id, next.backend, next.model, next.url
-                    ),
-                )
-                .await;
+                if !too_soon {
+                    on_failover(
+                        cand.url.clone(),
+                        format!(
+                            "class {class}: failed {}/{} at {}; reason: {failure}; next {}/{} ({}) at {}",
+                            cand.node_id, cand.backend, cand.url, next.node_id, next.backend, next.model, next.url
+                        ),
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -892,7 +993,9 @@ where
     if tried > 0 && all_stalled {
         return Err(RawChatError::new(StatusCode::GATEWAY_TIMEOUT, "backend_timeout", detail));
     }
-    Err(RawChatError::new(StatusCode::BAD_GATEWAY, "backend_unavailable", detail))
+    // One that was not asked (the attempt limit, the deadline) may have the room.
+    let too_long_for_all = all_too_long && tried > 0 && tried == candidates.len();
+    Err(RawChatError { too_long_for_all, ..RawChatError::new(StatusCode::BAD_GATEWAY, "backend_unavailable", detail) })
 }
 
 /// Stamp a candidate's decided context on its chat-completions body (i802).
@@ -921,7 +1024,27 @@ pub async fn send_with_failover<F>(
 where
     F: FnMut(&Candidate) -> (String, Value),
 {
-    send_with_failover_pinned(state, class, candidates, stream, source, actor, false, chat_affinity::Note::NONE, build).await
+    send_with_failover_pinned(state, class, candidates, stream, source, actor, false, chat_affinity::Note::NONE, FIRST_TOKEN_TIMEOUT, build).await
+}
+
+/// [`send_with_failover`] for a non-streaming caller with less time than
+/// [`FIRST_TOKEN_TIMEOUT`] allows for: a candidate silent for `first_token`
+/// is left and the next one is asked. It counts as stalled for other requests
+/// too from [`Timeouts::stall_counts_from`] up. The last candidate is still
+/// waited on; the caller ends the call at its own deadline.
+pub(crate) async fn send_with_failover_within<F>(
+    state: &AppState,
+    class: &str,
+    candidates: &[Candidate],
+    source: &'static str,
+    actor: UsageActor,
+    first_token: Duration,
+    build: F,
+) -> Result<Outcome, RawChatError>
+where
+    F: FnMut(&Candidate) -> (String, Value),
+{
+    send_with_failover_pinned(state, class, candidates, false, source, actor, false, chat_affinity::Note::NONE, first_token, build).await
 }
 
 /// Whether this call's key is set to refuse an over-long prompt: a service
@@ -985,7 +1108,8 @@ where
 /// that is not strictly pinned goes through the expected-wait rule first:
 /// the candidates it may already use are dropped or reordered, never added
 /// to, and nothing that can answer within a minute is a 503 with
-/// Retry-After and a reason the caller can read.
+/// Retry-After and a reason the caller can read. `first_token` is the silence
+/// after which a non-streaming request moves on ([`Timeouts::first_token`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_with_failover_pinned<F>(
     state: &AppState,
@@ -996,6 +1120,7 @@ pub async fn send_with_failover_pinned<F>(
     actor: UsageActor,
     strict: bool,
     affinity: chat_affinity::Note,
+    first_token: Duration,
     build: F,
 ) -> Result<Outcome, RawChatError>
 where
@@ -1093,7 +1218,8 @@ where
     };
     let deadline = Instant::now() + OVERALL_DEADLINE;
     let client = crate::tls::failover_client();
-    let mut ok = failover_core(&client, class, candidates, stream, Timeouts::PRODUCTION, deadline, retry_first, build, move |url, detail| {
+    let timeouts = Timeouts { first_token, ..Timeouts::PRODUCTION };
+    let mut ok = failover_core(&client, class, candidates, stream, timeouts, deadline, retry_first, build, move |url, detail| {
         Box::pin(async move {
             crate::operator_alert::send_operator_alert_detached_with(
                 state,
@@ -1102,7 +1228,7 @@ where
             )
             .await;
         })
-    })
+    }, BackendText::for_source(source))
     .await?;
 
     ok.guard._admission = admission;
@@ -1258,7 +1384,7 @@ pub async fn chat_completions_with(
         body["stream_options"] = json!({"include_usage": true});
     }
     let template = body.clone();
-    let outcome = send_with_failover_pinned(state, &class, &cands, stream, source, actor, pin.strict, affinity, |cand| {
+    let outcome = send_with_failover_pinned(state, &class, &cands, stream, source, actor, pin.strict, affinity, FIRST_TOKEN_TIMEOUT, |cand| {
         let mut b = template.clone();
         b["model"] = json!(cand.model);
         adjust(&mut b, cand);
@@ -1988,6 +2114,21 @@ mod tests {
         /// A node agent restarting (node_restart): its 503 `node_restarting`
         /// with `Retry-After: 1` on the first request, then an answer.
         RestartsFirst(&'static str),
+        /// The node agent's stop cutting a call after its head went out: the
+        /// stream's `node_restarting` event with `retry_after: 1` on the
+        /// first request, then an answer.
+        CutInStreamFirst(&'static str),
+        /// The tunnel door's pre-head loss on every request.
+        DoorLostAlways,
+        /// A node agent that predates that event: a `backend_error` event on
+        /// the first request, the door's pre-head loss on the second, then an
+        /// answer.
+        CutThenDoorLost(&'static str),
+        /// The same, but the door already knows the tunnel is gone on the
+        /// second request: its `tunnel_unavailable`.
+        CutThenNoTunnel(&'static str),
+        /// That agent's `backend_error` event on every request.
+        CutAlways,
         /// A plain JSON answer (no SSE: `n > 1`) cut part-way on the first
         /// request, then a whole one.
         JsonCutFirst,
@@ -2019,6 +2160,112 @@ mod tests {
 
     fn sse(v: Value) -> String {
         format!("data: {v}\n\n")
+    }
+
+    const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+
+    /// The node agent's event for a call its stop cut (admission.go).
+    const RESTARTING_EVENT: &str = r#"{"error":{"code":"node_restarting","message":"this node's agent is restarting; send the request again after Retry-After","retry_after":1,"status":503,"type":"node_agent_proxy_error"}}"#;
+    /// What an agent that predates it sends for the same cut.
+    const OLD_CUT_EVENT: &str = r#"{"error":{"code":"backend_error","message":"the caller went away while waiting for a slot on ollama","status":503,"type":"node_agent_proxy_error"}}"#;
+
+    /// A queued call's reply, cut: the head, the queue comment, the event.
+    fn cut_in_stream(event: &str) -> String {
+        let mut out = String::from(SSE_HEAD);
+        for part in [": queued ahead=0\n\n".to_string(), format!("data: {event}\n\n"), "data: [DONE]\n\n".to_string()] {
+            out.push_str(&String::from_utf8(chunk(&part)).unwrap());
+        }
+        out + "0\r\n\r\n"
+    }
+
+    /// A complete streamed reply saying `text`.
+    fn whole_answer(text: &str) -> String {
+        let mut out = String::from(SSE_HEAD);
+        for part in [
+            sse(json!({"id":"c","model":"m","choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]})),
+            "data: [DONE]\n\n".to_string(),
+        ] {
+            out.push_str(&String::from_utf8(chunk(&part)).unwrap());
+        }
+        out + "0\r\n\r\n"
+    }
+
+    // The node that stops listening and comes back on its port needs sockets
+    // that share a bound port the way Linux allows (SO_REUSEADDR while none of
+    // them listens): these helpers and their tests are Linux-only.
+
+    /// Read one request whole; its lower-cased head.
+    #[cfg(target_os = "linux")]
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            buf.extend_from_slice(&tmp[..n]);
+            let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+            let head = String::from_utf8_lossy(&buf[..head_end.unwrap_or(0)]).to_ascii_lowercase();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if n == 0 || head_end.is_some_and(|h| buf.len() >= h + len) {
+                return head;
+            }
+        }
+    }
+
+    /// A socket bound to `addr` that shares the port with the others here.
+    #[cfg(target_os = "linux")]
+    fn bound(addr: std::net::SocketAddr) -> tokio::net::TcpSocket {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.set_reuseaddr(true).unwrap();
+        s.bind(addr).unwrap();
+        s
+    }
+
+    /// A node whose agent stops during its first call: it stops listening,
+    /// sends `cut` and closes. After `back` (never, for `None`) it listens
+    /// again and answers "back". One more socket keeps the port bound without
+    /// listening, so a connect in between is refused and no other test can
+    /// take the port. `heads` has the requests it received; a refused connect
+    /// leaves none.
+    #[cfg(target_os = "linux")]
+    async fn stopping_node(cut: String, back: Option<Duration>) -> FakeBackend {
+        let held = bound("127.0.0.1:0".parse().unwrap());
+        let addr = held.local_addr().unwrap();
+        let listener = bound(addr).listen(16).unwrap();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let heads2 = heads.clone();
+        tokio::spawn(async move {
+            let _held = held;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let head = read_request(&mut sock).await;
+            heads2.lock().unwrap().push(head);
+            drop(listener);
+            let _ = sock.write_all(cut.as_bytes()).await;
+            drop(sock);
+            let Some(back) = back else { return std::future::pending::<()>().await };
+            tokio::time::sleep(back).await;
+            let listener = bound(addr).listen(16).unwrap();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let head = read_request(&mut sock).await;
+                heads2.lock().unwrap().push(head);
+                let _ = sock.write_all(whole_answer("back").as_bytes()).await;
+            }
+        });
+        FakeBackend { url: format!("http://{addr}"), seen: Arc::new(Mutex::new(Vec::new())), heads }
+    }
+
+    /// What an agent that predates the event sends for a cut call: queued
+    /// (an event in the stream), admitted and silent (a 502), and mid-answer
+    /// (the stream stops).
+    #[cfg(target_os = "linux")]
+    fn old_cuts() -> [String; 3] {
+        let body = r#"{"error":{"code":"backend_unreachable","message":"context canceled","type":"node_agent_proxy_error"}}"#;
+        let token = String::from_utf8(chunk(&sse(json!({"id":"c","choices":[{"index":0,"delta":{"content":"half "}}]})))).unwrap();
+        [
+            cut_in_stream(OLD_CUT_EVENT),
+            format!("HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()),
+            format!("{SSE_HEAD}{token}"),
+        ]
     }
 
     async fn fake_backend(mode: Fake) -> FakeBackend {
@@ -2068,8 +2315,39 @@ mod tests {
                     let delta = |t: &str| sse(json!({"id":"c","model":"m","choices":[{"index":0,"delta":{"content":t}}]}));
                     let fin = sse(json!({"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
                     let usage = sse(json!({"id":"c","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}));
-                    let first_request = seen.lock().unwrap().len() == 1;
+                    let nth = seen.lock().unwrap().len();
+                    let first_request = nth == 1;
+                    let door_lost = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\nx-noo-tunnel-error: tunnel_lost\r\ncontent-length: {}\r\n\r\n{DOOR_LOST_BODY}",
+                        DOOR_LOST_BODY.len()
+                    );
                     match mode {
+                        Fake::CutInStreamFirst(_) if first_request => {
+                            let _ = sock.write_all(cut_in_stream(RESTARTING_EVENT).as_bytes()).await;
+                        }
+                        Fake::CutAlways => {
+                            let _ = sock.write_all(cut_in_stream(OLD_CUT_EVENT).as_bytes()).await;
+                        }
+                        Fake::CutThenNoTunnel(_) if nth == 2 => {
+                            let body = r#"{"detail":"node node_a has no live tunnel","error":"tunnel_unavailable"}"#;
+                            let reply = format!(
+                                "HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\nx-noo-tunnel-error: tunnel_unavailable\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(reply.as_bytes()).await;
+                        }
+                        Fake::CutThenDoorLost(_) | Fake::CutThenNoTunnel(_) if first_request => {
+                            let _ = sock.write_all(cut_in_stream(OLD_CUT_EVENT).as_bytes()).await;
+                        }
+                        Fake::CutThenDoorLost(_) if nth == 2 => {
+                            let _ = sock.write_all(door_lost.as_bytes()).await;
+                        }
+                        Fake::DoorLostAlways => {
+                            let _ = sock.write_all(door_lost.as_bytes()).await;
+                        }
+                        Fake::CutInStreamFirst(text) | Fake::CutThenDoorLost(text) | Fake::CutThenNoTunnel(text) => {
+                            let _ = sock.write_all(whole_answer(text).as_bytes()).await;
+                        }
                         Fake::FailsFirst(_) if first_request => {
                             let body = r#"{"error":{"code":"backend_unreachable","message":"read tcp 172.18.0.1:45704->172.18.0.2:8000: read: connection reset by peer","type":"node_agent_proxy_error"}}"#;
                             let reply = format!("HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
@@ -2187,13 +2465,22 @@ mod tests {
     }
 
     /// Short windows so the tests run in a fraction of a second.
-    const FAST: Timeouts =
-        Timeouts { header: Duration::from_millis(250), first_token: Duration::from_millis(250), idle: Duration::from_millis(250) };
+    /// Every stall counts, however short the window.
+    const FAST: Timeouts = Timeouts {
+        header: Duration::from_millis(250),
+        first_token: Duration::from_millis(250),
+        idle: Duration::from_millis(250),
+        stall_counts_from: Duration::ZERO,
+    };
 
     /// For a test that asserts something happens well BEFORE a window: long
     /// enough that "waited the window" and "a loaded box" cannot overlap.
-    const BUSY_WINDOW: Timeouts =
-        Timeouts { header: Duration::from_secs(5), first_token: Duration::from_secs(5), idle: Duration::from_secs(5) };
+    const BUSY_WINDOW: Timeouts = Timeouts {
+        header: Duration::from_secs(5),
+        first_token: Duration::from_secs(5),
+        idle: Duration::from_secs(5),
+        stall_counts_from: Duration::ZERO,
+    };
 
     type Alerts = Arc<Mutex<Vec<(String, String)>>>;
 
@@ -2228,6 +2515,7 @@ mod tests {
                 sink.lock().unwrap().push((url, detail));
                 Box::pin(async {})
             },
+            BackendText::Quote,
         )
         .await;
         (r, alerts)
@@ -2292,6 +2580,16 @@ mod tests {
         assert_eq!(r.err().unwrap().status, StatusCode::BAD_GATEWAY);
     }
 
+    /// A decision call never quotes what a backend said; the callers that
+    /// always did still do.
+    #[test]
+    fn only_a_decision_call_withholds_the_backends_text() {
+        assert_eq!(BackendText::for_source(crate::routes::decisions::SOURCE).shown("words"), WITHHELD);
+        for s in ["external", "v1", "api", "batch"] {
+            assert_eq!(BackendText::for_source(s).shown("words"), "words", "{s}");
+        }
+    }
+
     #[test]
     fn a_busy_reply_is_a_503_that_names_backend_busy() {
         assert!(is_busy_reply(503, r#"{"error":{"code":"backend_busy","message":"m"}}"#));
@@ -2324,6 +2622,40 @@ mod tests {
             assert!(detail.contains("no token") || detail.contains("no response"), "{detail}");
             assert!(detail.contains("noo cluster restart-backends node-a noo-vllm"), "names the node and container: {detail}");
         }
+    }
+
+    /// Silence in a first-token window shorter than `stall_counts_from` moves
+    /// this call on and nothing more: no demotion, no alert. A window of just
+    /// that length counts, as does any other failure in a short one.
+    #[tokio::test]
+    async fn a_short_windows_silence_moves_only_this_call_on() {
+        let short = Timeouts { stall_counts_from: FAST.first_token + Duration::from_millis(1), ..FAST };
+        let enough = Timeouts { stall_counts_from: FAST.first_token, ..FAST };
+        for (name, first, window, counts) in [
+            ("silent, short", Fake::Silent, short, false),
+            ("headers only, short", Fake::HeadersOnly, short, false),
+            ("silent, long enough", Fake::Silent, enough, true),
+            ("headers only, long enough", Fake::HeadersOnly, enough, true),
+            ("stopped mid-answer, short", Fake::DiesMidAnswer, short, true),
+        ] {
+            let quiet = fake_backend(first).await;
+            let healthy = fake_backend(Fake::Answer("from the second")).await;
+            let cands = [cand("node-a", "vllm", "m1", &quiet.url), cand("node-b", "ollama", "m2", &healthy.url)];
+            let (r, alerts) = run(&cands, false, window).await;
+            assert_eq!(json_of(r).0, 1, "{name}: the second candidate answered");
+            assert_eq!(quiet.seen.lock().unwrap().len(), 1, "{name}: asked once in this call");
+            assert_eq!(classes::recently_stalled(&quiet.url, "vllm"), counts, "{name}: demoted");
+            assert_eq!(alerts.lock().unwrap().len(), usize::from(counts), "{name}: alerts");
+        }
+        // A backend that failed outright is reported whatever the window.
+        let down = fake_backend(Fake::FailsFirst("never")).await;
+        let healthy = fake_backend(Fake::Answer("from the second")).await;
+        let (r, alerts) = run(&[cand("node-a", "vllm", "m1", &down.url), cand("node-b", "ollama", "m2", &healthy.url)], false, short).await;
+        assert_eq!(json_of(r).0, 1);
+        assert_eq!(alerts.lock().unwrap().len(), 1);
+        // The chat routes' own window is well past the limit.
+        assert_eq!(Timeouts::PRODUCTION.stall_counts_from, Duration::from_secs(5));
+        assert!(Timeouts::PRODUCTION.first_token >= Timeouts::PRODUCTION.stall_counts_from);
     }
 
     /// 2026-10-19: every external chat to node-mac (the only live chat-default
@@ -2508,6 +2840,230 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1), "no wait with somewhere else to go: {:?}", t0.elapsed());
     }
 
+    /// The only node cuts the call after its head went out and says it is
+    /// restarting: its `retry_after` is waited, not the retry rule's 100 ms,
+    /// and the call is answered.
+    #[tokio::test]
+    async fn a_call_cut_in_its_stream_by_a_restart_is_waited_out_and_answers() {
+        let node_a = fake_backend(Fake::CutInStreamFirst("hi")).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100))).await;
+        let (index, data) = json_of(r);
+        assert_eq!(index, 0);
+        assert_eq!(data.pointer("/choices/0/message/content").and_then(Value::as_str), Some("hi"));
+        assert!(t0.elapsed() >= Duration::from_secs(1), "the event's retry_after was waited, not the rule's 100 ms: {:?}", t0.elapsed());
+        assert_eq!(node_a.seen.lock().unwrap().len(), 2, "sent once more, not more");
+    }
+
+    #[tokio::test]
+    async fn a_call_cut_in_its_stream_with_another_candidate_fails_over_at_once() {
+        let node_a = fake_backend(Fake::CutInStreamFirst("never")).await;
+        let node_b = fake_backend(Fake::Answer("other")).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(
+            &[cand("node-a", "ollama", "m", &node_a.url), cand("node-b", "ollama", "m", &node_b.url)],
+            false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100)),
+        )
+        .await;
+        assert_eq!(json_of(r).0, 1);
+        assert!(t0.elapsed() < Duration::from_secs(1), "no wait with somewhere else to go: {:?}", t0.elapsed());
+        assert_eq!(node_a.seen.lock().unwrap().len(), 1, "not sent to the restarting node again");
+    }
+
+    /// Not interactive: no wait, and the caller gets the 503 with the time
+    /// the event gave, as for a refusal.
+    #[tokio::test]
+    async fn without_the_rule_a_call_cut_in_its_stream_is_a_503_naming_the_wait() {
+        let node_a = fake_backend(Fake::CutInStreamFirst("never")).await;
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(20), None).await;
+        let e = r.err().expect("no wait without the rule");
+        assert_eq!((e.status, e.kind, e.retry_after), (StatusCode::SERVICE_UNAVAILABLE, crate::node_restart::CODE, Some(1)));
+        assert_eq!(node_a.seen.lock().unwrap().len(), 1);
+    }
+
+    /// An agent that predates the event says nothing of a restart. The marked
+    /// call it cut, and a connect refused right after, say it: one wait, and
+    /// the call is answered.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cut_call_whose_node_then_refuses_connects_is_waited_out_once() {
+        let calls = old_cuts().map(|cut| async move {
+            let node_a = stopping_node(cut.clone(), Some(Duration::from_secs(3))).await;
+            let t0 = Instant::now();
+            let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(25), Some(Duration::from_millis(100))).await;
+            let took = t0.elapsed();
+            let data = r.map(|ok| json_of(Ok(ok)).1).unwrap_or_else(|e| panic!("{cut}: {} {}", e.status, e.detail));
+            assert_eq!(data.pointer("/choices/0/message/content").and_then(Value::as_str), Some("back"), "{cut}");
+            assert!(took >= crate::node_restart::DEFAULT_WAIT && took < crate::node_restart::DEFAULT_WAIT * 2, "one wait: {took:?} for {cut}");
+            let heads = node_a.heads.lock().unwrap();
+            assert_eq!(heads.len(), 2, "the cut call and the answered one: {cut}");
+            assert!(heads.iter().all(|h| h.contains("x-noo-resend: whole")), "{cut}");
+        });
+        futures::future::join_all(calls).await;
+    }
+
+    /// The same through the tunnel door: the attempt after the cut finds the
+    /// tunnel lost before a head, or already gone.
+    #[tokio::test]
+    async fn a_cut_call_whose_tunnel_is_then_lost_is_waited_out_once() {
+        let calls = [Fake::CutThenDoorLost("hi"), Fake::CutThenNoTunnel("hi")].map(|mode| async move {
+            let node_a = fake_backend(mode).await;
+            let t0 = Instant::now();
+            let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(25), Some(Duration::from_millis(100))).await;
+            let (_, data) = json_of(r);
+            assert_eq!(data.pointer("/choices/0/message/content").and_then(Value::as_str), Some("hi"));
+            assert!(t0.elapsed() >= crate::node_restart::DEFAULT_WAIT, "{:?}", t0.elapsed());
+            assert_eq!(node_a.seen.lock().unwrap().len(), 3);
+        });
+        futures::future::join_all(calls).await;
+    }
+
+    /// The cut is remembered for the node that made it only: the next
+    /// candidate refusing connects is a node that is down.
+    #[tokio::test]
+    async fn a_cut_by_one_node_says_nothing_of_another() {
+        let node_a = fake_backend(Fake::CutAlways).await;
+        // Bound, never listening: a connect is refused.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let down = format!("http://{}", held.local_addr().unwrap());
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(
+            &[cand("node-a", "ollama", "m", &node_a.url), cand("node-b", "ollama", "m", &down)],
+            false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100)),
+        )
+        .await;
+        assert_eq!(r.err().expect("neither answers").status, StatusCode::BAD_GATEWAY);
+        assert_eq!(node_a.seen.lock().unwrap().len(), 2, "cut on its last attempt, right before node-b's");
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+    }
+
+    /// An answer that stopped with its connection open is a stall, not a cut:
+    /// the refused connect after it is not read as a restart.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stalled_answer_and_then_a_refused_connect_is_not_waited() {
+        let held = bound("127.0.0.1:0".parse().unwrap());
+        let addr = held.local_addr().unwrap();
+        let listener = bound(addr).listen(16).unwrap();
+        tokio::spawn(async move {
+            let _held = held;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            read_request(&mut sock).await;
+            drop(listener);
+            let token = chunk(&sse(json!({"id":"c","choices":[{"index":0,"delta":{"content":"half "}}]})));
+            let _ = sock.write_all(SSE_HEAD.as_bytes()).await;
+            let _ = sock.write_all(&token).await;
+            std::future::pending::<()>().await;
+        });
+        let url = format!("http://{addr}");
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &url)], false, FAST, Duration::from_secs(20), Some(Duration::from_millis(100))).await;
+        let e = r.err().expect("the node is gone");
+        assert!(e.detail.contains("unreachable"), "the last attempt was the refused connect: {}", e.detail);
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+    }
+
+    /// A node that said how long and is not back by then: its refused connect
+    /// is still that restart, waited out once more.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_restart_longer_than_its_retry_after_is_waited_once_more() {
+        let node_a = stopping_node(cut_in_stream(RESTARTING_EVENT), Some(Duration::from_secs(3))).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(25), Some(Duration::from_millis(100))).await;
+        let (_, data) = json_of(r);
+        assert_eq!(data.pointer("/choices/0/message/content").and_then(Value::as_str), Some("back"));
+        assert!(t0.elapsed() >= Duration::from_secs(1) + crate::node_restart::DEFAULT_WAIT, "{:?}", t0.elapsed());
+    }
+
+    /// With somewhere else to go the refused connect fails over at once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cut_call_whose_node_then_refuses_connects_fails_over_at_once() {
+        let [cut, ..] = old_cuts();
+        let node_a = stopping_node(cut, None).await;
+        let node_b = fake_backend(Fake::Answer("other")).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(
+            &[cand("node-a", "ollama", "m", &node_a.url), cand("node-b", "ollama", "m", &node_b.url)],
+            false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100)),
+        )
+        .await;
+        assert_eq!(json_of(r).0, 1);
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+    }
+
+    /// The node never comes back: the call fails after the one wait, well
+    /// inside the bound, and its place among the node's waiters is free.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cut_call_whose_node_never_returns_fails_within_the_bound_and_frees_its_place() {
+        let [cut, ..] = old_cuts();
+        let node_a = stopping_node(cut, None).await;
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(120), Some(Duration::from_millis(100))).await;
+        let took = t0.elapsed();
+        let e = r.err().expect("the node is gone");
+        assert_eq!((e.status, e.kind), (StatusCode::BAD_GATEWAY, "backend_unavailable"), "{}", e.detail);
+        assert!(took >= crate::node_restart::DEFAULT_WAIT && took < crate::node_restart::DEFAULT_WAIT * 2, "one wait, not more: {took:?}");
+        let places: Vec<_> = (0..crate::node_restart::MAX_WAITERS_PER_NODE).filter_map(|_| crate::node_restart::try_wait(&node_a.url)).collect();
+        assert_eq!(places.len(), crate::node_restart::MAX_WAITERS_PER_NODE, "every place is free again");
+    }
+
+    /// The bound on a node's waiters holds for this wait too: with no place
+    /// left the call fails at once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cut_call_with_no_place_to_wait_fails_at_once() {
+        let [cut, ..] = old_cuts();
+        let node_a = stopping_node(cut, None).await;
+        let _places: Vec<_> = (0..crate::node_restart::MAX_WAITERS_PER_NODE).filter_map(|_| crate::node_restart::try_wait(&node_a.url)).collect();
+        let t0 = Instant::now();
+        let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", &node_a.url)], false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100))).await;
+        assert_eq!(r.err().expect("the node is gone").status, StatusCode::BAD_GATEWAY);
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+    }
+
+    /// A node nothing was ever read from is down, not restarting: a refused
+    /// connect and the door's pre-head loss get the rule's one retry only.
+    #[tokio::test]
+    async fn a_call_that_never_got_a_head_is_not_waited() {
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let refused = format!("http://{}", held.local_addr().unwrap());
+        let door = fake_backend(Fake::DoorLostAlways).await;
+        for url in [&refused, &door.url] {
+            let t0 = Instant::now();
+            let (r, _) = run_until_with_retry(&[cand("node-a", "ollama", "m", url)], false, BUSY_WINDOW, Duration::from_secs(20), Some(Duration::from_millis(100))).await;
+            assert_eq!(r.err().expect("the node is down").status, StatusCode::BAD_GATEWAY);
+            assert!(t0.elapsed() < Duration::from_secs(3), "no wait for {url}: {:?}", t0.elapsed());
+        }
+        assert_eq!(door.seen.lock().unwrap().len(), 2, "the one retry, no more");
+    }
+
+    /// A call that is not marked (`n > 1`: a plain JSON answer) is not one an
+    /// agent's stop cuts at once: its short body and a refused connect are not
+    /// read as a restart.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unmarked_call_cut_part_way_is_not_waited() {
+        let node_a = stopping_node("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 400\r\n\r\n{\"id\":".into(), None).await;
+        let client = reqwest::Client::new();
+        let t0 = Instant::now();
+        let r = failover_core(
+            &client, "chat-default", &[cand("node-a", "vllm", "m", &node_a.url)], false, BUSY_WINDOW,
+            Instant::now() + Duration::from_secs(20), Some(Duration::from_millis(100)),
+            |c| (CHAT_PATH.to_string(), json!({"model": c.model, "n": 2, "messages": [{"role":"user","content":"hi"}]})),
+            |_, _| Box::pin(async {}),
+            BackendText::Quote,
+        )
+        .await;
+        assert_eq!(r.err().expect("the node is gone").status, StatusCode::BAD_GATEWAY);
+        assert!(t0.elapsed() < Duration::from_secs(3), "no wait: {:?}", t0.elapsed());
+        assert!(node_a.heads.lock().unwrap().iter().all(|h| !h.contains("x-noo-resend")));
+    }
+
     /// Not interactive (no retry rule: a batch source, a strict pin): no
     /// wait. The caller gets the node's 503 with the Retry-After it gave.
     #[tokio::test]
@@ -2546,6 +3102,7 @@ mod tests {
             Instant::now() + Duration::from_secs(20), Some(Duration::from_millis(100)),
             |c| (CHAT_PATH.to_string(), json!({"model": c.model, "n": 2, "messages": [{"role":"user","content":"hi"}]})),
             |_, _| Box::pin(async {}),
+            BackendText::Quote,
         )
         .await;
         let (_, data) = json_of(r);
@@ -2719,7 +3276,7 @@ mod num_ctx_tests {
         let f = crate::test_src::fn_body(&code, "pub async fn send_with_failover_pinned");
         let ask = f.find("crate::chat_context::num_ctx_for_node(state, &c.node_id, &c.backend, &c.model).await").expect("resolves per candidate");
         let stamp = f.find("with_num_ctx(&path, &mut body, n);").expect("stamps the built body");
-        let core = f.find("failover_core(&client, class, candidates, stream, Timeouts::PRODUCTION, deadline, retry_first, build,").expect("hands the wrapped builder over");
+        let core = f.find("failover_core(&client, class, candidates, stream, timeouts, deadline, retry_first, build,").expect("hands the wrapped builder over");
         assert!(ask < stamp && stamp < core, "{f}");
     }
 }

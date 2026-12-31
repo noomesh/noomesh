@@ -1596,6 +1596,17 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "decision_model",
+        name: "decision model",
+        scope: Scope::Controller,
+        verdicts: &[Verdict::Warn],
+        meaning: "Whether a model placed with role `decision` is serving (`decision.placement` of `GET /api/external/capabilities`): a placed one that is not serving is a WARN naming the node; none placed is OK (placing one is optional), and a chat model then answers decision calls, labelled `served.fallback: true`.",
+        clears: "Wait for a placed model to load or its GPU to come free, or check its node with `noo cluster logs <node>`.",
+        findings: &[],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "removed_engine_placement",
         name: "unsupported engine",
         scope: Scope::Node,

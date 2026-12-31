@@ -5,12 +5,13 @@
 
 A mutant is a branch whose ONE commit removes or breaks a check on top of a
 fix (its parent). It is proven when a test fails on it while the same tests
-pass on its parent. Verdicts, as ops/batch/noo-batch.sh prints them:
+pass on its parent. Verdicts: the value in verdict.json (the words
+ops/batch/noo-batch.sh prints), then what a person reads (LABELS):
 
-  red       a test FAILED on the mutant and the parent was green: caught
-  green     every test passed on the mutant: SURVIVED, nothing caught it
-  error     the mutant did not build, or no test ran: proves nothing
-  base-red  the parent itself failed (or ran no test): NO VERDICT
+  red       ✅ caught: a test FAILED on the mutant and the parent was green
+  green     ❌ SURVIVED (no test failed): nothing caught it
+  error     ⚠️ error: the mutant did not build or run a test, proves nothing
+  base-red  ⛔ base-red: the tests already fail without the mutation
 
 The workflow runs this file from its OWN commit (a sparse checkout of the
 workflow ref), never from the mutant's tree, so a mutant cannot change how its
@@ -25,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 LANES = ("gateway-rust", "noo-cli", "node-agent-go", "python")
@@ -42,6 +44,15 @@ PUSH_BRANCH_RE = re.compile(r"^wt/[A-Za-z0-9._-]+-(mut|mutant)-[A-Za-z0-9._-]+$"
 JUDGE_PATHS = (".github/",)
 JUDGE_FILES = ("scripts/ci-mutants.py",)
 MAX_MUTANTS = 32
+# How each verdict value reads in the logs and the summary.
+LABELS = {
+    "red": "✅ caught",
+    "green": "❌ SURVIVED (no test failed)",
+    "error": "⚠️ error (did not build or run)",
+    "base-red": "⛔ base-red (tests already fail without the mutation)",
+}
+INTRO = ("A mutant is this branch's code with one protection removed on purpose. "
+         "Caught = a test failed, as intended.")
 
 
 class Refused(Exception):
@@ -346,12 +357,18 @@ def run_phase(phase: str, lanes: list[str], filters: list[str], addon_manifest: 
         log_path = logdir / f"{phase}-{lane}.log"
         with open(log_path, "w") as log:
             for cwd, argv, extra, kind in lane_commands(lane, filters, addon_manifest):
-                print(f"::group::{phase} {lane}: {' '.join(argv)[:200]}", flush=True)
+                title = "expected failure output" if phase == "mutant" else phase
+                print(f"::group::{title}: {lane}: {' '.join(argv)[:200]}", flush=True)
                 env = {**os.environ, **extra}
                 p = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                    errors="replace")
                 text = strip_ansi(p.stdout)
+                # A test's output may hold `::error::` lines: shown as text, never
+                # read by the runner (which would annotate a run that is fine).
+                token = uuid.uuid4().hex
+                print(f"::stop-commands::{token}")
                 sys.stdout.write(text[-20000:])
+                print(f"\n::{token}::")
                 print("::endgroup::", flush=True)
                 log.write(text)
                 r, f, n = TALLY[kind](text)
@@ -390,7 +407,7 @@ def judge(base: dict | None, mutant: dict | None) -> tuple[str, str]:
         lanes = ", ".join(lane for lane, st in states.items() if st == "error")
         return "error", f"NO TEST FAILED: {lanes} did not build or ran no test; this proves nothing"
     ran = sum(r["ran"] for r in mutant["lanes"].values())
-    return "green", f"SURVIVED: {ran} tests passed, none caught this change"
+    return "green", f"{ran} tests passed, none caught this change"
 
 
 def env_list(name: str, check) -> list[str]:
@@ -428,9 +445,9 @@ def cmd_judge() -> int:
     sha = os.environ.get("SHA", "?")[:8]
     if not (valid_branch(branch) and re.match(r"^[0-9a-f]{1,8}$", sha)):
         raise Refused("BRANCH/SHA")
-    line = f"  {branch} {sha} {verdict}  {detail}"
-    print(line)
-    (out / "verdict.json").write_text(json.dumps({"branch": branch, "sha": sha, "verdict": verdict, "detail": detail}))
+    print(f"  {branch} {sha} {LABELS[verdict]}  {detail}")
+    (out / "verdict.json").write_text(json.dumps(
+        {"branch": branch, "sha": sha, "verdict": verdict, "label": LABELS[verdict], "detail": detail}))
     return 0 if verdict == "red" else 1
 
 
@@ -439,18 +456,17 @@ def cmd_summary(results_dir: str) -> int:
     rows = []
     for p in sorted(Path(results_dir).rglob("verdict.json")):
         rows.append(json.loads(p.read_text()))
-    lines = ["| mutant | sha | verdict | detail |", "|---|---|---|---|"]
-    icon = {"red": "🔴 red (caught)", "green": "🟢 green (SURVIVED)", "error": "⚠️ error", "base-red": "⛔ base-red"}
+    lines = [INTRO, "", "| mutant | sha | verdict | detail |", "|---|---|---|---|"]
     for r in rows:
         detail = r["detail"].replace("|", "\\|")
-        lines.append(f"| `{r['branch']}` | `{r['sha']}` | {icon.get(r['verdict'], r['verdict'])} | {detail} |")
+        lines.append(f"| `{r['branch']}` | `{r['sha']}` | {LABELS.get(r['verdict'], r['verdict'])} | {detail} |")
     caught = sum(r["verdict"] == "red" for r in rows)
     lines.append("")
     lines.append(f"**{caught} of {expected} caught.**" + ("" if len(rows) == expected else
                  f" {expected - len(rows)} mutant(s) reported no result (their job did not finish)."))
     lines.append("")
     lines.append("```")
-    lines += [f"  {r['branch']} {r['sha']} {r['verdict']}  {r['detail']}" for r in rows]
+    lines += [f"  {r['branch']} {r['sha']} {LABELS.get(r['verdict'], r['verdict'])}  {r['detail']}" for r in rows]
     lines.append("```")
     text = "\n".join(lines) + "\n"
     print(text)

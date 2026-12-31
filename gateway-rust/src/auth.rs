@@ -620,11 +620,16 @@ pub(crate) fn addon_consumer(claims: &Claims, is_inference_surface: bool) -> Opt
 }
 
 /// The service-key scope an account route's inference kind needs, or `None`
-/// for a route that runs no inference. `/api/inference*` (turns, streams,
-/// batches), a submitted inference job and a created task all run chat turns.
+/// for a route that runs no inference. `/api/inference/decisions` answers
+/// decisions and asks for that kind alone. The rest of `/api/inference*`
+/// (turns, streams, batches), a submitted inference job and a created task all
+/// run chat turns.
 /// The embeddings, rerank and classify kinds have no account route: they are
 /// served on the inference surface, whose handlers ask for their scope.
 fn account_inference_scope(method: &axum::http::Method, path: &str) -> Option<&'static str> {
+    if path == "/api/inference/decisions" {
+        return Some("decision");
+    }
     if path == "/api/inference" || path.starts_with("/api/inference/") {
         return Some("chat");
     }
@@ -3654,6 +3659,7 @@ pub async fn require_any_auth(
             // the key. The tier gate below knows no kinds.
             if let Some(scope) = addon_token_lacks(&claims.sub, &claims.scopes, account_inference_scope(request.method(), &path)) {
                 tracing::warn!(sub = %claims.sub, %scope, %path, "add-on token refused: lacks the scope this inference route needs");
+                state.metrics.decisions.lacked(scope);
                 return Ok(direct_key_forbidden(scope));
             }
             // App-layer RBAC: User-tier callers see everything (GET) but can
@@ -4270,11 +4276,26 @@ mod tests {
         }
     }
 
-    /// The kinds with no account route: the consumer an exchanged token is on
-    /// the inference surface holds exactly its key's kind.
+    /// The decision route asks for `decision`, not for `chat`: neither kind
+    /// opens the other, and a person's session needs neither.
+    #[test]
+    fn an_addon_token_without_decision_is_refused_on_the_account_route() {
+        use axum::http::Method;
+        let path = "/api/inference/decisions";
+        assert_eq!(lacks(ADDON, &["chat", "embeddings", "rerank", "classify"], Method::POST, path), Some("decision"));
+        assert_eq!(lacks(ADDON, &["decision"], Method::POST, path), None);
+        assert!(super::scope_allows(&addon_claims(ADDON, &["decision"]), &Method::POST, path), "the tier gate lets it through");
+        assert_eq!(lacks("alice", &["read"], Method::POST, path), None);
+        for chat in ["/api/inference", "/api/inference/chat", "/api/inference/stream", "/api/inference/batches", "/api/inference/decisions/x"] {
+            assert_eq!(lacks(ADDON, &["decision"], Method::POST, chat), Some("chat"), "{chat}");
+        }
+    }
+
+    /// The consumer an exchanged token is on the inference surface holds
+    /// exactly its key's kind.
     fn holds_only(kind: &str) {
         let c = super::addon_consumer(&addon_claims(ADDON, &[kind]), true).expect("a consumer");
-        for k in ["chat", "embeddings", "rerank", "classify"] {
+        for k in ["chat", "embeddings", "rerank", "classify", "decision"] {
             assert_eq!(c.has_scope(k), k == kind, "a {kind} token on the {k} kind");
         }
     }
@@ -4294,6 +4315,11 @@ mod tests {
         holds_only("classify");
     }
 
+    #[test]
+    fn a_decision_token_opens_decision_only() {
+        holds_only("decision");
+    }
+
     /// The middleware asks for the kind before the tier gate, and refuses a
     /// key of a disabled account before its quota at both inline doors (the
     /// direct-key door asks inside `direct_key_admission`).
@@ -4304,7 +4330,8 @@ mod tests {
         let kind = body
             .find("addon_token_lacks(&claims.sub, &claims.scopes, account_inference_scope(request.method(), &path))")
             .expect("the inference kind is not asked for");
-        assert!(body[kind..].contains("return Ok(direct_key_forbidden(scope));"));
+        let refused = body[kind..].find("return Ok(direct_key_forbidden(scope));").expect("refuses it");
+        assert!(body[kind..kind + refused].contains("state.metrics.decisions.lacked(scope);"), "the refusal is not counted");
         let tier = body.find("if !scope_allows(&claims, request.method(), &path)").expect("the tier gate");
         assert!(kind < tier, "the kind is asked before the tier gate");
         let exchange = body.find("exchange_scope_for(&path, request.method())").expect("the exchange doors");

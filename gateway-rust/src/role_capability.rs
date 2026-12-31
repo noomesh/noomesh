@@ -46,8 +46,9 @@ pub struct PlacementFact {
     pub desired_state: String,
 }
 
-/// The roles routing reads. Anything else in the vocabulary (chat, harness) is
-/// derived and displayed identically; only these gate a mesh capability.
+/// The roles a mesh capability gates. Anything else in the vocabulary (chat,
+/// decision, harness) is derived and displayed identically; the class table
+/// and `coordinator::classes::decision_pool` route those.
 pub fn role_for_capability(capability: &str) -> Option<&'static str> {
     match capability {
         "embed" => Some("embed"),
