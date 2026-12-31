@@ -1121,6 +1121,7 @@ async fn chat_completions(
 async fn typed_inference(
     State(state): State<Arc<AppState>>,
     Extension(consumer): Extension<Consumer>,
+    requester: Option<Extension<crate::auth::RequesterCtx>>,
     Json(body): Json<Value>,
 ) -> Response {
     let started = Instant::now();
@@ -1174,7 +1175,7 @@ async fn typed_inference(
             }
         }
         "decision" => {
-            if !consumer.has_scope("decision") {
+            if !crate::mcp_tool_access::may_decide(Some(&consumer), requester.as_deref()) {
                 return forbidden(&state, &consumer, EP, "decision", started);
             }
             super::decisions::typed(&state, &consumer, EP, input, started).await
