@@ -8756,7 +8756,7 @@ export interface paths {
         };
         /**
          * List service-key scopes
-         * @description [native] Every word a service key may be issued with and the route each opens, derived from the issuer's own tables: `plain` (SERVICE_KEY_SCOPES, the default for a key issued without scopes), `control` (auth::CONTROL_SCOPE_ROUTES, never a default), `config` (`config:<section>` opens `PUT /api/config/<section>`; `gated_sections` are never issuable) and `operator_only`. `noo security service-key provision` reads it to show an add-on's declared grant before minting and to refuse a word the issuer would reject. Operator only.
+         * @description [native] Every word a service key may be issued with and the route each opens, derived from the issuer's own tables: `plain` (SERVICE_KEY_SCOPES; `default` says whether a key issued without scopes gets the word), `control` (auth::CONTROL_SCOPE_ROUTES, never a default), `config` (`config:<section>` opens `PUT /api/config/<section>`; `gated_sections` are never issuable) and `operator_only`. `noo security service-key provision` reads it to show an add-on's declared grant before minting and to refuse a word the issuer would reject. Operator only.
          */
         get: operations["security_service_key_scopes"];
         put?: never;
@@ -11737,6 +11737,46 @@ export interface paths {
          * @description [native] Revoke the one key with this row id (`id` in the key list), whatever its name. It is how a key whose stored name no path carries (`self`, `.`, `..`) is removed.
          */
         post: operations["service_key_revoke_by_id"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/external/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create decisions
+         * @description [native] Choose one of the caller's listed options for each item (service key, scope `decision`): 1 to 64 items, one rule, 2 to 20 options. Every answer is a listed option; an item without one carries its own error (`invalid_choice`, `context_too_small`, `deadline` or `backend_error`) and the call still answers 200.
+         */
+        post: operations["decisions_external"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/inference/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create decisions
+         * @description [native] Choose one of the caller's listed options for each item (User tier and up): 1 to 64 items, one rule, 2 to 20 options. Every answer is a listed option; an item without one carries its own error (`invalid_choice`, `context_too_small`, `deadline` or `backend_error`) and the call still answers 200.
+         */
+        post: operations["decisions_user"];
         delete?: never;
         options?: never;
         head?: never;
@@ -28400,6 +28440,62 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    decisions_external: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    decisions_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
             };
         };
     };

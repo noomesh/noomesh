@@ -66,11 +66,12 @@ the gateway refuses JWTs rather than accepting the well-known default. The
 4. **A service key**, on `/v1/*` and
    `/api/external/*` only, with an optional per-minute quota
    (`429` + `Retry-After` when exceeded). An inference route requires the scope
-   for its kind (`chat`, `embeddings`, `rerank`, `classify`), else `403`. The
-   token an add-on gets for its key carries the key's scopes, and needs `chat`
-   on the account routes that run a chat turn too: `/api/inference*`,
-   `POST /api/jobs/submit`, `POST /api/tasks` and a `/ws/coordinator` ticket. A
-   key bound to a disabled account is refused `403`.
+   for its kind (`chat`, `embeddings`, `rerank`, `classify`, `decision`), else
+   `403`. The token an add-on gets for its key carries the key's scopes, and
+   needs `chat` on the account routes that run a chat turn too:
+   `/api/inference*`, `POST /api/jobs/submit`, `POST /api/tasks` and a
+   `/ws/coordinator` ticket. `POST /api/inference/decisions` needs `decision`
+   instead. A key bound to a disabled account is refused `403`.
 
 Public, no credential: `/auth/*`, `/api/auth/*`, `/assets/*`,
 `/.well-known/*`, `/`, `/dashboard`, `/kiosk`, `/kiosk.html`,
@@ -265,6 +266,7 @@ add-on service key with the `metrics` scope; at most 256 series per source,
 | GET | `/api/tags`, `/api/version` | Ollama-compatible discovery so Ollama clients can point at the gateway |
 | POST | `/api/tasks/inference` | submit inference as a scheduler job |
 | POST | `/api/external/chat/completions`, `/api/external/inference`, `/api/external/embeddings`, `/api/external/rerank`, `/api/external/classify` | the service-key surface for external consumers; `chat/completions` (and `inference` with `kind: chat`) is the same class-routed path as `/v1/chat/completions` and honours `model` the same way. On `embeddings` (and `inference` with `kind: embedding`), `model` names an **embedding space** (`knowledge` when absent or `default`; a space's model name also selects it); an unknown one is 400 naming the spaces, never another model's vectors. `capabilities.embedding.spaces` lists them. On `rerank`, `model` is a preference: rerankers serving it go first, every other reranker after, then the LLM reranker; the answer's `noo` block says `served_by`, `model`, `fallback` and `requested_model` |
+| POST | `/api/external/decisions`, `/api/inference/decisions` | one of the caller's listed options per item ([Decisions](#decisions-routesdecisionsrs)); also `POST /api/external/inference` with `kind: decision` |
 | GET | `/api/external/models`, `/api/external/capabilities`, `/api/external/usage` | the catalogue (same handler as `/v1/models`), what a consumer may call (`chat.models` and `classify.models` list the same ids), and its metered usage |
 | GET, PUT, DELETE | `/api/cluster/model-classes`, `/api/cluster/model-classes/{class}` | operator: the live class table with every candidate's placement and health; declare / forget a class (`noo cluster class`) |
 | PUT, DELETE | `/api/cluster/model-aliases/{alias}` | operator: point one alias (a purpose such as `knowledge`) at a class or served model `{class}`, tried first with the mesh behind it; a target nothing serves is accepted with a `note`; an alias may not hide a class or model of the same name (409). DELETE puts a purpose back on `chat-default` (`noo cluster prefer`) |
@@ -763,7 +765,7 @@ capped at 200 000 characters a turn. It is not the answer, which arrives as
 | POST | `/api/cluster/nodes/{node_id}/fit` | read-only memory-fit verdict for the node's placements, optionally with one more (`{"with": {backend, model, role, env, target, model_size_bytes}}`), one budget per pool (`budgets`: gpu and cpu) (`noo cluster fit`) |
 | POST | `/api/cluster/nodes/{node_id}/restart-agent`, `/pull`, `/clean` | agent operations, forwarded to `:8081` |
 | GET | `/api/cluster/backends`, `/api/cluster/gpu-metrics` | running backends; live GPU probe across nodes |
-| GET | `/api/cluster/engines` | operator: the engines the gateway knows, read-only: `{schema: 1, engines: [{name, placeable, removed, serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics, harness_probe_wire}]}`; a placement may name an engine with `placeable` and not `removed`. A field may be added without a new `schema`; `schema` changes only if a field's meaning does. `noo cluster place` reads it and uses a built-in list when it is absent |
+| GET | `/api/cluster/engines` | operator: the engines the gateway knows, read-only: `{schema: 1, engines: [{name, placeable, removed, serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics, harness_probe_wire, constrained_choice}]}` (`constrained_choice`: the engine can hold a chat answer to a JSON schema); a placement may name an engine with `placeable` and not `removed`. A field may be added without a new `schema`; `schema` changes only if a field's meaning does. `noo cluster place` reads it and uses a built-in list when it is absent |
 | POST | `/api/cluster/backends/start`, `/stop`, `/clear-cooldowns` | backend lifecycle; `start` (and `/api/models/pull`) take an engine kind, and a lane key is a 400 `backend_name_is_a_kind`: a lane starts and stops with its placement |
 | POST | `/api/cluster/suggest-placement` | hardware-fit recommendation |
 | POST | `/api/cluster/discover`, `/propose` (`proposed_by` is the authenticated caller; a body field of that name is ignored), `/proposals` (the list), `/proposals/decide`; GET `/proposals/{id}` | node discovery and the propose/approve enrollment flow (`enroll_now` and `proposals/{id}/retry` were removed; re-enroll with a new bootstrap token) |
@@ -1159,6 +1161,141 @@ instance that stopped reporting (30 s), the batch's queued and running items bec
 `failed` with `gateway_restarted` and `retry_safe: true`; finished items keep their
 results and the batch ends `partial`. Resuming a batch is a later slice.
 
+## Decisions (`routes/decisions.rs`)
+
+One call sends items, a rule and a short list of options. Each item comes back
+with exactly one of the listed options, or with an error of its own.
+
+| Lane | Path | Who |
+|---|---|---|
+| service key, scope `decision` | `POST /api/external/decisions` | the key |
+| service key, scope `decision` | `POST /api/external/inference` with `{"kind": "decision", "input": <the body below>}` | the key |
+| JWT, User tier and up | `POST /api/inference/decisions` | the account; an add-on's exchanged token needs `decision` |
+| MCP door | the tool `noo_decide`, which calls `POST /api/inference/decisions` | the account the key is bound to; on `/mcp/user` the key needs `decision` besides `mcp` ([MCP doors](#mcp-doors)) |
+
+```json
+{
+  "items": [{"id": "t-1", "text": "How do I export a report?"}],
+  "spec": {
+    "id": "ticket-triage@3",
+    "rule": "Decide what kind of ticket this is.",
+    "options": [
+      {"id": "question", "description": "Asks how something works"},
+      {"id": "feature", "description": "A request for something new"}
+    ]
+  },
+  "model": "decision", "reason": false, "timeout_s": 30
+}
+```
+
+`items` and `spec` (its `rule` and `options`) are required. `spec.id` is your
+own label and is returned as `spec_id`. `reason: true` adds one short sentence
+per answer. `escalate`, `questions`, `probabilities: true` and an item's `image`
+are `400 not_available`: they are not served.
+
+**Answer** (`200` once the call is accepted, results in the order sent):
+
+```json
+{
+  "results": [
+    {"id": "t-1", "state": "done", "choice": "question", "confidence": null,
+     "confidence_source": "none", "reason": null,
+     "served": {"model": "...", "class": "decision", "fallback": false}}
+  ],
+  "counts": {"total": 1, "done": 1, "failed": 0},
+  "spec_id": "ticket-triage@3",
+  "usage": {"prompt_tokens": 120, "completion_tokens": 8},
+  "elapsed_ms": 340
+}
+```
+
+A failed item has `state: failed`, `choice: null` and `error: {code, message,
+retry_safe}`, and never fails the call: `invalid_choice` (the reply was not a
+listed option; the next model was asked once), `context_too_small` (the item
+with its rule and options is longer than the context of every model asked: send
+a shorter one), `deadline` (`timeout_s` ran out) or `backend_error` (no model
+answered, or its server turned the request down). The code is that of the last
+model asked. `retry_safe` is true for `deadline`, and for `backend_error` unless
+the server turned the request down. `confidence` is always null today.
+
+**Which model.** `model` is a class, an alias or a served model. Absent, it is
+the purpose `decision`, asked in this order:
+
+1. the models placed for decisions that are serving (`noo cluster place <node>
+   <engine> <model> --role decision`, see
+   [Place a decision model](../cli/fleet.md#place-a-decision-model)):
+   `served.class` is `decision`, `served.fallback` false;
+2. with none serving, or none that could answer, a chat model: the one `noo
+   cluster prefer decision <model>` names (`served.fallback` false), else any
+   live one (`chat-default`, `served.fallback` true).
+
+A call that names a model or class gets that one first, then the placed decision
+models, then any live chat model; naming a placed decision model is asking for
+that placement. `served.fallback` is true whenever another model answered than
+was asked for. Only models of this mesh on an engine that can hold an answer to
+a JSON schema are asked (`constrained_choice` in `GET /api/cluster/engines`),
+never a cloud one.
+
+A model that is silent for a third of the time left (1 to 10 s) is left for the
+next one. After a silence of 5 s or more, later calls ask a placed decision model
+after the chat models for a while.
+
+**Limits**
+
+| Limit | Value | Code |
+|---|---|---|
+| the body | 1.5 MiB | `body_too_large` (`413`) |
+| items per call | 1 to 64 | `bad_count` |
+| options | 2 to 20 | `bad_count` |
+| one item's `text`, the `rule` | 16 KiB, 8 KiB | `too_large` (`413`) |
+| an item's `id`, `spec.id` and an option's `id`, a `description` | 128, 64, 500 characters | `too_large` (`413`) |
+| `model` | letters, digits and `.` `_` `-` `:` `/` `@` `+`, at most 200 | `bad_value`, `too_large` (`413`) |
+| `timeout_s` | 1 to 60 (default 30) | `bad_value` |
+
+One call is one request of the key's per-minute limit, whether it has 1 item or
+the maximum of 64. On `POST /api/external/inference` the limit is on `input`,
+and a body over 2 MiB is refused before its `kind` is read, with that route's
+general `413` and no `code`.
+
+An option's `id` may not be the letter another option is shown to the model
+under (`A` for the first, `B` for the second, and so on): `bad_value`.
+
+Other `400` codes: `bad_body`, `invalid_json`, `unknown_field`, `missing_field`,
+`duplicate_id`. An unknown `model` is answered by a live chat model of the mesh
+with `served.fallback: true`; it is `404 model_not_found` only on a mesh without
+a chat class table. `503` is `no_constrained_engine` (no live model of the class
+is on such an engine), `decision_disabled` (`inference.decision_slots` is `0`)
+or `backend_unavailable`, with `Retry-After` when the gateway knows how long to
+wait. The body of every one is `{"error": {message, type, code}}`. A key without
+the scope is `403` `service key lacks 'decision' scope`; a key gets `decision`
+only when it is issued or rotated with it by name.
+
+**Capacity.** At most `inference.decision_slots` items (default 4) are with a
+model at once per gateway process, all calls together; the wait for a slot
+counts against `timeout_s`. Items go to the chat models without chat admission
+and count toward those models' in-flight load.
+
+**What is recorded.** Usage per model call (source `decision`) and, on the
+service-key lane, one audit row per call: counts, token sums and codes. A call
+through an MCP door has that door's `mcp_tool_call` security-audit row instead
+(the key, the account and the tool, not the arguments), and its usage is the
+account's. Item text, the rule, option text and model replies are in no log
+line, audit row or error. The `noo_decision_*` metrics count calls, items and
+times by fixed labels only
+([monitoring](../operating/monitoring.md#the-gateway-metrics-endpoint)).
+
+`GET /api/external/capabilities` has a `decision` block: `available`, `state`
+(`ready`, `none` or `off`), `models`, `fallback` (would a call that names no
+model be answered by a fallback now), the item and option limits, and
+`escalate`, `image`, `questions` and `probabilities`, all false. Its `placement`
+says whether a model placed for decisions serves: `state` is `ready`,
+`not_serving` (placed, and none can be asked now), `none` or `unknown`, with a
+`reason` naming the nodes when it is not `ready`. A service key without the
+`decision` scope, unless its account is an operator or above, reads how many
+nodes instead of their names, and `models` without the models placed for
+decisions. `noo cluster verify`'s
+`decision model` row reads it: none placed is OK, `not_serving` a warning.
+
 ## Memory and conversations (`routes/memory.rs`)
 
 | Method | Path | Purpose |
@@ -1396,6 +1533,18 @@ tools it holds; `tools/list` on a door is what that install serves. Both files a
 from `src/noomesh/mcp/tool_defs/` by `scripts/build-mcp-manifest.py` and
 embedded at compile time. Set-up:
 [channels/mcp-your-client.md](../channels/mcp-your-client.md).
+
+On the user door a tool may need a scope of its own on the key, besides `mcp`:
+today `noo_decide` needs `decision`
+([Decisions](../channels/mcp-your-client.md#decisions)). A key without it is not
+listed the tool, and calling it by name answers a tool error, `key lacks the
+'decision' scope`, with a `denied` `mcp_tool_call` audit row. The operator door
+asks for no scope besides `mcp:operator`.
+
+An agent run's tool calls carry a token for the run's account. It may use the
+routes of the tools in these files, except those of a tool that needs a scope of
+its own: `noo_decide` is not available inside an agent loop yet, and
+`POST /api/inference/decisions` answers that token `403`.
 
 The user door also lists seven **task tools** that are not manifest entries:
 they run in the gateway (`gateway-rust/src/mcp_user_tasks.rs`) rather than

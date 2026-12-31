@@ -2138,6 +2138,91 @@
       "aliases": {},
       "auth": "cluster",
       "body_field": "",
+      "description": "Choose one of your listed options for each of many items, under one rule.\n\nUse it to sort, label, route or screen: the same short question about up to 64 texts, where\nthe answer must be one of a fixed list. For free text use noo_inference; for different prompts\nper item use noo_inference_batch. Each item is judged alone: it does not see the other items.\n\n`spec` holds the `rule` (what to decide, in plain words) and the `options` (2 to 20, each an\n`id` and, better, a `description` of when it applies). Add an option such as `unclear` when an\nitem may fit none: the model has to choose one of the list. An answer is always the `id` of a\nlisted option, never other text.\n\nThe answer has `results` in the order sent. Each has `id`, `state` (done or failed), `choice`\n(the option's id, null when failed), `reason` (one short sentence when you asked with\n`reason: true`), `served` and, when failed, an `error` with `code`, `message` and `retry_safe`:\ninvalid_choice (the model's reply was not a listed option), context_too_small (send a shorter\nitem), deadline (`timeout_s` ran out) or backend_error (no model answered). One item failing\nnever fails the others: send the failed ones with `retry_safe` true again. `counts` has total,\ndone and failed. `confidence` is null: no probability is given.\n\n`served` names the model that answered. `served.fallback` true means another model answered\nthan was asked for, usually a general chat model because no decision model is serving. The\nchoice is still one of your options; check a sample if it matters which model judged.\n\nLimits: 1-64 items, 16 KiB of text per item, 8 KiB of rule, 500 characters per option\ndescription, `timeout_s` 1-60 for the whole call. This door carries at most 256 KiB per call:\nsplit a larger set into several calls, or send it to the HTTP route. Not available inside an\nagent loop yet: a run started with noo_agentic_inference cannot call it.",
+      "had_custom_format": false,
+      "input_schema": {
+        "additionalProperties": false,
+        "description": "Choose one of your listed options for each of many items, under one rule.\n\nUse it to sort, label, route or screen: the same short question about up to 64 texts, where\nthe answer must be one of a fixed list. For free text use noo_inference; for different prompts\nper item use noo_inference_batch. Each item is judged alone: it does not see the other items.\n\n`spec` holds the `rule` (what to decide, in plain words) and the `options` (2 to 20, each an\n`id` and, better, a `description` of when it applies). Add an option such as `unclear` when an\nitem may fit none: the model has to choose one of the list. An answer is always the `id` of a\nlisted option, never other text.\n\nThe answer has `results` in the order sent. Each has `id`, `state` (done or failed), `choice`\n(the option's id, null when failed), `reason` (one short sentence when you asked with\n`reason: true`), `served` and, when failed, an `error` with `code`, `message` and `retry_safe`:\ninvalid_choice (the model's reply was not a listed option), context_too_small (send a shorter\nitem), deadline (`timeout_s` ran out) or backend_error (no model answered). One item failing\nnever fails the others: send the failed ones with `retry_safe` true again. `counts` has total,\ndone and failed. `confidence` is null: no probability is given.\n\n`served` names the model that answered. `served.fallback` true means another model answered\nthan was asked for, usually a general chat model because no decision model is serving. The\nchoice is still one of your options; check a sample if it matters which model judged.\n\nLimits: 1-64 items, 16 KiB of text per item, 8 KiB of rule, 500 characters per option\ndescription, `timeout_s` 1-60 for the whole call. This door carries at most 256 KiB per call:\nsplit a larger set into several calls, or send it to the HTTP route. Not available inside an\nagent loop yet: a run started with noo_agentic_inference cannot call it.",
+        "properties": {
+          "items": {
+            "description": "The items to judge, 1-64. Each: id (required, unique, 1-128 characters) and text (required, at most 16 KiB).",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A model class, alias or served model. Leave it out for the mesh's decision model",
+            "title": "Model"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Add one short sentence per answer saying why (default false; slower)",
+            "title": "Reason"
+          },
+          "spec": {
+            "additionalProperties": true,
+            "description": "What to decide: rule (required, at most 8 KiB), options (required, 2-20 of {id, description}: id 1-64 characters and not a single letter, description at most 500 characters) and optionally id, your own label for this spec, returned as spec_id.",
+            "title": "Spec",
+            "type": "object"
+          },
+          "timeout_s": {
+            "anyOf": [
+              {
+                "maximum": 60,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Seconds for the whole call (1-60, default 30)",
+            "title": "Timeout S"
+          }
+        },
+        "required": [
+          "items",
+          "spec"
+        ],
+        "title": "PaiDecide",
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "noo_decide",
+      "path": "/api/inference/decisions",
+      "risk_level": "medium",
+      "tags": [
+        "inference",
+        "decision",
+        "external"
+      ],
+      "timeout_secs": 75
+    },
+    {
+      "aliases": {},
+      "auth": "cluster",
+      "body_field": "",
       "description": "Record ambient audio from a companion device microphone.",
       "had_custom_format": true,
       "input_schema": {

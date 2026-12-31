@@ -32,7 +32,10 @@
 //!
 //! The auth layer confines it: a token whose actor is [`WORKER_ACTOR`] is
 //! accepted only on the routes the tool manifest declares
-//! ([`route_allowed`]), and refused (403) everywhere else.
+//! ([`route_allowed`]), and refused (403) everywhere else. The route of a tool
+//! that needs a scope of its own on the caller's key
+//! (`mcp_tool_access::needs_scope`) is not one of them: the token names the
+//! account and the run, not the key that started the run or its scopes.
 //!
 //! It is a bearer, so it is NEVER persisted. It exists in the NATS request
 //! and in the worker's memory for one dispatch; [`strip`] removes it from
@@ -183,12 +186,21 @@ pub fn is_worker_delegated(claims: &Claims) -> bool {
 
 /// Every `(METHOD, path template)` a Python `ToolDef` can call, from the
 /// manifests `scripts/build-mcp-manifest.py` generates from those same
-/// `ToolDef`s — the declaration, not a hand-kept list.
-static TOOL_ROUTES: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+/// `ToolDef`s — the declaration, not a hand-kept list. Without the tools that
+/// need a scope of their own.
+static TOOL_ROUTES: LazyLock<Vec<(String, String)>> =
+    LazyLock::new(|| routes_of(|tool| !crate::mcp_tool_access::needs_scope(tool)));
+
+/// The routes of the tools that need a scope of their own. No delegated token
+/// is accepted on one, even where another tool's route covers it.
+static SCOPED_ROUTES: LazyLock<Vec<(String, String)>> = LazyLock::new(|| routes_of(crate::mcp_tool_access::needs_scope));
+
+/// The routes of the manifests' tools whose name `wanted` picks.
+fn routes_of(wanted: impl Fn(&str) -> bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for raw in [include_str!("../mcp-tools-local.json"), include_str!("../mcp-tools.json")] {
         if let Ok(m) = serde_json::from_str::<crate::mcp_external::Manifest>(raw) {
-            for t in m.tools {
+            for t in m.tools.into_iter().filter(|t| wanted(&t.name)) {
                 let route = (t.method.to_ascii_uppercase(), t.path);
                 if !out.contains(&route) {
                     out.push(route);
@@ -197,7 +209,7 @@ static TOOL_ROUTES: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
         }
     }
     out
-});
+}
 
 /// Does `path` match `template`? A `{name}` segment matches exactly one
 /// non-empty segment; everything else is literal.
@@ -216,13 +228,15 @@ pub(crate) fn template_matches(template: &str, path: &str) -> bool {
 
 /// May a worker-delegated token be used for `method path`?
 pub fn route_allowed(method: &str, path: &str) -> bool {
-    TOOL_ROUTES
-        .iter()
-        .any(|(m, t)| m.eq_ignore_ascii_case(method) && template_matches(t, path))
+    covers(&TOOL_ROUTES, method, path) && !covers(&SCOPED_ROUTES, method, path)
 }
 
-/// The auth layer's rule: a worker-delegated token off the tool routes is
-/// refused (403). Any other token is unaffected.
+fn covers(routes: &[(String, String)], method: &str, path: &str) -> bool {
+    routes.iter().any(|(m, t)| m.eq_ignore_ascii_case(method) && template_matches(t, path))
+}
+
+/// The auth layer's rule: a worker-delegated token off the routes it may use
+/// is refused (403). Any other token is unaffected.
 pub fn confine(claims: &Claims, method: &str, path: &str) -> Result<(), StatusCode> {
     if !is_worker_delegated(claims) || route_allowed(method, path) {
         return Ok(());
@@ -231,7 +245,7 @@ pub fn confine(claims: &Claims, method: &str, path: &str) -> Result<(), StatusCo
         sub = %claims.sub,
         method,
         path,
-        "worker-delegated token refused: not a tool route"
+        "worker-delegated token refused: not a tool route it may use"
     );
     Err(StatusCode::FORBIDDEN)
 }
@@ -408,6 +422,41 @@ mod tests {
         assert!(TOOL_ROUTES.len() > 50, "{}", TOOL_ROUTES.len());
         assert!(template_matches("/api/jobs/{job_id}", "/api/jobs/x"));
         assert!(!template_matches("/api/jobs/{job_id}", "/api/jobs/"));
+    }
+
+    /// A run's token is refused on the decision route whoever it acts for: it
+    /// carries the account's scopes and the run, and nothing of a key.
+    #[test]
+    fn a_delegated_token_does_not_reach_the_decision_route() {
+        let decides = "/api/inference/decisions";
+        for p in [
+            alice(),
+            Principal::user("alice/laptop", Role::User, vec!["read".into(), "decision".into()]),
+            Principal::user("root", Role::Admin, vec!["read".into(), "write".into(), "admin".into()]),
+        ] {
+            let tok = mint_with(&p, "run-1", 150, SECRET, None).expect("mints");
+            let claims = verify_token_with(&tok, SECRET, None).expect("verifies");
+            for m in ["POST", "post"] {
+                assert_eq!(confine(&claims, m, decides), Err(StatusCode::FORBIDDEN), "{} {m}", p.sub);
+            }
+            // The control: another inference tool's route is open to it.
+            assert_eq!(confine(&claims, "GET", "/api/inference/batches/b1"), Ok(()), "{}", p.sub);
+        }
+        // The account's own token is not a delegated one.
+        let own = crate::auth::sign_hs256(&crate::auth::scoped_claims("alice", "user", ["read"], 60, SECRET).unwrap(), SECRET).unwrap();
+        assert_eq!(confine(&verify_token_with(&own, SECRET, None).unwrap(), "POST", decides), Ok(()));
+    }
+
+    /// Every manifest tool is on one side: its route is in the delegated
+    /// list, or the tool needs a scope of its own.
+    #[test]
+    fn the_delegated_routes_are_the_manifest_without_the_tools_that_need_a_scope() {
+        assert!(!SCOPED_ROUTES.is_empty(), "no tool needs a scope: this test checks nothing");
+        for route in SCOPED_ROUTES.iter() {
+            assert!(!TOOL_ROUTES.contains(route), "{route:?}");
+        }
+        let every = routes_of(|_| true);
+        assert_eq!(every.len(), TOOL_ROUTES.len() + SCOPED_ROUTES.len());
     }
 }
 

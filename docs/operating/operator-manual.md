@@ -604,6 +604,21 @@ it is `503` with `Retry-After`); the shared `defaults` of a batch are stored onc
 Message text never reaches a log line, trace or metric; the gateway logs ids,
 counts, codes and the reference of a refused item.
 
+Decision items (`POST /api/inference/decisions`) are not interactive either. They
+have their own bound, `inference.decision_slots` (default 4, `0` turns decisions
+off, read at startup), per gateway process and all calls together. That bound is
+the only one: an item goes to the same models as chat, does not pass chat
+admission (`inference.chat_slots`), and counts toward the in-flight load those
+models are ranked by. No slot is kept free for chat as the batch gate keeps one,
+so set `decision_slots` below the slots of the engine that answers decisions, or
+point the purpose at a model of its own (`noo cluster prefer decision <model>`,
+or [place one for it](../cli/fleet.md#place-a-decision-model)).
+When another model can be asked, a model that is silent for a third of a call's
+remaining time (1 to 10 s) is left for the next one. If that time was 5 s or
+more, the model also counts as stalled: later requests, chat included, try it
+last for a while, and the backend failover alert is sent. A shorter silence moves
+only that call on.
+
 ### A change on one gateway process reaches the others
 
 A placement change (`place`, `unplace`, forgetting a node), a class or alias

@@ -76,6 +76,10 @@ pub struct Descriptor {
     pub exposes_vllm_metrics: bool,
     /// `harness probe --backend` accepts it (exact name).
     pub harness_probe_wire: bool,
+    /// It can hold an answer to a JSON schema a chat request carries
+    /// (`response_format`), so an answer can be limited to a list of choices.
+    /// Says what the request can ask for; a caller still checks the answer.
+    pub constrained_choice: bool,
 }
 
 const fn d(
@@ -88,27 +92,33 @@ const fn d(
     agent_probed: bool,
     exposes_vllm_metrics: bool,
     harness_probe_wire: bool,
+    constrained_choice: bool,
 ) -> Descriptor {
-    Descriptor { engine, name, placeable, removed, serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics, harness_probe_wire }
+    Descriptor { engine, name, placeable, removed, serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics, harness_probe_wire, constrained_choice }
 }
 
 /// The table, indexed by `Engine as usize`: the order of [`Engine::ALL`], and
 /// the order every derived list comes out in.
 const TABLE: [Descriptor; 9] = [
-    //                                    placeable removed chat   job    probed metrics wire
-    d(Engine::Vllm, "vllm", true, false, true, true, true, true, true),
+    // Constrained choice: the node agent forwards `response_format` to every
+    // engine that serves chat (as it is, or as Ollama's `format`). The others
+    // serve no chat schema: AirLLM has no known one, the reranker, harness and
+    // embedding kinds answer no chat request, and `openai` is only a probe
+    // wire with no known engine behind it.
+    //                                    placeable removed chat   job    probed metrics wire constrained
+    d(Engine::Vllm, "vllm", true, false, true, true, true, true, true, true),
     // Not probed: the probe names the backend in `X-Noo-Backend`, and the node
     // agent's inference proxy honours that hint only for a kind it has a port
     // for (`BackendPorts` has no `vllm-secondary`), so the probe would reach
     // some other backend and report this one reachable.
-    d(Engine::VllmSecondary, "vllm-secondary", true, false, true, true, false, true, false),
-    d(Engine::Ollama, "ollama", true, false, true, true, true, false, true),
-    d(Engine::Llamacpp, "llamacpp", true, false, true, true, true, false, true),
-    d(Engine::Airllm, "airllm", true, false, false, false, false, false, false),
-    d(Engine::Reranker, "reranker", true, false, false, false, false, false, false),
-    d(Engine::Harness, "harness", true, false, false, false, false, false, false),
-    d(Engine::Embedding, "embedding", true, true, false, false, false, false, false),
-    d(Engine::Openai, "openai", false, false, false, false, false, false, true),
+    d(Engine::VllmSecondary, "vllm-secondary", true, false, true, true, false, true, false, true),
+    d(Engine::Ollama, "ollama", true, false, true, true, true, false, true, true),
+    d(Engine::Llamacpp, "llamacpp", true, false, true, true, true, false, true, true),
+    d(Engine::Airllm, "airllm", true, false, false, false, false, false, false, false),
+    d(Engine::Reranker, "reranker", true, false, false, false, false, false, false, false),
+    d(Engine::Harness, "harness", true, false, false, false, false, false, false, false),
+    d(Engine::Embedding, "embedding", true, true, false, false, false, false, false, false),
+    d(Engine::Openai, "openai", false, false, false, false, false, false, true, false),
 ];
 
 impl Engine {
@@ -197,6 +207,25 @@ pub fn is_probe_backend(name: &str) -> bool {
     Engine::from_name(name).is_some_and(|e| e.descriptor().harness_probe_wire)
 }
 
+/// Whether the key's kind can hold an answer to a list of choices (any lane; a
+/// malformed key: no).
+pub fn has_constrained_choice(key: &str) -> bool {
+    Engine::from_key(key).is_some_and(|e| e.descriptor().constrained_choice)
+}
+
+/// The engines a placement may name whose answers can be held to a list of
+/// choices: what a refusal for want of one lists.
+pub fn constrained_choice_engines() -> Vec<&'static str> {
+    names_where(|d| d.placeable && !d.removed && d.constrained_choice)
+}
+
+/// The candidates whose engine can hold an answer to a list of choices, in the
+/// order given. `key` reads a candidate's backend key.
+pub fn with_constrained_choice<T>(mut candidates: Vec<T>, key: impl Fn(&T) -> &str) -> Vec<T> {
+    candidates.retain(|c| has_constrained_choice(key(c)));
+    candidates
+}
+
 /// The engines a placement may name, as a refusal lists them: placeable and
 /// not removed.
 pub fn known_engines() -> Vec<&'static str> {
@@ -245,6 +274,7 @@ pub fn registry_json() -> serde_json::Value {
                 "agent_probed": d.agent_probed,
                 "exposes_vllm_metrics": d.exposes_vllm_metrics,
                 "harness_probe_wire": d.harness_probe_wire,
+                "constrained_choice": d.constrained_choice,
             })
         })
         .collect();
@@ -387,6 +417,40 @@ mod tests {
             assert!(!is_user_job_backend(k), "{k:?} job");
             assert!(!is_agent_probed(k), "{k:?} probe");
         }
+    }
+
+    /// Every engine is named with its value: a new engine, or a changed value,
+    /// is a change to this list.
+    #[test]
+    fn every_engine_states_its_constrained_choice() {
+        let stated = [
+            ("vllm", true),
+            ("vllm-secondary", true),
+            ("ollama", true),
+            ("llamacpp", true),
+            ("airllm", false),
+            ("reranker", false),
+            ("harness", false),
+            ("embedding", false),
+            ("openai", false),
+        ];
+        let table: Vec<(&str, bool)> = Engine::ALL.iter().map(|e| (e.name(), e.descriptor().constrained_choice)).collect();
+        assert_eq!(table, stated);
+        for (name, holds) in stated {
+            assert_eq!(has_constrained_choice(name), holds, "{name}");
+            assert_eq!(has_constrained_choice(&format!("{name}:b")), holds, "{name} on a lane");
+        }
+        for k in ["", ":", "vllm:", ":b", "vllm:b:c", "vllm:B", "Vllm", "rhaddon", "cloud-openai"] {
+            assert!(!has_constrained_choice(k), "{k:?} is no engine");
+        }
+    }
+
+    #[test]
+    fn a_candidate_without_constrained_choice_is_skipped() {
+        let all = vec![(1, "airllm"), (2, "ollama"), (3, "rhaddon"), (4, "vllm:b"), (5, "reranker"), (6, "llamacpp"), (7, "vllm:")];
+        let kept = with_constrained_choice(all, |c| c.1);
+        assert_eq!(kept, [(2, "ollama"), (4, "vllm:b"), (6, "llamacpp")], "the rest are dropped and the order is kept");
+        assert!(with_constrained_choice(vec![(1, "airllm"), (2, "openai")], |c| c.1).is_empty(), "none left is an empty list");
     }
 
     #[test]

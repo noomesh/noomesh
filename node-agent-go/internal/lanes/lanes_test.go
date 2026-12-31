@@ -105,6 +105,16 @@ func TestBuild_States(t *testing.T) {
 			want: []Lane{{"reranker", "bge-rerank.gguf", "rerank", StateServing, ReasonNone}},
 		},
 		{
+			name: "a decision placement is a lane with its own role",
+			in: Inputs{
+				Placed:     []Placed{{"vllm", "org/small-decider", "decision"}},
+				Running:    map[string]string{"vllm": "org/small-decider"},
+				Runtimes:   docker,
+				Containers: map[string]any{"vllm": healthy()},
+			},
+			want: []Lane{{"vllm", "org/small-decider", "decision", StateServing, ReasonNone}},
+		},
+		{
 			name: "docker same model but unhealthy: down, unhealthy",
 			in: Inputs{
 				Placed:   []Placed{{"vllm", "org/m", "chat"}},
