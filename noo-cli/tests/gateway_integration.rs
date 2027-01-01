@@ -737,6 +737,36 @@ fn config_show_missing_file_is_local_error() {
     assert!(stderr.contains("Config file not found"), "stderr was:\n{stderr}");
 }
 
+/// `config set` on a 403 exits 4 with the gateway's own sentence, which says
+/// who may write the section; any other refusal keeps the generic line and
+/// exit 5. The body sent is the section's settings themselves.
+#[test]
+fn config_set_prints_the_gateways_sentence_for_a_403_only() {
+    let why = "config key 'tools.allowed_paths' holds security gates — an admin person writes it, not an agent";
+    let answer = serde_json::json!({ "error": why }).to_string();
+    for (status, want_exit, want_code) in [(403, 4, "forbidden"), (400, 5, "remote_error"), (500, 5, "remote_error")] {
+        let mock = Mock::start(status, "Mock", "application/json", &answer, 1);
+        let out = run(&["--gateway", &gw(mock.port), "--json", "config", "set", "tools", r#"{"allowed_paths":["/srv"]}"#], &[]);
+        let reqs = mock.requests();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(want_exit), "{status}: {stderr}");
+        let req = reqs.first().expect("one captured request");
+        assert!(req.starts_with("PUT /api/config/tools "), "{req}");
+        let sent: serde_json::Value = req
+            .find('{')
+            .and_then(|at| serde_json::from_str(&req[at..]).ok())
+            .unwrap_or_else(|| panic!("no JSON body in: {req}"));
+        assert_eq!(sent, serde_json::json!({ "allowed_paths": ["/srv"] }), "{req}");
+        let said: serde_json::Value = stderr
+            .lines()
+            .find_map(|l| serde_json::from_str(l).ok())
+            .unwrap_or_else(|| panic!("{status}: no JSON error in: {stderr}"));
+        assert_eq!(said["code"], want_code, "{status}");
+        let want = if status == 403 { why.to_string() } else { format!("gateway returned {status} for /api/config/tools: {answer}") };
+        assert_eq!(said["error"], want, "{status}");
+    }
+}
+
 // ── WP-A5: agents/channels/inference/prompt-skills envelope cases ──────────
 
 #[test]

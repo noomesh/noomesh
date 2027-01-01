@@ -689,6 +689,39 @@ pub(crate) fn config_section_guard(
 /// for the admin role and keeps its `config:<section>` scope from being issued.
 const PERSON_CONFIG_SECTIONS: &[&str] = &["compose_env"];
 
+/// Single keys under the rule of [`PERSON_CONFIG_SECTIONS`], as
+/// `(section, key)`:
+///
+/// - the tool names the worker's risk classifier reads;
+/// - what decides the paths the file tools may read and write: the inputs of
+///   `local_files::FilePolicy::from_config`, of the mounts the launcher renders
+///   from `noomesh.yaml`, and of the folder picker (`declared_browse_roots`,
+///   which reads `workspace.path` when there is no `mount`). `enabled` is one
+///   of them where it turns the section's paths on.
+const PERSON_CONFIG_KEYS: &[(&str, &str)] = &[
+    ("security", "high_risk_tools"),
+    ("security", "medium_risk_tools"),
+    ("tools", "allowed_paths"),
+    ("workspace", "enabled"),
+    ("workspace", "host"),
+    ("workspace", "mount"),
+    ("workspace", "path"),
+    ("watched_folders", "enabled"),
+    ("watched_folders", "folders"),
+];
+
+/// `None` for a person; for anyone else, why `what` is not theirs to write.
+fn person_refusal(what: &str, requester: Option<&crate::auth::RequesterCtx>) -> Option<String> {
+    match crate::task_guard::origin_of_requester(requester) {
+        crate::task_guard::Origin::Person { .. } => None,
+        crate::task_guard::Origin::Agent { via, .. } => Some(format!(
+            "{what} holds security gates — an admin person \
+             writes it, not an agent: this credential is {via}. Log in as an admin \
+             (noo auth login) and retry with your own credential."
+        )),
+    }
+}
+
 /// The refusal of a write to `section` by this caller:
 /// [`config_section_guard`], then the person rule of [`PERSON_CONFIG_SECTIONS`].
 fn config_section_refusal(
@@ -702,14 +735,54 @@ fn config_section_refusal(
     if !PERSON_CONFIG_SECTIONS.contains(&section) {
         return None;
     }
-    match crate::task_guard::origin_of_requester(requester) {
-        crate::task_guard::Origin::Person { .. } => None,
-        crate::task_guard::Origin::Agent { via, .. } => Some(format!(
-            "config section '{section}' holds security gates — an admin person \
-             writes it, not an agent: this credential is {via}. Log in as an admin \
-             (noo auth login) and retry with your own credential."
-        )),
+    person_refusal(&format!("config section '{section}'"), requester)
+}
+
+/// The refusal of a write of `value` to `section` when it carries a key of
+/// [`PERSON_CONFIG_KEYS`]: [`config_section_guard`], then the person rule. The
+/// key is matched at the top level of the section, as [`config_write_refused`]
+/// does. A value that is not an object (a `null` too) takes the place of the
+/// whole section, so it counts as a write of each of its keys.
+fn config_key_refusal(
+    section: &str,
+    value: &Value,
+    requester: Option<&crate::auth::RequesterCtx>,
+    cluster_caller: bool,
+) -> Option<String> {
+    let touched: Vec<&str> = PERSON_CONFIG_KEYS
+        .iter()
+        .filter(|(sec, key)| *sec == section && (!value.is_object() || value.get(*key).is_some()))
+        .map(|(_, key)| *key)
+        .collect();
+    if touched.is_empty() {
+        return None;
     }
+    config_section_guard(section, requester.map(|r| r.role), cluster_caller)
+        .or_else(|| person_refusal(&format!("config key '{section}.{}'", touched.join(", ")), requester))
+}
+
+/// The refusal of a whole-config `body` by this caller: the first listed
+/// section or key it carries that is not theirs to write.
+fn config_body_refusal(
+    body: &Value,
+    requester: Option<&crate::auth::RequesterCtx>,
+    cluster_caller: bool,
+) -> Option<String> {
+    PERSON_CONFIG_SECTIONS
+        .iter()
+        .filter(|section| body.get(**section).is_some())
+        .find_map(|section| config_section_refusal(section, requester, cluster_caller))
+        .or_else(|| {
+            PERSON_CONFIG_KEYS
+                .iter()
+                .find_map(|(section, _)| config_key_refusal(section, body.get(*section)?, requester, cluster_caller))
+        })
+}
+
+/// The refusal of a config write whose body is not a JSON object. Such a body
+/// has nothing to merge: it would stand in place of `target`.
+fn body_shape_refusal(body: &Value, target: &str) -> Option<String> {
+    (!body.is_object()).then(|| format!("the request body must be a JSON object of {target}; nothing was written"))
 }
 
 /// The `writable` flag on a watched folder, on the OTHER route that can set it.
@@ -781,7 +854,9 @@ async fn config_update_section(
     // rather than weaken the running gate.
     let refusal = config_write_refused(&section, &body).or_else(|| {
         // ...then the section wall: who may write a gate-bearing section.
-        config_section_refusal(&section, requester.as_ref().map(|r| &r.0), cluster.is_some())
+        let who = requester.as_ref().map(|r| &r.0);
+        config_section_refusal(&section, who, cluster.is_some())
+            .or_else(|| config_key_refusal(&section, &body, who, cluster.is_some()))
     });
     // Third wall: no credential-shaped key with a value, at any depth.
     let creds = credential_paths(&body);
@@ -806,6 +881,9 @@ async fn config_update_section(
         tracing::warn!(target: "security", section = %section, actor = %actor_name(&actor),
             "config_update_refused");
         return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
+    }
+    if let Some(reason) = body_shape_refusal(&body, &format!("settings for section '{section}'")) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response();
     }
     // A value outside its documented range, or a `node_timing` key that is not
     // a setting, is refused by name before it is written, so the file never
@@ -905,8 +983,9 @@ async fn settings_get(
 /// Replaces Python worker.settings.update (SettingsStore.restore()).
 /// Accepts a partial or full config object, deep-merges into the existing
 /// config, writes to disk, and updates the in-memory cache. A body with a
-/// `compose_env` key follows the rule of `PUT /api/config/compose_env`; a
-/// refusal is for the whole body.
+/// section of [`PERSON_CONFIG_SECTIONS`] or a key of [`PERSON_CONFIG_KEYS`]
+/// follows the rule of `PUT /api/config/{section}` for it; a refusal is for the
+/// whole body. A body that is not an object of sections is refused.
 async fn settings_update(
     State(state): State<Arc<AppState>>,
     actor: Option<Extension<AuthActor>>,
@@ -914,11 +993,10 @@ async fn settings_update(
     cluster: Option<Extension<crate::auth::ClusterNode>>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    let refusal = PERSON_CONFIG_SECTIONS
-        .iter()
-        .filter(|section| body.get(**section).is_some())
-        .find_map(|section| config_section_refusal(section, requester.as_ref().map(|r| &r.0), cluster.is_some()));
-    if let Some(reason) = refusal {
+    if let Some(reason) = body_shape_refusal(&body, "config sections") {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response();
+    }
+    if let Some(reason) = config_body_refusal(&body, requester.as_ref().map(|r| &r.0), cluster.is_some()) {
         crate::audit::record(
             &state.db,
             AuditEvent::new(AuditKind::ConfigUpdateRefused, &actor_name(&actor), "config")
@@ -3036,7 +3114,7 @@ mod tests {
         }
     }
 
-    fn requester(sub: &str, role: Role) -> crate::auth::RequesterCtx {
+    pub(super) fn requester(sub: &str, role: Role) -> crate::auth::RequesterCtx {
         crate::auth::RequesterCtx {
             sub: sub.into(),
             scopes: role.legacy_scopes().iter().map(|s| s.to_string()).collect(),
@@ -3048,7 +3126,7 @@ mod tests {
 
     /// The requester the auth layer makes of an admin's agent credentials, each
     /// from the claims its own mint signs: both MCP doors and an agent's run.
-    fn admin_agents() -> Vec<(&'static str, crate::auth::RequesterCtx)> {
+    pub(super) fn admin_agents() -> Vec<(&'static str, crate::auth::RequesterCtx)> {
         let of = |c: Value| crate::auth::RequesterCtx {
             sub: c["sub"].as_str().expect("a subject").into(),
             harness: c["harness"].as_str().map(String::from),
@@ -3080,12 +3158,132 @@ mod tests {
             let r = config_section_refusal("compose_env", who, true).expect("a cluster credential");
             assert!(r.contains("cluster credential"), "{r}");
         }
+        assert!(config_section_guard("compose_env", None, false).is_some(), "the guard itself refuses no credential");
         let r = config_section_refusal("compose_env", None, false).expect("no credential");
         assert!(r.contains("authenticated admin"), "{r}");
         assert!(config_section_refusal("compose_env", Some(&requester("svc:x", Role::Admin)), false).is_some());
         for (name, agent) in admin_agents() {
             let r = config_section_refusal("compose_env", Some(&agent), false).expect(name);
             assert!(r.contains("not an agent") && r.contains("noo auth login"), "{name}: {r}");
+        }
+    }
+
+    /// Each listed key is written by an admin person, whatever value it is
+    /// given. The key is matched in its own section only.
+    #[test]
+    fn a_person_key_is_written_only_by_an_admin_person() {
+        let admin = requester("alice", Role::Admin);
+        let of = |key: &str, v: Value| json!({ (key): v });
+        for (section, key) in [
+            ("security", "high_risk_tools"),
+            ("security", "medium_risk_tools"),
+            ("tools", "allowed_paths"),
+            ("workspace", "enabled"),
+            ("workspace", "host"),
+            ("workspace", "mount"),
+            ("workspace", "path"),
+            ("watched_folders", "enabled"),
+            ("watched_folders", "folders"),
+        ] {
+            for value in [of(key, json!(["x"])), of(key, json!([])), of(key, json!(true)), of(key, Value::Null)] {
+                assert_eq!(config_key_refusal(section, &value, Some(&admin), false), None, "{section}: {value}");
+                for lesser in [Role::Operator, Role::User] {
+                    assert!(config_key_refusal(section, &value, Some(&requester("bob", lesser)), false).is_some(), "{}: {section}: {value}", lesser.as_str());
+                }
+                assert!(config_key_refusal(section, &value, None, true).is_some(), "a cluster credential: {section}: {value}");
+                assert!(config_key_refusal(section, &value, None, false).is_some(), "no credential: {section}: {value}");
+                assert!(config_section_guard(section, None, false).is_some(), "{section}: the guard itself refuses no credential");
+                for (name, agent) in admin_agents() {
+                    let r = config_key_refusal(section, &value, Some(&agent), false).expect(name);
+                    assert!(r.contains(&format!("config key '{section}.{key}'")) && r.contains("not an agent"), "{name}: {r}");
+                }
+            }
+            for (name, agent) in admin_agents() {
+                assert_eq!(config_key_refusal("heartbeat", &of(key, json!([])), Some(&agent), false), None, "{name}");
+            }
+        }
+    }
+
+    /// A value that takes the place of a section is a write of each of its
+    /// listed keys.
+    #[test]
+    fn a_value_that_replaces_a_section_is_a_write_of_its_person_keys() {
+        for (section, keys) in [
+            ("security", "high_risk_tools, medium_risk_tools"),
+            ("tools", "allowed_paths"),
+            ("workspace", "enabled, host, mount, path"),
+            ("watched_folders", "enabled, folders"),
+        ] {
+            for whole in [Value::Null, json!([]), json!("x")] {
+                assert_eq!(config_key_refusal(section, &whole, Some(&requester("alice", Role::Admin)), false), None, "{section}: {whole}");
+                for (name, agent) in admin_agents() {
+                    let r = config_key_refusal(section, &whole, Some(&agent), false).expect(name);
+                    assert!(r.contains(&format!("'{section}.{keys}'")), "{name}: {r}");
+                }
+            }
+        }
+    }
+
+    /// Every shape of write that changes what the file tools may use is a write
+    /// of a listed key. Each body is merged as the routes merge it and the
+    /// policy is read back: it changes exactly when an admin's agent is refused.
+    /// A dotted name or a nested copy is stored under that name and is not a
+    /// path setting.
+    #[test]
+    fn a_write_that_changes_the_file_policy_is_a_write_of_a_person_key() {
+        let held = json!({
+            "tools": {"allowed_paths": ["/data"], "max_selected": 5},
+            "workspace": {"enabled": false, "host": "/home/alice/ws", "mount": "/workspace"},
+            "watched_folders": {
+                "enabled": false,
+                "folders": [{"host": "/home/alice/Notes", "mount": "/user-dirs/Notes", "writable": true}],
+            },
+        });
+        let policy = |doc: &Value| {
+            let cfg: crate::config::AppConfig = serde_json::from_value(doc.clone()).expect("a config");
+            let p = crate::local_files::FilePolicy::from_config(&cfg);
+            (p.allowed, p.writable)
+        };
+        for (body, changes) in [
+            (json!({"tools": {"allowed_paths": ["/srv"]}}), true),
+            (json!({"notes": {}, "tools": {"max_selected": 4, "allowed_paths": ["/srv"]}}), true),
+            (json!({"tools": {"allowed_paths": null}}), true),
+            (json!({"tools": null}), true),
+            (json!({"workspace": {"enabled": true}}), true),
+            (json!({"workspace": {"enabled": true, "mount": "/srv"}}), true),
+            (json!({"watched_folders": {"enabled": true}}), true),
+            (json!({"watched_folders": {"folders": [{"host": "/srv", "mount": "/srv", "writable": true}]}}), true),
+            (json!({"watched_folders": {"folders": ["/srv"], "enabled": true}}), true),
+            (json!({"watched_folders": null}), true),
+            (json!({"tools": {"max_selected": 4, "selection_mode": "all"}}), false),
+            (json!({"tools": {}}), false),
+            (json!({"watched_folders": {"poll_interval_seconds": 120}}), false),
+            (json!({"tools.allowed_paths": ["/srv"]}), false),
+            (json!({"tools": {"tools": {"allowed_paths": ["/srv"]}}}), false),
+            (json!({"tools": {"tools.allowed_paths": ["/srv"], "allowed_paths.0": "/srv"}}), false),
+            (json!({"notes": {"tools": {"allowed_paths": ["/srv"]}}}), false),
+            (json!({"Tools": {"allowed_paths": ["/srv"]}}), false),
+        ] {
+            let mut doc = held.clone();
+            deep_merge(&mut doc, &body);
+            assert_eq!(policy(&doc) != policy(&held), changes, "{body}");
+            for (name, agent) in admin_agents() {
+                assert_eq!(config_body_refusal(&body, Some(&agent), false).is_some(), changes, "{name}: whole config: {body}");
+                let by_section = body.as_object().expect("sections").iter().any(|(section, value)| config_key_refusal(section, value, Some(&agent), false).is_some());
+                assert_eq!(by_section, changes, "{name}: section: {body}");
+            }
+            assert_eq!(config_body_refusal(&body, Some(&requester("alice", Role::Admin)), false), None, "{body}");
+        }
+    }
+
+    /// Only an object has settings to merge.
+    #[test]
+    fn a_config_body_is_an_object() {
+        assert_eq!(body_shape_refusal(&json!({}), "config sections"), None);
+        assert_eq!(body_shape_refusal(&json!({"heartbeat": {}}), "config sections"), None);
+        for body in [Value::Null, json!([]), json!("x"), json!(3), json!(true)] {
+            let r = body_shape_refusal(&body, "config sections").unwrap_or_else(|| panic!("{body}"));
+            assert!(r.contains("must be a JSON object of config sections"), "{r}");
         }
     }
 
@@ -3100,14 +3298,30 @@ mod tests {
         }
     }
 
-    /// The person rule holds for the sections its list names, and those are
-    /// gated. For `tools` the answer is the guard's.
+    /// The person rule holds for the sections and keys its lists name, and
+    /// those are gated. For `integrations` the answer is the guard's.
     #[test]
     fn the_person_rule_follows_its_list() {
         assert_eq!(PERSON_CONFIG_SECTIONS, &["compose_env"]);
+        let keys: Vec<String> = PERSON_CONFIG_KEYS.iter().map(|(s, k)| format!("{s}.{k}")).collect();
+        assert_eq!(
+            keys,
+            [
+                "security.high_risk_tools",
+                "security.medium_risk_tools",
+                "tools.allowed_paths",
+                "workspace.enabled",
+                "workspace.host",
+                "workspace.mount",
+                "workspace.path",
+                "watched_folders.enabled",
+                "watched_folders.folders",
+            ]
+        );
         assert!(PERSON_CONFIG_SECTIONS.iter().all(|s| GATED_CONFIG_SECTIONS.contains(s)));
+        assert!(PERSON_CONFIG_KEYS.iter().all(|(s, _)| GATED_CONFIG_SECTIONS.contains(s)));
         for (name, r) in admin_agents() {
-            assert_eq!(config_section_refusal("tools", Some(&r), false), config_section_guard("tools", Some(r.role), false), "{name}");
+            assert_eq!(config_section_refusal("integrations", Some(&r), false), config_section_guard("integrations", Some(r.role), false), "{name}");
         }
     }
 
@@ -3533,48 +3747,145 @@ mod node_timing_write_tests {
         crate::audit_spool::reset_for_test();
     }
 
-    /// Both config write routes ask who is writing `compose_env`: 403 with the
-    /// rule for an operator, for an admin's MCP-door token and for a cluster
-    /// credential. An admin person passes, and the body's credential-shaped key
-    /// then answers 422, so nothing is written here either way.
-    #[test]
-    fn both_write_routes_take_compose_env_from_an_admin_person_only() {
-        use crate::auth::{ClusterKind, ClusterNode, RequesterCtx, Role};
+    use super::tests::{admin_agents, requester};
+    use crate::auth::{ClusterKind, ClusterNode, RequesterCtx, Role};
+
+    /// Run `test` on a state with no database, under the audit queue's lock.
+    fn with_state<Fut: std::future::Future<Output = ()>>(test: impl FnOnce(Arc<AppState>) -> Fut) {
         let _g = crate::audit_spool::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
         rt.block_on(async {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let db = sqlx::postgres::PgPoolOptions::new()
-                .acquire_timeout(std::time::Duration::from_millis(200))
+                .acquire_timeout(std::time::Duration::from_millis(20))
                 .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
                 .expect("lazy pool");
             let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db).await.expect("state"));
-            let person = |role: Role| RequesterCtx { sub: "alice".into(), scopes: vec![], role, harness: None, act: None };
-            let door = RequesterCtx { harness: Some("mcp-external:operator:laptop".into()), ..person(Role::Admin) };
-            let node = ClusterNode("gateway".into(), ClusterKind::Internal);
-            for (who, requester, cluster, want) in [
-                ("operator", Some(person(Role::Operator)), None, StatusCode::FORBIDDEN),
-                ("operator door", Some(door), None, StatusCode::FORBIDDEN),
-                ("cluster credential", None, Some(node), StatusCode::FORBIDDEN),
-                ("admin person", Some(person(Role::Admin)), None, StatusCode::UNPROCESSABLE_ENTITY),
+            test(state).await;
+        });
+        crate::audit_spool::reset_for_test();
+    }
+
+    /// The same write on both routes, called as the router calls them: `value`
+    /// to `section`, and a whole-config body that carries it beside another
+    /// section. Each answer is its status and its `error` sentence.
+    async fn write_both(
+        state: &Arc<AppState>,
+        who: &Option<RequesterCtx>,
+        cluster: &Option<ClusterNode>,
+        section: &str,
+        value: Value,
+    ) -> Vec<(&'static str, StatusCode, String)> {
+        let (who, cluster) = (who.clone().map(Extension), cluster.clone().map(Extension));
+        let whole = json!({"heartbeat": {}, (section): value.clone()});
+        let one = config_update_section(State(state.clone()), Path(section.to_string()), None, who.clone(), cluster.clone(), Json(value)).await;
+        let all = settings_update(State(state.clone()), None, who, cluster, Json(whole)).await;
+        vec![("section", answer(one.into_response()).await), ("whole config", answer(all.into_response()).await)]
+            .into_iter()
+            .map(|(route, (status, why))| (route, status, why))
+            .collect()
+    }
+
+    async fn answer(resp: axum::response::Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.expect("the body reads");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        (status, body["error"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Both config write routes ask who is writing each listed section and
+    /// key: 403 with the rule for an operator, for an admin's agents and for a
+    /// cluster credential. An admin person passes, and the body's
+    /// credential-shaped key then answers 422, so nothing is written here
+    /// either way.
+    #[test]
+    fn both_write_routes_take_the_person_sections_and_keys_from_an_admin_person_only() {
+        with_state(|state| async move {
+            let mut cases: Vec<(&str, Value)> = vec![("compose_env", json!({"X_PASSWORD": "x"}))];
+            for (section, key) in [
+                ("security", "high_risk_tools"),
+                ("security", "medium_risk_tools"),
+                ("tools", "allowed_paths"),
+                ("workspace", "enabled"),
+                ("workspace", "host"),
+                ("workspace", "mount"),
+                ("workspace", "path"),
+                ("watched_folders", "enabled"),
+                ("watched_folders", "folders"),
             ] {
-                let (requester, cluster) = (requester.map(Extension), cluster.map(Extension));
-                let values = json!({"X_PASSWORD": "x"});
-                let whole = json!({"heartbeat": {}, "compose_env": values.clone()});
-                let section = config_update_section(
-                    State(state.clone()), Path("compose_env".into()), None, requester.clone(), cluster.clone(), Json(values),
-                )
-                .await;
-                let whole = settings_update(State(state.clone()), None, requester, cluster, Json(whole)).await;
-                for (route, resp) in [("section", section.into_response()), ("whole config", whole.into_response())] {
-                    assert_eq!(resp.status(), want, "{who}: {route}");
-                    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.expect("the body reads");
-                    let answer: Value = serde_json::from_slice(&bytes).expect("json");
-                    let why = answer["error"].as_str().expect("a sentence");
-                    assert_eq!(why.contains("config section 'compose_env'"), want == StatusCode::FORBIDDEN, "{who}: {route}: {why}");
+                cases.push((section, json!({(key): ["x"], "X_PASSWORD": "x"})));
+            }
+            let node = ClusterNode("gateway".into(), ClusterKind::Internal);
+            for (section, value) in cases {
+                let admin = Some(requester("alice", Role::Admin));
+                for (route, status, why) in write_both(&state, &admin, &None, section, value.clone()).await {
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "admin person: {route}: {value}: {why}");
+                }
+                let mut refused = vec![
+                    ("operator", Some(requester("bob", Role::Operator)), None),
+                    ("cluster credential", None, Some(node.clone())),
+                ];
+                refused.extend(admin_agents().into_iter().map(|(name, r)| (name, Some(r), None)));
+                for (name, who, cluster) in refused {
+                    for (route, status, why) in write_both(&state, &who, &cluster, section, value.clone()).await {
+                        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {route}: {value}: {why}");
+                        assert!(why.contains(section) && why.contains("holds security gates"), "{name}: {route}: {why}");
+                    }
                 }
             }
         });
-        crate::audit_spool::reset_for_test();
+    }
+
+    /// A key rule is about its keys: an admin's agent that writes another
+    /// setting of the section passes it (the 422 is the next check, on the
+    /// credential-shaped key), and one that replaces the section writes the
+    /// listed keys too.
+    #[test]
+    fn a_tuning_setting_is_written_by_an_admins_agent() {
+        with_state(|state| async move {
+            for (section, value) in [
+                ("security", json!({"rate_limit_per_minute": 30, "X_PASSWORD": "x"})),
+                ("tools", json!({"selection_mode": "all", "max_selected": 4, "X_PASSWORD": "x"})),
+                ("watched_folders", json!({"poll_interval_seconds": 120, "X_PASSWORD": "x"})),
+            ] {
+                for (name, agent) in admin_agents() {
+                    let who = Some(agent);
+                    for (route, status, why) in write_both(&state, &who, &None, section, value.clone()).await {
+                        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {route}: {section}: {why}");
+                    }
+                    for (route, status, why) in write_both(&state, &who, &None, section, Value::Null).await {
+                        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {route}: {section}: {why}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// A body that is not an object is refused with 400 on both routes, from
+    /// an admin person too, and the live document is as it was.
+    #[test]
+    fn both_write_routes_answer_400_for_a_body_that_is_not_an_object_and_store_nothing() {
+        with_state(|state| async move {
+            let held = json!({"heartbeat": {"enabled": true}});
+            *state.config_yaml.write().await = held.clone();
+            let admin = || Some(Extension(requester("alice", Role::Admin)));
+            for body in [Value::Null, json!([]), json!([{"heartbeat": {}}]), json!("x"), json!(3), json!(true)] {
+                let one = config_update_section(State(state.clone()), Path("heartbeat".into()), None, admin(), None, Json(body.clone())).await;
+                let all = settings_update(State(state.clone()), None, admin(), None, Json(body.clone())).await;
+                let (status, why) = answer(one.into_response()).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "section: {body}: {why}");
+                assert!(why.contains("must be a JSON object of settings for section 'heartbeat'"), "{why}");
+                let (status, why) = answer(all.into_response()).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "whole config: {body}: {why}");
+                assert!(why.contains("must be a JSON object of config sections"), "{why}");
+                assert_eq!(*state.config_yaml.read().await, held, "{body}");
+            }
+            // `noo config set tools.allowed_paths '["/srv"]'`: the name is one
+            // section, and its value is not an object.
+            let dotted = config_update_section(State(state.clone()), Path("tools.allowed_paths".into()), None, admin(), None, Json(json!(["/srv"]))).await;
+            let (status, why) = answer(dotted.into_response()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{why}");
+            assert_eq!(*state.config_yaml.read().await, held);
+        });
     }
 }

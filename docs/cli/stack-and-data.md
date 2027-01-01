@@ -186,7 +186,8 @@ and arrays overwrite; an unknown section is created. `config set cli
 '{"color":"never"}'` is local and persists CLI preferences. `export-
 effective` is a best-effort snapshot of the runtime state — autonomy
 locations, KB rules and grants — meant for reading, not for seeding.
-See [config.md](../reference/config.md).
+See [config.md](../reference/config.md); some settings are
+[written only by an admin person](../reference/config.md#settings-only-an-admin-person-writes).
 
 ### Schedule a recurring task
 

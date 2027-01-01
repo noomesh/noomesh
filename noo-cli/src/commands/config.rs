@@ -472,14 +472,6 @@ mod forbidden_tests {
         let bare = forbidden_line("compose_env", "");
         assert!(bare.contains("'compose_env'") && bare.contains("operator or admin"), "{bare}");
     }
-
-    #[test]
-    fn config_set_reads_the_403_itself() {
-        let code = crate::test_src::own_code(include_str!("config.rs"));
-        let set = crate::test_src::fn_body(&code, "pub fn config_set(");
-        assert!(set.contains("request_answer(g, \"PUT\", &path, Some(&parsed), true, 10)"), "{set}");
-        assert!(set.contains("&forbidden_line(section, &text)"), "{set}");
-    }
 }
 
 #[cfg(test)]

@@ -72,6 +72,32 @@ Do not put a security gate here: `noo config set` needs only write scope,
 so a gate in the YAML could be flipped by the accounts it constrains. Gates
 are posture (below).
 
+### Settings only an admin person writes
+
+Over the API these are written only by an **admin person**, signed in with
+`noo auth login`, through `PUT /api/config/{section}` and `PUT /api/settings`
+alike:
+
+| Setting | What it decides |
+|---|---|
+| `tools.allowed_paths` | paths the file tools may read |
+| `workspace.enabled`, `workspace.host`, `workspace.mount`, `workspace.path` | the directory the file tools may write |
+| `watched_folders.enabled`, `watched_folders.folders` | folders the file tools may read, and write where `writable` is set |
+| `security.high_risk_tools`, `security.medium_risk_tools` | what the worker's tool risk classifier reads |
+| [`compose_env`](#compose_env--values-compose-interpolates), every key | what the stack's compose files are given |
+
+A value that replaces one of these sections as a whole, `null` included, is a
+write of the settings listed for it.
+
+Any other role, a cluster credential, a service, an MCP door token and an
+agent's run are refused `403` with the reason, which `noo config set` prints.
+One such setting in a `PUT /api/settings` body refuses the whole body. A
+`watched_folders` entry is also added or removed through
+`/api/v1/settings/user-dirs`, by a person; a `writable` one by an admin person.
+
+The body of either route is a JSON object; anything else is refused `400` and
+nothing is written.
+
 ### The gateway has to be able to write the file
 
 `noomesh.yaml` is bind-mounted into the gateway, which runs as **uid 65532**.
@@ -552,7 +578,7 @@ routes refuse every credential that is not a person's own login.
 | Key | Env | Default | Purpose |
 |---|---|---|---|
 | `exec_approval_timeout` | — | `300` | decision-window seconds, read by the **Python worker's** approval manager. The Rust gate and `GET /api/exec-approval/status` use `NOO_EXEC_APPROVAL_TIMEOUT_SECS` (also `300`, clamped to 1–3600) and ignore this key |
-| `high_risk_tools`, `medium_risk_tools` | — | see `config.py` | classifier inputs for the Python worker |
+| `high_risk_tools`, `medium_risk_tools` | — | see `config.py` | classifier inputs for the Python worker; [written only by an admin person](#settings-only-an-admin-person-writes) |
 | `jwt_secret`, `cluster_secret` | `NOO_JWT_SECRET`, `NOO_CLUSTER_SECRET` | — | modelled for completeness; **keep them in the secret store, not here** |
 
 ### `tls`
@@ -575,11 +601,15 @@ actually enable TLS are the `NOO_TLS_*` environment variables written by
 | `max_file_size_mb` | `25` | |
 | `notify_channels`, `notify_recipients` | `[]` | where ingest reports go |
 
+`watched_folders.enabled` and `watched_folders.folders` are [written only by an
+admin person](#settings-only-an-admin-person-writes).
+
 ### `workspace` — writable agent output dir (gateway + workers)
 
 `enabled` (`false`), `host` (host path, informational), `mount` (container
 path, default `/workspace`). Distinct from watched folders: workspace
-content is ingested only on request.
+content is ingested only on request. These keys are [written only by an admin
+person](#settings-only-an-admin-person-writes).
 
 ### `tools` — the Python tool registry, plus `allowed_paths`
 
@@ -593,8 +623,10 @@ tool may name: the worker resolves the path (symlinks followed) and
 refuses anything outside these directories, the watched-folder staging
 area, and anything under the service's own secrets, PKI, config or home
 (`/run/secrets`, `/app`, `/tls`, `/etc`, `/proc`, `/sys`, `/root`) even if
-such a directory is listed here. To allow another directory, add it to
-`allowed_paths` and restart; or send the content as `text`.
+such a directory is listed here. To allow another directory, an admin signed
+in with `noo` adds it to `allowed_paths` and restarts; or send the content as
+`text`. `allowed_paths` is [written only by an admin
+person](#settings-only-an-admin-person-writes).
 
 ### `memory`
 
@@ -913,11 +945,8 @@ compose_env:
   VLLM_MODEL: google/gemma-4-12B-it-qat-w4a16-ct
 ```
 
-Over the API, `compose_env` is written only by an **admin person** with their
-own login, through `PUT /api/config/compose_env` and `PUT /api/settings` alike.
-Any other role, a cluster credential, a service, an MCP door token and an
-agent's run are refused `403` with the reason, which `noo config set
-compose_env` prints.
+Over the API, `compose_env` is [written only by an admin
+person](#settings-only-an-admin-person-writes).
 
 An already-set environment variable always wins (`NODE_ID=other noo stack
 start` still overrides). A key present in **both** `.env` and
