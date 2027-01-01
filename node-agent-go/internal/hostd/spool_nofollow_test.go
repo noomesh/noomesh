@@ -131,7 +131,7 @@ func TestAppendOpensRefuseSymlinks(t *testing.T) {
 	if err := os.Symlink(canary, filepath.Join(e.Spool, "x.rebuild.log")); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := spoolOpenAppend(e.Spool, "x.rebuild.log"); err == nil {
+	if f, err := spoolOpenAppend(e.Spool, "x.rebuild.log", e.Mode); err == nil {
 		f.Close()
 		t.Fatal("append open followed a symlink")
 	}

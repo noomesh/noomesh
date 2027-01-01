@@ -99,7 +99,7 @@ then `live`. No environment variable controls it.
 | path | written by | meaning |
 |---|---|---|
 | `<root>/.noo-host-spool/image-keep.json` | the CLI after a roll whose gate passed | what must be kept (exact digests, image IDs), our namespaces, its sources' SHA-256 |
-| `<root>/.noo-host-spool/image-retention-report.json` | noo-hostd | every image judged: `remove`, `why`, `result`; `dry_run`, `bytes` |
+| `<root>/.noo-host-spool/image-retention-report.json` | noo-hostd | every image judged: `remove`, `why`, `result`; `dry_run`, `bytes`; `request`, the name of the request it answers |
 | `<root>/.noo-host-spool/image-retention-blocked.json` | the CLI when the gate blocked | `{at, tag, rows}`; removed by the next roll whose gate passes |
 | `<root>/.noo-image-retention-previewed` | the CLI after the first non-empty preview | the tag; absent or unreadable means "not previewed" |
 
@@ -112,14 +112,25 @@ included. noo-hostd reads the keep file only when it is a regular file, and
 writes the report only in the spool; it follows no link for either. A report
 that cannot be written is said in the result, with the reason:
 `the per-image report was not written: …`. A roll removes the earlier report
-before it asks for its own. The files a controller's keep file names as its
+before it asks for its own, and takes only the report whose `request` is the one
+it made (a report without `request` is from the helper of the release before and
+is taken). The files a controller's keep file names as its
 sources are read only when they are regular files of at most 4 MiB; on a node a
 keep file that names sources is not used, and the rung is skipped.
 
 The keep file is held to
 [the rule for requests](runbooks/backup-restore-secrets.md#the-requests-writer-is-not-one-this-helper-takes-requests-from),
 or the rung is skipped; on a controller its writers are the spool's owner, root
-and the helper's own account. On a controller noo-hostd removes images only in the install's own
+and the helper's own account. Its group may not have write on it either (the CLI
+and the agent write it with mode 0644).
+
+The CLI reads noo-hostd's results, the report and the blocked record only as
+regular files with one name, without following a link, that belong to the owner
+of `<root>`, root or the account running `noo`, and that only their owner can
+write. The `image retention` row of `noo cluster verify --controller` warns and
+names the file otherwise; move that file away, and the next roll writes a new one.
+
+On a controller noo-hostd removes images only in the install's own
 namespaces, which it reads itself: `ghcr.io/noomesh/`, and the repository
 of each image pinned in `<root>/addons.lock` and `<root>/addons.lock.prev`.
 Another namespace in the keep file is ignored and

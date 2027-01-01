@@ -138,28 +138,6 @@ func (d *spoolDir) writeFileAtomic(name string, data []byte, perm uint32) error 
 	return nil
 }
 
-// openAppend opens name for append (creating it), refusing a symlink and any
-// non-regular file.
-func (d *spoolDir) openAppend(name string, perm uint32) (*os.File, error) {
-	// O_NONBLOCK so a planted FIFO cannot hang the open; it is rejected by
-	// the fstat below. It is a no-op on a regular file.
-	fd, err := unix.Openat(d.fd, name,
-		unix.O_CREAT|unix.O_WRONLY|unix.O_APPEND|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, perm)
-	if err != nil {
-		return nil, d.perr("open", name, err)
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
-		return nil, d.perr("fstat", name, err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = unix.Close(fd)
-		return nil, d.perr("open", name, errNotRegular)
-	}
-	return os.NewFile(uintptr(fd), filepath.Join(d.path, name)), nil
-}
-
 // openLock opens name read-only, creating it when absent, refusing a symlink
 // and any non-regular file. flock(2) needs no write access, so a file another
 // user created 0644 still serves as the lock.

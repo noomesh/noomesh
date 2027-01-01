@@ -330,7 +330,8 @@ func newRotatingWriter(path string, capBytes int64) (*rotatingWriter, error) {
 
 func (w *rotatingWriter) open() error {
 	dir, base := splitSpoolPath(w.path)
-	f, err := spoolOpenAppend(dir, base)
+	// Only a worker's helper follows the journal.
+	f, err := spoolOpenAppend(dir, base, ModeWorker)
 	if err != nil {
 		return err
 	}

@@ -27,15 +27,15 @@ func spoolWriteFile(dir, name string, data []byte, perm uint32) error {
 	return d.writeFileAtomic(name, data, perm)
 }
 
-// spoolOpenAppend opens dir/name for appending, creating it, without
-// following a symlink.
-func spoolOpenAppend(dir, name string) (*os.File, error) {
+// spoolOpenAppend opens dir/name for appending without following a symlink: a
+// new file, or the one that the helper's own accounts (logOwners) have there.
+func spoolOpenAppend(dir, name, mode string) (*os.File, error) {
 	d, err := openSpoolDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
-	return d.openAppend(name, 0o644)
+	return d.openLog(name, mode)
 }
 
 // spoolReadFile reads dir/name: regular file only, size-capped, no symlink.
@@ -53,14 +53,14 @@ func spoolReadFile(dir, name string, max int64) ([]byte, time.Time, error) {
 var errOtherWriter = errors.New("its writer is not one this helper takes requests from")
 
 // spoolReadRequest is spoolReadFile for a file whose content the helper acts
-// on: it must also come from one of its writers in this mode.
-func spoolReadRequest(dir, name, mode string, writers writerSet, max int64) ([]byte, error) {
+// on: it must also pass its rule in this mode.
+func spoolReadRequest(dir, name, mode string, rule fileRule, max int64) ([]byte, error) {
 	d, err := openSpoolDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
-	return d.readRequest(name, mode, writers, max)
+	return d.readRequest(name, mode, rule, max)
 }
 
 // spoolRename renames within dir.

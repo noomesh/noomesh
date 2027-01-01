@@ -143,3 +143,31 @@ func TestAnUnwritableSpoolIsSaidInTheLogAndNoLinkIsFollowed(t *testing.T) {
 		t.Fatalf("written through the link: %q, err %v", b, err)
 	}
 }
+
+// Without its log file the helper still starts, and says on the service's own
+// log which file it does not write and what to do.
+func TestALogThatIsNotOpenedIsSaidOnTheServicesOwnLog(t *testing.T) {
+	root := t.TempDir()
+	spool := filepath.Join(root, "spool")
+	if err := os.MkdirAll(filepath.Join(spool, "hostd.log"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	said, err := os.Create(filepath.Join(root, "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer said.Close()
+	old := os.Stderr
+	os.Stderr = said
+	defer func() { os.Stderr = old }()
+	_, done, err := newEngine(hostd.ModeWorker, root, spool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	b, err := os.ReadFile(said.Name())
+	if err != nil || !strings.Contains(string(b), "WARN hostd.log") || !strings.Contains(string(b), filepath.Join(spool, "hostd.log")) ||
+		!strings.Contains(string(b), "restart noo-hostd") {
+		t.Errorf("said %q, err %v", b, err)
+	}
+}

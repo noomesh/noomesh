@@ -242,6 +242,7 @@ func sharedGroup(gid, owner int, group, passwd string) bool {
 	return !listed
 }
 
-// OpenSpoolLog opens name in the spool for appending, as every other file
-// there: a regular file, never through a symlink.
-func OpenSpoolLog(spool, name string) (*os.File, error) { return spoolOpenAppend(spool, name) }
+// OpenSpoolLog opens name in the spool for appending, as every other log there.
+func OpenSpoolLog(spool, name, mode string) (*os.File, error) {
+	return spoolOpenAppend(spool, name, mode)
+}

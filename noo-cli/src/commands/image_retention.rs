@@ -55,6 +55,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::addons::pins::{self, Pins};
+use crate::spool_read::{self, Unread};
 
 pub(crate) const KEEP_FILE: &str = "image-keep.json";
 pub(crate) const REPORT_FILE: &str = "image-retention-report.json";
@@ -198,7 +199,8 @@ fn read_opt(p: PathBuf) -> Option<(PathBuf, Vec<u8>)> {
 }
 
 impl KeepInputs {
-    pub(crate) fn read(root: &Path) -> Result<Self, String> {
+    /// What is under `root`, and `listed`: docker's answer ([`local_images`]).
+    pub(crate) fn read(root: &Path, listed: Result<Vec<LocalImage>, String>) -> Result<Self, String> {
         let pins_file = pins::pins_path(root);
         let parse_pins = |(p, b): (PathBuf, Vec<u8>)| -> Result<(PathBuf, Vec<u8>, Pins), String> {
             let v: Pins = serde_json::from_slice(&b).map_err(|e| format!("{} is not a pins file: {e}", p.display()))?;
@@ -225,7 +227,7 @@ impl KeepInputs {
             roots: crate::registry::rail_roots().iter().map(|s| s.to_string()).collect(),
             // Fail closed: without the local images no row can be kept by
             // the ID that holds it, so no keep file is written.
-            local: listed_or_refused(local_images())?,
+            local: listed_or_refused(listed)?,
         })
     }
 }
@@ -316,9 +318,10 @@ pub(crate) fn keep_path(root: &Path) -> PathBuf {
     root.join(".noo-host-spool").join(KEEP_FILE)
 }
 
-/// Write the keep file (atomically). `Err` says why none was written.
-pub(crate) fn write_keep_file(root: &Path) -> Result<PathBuf, String> {
-    let inp = KeepInputs::read(root)?;
+/// Write the keep file (atomically) from what is under `root` and the images
+/// docker `listed`. `Err` says why none was written.
+pub(crate) fn write_keep_file(root: &Path, listed: Result<Vec<LocalImage>, String>) -> Result<PathBuf, String> {
+    let inp = KeepInputs::read(root, listed)?;
     let now = crate::commands::secrets_reveal::now_rfc3339();
     let v = keep_file(&inp, &now)?;
     let p = keep_path(root);
@@ -432,7 +435,19 @@ fn clear_report(report: &Path) -> Result<(), String> {
     }
 }
 
-/// Queue hostd's rung 5 alone and wait for its result (bounded).
+/// Is this the report of the request `name`? noo-hostd writes the request's
+/// name into its report. One that does not is from a helper of the release
+/// before, which a roll can still have running here, and is taken: any report
+/// from before this request was removed ([`clear_report`]). A later release
+/// can stop taking those.
+fn report_is_of(report: &Value, name: &str) -> bool {
+    report.get("request").is_none_or(|r| r.as_str() == Some(name))
+}
+
+/// Queue hostd's rung 5 alone and wait for its result (bounded). Its result and
+/// its report are read by the rule of [`crate::spool_read`]. A result that the
+/// rule refuses is not hostd's answer, and hostd's own replaces it, so the wait
+/// goes on.
 fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, String> {
     use std::io::Write as _;
     let dir = spool_dir(root);
@@ -453,19 +468,33 @@ fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, String> {
     let mut f = crate::host_spool::new_request_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     f.write_all(payload.to_string().as_bytes()).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join(format!("{name}.cmd.json"))).map_err(|e| e.to_string())?;
-    let result = dir.join(format!("{name}.result.json"));
+    let result = format!("{name}.result.json");
+    let mut not_read = String::new();
     for _ in 0..300 {
-        if let Ok(b) = std::fs::read(&result) {
-            let r: Value = serde_json::from_slice(&b).map_err(|e| format!("hostd's result is not JSON: {e}"))?;
-            if r["ok"].as_bool() != Some(true) {
-                return Err(format!("hostd: {}", r["stderr"].as_str().unwrap_or("failed")));
+        match spool_read::read(&dir, &result) {
+            Ok(b) => {
+                let r: Value = serde_json::from_slice(&b).map_err(|e| format!("hostd's result is not JSON: {e}"))?;
+                let said = r["stderr"].as_str();
+                if r["ok"].as_bool() != Some(true) {
+                    return Err(format!("hostd: {}", said.unwrap_or("failed")));
+                }
+                let said = said.unwrap_or("");
+                let rep = spool_read::read(&dir, REPORT_FILE).map_err(|e| match e {
+                    Unread::Absent => format!("no report from hostd: {said}"),
+                    Unread::Refused(why) => format!("the report is not read: {why}; hostd said: {said}"),
+                })?;
+                let rep: Value = serde_json::from_slice(&rep).map_err(|e| format!("hostd's report is not JSON: {e}"))?;
+                if !report_is_of(&rep, &name) {
+                    return Err(format!("the report in the spool is another request's; hostd said: {said}"));
+                }
+                return Ok(rep);
             }
-            let rep = std::fs::read(&report).map_err(|e| format!("no report from hostd ({e}): {}", r["stderr"].as_str().unwrap_or("")))?;
-            return serde_json::from_slice(&rep).map_err(|e| format!("hostd's report is not JSON: {e}"));
+            Err(Unread::Absent) => {}
+            Err(Unread::Refused(why)) => not_read = format!(" ({why})"),
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    Err("hostd did not answer within 5 minutes; nothing is known to have been removed".into())
+    Err(format!("hostd did not answer within 5 minutes{not_read}; nothing is known to have been removed"))
 }
 
 /// The step at the end of a successful roll: only after the controller's
@@ -643,7 +672,7 @@ impl PostRollHost for LivePostRoll<'_> {
         let _ = std::fs::remove_file(spool_dir(self.root).join(BLOCKED_FILE));
     }
     fn write_keep(&mut self) -> Result<PathBuf, String> {
-        write_keep_file(self.root)
+        write_keep_file(self.root, local_images())
     }
     fn hostd_up(&mut self) -> bool {
         hostd_up()
@@ -708,7 +737,10 @@ mod tests {
     /// points at keeps its content.
     #[test]
     fn the_keep_file_and_the_blocked_record_are_not_written_through_a_link() {
-        let keep: fn(&Path) = |root| put_in_spool(&keep_path(root), b"{\"version\": 1}").unwrap();
+        let keep: fn(&Path) = |root| {
+            std::fs::write(root.join(STACK_LOCK), fx("rc1.lock")).unwrap();
+            assert_eq!(write_keep_file(root, Ok(vec![])).unwrap(), keep_path(root));
+        };
         let blocked: fn(&Path) = |root| record_blocked_in(root, "v0.6.24", &["stack images (x)".to_string()]);
         for (file, write, holds) in [(KEEP_FILE, keep, "\"version\""), (BLOCKED_FILE, blocked, "stack images (x)")] {
             for at in [file.to_string(), format!("{file}.tmp"), format!(".{file}.noo-next")] {
@@ -725,9 +757,6 @@ mod tests {
                 assert!(std::fs::read_to_string(&p).unwrap().contains(holds), "{file} (link at {at})");
             }
         }
-        // The keep file goes through the same writer.
-        let own = crate::test_src::own_code(include_str!("image_retention.rs"));
-        assert!(crate::test_src::fn_body(&own, "pub(crate) fn write_keep_file(").contains("put_in_spool(&p, "));
     }
 
     /// hostd accepts one keep file, its own spool's, and `keep=spool` names it
@@ -1043,9 +1072,17 @@ mod tests {
         assert!(host.said.iter().any(|l| l == &format!("images: not cleaned up: {e}")), "{:?}", host.said);
         assert!(host.marked.is_empty());
 
-        // The read takes the listing through this mapping, not around it.
-        let read = crate::test_src::fn_body(include_str!("image_retention.rs"), "pub(crate) fn read(root: &Path)");
-        assert!(read.contains("local: listed_or_refused(local_images())?,"), "{read}");
+        // And the keep file itself: none is written, with a lock that would do.
+        let d = crate::private_tmp::Dir::new("noo-no-listing").unwrap();
+        std::fs::write(d.path().join(STACK_LOCK), fx("rc1.lock")).unwrap();
+        let e = write_keep_file(d.path(), Err("no daemon".into())).unwrap_err();
+        assert!(e.starts_with("docker did not list the images (no daemon)"), "{e}");
+        assert!(!keep_path(d.path()).exists());
+        // A listed image that holds a pinned digest is in it by its ID.
+        let pinned = fx("rc1.lock").lines().find_map(|l| l.split_whitespace().find(|w| w.contains("@sha256:"))).unwrap();
+        let held = LocalImage { id: format!("sha256:{}", h('a')), refs: vec![pinned.to_string()] };
+        let p = write_keep_file(d.path(), Ok(vec![held.clone()])).unwrap();
+        assert!(std::fs::read_to_string(p).unwrap().contains(&held.id));
     }
 
     fn some_superseded() -> Value {
@@ -1209,23 +1246,30 @@ mod tests {
         assert_eq!((h.rungs.clone(), h.marked.len()), (vec![false], 0));
     }
 
-    /// Plays hostd for one request in `spool`: writes `report` when given,
-    /// then an ok result saying `said`. False when no request came in time.
-    fn answer_one(spool: &Path, report: Option<&str>, said: &str) -> bool {
+    /// The name of the request in `spool`, or none when none came in time.
+    fn asked(spool: &Path) -> Option<String> {
         for _ in 0..600 {
             let mut names = std::fs::read_dir(spool).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
             if let Some(name) = names.find_map(|n| n.strip_suffix(".cmd.json").map(str::to_string)) {
-                if let Some(r) = report {
-                    std::fs::write(spool.join(REPORT_FILE), r).unwrap();
-                }
-                let tmp = spool.join("result.tmp");
-                std::fs::write(&tmp, json!({"ok": true, "stderr": said}).to_string()).unwrap();
-                std::fs::rename(&tmp, spool.join(format!("{name}.result.json"))).unwrap();
-                return true;
+                return Some(name);
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        false
+        None
+    }
+
+    /// Plays hostd for one request in `spool`: writes `report` when given,
+    /// then an ok result saying `said`. `REQUEST` in the report stands for the
+    /// request's name. False when no request came in time.
+    fn answer_one(spool: &Path, report: Option<&str>, said: &str) -> bool {
+        let Some(name) = asked(spool) else { return false };
+        if let Some(r) = report {
+            spool_read::put(&spool.join(REPORT_FILE), &r.replace("REQUEST", &name));
+        }
+        let tmp = spool.join("result.tmp");
+        spool_read::put(&tmp, &json!({"ok": true, "stderr": said}).to_string());
+        std::fs::rename(&tmp, spool.join(format!("{name}.result.json"))).unwrap();
+        true
     }
 
     /// The report a run returns is the one that run wrote. With an earlier
@@ -1263,6 +1307,68 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&target).unwrap(), earlier, "linked={linked}");
             }
         }
+    }
+
+    /// [`run_rung`] in a fresh spool, with `hostd` playing the helper there.
+    fn rung_with(hostd: impl FnOnce(&Path) -> bool + Send) -> Result<Value, String> {
+        let d = crate::private_tmp::Dir::new("noo-rung").unwrap();
+        let spool = spool_dir(d.path());
+        std::fs::create_dir_all(&spool).unwrap();
+        std::thread::scope(|s| {
+            let hostd = s.spawn(|| hostd(&spool));
+            let got = run_rung(d.path(), &keep_path(d.path()), false);
+            assert!(hostd.join().unwrap(), "no request was queued");
+            got
+        })
+    }
+
+    /// The report says which request it answers, and only this run's is taken.
+    /// A helper of the release before names none.
+    #[test]
+    fn a_report_of_another_request_is_not_taken() {
+        for mine in [r#"{"request": "REQUEST", "images": []}"#, r#"{"images": []}"#] {
+            assert!(rung_with(|s| answer_one(s, Some(mine), "")).is_ok(), "{mine}");
+        }
+        for other in [r#"{"request": "1-0000000a", "images": []}"#, r#"{"request": null, "images": []}"#] {
+            let e = rung_with(|s| answer_one(s, Some(other), "kept 3")).unwrap_err();
+            assert_eq!(e, "the report in the spool is another request's; hostd said: kept 3", "{other}");
+        }
+    }
+
+    /// The report is read by the spool's rule: a link there is no report, and
+    /// what it points at is not shown as one.
+    #[test]
+    fn a_link_at_the_reports_name_is_not_read() {
+        let d = crate::private_tmp::Dir::new("noo-linked-report").unwrap();
+        let target = d.path().join("target");
+        spool_read::put(&target, r#"{"images": []}"#);
+        let e = rung_with(|s| {
+            // After the run has cleared the name, which it does before it asks.
+            if asked(s).is_none() {
+                return false;
+            }
+            std::os::unix::fs::symlink(&target, s.join(REPORT_FILE)).unwrap();
+            answer_one(s, None, "kept 3")
+        })
+        .unwrap_err();
+        assert!(e.starts_with("the report is not read: ") && e.contains("is a link") && e.ends_with("hostd said: kept 3"), "{e}");
+    }
+
+    /// A link at the result's name is not the answer; hostd's own result, which
+    /// replaces it, is.
+    #[test]
+    fn a_link_at_the_results_name_is_not_the_answer() {
+        let d = crate::private_tmp::Dir::new("noo-linked-result").unwrap();
+        let target = d.path().join("target");
+        spool_read::put(&target, r#"{"ok": false, "stderr": "not hostd's"}"#);
+        let got = rung_with(|s| {
+            let Some(name) = asked(s) else { return false };
+            std::os::unix::fs::symlink(&target, s.join(format!("{name}.result.json"))).unwrap();
+            // Longer than one look of the wait.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            answer_one(s, Some(r#"{"request": "REQUEST", "images": []}"#), "")
+        });
+        assert!(got.is_ok(), "{got:?}");
     }
 
     /// An earlier report that cannot be removed queues nothing.

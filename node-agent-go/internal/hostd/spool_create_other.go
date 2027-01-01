@@ -13,4 +13,4 @@ func EnsureControllerSpool(_, spool string) (note string, err error) {
 	return "", os.MkdirAll(spool, 0o755)
 }
 
-func OpenSpoolLog(string, string) (*os.File, error) { return nil, errNoSpoolFD }
+func OpenSpoolLog(string, string, string) (*os.File, error) { return nil, errNoSpoolFD }

@@ -315,6 +315,12 @@ fn helper_has_op(heartbeat: Option<&str>) -> Option<bool> {
     Some(v["ops"].as_array()?.iter().any(|o| o == OP))
 }
 
+/// What noo-hostd wrote as the result of the command `name`; `None` when there
+/// is none yet, or none that [`crate::spool_read`] takes.
+fn result_in(spool: &Path, name: &str) -> Option<Value> {
+    serde_json::from_slice(&crate::spool_read::read(spool, &format!("{name}.result.json")).ok()?).ok()
+}
+
 /// A recovery that is going on, by its result in the spool: noo-hostd ends the
 /// results of a run that is gone when it starts.
 fn running_recovery(spool: &Path) -> Option<String> {
@@ -323,7 +329,7 @@ fn running_recovery(spool: &Path) -> Option<String> {
         .flatten()
         .filter_map(|f| {
             let name = f.file_name().into_string().ok()?.strip_suffix(".result.json")?.to_string();
-            let v: Value = serde_json::from_str(&std::fs::read_to_string(f.path()).ok()?).ok()?;
+            let v = result_in(spool, &name)?;
             (v["op"] == OP && v["status"] == "running").then_some(name)
         })
         .collect();
@@ -386,13 +392,12 @@ fn stopped_text(why: Stopped, taken_back: bool, name: &str) -> String {
 /// taken when the wait stops is removed, and that is said.
 fn wait_for_answer(name: &str) -> Result<Result<Recovery, String>, String> {
     let command = spool_dir().join(format!("{name}.cmd.json"));
-    let result = spool_dir().join(format!("{name}.result.json"));
     let mut poll = ui::Poll::start("putting the recorded services back on the GPU");
     poll.set_limit(WAIT_SECS);
     let began = Instant::now();
     let (mut looked, mut misses, mut taken_at) = (0, 0, None);
     let end = loop {
-        let read = std::fs::read_to_string(&result).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let read = result_in(&spool_dir(), name);
         if let Some(end) = read.as_ref().and_then(ended) {
             break Ok(end);
         }
@@ -719,7 +724,7 @@ mod tests {
     fn a_running_recovery_is_found_and_nothing_else_is() {
         let dir = crate::private_tmp::Dir::new("noo-gpu-spool-test").unwrap();
         assert_eq!(running_recovery(&dir.path().join("none")), None);
-        let put = |name: &str, body: &str| std::fs::write(dir.path().join(name), body).unwrap();
+        let put = |name: &str, body: &str| crate::spool_read::put(&dir.path().join(name), body);
         put("1-a.result.json", r#"{"op": "gpu-recover", "status": "done"}"#);
         put("2-b.result.json", r#"{"op": "stack-rebuild", "status": "running"}"#);
         put("3-c.result.json", "not json");
@@ -727,6 +732,10 @@ mod tests {
         assert_eq!(running_recovery(dir.path()), None);
         put("5-e.result.json", r#"{"op": "gpu-recover", "status": "running"}"#);
         assert_eq!(running_recovery(dir.path()).as_deref(), Some("5-e"));
+        // A link is no result of noo-hostd's.
+        std::os::unix::fs::symlink(dir.path().join("5-e.result.json"), dir.path().join("6-f.result.json")).unwrap();
+        assert_eq!(running_recovery(dir.path()).as_deref(), Some("5-e"));
+        assert!(result_in(dir.path(), "5-e").is_some() && result_in(dir.path(), "6-f").is_none());
     }
 
     // ── the wait ──
