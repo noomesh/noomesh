@@ -31,11 +31,11 @@ func openSpoolDir(string) (*spoolDir, error)                     { return nil, e
 func (d *spoolDir) Close()                                       {}
 func (d *spoolDir) names() ([]string, error)                     { return nil, errNoSpoolFD }
 func (d *spoolDir) writeFileAtomic(string, []byte, uint32) error { return errNoSpoolFD }
-func (d *spoolDir) openAppend(string, uint32) (*os.File, error)  { return nil, errNoSpoolFD }
+func (d *spoolDir) openLog(string, string) (*os.File, error)     { return nil, errNoSpoolFD }
 func (d *spoolDir) readFile(string, int64) ([]byte, time.Time, error) {
 	return nil, time.Time{}, errNoSpoolFD
 }
-func (d *spoolDir) readRequest(string, string, writerSet, int64) ([]byte, error) {
+func (d *spoolDir) readRequest(string, string, fileRule, int64) ([]byte, error) {
 	return nil, errNoSpoolFD
 }
 

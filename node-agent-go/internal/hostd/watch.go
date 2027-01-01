@@ -189,7 +189,7 @@ func (e *Engine) processCommand(ctx context.Context, claimedName string) {
 	// symlink, FIFO, directory or oversize file is never followed or read; it
 	// is logged, rejected like any unreadable command, and removed.
 	// Its writer must be one of the install's own (request_writer.go).
-	raw, err := spoolReadRequest(e.Spool, claimedName, e.Mode, requestWriters, maxSpoolCommandBytes)
+	raw, err := spoolReadRequest(e.Spool, claimedName, e.Mode, requestRule, maxSpoolCommandBytes)
 	if errors.Is(err, errOtherWriter) {
 		e.logf("REJECT %s: not taken: %v", name, err)
 		e.writeResult(name, Result{Op: "unknown", RC: 1, Stderr: otherWriterText})

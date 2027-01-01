@@ -11862,17 +11862,24 @@ pub(crate) fn staged_release_images_row_here() -> Option<Check> {
     }
 }
 
-/// [`image_retention_row`] for the install at `root`.
+/// [`image_retention_row`] for the install at `root`. Both files are read by
+/// the rule of [`crate::spool_read`]; one that it refuses is said, never shown.
 pub(crate) fn image_retention_row_here(root: &std::path::Path) -> Check {
-    let p = root.join(".noo-host-spool").join("image-retention-report.json");
-    let report = match std::fs::read_to_string(&p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => Some(Err(format!("{}: {e}", p.display()))),
-        Ok(s) => Some(serde_json::from_str::<Value>(&s).map_err(|e| format!("{}: {e}", p.display()))),
+    use crate::commands::image_retention::{BLOCKED_FILE, REPORT_FILE};
+    use crate::spool_read::{read, Unread};
+    let spool = root.join(".noo-host-spool");
+    let blocked = match read(&spool, BLOCKED_FILE) {
+        Ok(b) => serde_json::from_slice::<Value>(&b).ok(),
+        Err(Unread::Absent) => None,
+        Err(Unread::Refused(why)) => {
+            return warn("image retention", format!("the last roll's record of why it did not clean up is not read: {why}"), None);
+        }
     };
-    let blocked = std::fs::read_to_string(root.join(".noo-host-spool").join(crate::commands::image_retention::BLOCKED_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let report = match read(&spool, REPORT_FILE) {
+        Ok(b) => Some(serde_json::from_slice::<Value>(&b).map_err(|e| format!("{}: {e}", spool.join(REPORT_FILE).display()))),
+        Err(Unread::Absent) => None,
+        Err(Unread::Refused(why)) => Some(Err(why)),
+    };
     image_retention_row(report, blocked)
 }
 
@@ -20416,6 +20423,33 @@ mod image_retention_row_tests {
         let r = image_retention_row(Some(Ok(rep)), None);
         assert_eq!(r.verdict, Verdict::Ok);
         assert!(r.detail.starts_with("nothing superseded"), "{}", r.detail);
+    }
+
+    /// Both files come from the spool as regular files there. A link at either
+    /// name is a WARN that names the file, and nothing of its target is shown.
+    #[test]
+    fn the_row_reads_no_link_in_the_spool() {
+        use crate::commands::image_retention::{BLOCKED_FILE, REPORT_FILE};
+        let d = crate::private_tmp::Dir::new("noo-retention-row").unwrap();
+        let spool = d.path().join(".noo-host-spool");
+        assert_eq!(image_retention_row_here(d.path()).verdict, Verdict::Ok, "no spool yet");
+        std::fs::create_dir(&spool).unwrap();
+        for (file, text, shown) in [
+            (REPORT_FILE, r#"{"written_at": "T1", "dry_run": true, "bytes": 0, "images": []}"#, "nothing superseded at T1"),
+            (BLOCKED_FILE, r#"{"at": "T2", "tag": "v1", "rows": ["stack images (x)"]}"#, "blocked by stack images (x)"),
+        ] {
+            let p = spool.join(file);
+            crate::spool_read::put(&p, text);
+            let r = image_retention_row_here(d.path());
+            assert!(r.detail.contains(shown), "{}", r.detail);
+            let target = d.path().join("target");
+            std::fs::rename(&p, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &p).unwrap();
+            let r = image_retention_row_here(d.path());
+            assert_eq!(r.verdict, Verdict::Warn);
+            assert!(r.detail.contains(file) && r.detail.contains("is a link") && !r.detail.contains(shown), "{}", r.detail);
+            std::fs::remove_file(&p).unwrap();
+        }
     }
 
     #[test]

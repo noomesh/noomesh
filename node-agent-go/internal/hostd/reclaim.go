@@ -151,7 +151,7 @@ func (e *Engine) reclaimOrphans(ctx context.Context) []string {
 // diskReclaim walks the ladder, stopping as soon as usage drops below the
 // watermark. The returned string is the report that rides the result file —
 // one compact line per rung, because it is capped at 2000 chars.
-func (e *Engine) diskReclaim(ctx context.Context, dryRun bool, watermark int, capBytes int64, keepPath string) (int, string) {
+func (e *Engine) diskReclaim(ctx context.Context, name string, dryRun bool, watermark int, capBytes int64, keepPath string) (int, string) {
 	target := e.diskReclaimTargetPath(ctx)
 	before := e.diskUsagePct(ctx, target)
 	if before < 0 {
@@ -194,7 +194,7 @@ func (e *Engine) diskReclaim(ctx context.Context, dryRun bool, watermark int, ca
 		}
 		rung5 := "rung5: no keep file given (superseded images not judged)"
 		if keepPath != "" {
-			rung5, _ = e.supersededImages(ctx, keepPath, true)
+			rung5, _ = e.supersededImages(ctx, name, keepPath, true)
 		}
 		return 0, fmt.Sprintf(
 			"DRY RUN (nothing removed) — %s | rung1: %d dangling image(s) "+
@@ -313,7 +313,7 @@ func (e *Engine) diskReclaim(ctx context.Context, dryRun bool, watermark int, ca
 		if keepPath == "" {
 			report += " | rung5 superseded images: no keep file given"
 		} else {
-			line, _ := e.supersededImages(ctx, keepPath, false)
+			line, _ := e.supersededImages(ctx, name, keepPath, false)
 			report += " | " + line
 		}
 	}

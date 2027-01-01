@@ -337,7 +337,7 @@ func TestTheSpoolLogIsNotWrittenThroughALink(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(dir, "hostd.log")); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := OpenSpoolLog(dir, "hostd.log"); err == nil {
+	if f, err := OpenSpoolLog(dir, "hostd.log", ModeWorker); err == nil {
 		_ = f.Close()
 		t.Fatal("opened a symlink")
 	}

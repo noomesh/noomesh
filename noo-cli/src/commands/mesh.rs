@@ -1347,6 +1347,43 @@ fn queue_background_rebuild(g: &Globals, args: &[String]) -> i32 {
     0
 }
 
+/// The newest background stack rebuild by its result in `dir`: the command's
+/// name and the result. Only results [`crate::spool_read`] takes count.
+fn latest_rebuild(dir: &std::path::Path) -> Option<(String, serde_json::Value)> {
+    let mut result_files: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.ends_with(".result.json"))
+                .collect()
+        })
+        .unwrap_or_default();
+    result_files.sort_by(|a, b| b.cmp(a)); // newest first (time_ns-prefixed names)
+    result_files.iter().find_map(|fname| {
+        let data: serde_json::Value = serde_json::from_slice(&crate::spool_read::read(dir, fname).ok()?).ok()?;
+        (data["op"].as_str() == Some("stack-rebuild")).then(|| (fname.trim_end_matches(".result.json").to_string(), data))
+    })
+}
+
+#[cfg(test)]
+mod latest_rebuild_tests {
+    use super::latest_rebuild;
+
+    #[test]
+    fn the_newest_rebuild_is_found_and_a_link_is_none() {
+        let d = crate::private_tmp::Dir::new("noo-rebuild-status").unwrap();
+        assert_eq!(latest_rebuild(&d.path().join("none")), None);
+        let put = |name: &str, body: &str| crate::spool_read::put(&d.path().join(name), body);
+        put("1-a.result.json", r#"{"op": "stack-rebuild", "status": "done"}"#);
+        put("2-b.result.json", r#"{"op": "stack-rebuild", "status": "running"}"#);
+        put("3-c.result.json", r#"{"op": "restart"}"#);
+        put("4-d.result.json", "not json");
+        std::os::unix::fs::symlink(d.path().join("1-a.result.json"), d.path().join("5-e.result.json")).unwrap();
+        let (name, data) = latest_rebuild(d.path()).unwrap();
+        assert_eq!((name.as_str(), data["status"].as_str()), ("2-b", Some("running")));
+    }
+}
+
 /// `noo stack rebuild-status [-f/--follow]` — most recent background
 /// stack-rebuild result from the spool dir (`*.result.json` + rebuild log).
 pub fn mesh_rebuild_status(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
@@ -1359,27 +1396,7 @@ pub fn mesh_rebuild_status(g: &Globals, args: &[String]) -> Result<i32, Unhandle
     }
 
     let dir = spool_dir();
-    let mut result_files: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| n.ends_with(".result.json"))
-                .collect()
-        })
-        .unwrap_or_default();
-    result_files.sort_by(|a, b| b.cmp(a)); // newest first (time_ns-prefixed names)
-
-    let mut latest: Option<(String, serde_json::Value)> = None;
-    for fname in result_files {
-        let Ok(text) = std::fs::read_to_string(dir.join(&fname)) else { continue };
-        let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-        if data["op"].as_str() == Some("stack-rebuild") {
-            latest = Some((fname.trim_end_matches(".result.json").to_string(), data));
-            break;
-        }
-    }
-
-    let Some((name, data)) = latest else {
+    let Some((name, data)) = latest_rebuild(&dir) else {
         if g.json {
             print_json(&serde_json::json!({"rebuild": null}));
         } else {

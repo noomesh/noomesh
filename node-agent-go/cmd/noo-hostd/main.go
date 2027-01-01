@@ -203,7 +203,8 @@ func newEngine(mode, root, spool string) (*hostd.Engine, func(), error) {
 	}
 	var w io.Writer = os.Stderr
 	closer := func() {}
-	if f, err := hostd.OpenSpoolLog(spool, "hostd.log"); err == nil {
+	f, logErr := hostd.OpenSpoolLog(spool, "hostd.log", mode)
+	if logErr == nil {
 		w = io.MultiWriter(os.Stderr, f)
 		closer = func() { _ = f.Close() }
 	}
@@ -223,6 +224,9 @@ func newEngine(mode, root, spool string) (*hostd.Engine, func(), error) {
 	}
 	if note != "" {
 		e.Logf("%s", note)
+	}
+	if logErr != nil {
+		e.Logf("WARN hostd.log in the spool is not written, and these lines go to the service's own log only: %v. If the file there is not noo-hostd's, move it away and restart noo-hostd", logErr)
 	}
 	return e, closer, nil
 }

@@ -100,6 +100,7 @@ mod pki;
 mod private_tmp;
 mod role;
 mod shell_completion;
+mod spool_read;
 #[cfg(test)]
 mod test_exec;
 #[cfg(test)]

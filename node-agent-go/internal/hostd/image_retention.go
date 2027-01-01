@@ -107,7 +107,7 @@ var errNodeSources = errors.New("a node's keep file is judged by its age and nam
 // readKeepOrSource returns loadKeepFile's reader. Both the keep file and a
 // source it names must be a regular file of at most maxImageKeepBytes. The
 // keep file is read through the spool's directory descriptor and no link is
-// followed, and it must come from one of its writers (keepWriters); a source is
+// followed, and it must come from one of its writers (keepRule); a source is
 // read by its path, which may pass through one (an install's lock or image
 // store may live elsewhere).
 //
@@ -118,7 +118,7 @@ func readKeepOrSource(mode, keepPath string) func(string) ([]byte, error) {
 	return func(p string) ([]byte, error) {
 		if p == keepPath {
 			dir, name := splitSpoolPath(p)
-			return spoolReadRequest(dir, name, mode, keepWriters, maxImageKeepBytes)
+			return spoolReadRequest(dir, name, mode, keepRule, maxImageKeepBytes)
 		}
 		if mode == ModeWorker {
 			return nil, errNodeSources
@@ -454,9 +454,10 @@ func (e *Engine) usedImageIDs(ctx context.Context) (map[string]bool, error) {
 	return used, nil
 }
 
-// supersededImages runs rung 5: classify, then (live) remove. It returns the
-// compact report line and the bytes it freed (or would free).
-func (e *Engine) supersededImages(ctx context.Context, keepPath string, dryRun bool) (string, int64) {
+// supersededImages runs rung 5 for the request of that name: classify, then
+// (live) remove. It returns the compact report line and the bytes it freed (or
+// would free).
+func (e *Engine) supersededImages(ctx context.Context, request, keepPath string, dryRun bool) (string, int64) {
 	k, err := loadKeepFile(keepPath, time.Now(), readKeepOrSource(e.Mode, keepPath))
 	if err != nil {
 		return "rung5 superseded images: SKIPPED — " + err.Error(), 0
@@ -496,7 +497,7 @@ func (e *Engine) supersededImages(ctx context.Context, keepPath string, dryRun b
 		}
 	}
 	noReport := ""
-	if err := writeImageReport(filepath.Dir(keepPath), dryRun, verdicts, freed); err != nil {
+	if err := writeImageReport(filepath.Dir(keepPath), request, dryRun, verdicts, freed); err != nil {
 		noReport = " — the per-image report was not written: " + err.Error()
 		// Logged too: the result is cut at stderrCap.
 		e.logf("WARN image retention: the per-image report was not written: %v", err)
@@ -587,13 +588,18 @@ func firstLine(s string) string {
 // spoolWriteFile: the directory opened without following a link, a temp file
 // created exclusively in it, then a rename onto the report's name. The result
 // line stands either way; an error is added to it.
-func writeImageReport(spool string, dryRun bool, vs []imageVerdict, total int64) error {
+//
+// The report has one name whoever asked, so it says which request it answers:
+// that request's name, which its result file has too. The CLI takes only the
+// report of the request it made.
+func writeImageReport(spool, request string, dryRun bool, vs []imageVerdict, total int64) error {
 	rep := struct {
+		Request   string         `json:"request"`
 		WrittenAt string         `json:"written_at"`
 		DryRun    bool           `json:"dry_run"`
 		Bytes     int64          `json:"bytes"`
 		Images    []imageVerdict `json:"images"`
-	}{time.Now().UTC().Format(time.RFC3339), dryRun, total, vs}
+	}{request, time.Now().UTC().Format(time.RFC3339), dryRun, total, vs}
 	b, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		return err

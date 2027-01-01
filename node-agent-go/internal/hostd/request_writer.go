@@ -65,3 +65,30 @@ func keepWriters(mode string, spoolOwner uint32) []uint32 {
 	}
 	return requestWriters(mode, spoolOwner)
 }
+
+// fileRule is what a file the helper acts on must be: of one of the writers,
+// and with none of the mode bits of noWrite.
+type fileRule struct {
+	writers writerSet
+	noWrite uint32
+}
+
+var (
+	// A request may have group write: the spool's group is the gateway's, and
+	// a file in it that the group wrote is still judged by its owner.
+	requestRule = fileRule{writers: requestWriters, noWrite: 0o002}
+	// The keep file says what is not removed, so its content is its owner's
+	// alone. The noo CLI and the node agent create it with mode 0644.
+	keepRule = fileRule{writers: keepWriters, noWrite: 0o022}
+)
+
+// logOwners is whose existing file the helper appends its log to. On a node
+// the helper is root and the spool is the agent's, so it is root's file only.
+// On a controller it may be the install owner's too: `sudo noo-hostd drain`
+// goes on with the log the owner's helper began.
+func logOwners(mode string, spoolOwner uint32) []uint32 {
+	if mode == ModeWorker {
+		return []uint32{0, uint32(os.Geteuid())}
+	}
+	return []uint32{spoolOwner, 0, uint32(os.Geteuid())}
+}

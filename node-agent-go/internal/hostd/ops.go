@@ -599,7 +599,7 @@ func opStackRebuild(ctx context.Context, e *Engine, name string, c *Command) (in
 // field that appears when it is already too late to watch.
 func (e *Engine) runRebuildScript(ctx context.Context, logPath string, args []string) int {
 	dir, base := splitSpoolPath(logPath)
-	f, err := spoolOpenAppend(dir, base)
+	f, err := spoolOpenAppend(dir, base, e.Mode)
 	if err != nil {
 		return 1
 	}
@@ -619,7 +619,7 @@ func (e *Engine) runRebuildScript(ctx context.Context, logPath string, args []st
 //
 // keep= is the exception: it names a file, and only the spool's own is
 // accepted (resolveKeepArg), whether or not the run is a dry one.
-func opDiskReclaim(ctx context.Context, e *Engine, _ string, c *Command) (int, string) {
+func opDiskReclaim(ctx context.Context, e *Engine, name string, c *Command) (int, string) {
 	dryRun := true
 	watermark := 85
 	var capBytes int64
@@ -659,11 +659,11 @@ func opDiskReclaim(ctx context.Context, e *Engine, _ string, c *Command) (int, s
 		if keepPath == "" {
 			return 1, "disk-reclaim only=superseded-images: no keep= file given; nothing was removed"
 		}
-		line, _ := e.supersededImages(ctx, keepPath, dryRun)
+		line, _ := e.supersededImages(ctx, name, keepPath, dryRun)
 		if dryRun {
 			line = "DRY RUN (nothing removed) — " + line
 		}
 		return 0, line
 	}
-	return e.diskReclaim(ctx, dryRun, watermark, capBytes, keepPath)
+	return e.diskReclaim(ctx, name, dryRun, watermark, capBytes, keepPath)
 }

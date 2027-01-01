@@ -563,6 +563,15 @@ A command file that noo-hostd cannot take stays queued. The noo-hostd log says
 `cannot claim <file>` once, with the reason, and the `host spool` row warns when
 one has waited for more than two minutes.
 
+### `WARN hostd.log in the spool is not written`
+
+noo-hostd appends to a log in the spool only when it is a regular file with one
+name that noo-hostd's own account or root owns (on the controller also the
+spool directory's owner). It changes no file to make it fit: it runs on and its
+lines go to the service's own log only (`journalctl -u noo-hostd` on a node,
+`journalctl --user -u noo-hostd` on the controller, `/var/log/noo-hostd.log` on
+a Mac node). Move the named file away and restart noo-hostd, which makes a new one.
+
 ### Scheduled backups fail while manual runs succeed
 
 The noo-hostd unit pins `PATH=~/.local/bin:/usr/local/bin:/usr/bin:/bin`.

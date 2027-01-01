@@ -147,6 +147,33 @@ func TestTheReportIsWrittenInTheSpoolInBothModesDryAndLive(t *testing.T) {
 	}
 }
 
+// Whichever way a request reaches rung 5, its report names that request.
+func TestTheReportNamesItsRequest(t *testing.T) {
+	for _, args := range [][]string{
+		{"dry_run=true", "only=superseded-images"},
+		{"dry_run=false", "only=superseded-images"},
+		{"dry_run=true", "watermark=1"},
+		{"dry_run=false", "watermark=1"},
+	} {
+		e, fr := testEngine(t)
+		oneSuperseded(fr)
+		writeKeep(t, e.Spool, currentKeep())
+		for _, name := range []string{"171-0a", "172-0b"} {
+			r := queue(t, e, name, Command{Op: "disk-reclaim", Service: "docker", Args: append([]string{"keep=spool"}, args...)})
+			b, err := os.ReadFile(filepath.Join(e.Spool, imageReportBasename))
+			if err != nil {
+				t.Fatalf("%v: %v; %+v", args, err, r)
+			}
+			var rep struct {
+				Request string `json:"request"`
+			}
+			if err := json.Unmarshal(b, &rep); err != nil || rep.Request != name {
+				t.Errorf("%v: the report of %s names %q (%v)", args, name, rep.Request, err)
+			}
+		}
+	}
+}
+
 // A link at the report's name, or at a temp name beside it, is replaced or
 // left alone; what it points at never changes.
 func TestTheReportIsNotWrittenThroughALink(t *testing.T) {
@@ -179,7 +206,7 @@ func TestTheReportIsNotWrittenThroughALinkedDirectory(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeImageReport(link, true, nil, 0); err == nil {
+	if err := writeImageReport(link, "c", true, nil, 0); err == nil {
 		t.Error("a linked directory was accepted")
 	}
 	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
@@ -217,7 +244,7 @@ func TestTheKeepFileIsNotReadThroughALinkedSpool(t *testing.T) {
 	if err := os.Symlink(e.Spool, link); err != nil {
 		t.Fatal(err)
 	}
-	line, _ := e.supersededImages(context.Background(), filepath.Join(link, imageKeepBasename), true)
+	line, _ := e.supersededImages(context.Background(), "c", filepath.Join(link, imageKeepBasename), true)
 	if !strings.Contains(line, "SKIPPED") || !strings.Contains(line, "cannot be read") || len(fr.calls) != 0 {
 		t.Errorf("%s; ran %v", line, fr.joined())
 	}
@@ -235,7 +262,7 @@ func rungWithSource(t *testing.T, mode, source, sum string) string {
 	keep := writeKeep(t, e.Spool, k)
 	said := make(chan string, 1)
 	go func() {
-		line, _ := e.supersededImages(context.Background(), keep, true)
+		line, _ := e.supersededImages(context.Background(), "c", keep, true)
 		said <- line
 	}()
 	select {
@@ -315,7 +342,7 @@ func TestAKeepFileThatIsNotARegularFileIsNotRead(t *testing.T) {
 			}
 			said := make(chan string, 1)
 			go func() {
-				line, _ := e.supersededImages(context.Background(), keep, dry)
+				line, _ := e.supersededImages(context.Background(), "c", keep, dry)
 				said <- line
 			}()
 			select {

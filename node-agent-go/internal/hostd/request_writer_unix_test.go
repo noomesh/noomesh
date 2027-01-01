@@ -60,13 +60,13 @@ func TestARequestIsTakenFromTheInstallsOwnWriters(t *testing.T) {
 		{ModeWorker, gatewayUID, false},
 		{ModeWorker, testOtherUID, false},
 	} {
-		err := judgeRequestFile(c.uid, 1, 0o100644, requestWriters(c.mode, testOwnerUID))
+		err := judgeRequestFile(c.uid, 1, 0o100644, requestWriters(c.mode, testOwnerUID), requestRule.noWrite)
 		if (err == nil) != c.want || err != nil && !errors.Is(err, errOtherWriter) {
 			t.Errorf("mode %q uid %d: %v, want taken %v", c.mode, c.uid, err, c.want)
 		}
 	}
 	agentAccountIs(t, testAgentUID, false)
-	if judgeRequestFile(testAgentUID, 1, 0o100644, requestWriters(ModeWorker, 0)) == nil {
+	if judgeRequestFile(testAgentUID, 1, 0o100644, requestWriters(ModeWorker, 0), requestRule.noWrite) == nil {
 		t.Error("a machine without the agent's account has no such writer")
 	}
 }
@@ -87,9 +87,71 @@ func TestARequestFileHasOneNameAndOneWriter(t *testing.T) {
 		{1, 0o100666, false},
 		{1, 0o100602, false},
 	} {
-		if err := judgeRequestFile(testOwnerUID, c.links, c.mode, writers); (err == nil) != c.want {
+		if err := judgeRequestFile(testOwnerUID, c.links, c.mode, writers, requestRule.noWrite); (err == nil) != c.want {
 			t.Errorf("%d name(s), mode %o: %v, want taken %v", c.links, c.mode, err, c.want)
 		}
+	}
+	// The keep file is also not its group's to write.
+	for mode, want := range map[uint32]bool{0o100644: true, 0o100640: true, 0o100664: false, 0o100620: false, 0o100646: false} {
+		if err := judgeRequestFile(testOwnerUID, 1, mode, writers, keepRule.noWrite); (err == nil) != want {
+			t.Errorf("keep file, mode %o: %v, want taken %v", mode, err, want)
+		}
+	}
+}
+
+// A log that is there already is appended to only when the helper's own
+// accounts wrote it: on a node that is root, and never the spool's owner.
+func TestALogIsAppendedToOnlyWhenItIsTheHelpersOwn(t *testing.T) {
+	self := uint32(os.Geteuid())
+	if got := logOwners(ModeWorker, testOwnerUID); !slices.Equal(got, []uint32{0, self}) {
+		t.Errorf("worker: %v", got)
+	}
+	for _, mode := range []string{ModeController, ""} {
+		if got := logOwners(mode, testOwnerUID); !slices.Equal(got, []uint32{testOwnerUID, 0, self}) {
+			t.Errorf("mode %q: %v", mode, got)
+		}
+	}
+	for name, place := range map[string]func(t *testing.T, p string){
+		"another owner": func(t *testing.T, _ string) { writtenBy(t, testOtherUID) },
+		"a second name": linkBeside,
+		"a pipe": func(t *testing.T, p string) {
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(p, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// A reader, so that the open itself succeeds.
+			fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = unix.Close(fd) })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := filepath.Join(dir, "hostd.log")
+			for _, line := range []string{"one\n", "two\n"} { // made, then gone on with
+				f, err := OpenSpoolLog(dir, "hostd.log", ModeWorker)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = f.WriteString(line)
+				_ = f.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if b, err := os.ReadFile(p); err != nil || string(b) != "one\ntwo\n" {
+				t.Fatalf("%q %v", b, err)
+			}
+			place(t, p)
+			if f, err := OpenSpoolLog(dir, "hostd.log", ModeWorker); err == nil {
+				_ = f.Close()
+				t.Error("opened")
+			}
+		})
 	}
 }
 
@@ -176,18 +238,23 @@ func TestAKeepFileOfAnotherAccountIsNotRead(t *testing.T) {
 			"another owner": func(t *testing.T, _ string) { writtenBy(t, testOtherUID) },
 			"a second name": linkBeside,
 			"write for all": chmodAll,
+			"write for the group": func(t *testing.T, keep string) {
+				if err := os.Chmod(keep, 0o664); err != nil {
+					t.Fatal(err)
+				}
+			},
 		} {
 			t.Run(mode+"/"+name, func(t *testing.T) {
 				e, fr := testEngine(t)
 				e.Mode = mode
 				oneSuperseded(fr)
 				keep := writeKeep(t, e.Spool, currentKeep())
-				if line, _ := e.supersededImages(context.Background(), keep, true); strings.Contains(line, "SKIPPED") {
+				if line, _ := e.supersededImages(context.Background(), "c", keep, true); strings.Contains(line, "SKIPPED") {
 					t.Fatalf("the owner's own: %s", line)
 				}
 				fr.calls = nil
 				place(t, keep)
-				line, _ := e.supersededImages(context.Background(), keep, false)
+				line, _ := e.supersededImages(context.Background(), "c", keep, false)
 				if !strings.Contains(line, "SKIPPED") || !strings.Contains(line, errOtherWriter.Error()) || len(fr.calls) != 0 {
 					t.Errorf("%s; ran %v", line, fr.joined())
 				}
@@ -218,7 +285,7 @@ func TestAControllersKeepFileIsTheSpoolOwnersOrRoots(t *testing.T) {
 		oneSuperseded(fr)
 		keep := writeKeep(t, e.Spool, currentKeep())
 		writtenBy(t, c.uid)
-		line, _ := e.supersededImages(context.Background(), keep, true)
+		line, _ := e.supersededImages(context.Background(), "c", keep, true)
 		if taken := !strings.Contains(line, errOtherWriter.Error()); taken != c.want || taken == strings.Contains(line, "SKIPPED") {
 			t.Errorf("uid %d: %s", c.uid, line)
 		}
