@@ -231,50 +231,15 @@ impl RedisCache {
             config.password = Some(password);
         }
 
-        // Configure mTLS when cluster PKI is available
-        // Redis is configured with --tls-auth-clients yes, so we must present client certs
-        let ca_path = crate::tls::ca_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let cert_path = std::env::var("NOO_TLS_CERT").unwrap_or_default();
-        let key_path = std::env::var("NOO_TLS_KEY").unwrap_or_default();
-
-        let tls_config = if !ca_path.is_empty() && std::path::Path::new(&ca_path).exists() {
-            let ca_pem = std::fs::read(&ca_path)?;
-            let mut root_store = rustls::RootCertStore::empty();
-            let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(&ca_pem[..]))
-                .filter_map(|c| c.ok())
-                .collect::<Vec<_>>();
-            for cert in &certs {
-                root_store.add(cert.clone())?;
+        // TLS with the install's material. Redis runs with --tls-auth-clients
+        // yes, so it wants the client certificate too. Material that is set
+        // and cannot be used is an error: no client, never a plaintext one.
+        let tls_config = match crate::tls::cluster_material_or_refusal()? {
+            Some(material) => {
+                tracing::info!(client_cert = material.identity.is_some(), "Redis TLS enabled (cluster CA)");
+                Some(material.client_config()?)
             }
-
-            if !cert_path.is_empty() && !key_path.is_empty()
-                && std::path::Path::new(&cert_path).exists()
-                && std::path::Path::new(&key_path).exists()
-            {
-                let cert_pem = std::fs::read(&cert_path)?;
-                let key_pem = std::fs::read(&key_path)?;
-                let client_certs = rustls_pemfile::certs(&mut std::io::BufReader::new(&cert_pem[..]))
-                    .filter_map(|c| c.ok())
-                    .collect::<Vec<_>>();
-                let client_key = rustls_pemfile::private_key(&mut std::io::BufReader::new(&key_pem[..]))
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| anyhow::anyhow!("Failed to parse TLS key for Redis mTLS"))?;
-
-                tracing::info!("Redis mTLS enabled (client cert + CA)");
-                Some(rustls::ClientConfig::builder_with_provider(crate::tls::provider())
-                    .with_safe_default_protocol_versions()?
-                    .with_root_certificates(root_store)
-                    .with_client_auth_cert(client_certs, client_key)?)
-            } else {
-                tracing::info!("Redis TLS enabled (CA only, no client cert)");
-                Some(rustls::ClientConfig::builder_with_provider(crate::tls::provider())
-                    .with_safe_default_protocol_versions()?
-                    .with_root_certificates(root_store)
-                    .with_no_client_auth())
-            }
-        } else {
-            None
+            None => None,
         };
 
         // Build with TLS if configured
@@ -791,6 +756,39 @@ mod no_answer_cache {
         assert!(!ws.contains(&cached) && !inf.contains(&cached), "a route answers `cached: true` again");
         assert!(ws.contains("coordinator::run_streaming("));
         assert!(inf.contains("coordinator::run_with_thinking("));
+    }
+}
+
+/// The Redis client's TLS is the install's material, or there is no client.
+#[cfg(test)]
+mod tls_material_tests {
+    use super::*;
+    use crate::tls::cluster_client_material_tests::{with_settings, Files};
+
+    /// The client completes a handshake with a server of the install's CA that
+    /// requires a client certificate of that CA.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_redis_client_uses_the_installs_ca_and_certificate() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let f = Files::new("redis");
+        let (port, accepted) = f.service(b"").await;
+        let cache = f.with_valid(|| RedisCache::build(&format!("redis://localhost:{port}"))).unwrap();
+        // The server closes after the handshake: only that is judged here.
+        let dialling = cache.client.connect();
+        let accepted = tokio::time::timeout(Duration::from_secs(20), accepted).await.expect("no handshake").unwrap();
+        dialling.abort();
+        assert!(accepted, "the server refused the client's certificate, or the client the server's");
+    }
+
+    #[test]
+    fn the_redis_client_refuses_unusable_material_by_name() {
+        let f = Files::new("redis-refusal");
+        for (what, ca, cert, key, named) in f.unusable() {
+            let built = with_settings(ca, cert, key, || RedisCache::build("redis://localhost:1"));
+            let e = built.err().unwrap_or_else(|| panic!("{what}: a client was built")).to_string();
+            assert!(e.contains(named) && e.contains("cannot be used"), "{what}: {e}");
+        }
+        assert!(with_settings(None, None, None, || RedisCache::build("redis://localhost:1")).is_ok(), "no material is not a refusal");
     }
 }
 

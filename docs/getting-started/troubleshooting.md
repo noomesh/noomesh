@@ -63,7 +63,7 @@ The `noo` CLI itself refuses a non-loopback `http://` gateway URL (exit 3,
 |---|---|
 | a required secret is empty | `noo security secrets audit`, then `noo onboard --only secrets` |
 | bind-mount sources are missing or the wrong type | run each `fix:` line it prints; for a directory sitting where a file belongs, `sudo rmdir` it first |
-| the gateway restarts in a loop | `docker logs noo-gateway --tail 200`: a drifted database password (`noo security secrets resync --all`), a missing certificate (`noo security pki status`) or a failed migration (`noo db status`) |
+| the gateway restarts in a loop | `docker logs noo-gateway --tail 200`: a drifted database password (`noo security secrets resync --all`), a missing certificate (`noo security pki status`) or a failed migration (`noo db status`). `noo upgrade` prints the gateway's last error line when its wait for the gateway runs out |
 
 ### Locked out
 

@@ -1972,7 +1972,6 @@ dependencies = [
  "urlencoding",
  "uuid",
  "webpki-root-certs",
- "webpki-roots",
  "x25519-dalek",
  "x509-cert",
  "x509-parser",

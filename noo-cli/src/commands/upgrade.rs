@@ -6454,6 +6454,15 @@ fn wait_for_gateway(g: &Globals, secs: u64) -> Result<(), (String, &'static str)
         }
         let elapsed = start.elapsed().as_secs();
         if elapsed >= secs {
+            if !g.json {
+                if let Some(p) = poll.as_mut() {
+                    p.clear();
+                }
+                // From a minute before the wait: the roll that started it.
+                if let Some(line) = crate::gateway_log::last_error(elapsed + 60) {
+                    ui::capture("the gateway's last error", &line);
+                }
+            }
             return Err(match last {
                 GatewayGate::RedisPending(state) => (
                     format!("the gateway answered but its Redis stayed {state}"),

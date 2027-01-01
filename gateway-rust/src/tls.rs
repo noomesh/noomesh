@@ -199,6 +199,12 @@ impl ClientTimeouts {
         Self { connect: std::time::Duration::from_secs(FAILOVER_CONNECT_SECS), ..Self::cluster() }
     }
 
+    /// The self-call client's ([`loopback_client`]); a caller sets its own
+    /// total per request.
+    pub fn self_call() -> Self {
+        Self { total: Some(std::time::Duration::from_secs(30)), read_idle: None, connect: std::time::Duration::from_secs(5) }
+    }
+
     /// The public-internet unary client's (cloud providers, channels).
     pub fn external() -> Self {
         Self { total: Some(std::time::Duration::from_secs(120)), read_idle: None, connect: std::time::Duration::from_secs(10) }
@@ -296,43 +302,43 @@ pub fn external_stream_client() -> reqwest::Client {
     CLIENT.get_or_init(|| plain_client(ClientTimeouts::external_stream())).clone()
 }
 
-/// Shared client for HTTPS self-calls to this gateway.
+/// Shared client for this gateway's HTTPS calls to itself (the MCP door runs
+/// a tool by calling the gateway's own API, with the caller's credential).
 ///
-/// It VERIFIES. It used to be built with
-/// `danger_accept_invalid_certs(true)`, reasoned as "validating our own
-/// cert on a loopback call adds no security" and fenced with a doc comment
-/// saying "must never be used for non-loopback URLs". Both halves were
-/// wrong in the same way `mcp_external::execute_spec` was, and that site
-/// already carries the argument:
-///
-///   * nothing had to be shipped to verify — the gateway's leaf is
-///     cluster-CA signed, the CA is mounted at `NOO_TLS_CA`, and the cert's
-///     SANs already include `localhost` and `IP Address:127.0.0.1` (see
-///     `noo-cli/src/pki.rs::issue_gateway_cert`);
-///   * `danger_accept_invalid_certs` is not scoped to the handshake it was
-///     reasoned about. This is a shared `OnceLock` singleton handed to
-///     every caller, so the only thing keeping it loopback-only was a
-///     comment, and a comment is not a control.
-///
-/// No anchor configured → system roots, never a bypass.
+/// The one server it talks to presents the gateway's own leaf, which the
+/// cluster CA signed and which names `localhost` and `127.0.0.1`
+/// (`noo-cli/src/pki.rs::issue_gateway_cert`). So it trusts the CA in
+/// `NOO_TLS_CA` and nothing else ([`self_call_client`]); without a usable CA
+/// it refuses every TLS call and says so.
 pub fn loopback_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            let mut b = client_builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .connect_timeout(std::time::Duration::from_secs(5));
-            match cluster_ca_certificate() {
-                Ok(Some(cert)) => b = b.tls_certs_merge([cert]),
-                Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "NOO_TLS_CA is set but unusable; self-calls fall back to the system trust store"
-                ),
-            }
-            b.build().unwrap_or_default()
-        })
-        .clone()
+    CLIENT.get_or_init(|| self_call_client_or_refusal(ClientTimeouts::self_call())).clone()
+}
+
+fn self_call_client_or_refusal(timeouts: ClientTimeouts) -> reqwest::Client {
+    let why = match self_call_client(timeouts) {
+        Ok(client) => return client,
+        Err(e) => format!("the gateway's calls to itself are refused: {e}"),
+    };
+    tracing::error!("{why}");
+    refusing_or_exit(timeouts, &why)
+}
+
+/// A client for a call to this gateway's own listener: the cluster CA as the
+/// only root, or the reason there is none. It presents no client
+/// certificate: the call carries its caller's credential, and the gateway's
+/// leaf beside it would name a second identity.
+pub fn self_call_client(timeouts: ClientTimeouts) -> Result<reqwest::Client> {
+    let Some((_, roots)) = cluster_ca()? else {
+        anyhow::bail!("{CA_ENV} is not set, so the gateway's own certificate cannot be verified");
+    };
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // As reqwest offers by default: HTTP/2 when the listener has it.
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(timeouts.apply(reqwest::Client::builder()).tls_backend_preconfigured(cfg).build()?)
 }
 
 /// Env var naming the cluster CA file.
@@ -405,42 +411,130 @@ fn env_path(var: &str) -> Option<PathBuf> {
     (!v.is_empty()).then(|| PathBuf::from(v))
 }
 
-/// The cluster CA as a reqwest root, if `NOO_TLS_CA` names a readable PEM.
-///
-/// `Ok(None)` means no anchor was configured — a public cert (tailscale
-/// serve) or plain dev, where the system roots are the right answer.
-/// `Err` means one WAS configured and could not be used, which is a
-/// misconfiguration the caller should say out loud rather than paper over.
-pub fn cluster_ca_certificate() -> Result<Option<reqwest::Certificate>> {
-    let Some(path) = ca_path().map(|p| p.to_string_lossy().into_owned()) else {
-        return Ok(None);
-    };
-    let pem = std::fs::read(&path)
-        .map_err(|e| anyhow::anyhow!("cannot read NOO_TLS_CA at {path}: {e}"))?;
-    let cert = certificate_from_pem(&pem)
-        .map_err(|e| anyhow::anyhow!("NOO_TLS_CA at {path} is not valid PEM: {e}"))?;
-    Ok(Some(cert))
+/// The client identity this process presents in the cluster: the files
+/// `NOO_TLS_CERT` and `NOO_TLS_KEY` name, and what they hold.
+pub(crate) struct ClusterIdentity {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    private: rustls::pki_types::PrivateKeyDer<'static>,
 }
 
-/// A CA certificate for reqwest from PEM bytes, REFUSING bytes that carry
-/// no CERTIFICATE block.
-///
-/// Under reqwest's rustls backend `Certificate::from_pem` accepts junk
-/// silently — no block found, nothing to add, `Ok` — where the native-tls
-/// backend errored. Found 2026-09-18 by the loopback-verification test the
-/// moment native-tls left the build: a `NOO_TLS_CA` pointing at a
-/// not-a-certificate file would have fallen back to the system roots
-/// without a word, which is the exact failure that test exists to forbid.
-/// So the block is counted here, with the parser the bus already uses, and
-/// absence is an error before reqwest ever sees the bytes.
-pub fn certificate_from_pem(pem: &[u8]) -> Result<reqwest::Certificate> {
-    let blocks = rustls_pemfile::certs(&mut std::io::BufReader::new(pem))
-        .filter(|c| c.is_ok())
-        .count();
-    if blocks == 0 {
-        anyhow::bail!("no CERTIFICATE block found");
+/// The install's cluster TLS material, read and checked by
+/// [`cluster_material`]. The paths are for a client library that reads the
+/// files itself (the bus, Postgres).
+pub(crate) struct ClusterMaterial {
+    pub ca: PathBuf,
+    roots: rustls::RootCertStore,
+    pub identity: Option<ClusterIdentity>,
+}
+
+impl ClusterMaterial {
+    /// A rustls client config over this material: the cluster CA as the only
+    /// root, and the client identity when there is one. For a stack service
+    /// that is never a node agent (Redis); a client that may dial a node
+    /// takes [`cluster_rustls_config`], which adds the node pin.
+    pub(crate) fn client_config(&self) -> Result<rustls::ClientConfig> {
+        let builder = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(self.roots.clone());
+        self.with_identity(builder)
     }
-    Ok(reqwest::Certificate::from_pem(pem)?)
+
+    fn with_identity(
+        &self,
+        builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
+    ) -> Result<rustls::ClientConfig> {
+        let Some(id) = &self.identity else {
+            return Ok(builder.with_no_client_auth());
+        };
+        builder.with_client_auth_cert(id.chain.clone(), id.private.clone_key()).map_err(|e| {
+            anyhow::anyhow!(
+                "NOO_TLS_CERT at {} and NOO_TLS_KEY at {} do not make a client identity: {e}",
+                id.cert.display(),
+                id.key.display()
+            )
+        })
+    }
+}
+
+/// THE decision whether this process has cluster TLS material and can use it.
+/// Every client of the install's own services (HTTPS, bus, Redis, Postgres)
+/// asks here.
+///
+/// `Ok(None)` ONLY when none of `NOO_TLS_CA`, `NOO_TLS_CERT` and
+/// `NOO_TLS_KEY` is set (unset or blank). A setting that is set must be
+/// usable: a missing or unreadable file, one holding no certificate or key, a
+/// certificate without its key (or the reverse), a key of another
+/// certificate, or a pair without the CA is an `Err` naming the setting.
+/// `NOO_TLS_CA` alone is material with no client identity.
+pub(crate) fn cluster_material() -> Result<Option<ClusterMaterial>> {
+    let pair = match (env_path("NOO_TLS_CERT"), env_path("NOO_TLS_KEY")) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        (None, None) => None,
+        (Some(_), None) => anyhow::bail!("NOO_TLS_CERT is set but NOO_TLS_KEY is not; the client identity needs both"),
+        (None, Some(_)) => anyhow::bail!("NOO_TLS_KEY is set but NOO_TLS_CERT is not; the client identity needs both"),
+    };
+    let Some((ca, roots)) = cluster_ca()? else {
+        if pair.is_some() {
+            anyhow::bail!(
+                "{CA_ENV} is not set but NOO_TLS_CERT and NOO_TLS_KEY are; the client identity is used only \
+                 with the cluster CA. `noo onboard --only enrollment` writes the setting on the controller, \
+                 `noo cluster provision <node>` writes a node's"
+            );
+        }
+        return Ok(None);
+    };
+    let identity = match pair {
+        Some((cert, key)) => Some(read_identity(cert, key)?),
+        None => None,
+    };
+    let material = ClusterMaterial { ca, roots, identity };
+    // The key must belong to the certificate; rustls says so on building.
+    material.client_config()?;
+    Ok(Some(material))
+}
+
+/// [`cluster_material`] for a client about to connect: the error is the
+/// refusal the operator reads.
+pub(crate) fn cluster_material_or_refusal() -> Result<Option<ClusterMaterial>> {
+    cluster_material().map_err(|e| anyhow::anyhow!(cluster_material_refusal(&e)))
+}
+
+/// The CA file `NOO_TLS_CA` names and its certificates; `None` when unset.
+fn cluster_ca() -> Result<Option<(PathBuf, rustls::RootCertStore)>> {
+    let Some(path) = ca_path() else { return Ok(None) };
+    let pem = read_setting(CA_ENV, &path)?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(&pem)) {
+        match cert {
+            Ok(c) => roots
+                .add(c)
+                .map_err(|e| anyhow::anyhow!("{CA_ENV} at {} holds an unusable certificate: {e}", path.display()))?,
+            Err(e) => tracing::warn!(error = %e, "skipping invalid CA cert"),
+        }
+    }
+    if roots.is_empty() {
+        anyhow::bail!("{CA_ENV} at {} holds no certificate", path.display());
+    }
+    Ok(Some((path, roots)))
+}
+
+fn read_identity(cert: PathBuf, key: PathBuf) -> Result<ClusterIdentity> {
+    let cert_pem = read_setting("NOO_TLS_CERT", &cert)?;
+    let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut std::io::Cursor::new(&cert_pem)).filter_map(|r| r.ok()).collect();
+    if chain.is_empty() {
+        anyhow::bail!("NOO_TLS_CERT at {} holds no certificate", cert.display());
+    }
+    // PKCS8, EC or RSA. The parse error is not passed on: it may quote a line
+    // of the file.
+    let key_pem = read_setting("NOO_TLS_KEY", &key)?;
+    let private = rustls_pemfile::private_key(&mut std::io::Cursor::new(&key_pem))
+        .ok()
+        .flatten()
+        .ok_or_else(|| anyhow::anyhow!("NOO_TLS_KEY at {} holds no private key", key.display()))?;
+    Ok(ClusterIdentity { cert, key, chain, private })
 }
 
 /// The cluster client with a SHORT connect timeout, for the raw-path
@@ -469,7 +563,11 @@ fn cluster_client_or_refusal(timeouts: ClientTimeouts) -> reqwest::Client {
     };
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::error!("{why}"));
-    refusing_client(timeouts, &why).unwrap_or_else(|e| {
+    refusing_or_exit(timeouts, &why)
+}
+
+fn refusing_or_exit(timeouts: ClientTimeouts, why: &str) -> reqwest::Client {
+    refusing_client(timeouts, why).unwrap_or_else(|e| {
         // There is no client to hand out: stop, as startup does.
         tracing::error!(error = %e, "no cluster client can be built; stopping");
         std::process::exit(1)
@@ -607,93 +705,28 @@ pub(crate) fn build_https_client_with(timeouts: ClientTimeouts) -> Result<reqwes
 /// identity in `NOO_TLS_CERT`/`NOO_TLS_KEY`), shared by every HTTPS client
 /// here and by the reserved-workload WebSocket relay.
 ///
-/// `Ok(None)` ONLY when none of the three settings is set (unset or blank):
-/// the system trust store applies. A setting that is set must be usable: a
-/// missing or unreadable file, one holding no certificate or key, or a
-/// certificate without its key (or the reverse) is an `Err` naming the
-/// setting. `NOO_TLS_CA` alone is a config with no client identity; the pair
-/// alone verifies against the public roots.
+/// `Ok(None)` ONLY when none of the three settings is set: the system trust
+/// store applies. Material that is set and cannot be used is an `Err`
+/// ([`cluster_material`]).
 pub fn cluster_rustls_config() -> Result<Option<std::sync::Arc<rustls::ClientConfig>>> {
-    let ca = ca_path();
-    let identity = match (env_path("NOO_TLS_CERT"), env_path("NOO_TLS_KEY")) {
-        (Some(cert), Some(key)) => Some((cert, key)),
-        (None, None) => None,
-        (Some(_), None) => anyhow::bail!("NOO_TLS_CERT is set but NOO_TLS_KEY is not; the client identity needs both"),
-        (None, Some(_)) => anyhow::bail!("NOO_TLS_KEY is set but NOO_TLS_CERT is not; the client identity needs both"),
-    };
-    if ca.is_none() && identity.is_none() {
-        return Ok(None);
+    let Some(material) = cluster_material()? else { return Ok(None) };
+    tracing::info!(ca = %material.ca.display(), "TLS: cluster CA loaded");
+
+    // webpki's verification against these roots, then the node-name pin:
+    // a node leaf must name the node the gateway's records place at the
+    // dialed address (`node_pin`, i1174). Every client built from this
+    // config carries it.
+    let verifier = crate::node_pin::NodePinVerifier::new(std::sync::Arc::new(material.roots.clone()))
+        .map_err(|e| anyhow::anyhow!("cluster TLS verifier: {e}"))?;
+    let builder = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(verifier));
+    let config = material.with_identity(builder)?;
+    if let Some(id) = &material.identity {
+        tracing::info!(cert = %id.cert.display(), certs_in_chain = id.chain.len(), "TLS: mTLS client identity loaded");
     }
-        // Build root cert store
-        let mut root_store = rustls::RootCertStore::empty();
-
-        if let Some(ca_path) = &ca {
-            let ca_pem = read_setting(CA_ENV, ca_path)?;
-            let mut cursor = std::io::Cursor::new(&ca_pem);
-            for cert in rustls_pemfile::certs(&mut cursor) {
-                match cert {
-                    Ok(c) => root_store
-                        .add(c)
-                        .map_err(|e| anyhow::anyhow!("{CA_ENV} at {} holds an unusable certificate: {e}", ca_path.display()))?,
-                    Err(e) => { tracing::warn!(error = %e, "skipping invalid CA cert"); }
-                }
-            }
-            if root_store.is_empty() {
-                anyhow::bail!("{CA_ENV} at {} holds no certificate", ca_path.display());
-            }
-            tracing::info!(ca = %ca_path.display(), "TLS: cluster CA loaded");
-        } else {
-            // No CA named: the public roots.
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
-
-        // webpki's verification against these roots, then the node-name pin:
-        // a node leaf must name the node the gateway's records place at the
-        // dialed address (`node_pin`, i1174). Every client built from this
-        // config carries it.
-        let verifier = crate::node_pin::NodePinVerifier::new(std::sync::Arc::new(root_store))
-            .map_err(|e| anyhow::anyhow!("cluster TLS verifier: {e}"))?;
-        let config_builder = rustls::ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()?
-            .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(verifier));
-
-        let tls_config = if let Some((cert_path, key_path)) = &identity {
-            // Load client cert chain
-            let cert_pem = read_setting("NOO_TLS_CERT", cert_path)?;
-            let mut cert_cursor = std::io::Cursor::new(&cert_pem);
-            let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-                rustls_pemfile::certs(&mut cert_cursor)
-                    .filter_map(|r| r.ok())
-                    .collect();
-            if certs.is_empty() {
-                anyhow::bail!("NOO_TLS_CERT at {} holds no certificate", cert_path.display());
-            }
-
-            // Load private key (supports PKCS8, EC, RSA formats). The parse
-            // error is not passed on: it may quote a line of the file.
-            let key_pem = read_setting("NOO_TLS_KEY", key_path)?;
-            let mut key_cursor = std::io::Cursor::new(&key_pem);
-            let key = rustls_pemfile::private_key(&mut key_cursor)
-                .ok()
-                .flatten()
-                .ok_or_else(|| anyhow::anyhow!("NOO_TLS_KEY at {} holds no private key", key_path.display()))?;
-
-            let certs_in_chain = certs.len();
-            let config = config_builder.with_client_auth_cert(certs, key).map_err(|e| {
-                anyhow::anyhow!(
-                    "NOO_TLS_CERT at {} and NOO_TLS_KEY at {} do not make a client identity: {e}",
-                    cert_path.display(),
-                    key_path.display()
-                )
-            })?;
-            tracing::info!(cert = %cert_path.display(), certs_in_chain, "TLS: mTLS client identity loaded");
-            config
-        } else {
-            config_builder.with_no_client_auth()
-        };
-
-    Ok(Some(std::sync::Arc::new(tls_config)))
+    Ok(Some(std::sync::Arc::new(config)))
 }
 
 /// The file a TLS setting names, or an error naming the setting and the path.
@@ -1141,32 +1174,62 @@ pub(crate) mod loopback_verification_tests {
         }
     }
 
-    #[test]
-    fn an_unset_anchor_means_system_roots_not_a_bypass() {
-        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("NOO_TLS_CA");
-        assert!(matches!(super::cluster_ca_certificate(), Ok(None)));
+    /// The self-call client trusts the CA in `NOO_TLS_CA` and not the system
+    /// store. The system store is a file holding another CA here; the plain
+    /// client, which does use it, is the proof that the file is read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_self_call_client_does_not_use_the_system_store() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = super::cluster_client_material_tests::temp_dir("self-call-store");
+        let (ca, _) = issue("self-call test CA", "localhost");
+        let (system_ca, by_system_ca) = issue("a system CA", "localhost");
+        let ca_f = dir.join("ca.crt");
+        let store = dir.join("system.pem");
+        std::fs::write(&ca_f, ca.cert.pem()).unwrap();
+        std::fs::write(&store, system_ca.cert.pem()).unwrap();
+        let t = super::ClientTimeouts::self_call();
+        let (own, plain) = super::cluster_client_material_tests::with_settings(Some(&ca_f), None, None, || {
+            let before = std::env::var_os("SSL_CERT_FILE");
+            std::env::set_var("SSL_CERT_FILE", &store);
+            let built = (super::self_call_client(t), super::plain_client(t));
+            match before {
+                Some(v) => std::env::set_var("SSL_CERT_FILE", v),
+                None => std::env::remove_var("SSL_CERT_FILE"),
+            }
+            built
+        });
+        let port = serve(&by_system_ca).await;
+        let r = plain.get(format!("https://localhost:{port}/health")).send().await;
+        assert!(r.is_ok(), "the system store of this test is not in use: {:?}", r.err());
+        let port = serve(&by_system_ca).await;
+        let r = own.unwrap().get(format!("https://localhost:{port}/health")).send().await;
+        assert!(r.is_err(), "a certificate only the system store vouches for was accepted");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_configured_but_unusable_anchor_is_an_error_named_by_path() {
-        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        // Silently falling back would be the worst of both: the operator
-        // believes the self-call is anchored, and it is not.
-        let missing = std::env::temp_dir().join("noo-97a-does-not-exist.crt");
-        std::env::set_var("NOO_TLS_CA", &missing);
-        let e = super::cluster_ca_certificate().unwrap_err().to_string();
-        std::env::remove_var("NOO_TLS_CA");
-        assert!(e.contains("cannot read NOO_TLS_CA"), "{e}");
-        assert!(e.contains("noo-97a-does-not-exist.crt"), "the error does not name the file: {e}");
-
-        let junk = std::env::temp_dir().join(format!("noo-97a-junk-{}.crt", std::process::id()));
+    /// No CA, or one that cannot be used: no self-call client, and the shared
+    /// one refuses, naming the setting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_usable_ca_the_gateways_calls_to_itself_are_refused_by_name() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = super::cluster_client_material_tests::temp_dir("self-call-refusal");
+        let junk = dir.join("junk.pem");
         std::fs::write(&junk, b"not a certificate").unwrap();
-        std::env::set_var("NOO_TLS_CA", &junk);
-        let e = super::cluster_ca_certificate().unwrap_err().to_string();
-        std::env::remove_var("NOO_TLS_CA");
-        let _ = std::fs::remove_file(&junk);
-        assert!(e.contains("not valid PEM"), "{e}");
+        let missing = dir.join("absent.crt");
+        let t = super::ClientTimeouts::self_call();
+        let (_, leaf) = issue("self-call refusal CA", "localhost");
+        for (ca, says) in [(None, "NOO_TLS_CA is not set"), (Some(&missing), "absent.crt"), (Some(&junk), "junk.pem")] {
+            let (built, shared) = super::cluster_client_material_tests::with_settings(ca.map(|p| p.as_path()), None, None, || {
+                (super::self_call_client(t), super::self_call_client_or_refusal(t))
+            });
+            let e = built.err().unwrap_or_else(|| panic!("{says}: a client was built")).to_string();
+            assert!(e.contains("NOO_TLS_CA") && e.contains(says), "{e}");
+            let port = serve(&leaf).await;
+            let e = shared.get(format!("https://localhost:{port}/health")).send().await.expect_err(says);
+            assert!(super::is_cluster_material_refusal(&e), "{says}: {e:?}");
+            assert!(format!("{e:?}").contains(says), "{e:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1186,12 +1249,15 @@ pub(crate) mod loopback_verification_tests {
 }
 
 #[cfg(test)]
-mod cluster_client_material_tests {
+pub(crate) mod cluster_client_material_tests {
     //! A cluster client is built with the node pin or not at all: one row
     //! per way the `NOO_TLS_*` settings can name unusable material, the
     //! install that sets none of them, and the valid one.
     use super::loopback_verification_tests::{issue, serve, ENV};
-    use super::{build_https_client_with, cluster_client_or_refusal, cluster_rustls_config, require_cluster_client_material, ClientTimeouts};
+    use super::{
+        build_https_client_with, cluster_client_or_refusal, cluster_material_or_refusal, cluster_rustls_config, require_cluster_client_material,
+        ClientTimeouts,
+    };
     use std::path::{Path, PathBuf};
 
     const SETTINGS: [&str; 3] = ["NOO_TLS_CA", "NOO_TLS_CERT", "NOO_TLS_KEY"];
@@ -1207,7 +1273,7 @@ mod cluster_client_material_tests {
 
     /// Run `f` with exactly these CA, certificate and key settings, holding
     /// the env lock; what was set before is put back.
-    fn with_settings<T>(ca: Option<&Path>, cert: Option<&Path>, key: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    pub(crate) fn with_settings<T>(ca:Option<&Path>, cert: Option<&Path>, key: Option<&Path>, f: impl FnOnce() -> T) -> T {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let before = SETTINGS.map(|v| std::env::var(v).ok());
         put(&[ca, cert, key].map(|p| p.map(|p| p.to_string_lossy().into_owned())));
@@ -1221,17 +1287,127 @@ mod cluster_client_material_tests {
         [("cluster", ClientTimeouts::cluster()), ("stream", ClientTimeouts::cluster_stream()), ("failover", ClientTimeouts::failover())]
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(crate) fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("noo-cluster-client-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn file(dir: &Path, name: &str, text: &str) -> PathBuf {
+    pub(crate) fn file(dir: &Path, name: &str, text: &str) -> PathBuf {
         let p = dir.join(name);
         std::fs::write(&p, text).unwrap();
         p
+    }
+
+    /// An install's material as files in a directory of its own.
+    pub(crate) struct Files {
+        pub dir: PathBuf,
+        pub ca: PathBuf,
+        pub cert: PathBuf,
+        pub key: PathBuf,
+        /// A key that is not the certificate's.
+        pub other_key: PathBuf,
+        /// A file that holds no PEM block.
+        pub junk: PathBuf,
+        /// A path nothing is at.
+        pub missing: PathBuf,
+        ca_pair: rcgen::CertifiedKey<rcgen::KeyPair>,
+        leaf: rcgen::CertifiedKey<rcgen::KeyPair>,
+    }
+
+    impl Files {
+        pub(crate) fn new(tag: &str) -> Self {
+            let dir = temp_dir(tag);
+            let (ca_pair, leaf) = issue(&format!("{tag} CA"), "localhost");
+            let (_, other) = issue("another CA", "localhost");
+            Files {
+                ca: file(&dir, "ca.crt", &ca_pair.cert.pem()),
+                cert: file(&dir, "gw.crt", &leaf.cert.pem()),
+                key: file(&dir, "gw.key", &leaf.signing_key.serialize_pem()),
+                other_key: file(&dir, "other.key", &other.signing_key.serialize_pem()),
+                junk: file(&dir, "junk.pem", "not a certificate"),
+                missing: dir.join("absent.pem"),
+                dir,
+                ca_pair,
+                leaf,
+            }
+        }
+
+        /// What a client of a stack service must refuse, and what its error
+        /// must name: (case, CA, certificate, key, named).
+        #[allow(clippy::type_complexity)]
+        pub(crate) fn unusable(&self) -> [(&'static str, Option<&Path>, Option<&Path>, Option<&Path>, &'static str); 5] {
+            let (ca, cert, key) = (Some(self.ca.as_path()), Some(self.cert.as_path()), Some(self.key.as_path()));
+            [
+                ("CA missing", Some(&self.missing), cert, key, "NOO_TLS_CA"),
+                ("CA holds no certificate", Some(&self.junk), cert, key, "NOO_TLS_CA"),
+                ("pair without a CA", None, cert, key, "NOO_TLS_CA"),
+                ("certificate missing", ca, Some(&self.missing), key, "NOO_TLS_CERT"),
+                ("key of another certificate", ca, cert, Some(&self.other_key), "NOO_TLS_KEY"),
+            ]
+        }
+
+        /// Run `f` with these files as the three settings.
+        pub(crate) fn with_valid<T>(&self, f: impl FnOnce() -> T) -> T {
+            with_settings(Some(&self.ca), Some(&self.cert), Some(&self.key), f)
+        }
+
+        /// A stack service on localhost: it sends `greeting` in the clear,
+        /// then serves TLS with this CA's leaf and REQUIRES a client
+        /// certificate of this CA. The receiver gets whether the first
+        /// connection completed that handshake.
+        pub(crate) async fn service(&self, greeting: &'static [u8]) -> (u16, tokio::sync::oneshot::Receiver<bool>) {
+            use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(self.ca_pair.cert.der().to_vec())).unwrap();
+            let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), super::provider()).build().unwrap();
+            let cert = CertificateDer::from(self.leaf.cert.der().to_vec());
+            let key = PrivateKeyDer::try_from(self.leaf.signing_key.serialize_der()).unwrap();
+            let cfg = rustls::ServerConfig::builder_with_provider(super::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(clients)
+                .with_single_cert(vec![cert], key)
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(cfg));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt as _;
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let _ = sock.write_all(greeting).await;
+                let _ = tx.send(acceptor.accept(sock).await.is_ok());
+            });
+            (port, rx)
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Each row of [`Files::unusable`] is a refusal naming the setting, the
+    /// pair without a CA also the commands that write it, and the valid
+    /// files are not one.
+    #[test]
+    fn a_client_of_a_stack_service_gets_usable_material_or_the_refusal() {
+        let f = Files::new("decision");
+        for (what, ca, cert, key, named) in f.unusable() {
+            let e = with_settings(ca, cert, key, cluster_material_or_refusal).err().unwrap_or_else(|| panic!("{what}: accepted")).to_string();
+            assert!(e.contains(named) && e.contains("cluster calls are refused"), "{what}: {e}");
+            if what == "pair without a CA" {
+                assert!(e.contains("NOO_TLS_CA is not set") && e.contains("noo onboard --only enrollment"), "{e}");
+                assert!(e.contains("noo cluster provision <node>"), "{e}");
+            }
+        }
+        let m = f.with_valid(cluster_material_or_refusal).unwrap().expect("material");
+        assert_eq!(m.ca, f.ca);
+        assert!(m.identity.is_some());
+        assert!(m.client_config().unwrap().client_auth_cert_resolver.has_certs());
     }
 
     #[test]
@@ -1251,7 +1427,7 @@ mod cluster_client_material_tests {
         // (CA, certificate, key) and the settings the error must name.
         type Row<'a> = (&'a str, Option<&'a Path>, Option<&'a Path>, Option<&'a Path>, &'a [&'a str]);
         let (ca_f, crt, key) = (Some(ca_f.as_path()), Some(crt.as_path()), Some(key.as_path()));
-        let rows: [Row; 13] = [
+        let rows: [Row; 14] = [
             ("CA missing, alone", Some(&missing), None, None, &["NOO_TLS_CA", "absent.pem"]),
             ("CA missing, valid pair", Some(&missing), crt, key, &["NOO_TLS_CA", "absent.pem"]),
             ("CA unreadable (a directory)", Some(&dir), crt, key, &["NOO_TLS_CA"]),
@@ -1264,7 +1440,8 @@ mod cluster_client_material_tests {
             ("key of another certificate", ca_f, crt, Some(&other_key), &["NOO_TLS_CERT", "NOO_TLS_KEY"]),
             ("certificate without a key", ca_f, crt, None, &["NOO_TLS_CERT", "NOO_TLS_KEY is not"]),
             ("key without a certificate", ca_f, None, key, &["NOO_TLS_KEY", "NOO_TLS_CERT is not"]),
-            ("pair missing, no CA", None, Some(&missing), Some(&missing), &["NOO_TLS_CERT", "absent.pem"]),
+            ("valid pair, no CA", None, crt, key, &["NOO_TLS_CA is not set", "NOO_TLS_CERT", "NOO_TLS_KEY"]),
+            ("pair missing, no CA", None, Some(&missing), Some(&missing), &["NOO_TLS_CA is not set"]),
         ];
         for (what, ca, cert, key, named) in rows {
             with_settings(ca, cert, key, || {
