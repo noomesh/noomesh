@@ -513,6 +513,13 @@ pub async fn enabled_account(db: &PgPool, user_uuid: Uuid) -> Result<Option<(Str
     }))
 }
 
+/// Test support: every audited service-key call of `consumer`, each row whole
+/// as JSON text.
+#[cfg(test)]
+pub async fn external_request_rows(db: &PgPool, consumer: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT to_jsonb(r)::text FROM noo_external_requests r WHERE consumer = $1").bind(consumer).fetch_all(db).await
+}
+
 /// Test support: a service key row with `scopes`.
 #[cfg(test)]
 pub async fn insert_test_key(db: &PgPool, id: Uuid, consumer: &str, key_hash: &str, scopes: &[&str]) -> Result<(), sqlx::Error> {

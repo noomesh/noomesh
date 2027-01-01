@@ -239,12 +239,31 @@ on demand, as `noo cluster class list` shows it; being listed in the class
 is not enough. A node staged earlier counts again once it has applied, serves
 in every class it served before, and the controller's reachability probe has
 reached it since it restarted. The wait is bounded: 10 min for that node to
-apply, then 15 min for it to serve. When a bound runs out the node phase
-stops instead of staging the last serving candidate of a class: the node and every
-node after it are not staged (the nodes already staged are still waited for),
-and the roll names who is not serving what. Once it serves again,
-`noo upgrade --nodes` resumes. `noo upgrade --nodes --allow-unserved` (or
-`--all --allow-unserved`) stages the rest after the bound anyway, saying so.
+apply, then 15 min for it to serve, unless
+[`roll_timing`](../reference/config.md#roll_timing--how-long-a-node-roll-waits-cli)
+in `noomesh.yaml` sets other bounds (the roll then says so when it starts; `--json`:
+a `roll_timing` line). A bound that runs out does not stop the roll,
+whatever keeps the other node away (it never came back from its restart, its GPU is
+held, it dropped out): the waiting node is staged, and no later node waits for the
+same absent one until it is back or is staged itself. The end of the node phase says
+so, naming each group and the nodes not back in service: a `bound` row of `stagger`,
+with `blocked` and `missing` (`group`, `node`, and `seen_serving`: whether the node
+phase saw it serve that group). A group left with no candidate gets a closing line of
+its own, like the only server's below: how many seconds it had none and which node
+was seen serving it again (`group_served`), or that no member was back in service yet
+(`group_unserved`). None of this changes the exit code.
+
+With `--keep-served` the node phase stops when a bound runs out: the node and every
+node after it are not staged (the nodes already staged are still waited for), the
+roll names who is not serving what and exits 1, and `noo upgrade --nodes
+--keep-served` resumes once it serves again.
+
+Before staging a node the roll reads its enrollment from the gateway. If that read
+fails, the node is reported as not staged, the roll goes on with the next one and
+exits 1 at the end. When the gateway refuses the sign-in (401) for two nodes in a
+row, no further node is staged: the staged ones are waited for, the summary is
+printed, and the roll exits 1 with the sign-in step (`noo auth login`) and the
+command that resumes.
 
 A node that is the only server of a class or embedding space cannot be covered
 while it restarts. `--nodes` and `--all` roll it all the same, after every other
@@ -262,12 +281,38 @@ named before the stack and is staged when the read before the first node does no
 show it as the only server of those groups has no gap to measure: the end of the
 node phase says so (a `sole_unmeasured` row, with `node` and `groups`).
 
-A gateway that has just restarted can answer before it sees any node serving. When
-the read before the first node shows no serving candidate in any class or space,
-and the roll has other nodes or named a node before the stack, the roll reads
-again for up to 120 s before it stages anything. If still nobody is seen serving,
-it says so once (`none_serving` in the JSON line) and goes on, with nothing it can
-hold a node back for.
+A gateway that has just restarted answers before it sees its nodes serving, and
+they come back one by one. After the stack stage (`--all`), the roll therefore
+reads again, for up to 120 s in all, before it stages anything:
+
+- When no class or space shows a serving candidate, and the roll has other nodes or
+  named a node before the stack. If still nobody is seen serving, it says so once
+  (`none_serving` in the JSON line) and goes on, with nothing it can hold a node
+  back for.
+- When a class or space shows fewer servers than before the stack stage, and a node
+  of this roll is the one missing (a node skipped as offline is not waited for). If
+  it is still missing, the roll says which groups are short and of which nodes
+  (`short_groups` in the JSON line, with `group` and `missing`) and goes on, counting
+  the missing node as a server of each group it shares. It is staged first, unless it
+  is the only server of another group or the controller's own node, which keep their
+  place at the end. The node that is left is not named as the only server.
+- When the read before the stack stage could not be made or showed nobody serving:
+  until two reads in a row agree.
+
+If the last of these reads cannot be read, the roll says so and starts from the last
+answer it had.
+
+A node that a short group cannot spare waits for the missing one, within the bounds
+above, and is staged when they run out (with `--keep-served`, the node phase stops
+there). A missing node whose staging fails is not waited for. With
+`--allow-unserved` there is no wait for a missing node, unless it has been seen
+serving during the node phase.
+
+A class or space that nobody serves, with none of its nodes on its way back, holds no
+node back, and neither does a class that the new release no longer lists.
+
+`--nodes` alone does not restart the gateway and takes one read; when that shows
+nobody serving, the roll says so and goes on.
 
 `--keep-served` refuses instead: exit 6, naming each such node and its groups,
 with `noo cluster class list` to find the model to place on a second node. The
@@ -278,7 +323,11 @@ object on stderr with `code: "sole_server"`, `sole_servers` (`node`, `groups`)
 and `next`; the code is `serving_unknown`, with `unread`, when a view could not be
 read (an expired login reads the same as a gateway that does not answer). The
 same code, with `none_serving: true` and an empty `unread`, refuses the roll when
-the read before the first node still shows nobody serving after the 120 s. The
+nobody is seen serving: at the first check, before the stack stage, when the roll
+has other nodes, and at the second once the 120 s have passed (`--nodes`: at once).
+A class or space that is short of a node after the stack stage is judged by the
+servers it had before it, so a node that has not come back yet does not cause a
+refusal. The
 commands the roll prints to resume carry the flag. The flag is about models only:
 `--all` still restarts the gateway, so it does not mean no downtime. It applies to
 the node roll only (`--nodes` or `--all`) and cannot be combined with

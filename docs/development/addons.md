@@ -865,8 +865,8 @@ never a key taken from its environment.
    request, until shortly before `expires_in` runs out. Then exchange again with
    the key; never cache the token past its expiry. An inference route requires
    the scope for its kind: declare `chat` to call `/api/inference*`, submit an
-   inference job or create a task, and `embeddings`, `rerank` or `classify` for
-   those kinds. A call without it is `403` `service key lacks '<scope>' scope`.
+   inference job or create a task, `decision` for `/api/inference/decisions`, and
+   `embeddings`, `rerank` or `classify` for those kinds. A call without it is `403` `service key lacks '<scope>' scope`.
 
 **When the key is revoked or rotated** (`noo security service-key revoke`,
 `rotate`, or the add-on disabled), or its account is disabled, the gateway

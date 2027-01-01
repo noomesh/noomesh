@@ -41,6 +41,7 @@ const TIMEOUT: u64 = 15;
 /// This is the DEFAULT set when `--scopes` is omitted. `mcp:operator` is
 /// deliberately absent: it opens the full-catalog operator MCP door and is
 /// only ever granted explicitly (`--scopes mcp:operator --user <admin>`).
+/// So is `decision`; a gateway without decisions refuses the word as well.
 const SERVICE_KEY_SCOPES: &[&str] = &["chat", "embeddings", "rerank", "classify", "mcp"];
 
 // ── shared helpers ──────────────────────────────────────────────────────────

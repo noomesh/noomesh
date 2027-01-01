@@ -199,15 +199,24 @@ noo upgrade --all                   # both
 The node phase restarts nodes that share a model class or embedding space
 one at a time, and stages the next only once the previous one serves again
 (placed, healthy, lane serving, as `noo cluster class list` shows it). If it
-does not within 10 min to apply plus 15 min to serve, the phase stops rather
-than leave a class with nothing serving, names the node, and
-`noo upgrade --nodes` resumes; `--allow-unserved` rolls on without waiting
-([details](../cli/setup-and-host.md)). A node that is the only server of a class
+does not within 10 min to apply plus 15 min to serve (the defaults of
+[`roll_timing`](../reference/config.md#roll_timing--how-long-a-node-roll-waits-cli)),
+the next node is upgraded
+anyway and the roll goes on: the end of the phase names the node that is not back,
+and says for how long a class had no candidate. With `--keep-served` the phase stops
+there instead, and `noo upgrade --nodes --keep-served` resumes
+([details](../cli/setup-and-host.md)). So with the default, a release whose agents do
+not serve again is rolled through the fleet with a bounded wait at each held node;
+`--keep-served` stops at the first. A node that is the only server of a class
 or embedding space rolls last: the roll names it up front and says at the end how
-long that class had no candidate. If the gateway shows nobody serving when the
-node phase starts (it has just restarted), the roll reads again for up to 120 s,
-then says so and goes on; `--keep-served` refuses there instead. An unattended `noo upgrade --all` goes through
-that gap without asking. To have it refuse instead (exit 6, naming the node and
+long that class had no candidate. After the stack stage the gateway has just
+restarted: while it shows nobody serving, or fewer servers of a class than before,
+the roll reads again for up to 120 s, then says so and goes on. A node still missing
+counts as a server of its class, so the last node serving that class waits for it, up
+to the same limits and with the same outcome; `--allow-unserved` skips that wait.
+With `--keep-served`, nobody serving refuses the roll instead, before the stack
+stage or at the node phase. An unattended `noo upgrade --all` restarts a class's
+only server without asking. To have it refuse instead (exit 6, naming the node and
 its groups; checked before the stack stage and again before the first node), pass
 `--keep-served`, and place the model on a second node. A full roll still restarts
 the gateway, with or without the flag.
@@ -596,6 +605,21 @@ A gateway process holds at most 256 MiB of running batches in memory (a submit o
 it is `503` with `Retry-After`); the shared `defaults` of a batch are stored once.
 Message text never reaches a log line, trace or metric; the gateway logs ids,
 counts, codes and the reference of a refused item.
+
+Decision items (`POST /api/inference/decisions`) are not interactive either. They
+have their own bound, `inference.decision_slots` (default 4, `0` turns decisions
+off, read at startup), per gateway process and all calls together. That bound is
+the only one: an item goes to the same models as chat, does not pass chat
+admission (`inference.chat_slots`), and counts toward the in-flight load those
+models are ranked by. No slot is kept free for chat as the batch gate keeps one,
+so set `decision_slots` below the slots of the engine that answers decisions, or
+point the purpose at a model of its own (`noo cluster prefer decision <model>`,
+or [place one for it](../cli/fleet.md#place-a-decision-model)).
+When another model can be asked, a model that is silent for a third of a call's
+remaining time (1 to 10 s) is left for the next one. If that time was 5 s or
+more, the model also counts as stalled: later requests, chat included, try it
+last for a while, and the backend failover alert is sent. A shorter silence moves
+only that call on.
 
 ### A change on one gateway process reaches the others
 

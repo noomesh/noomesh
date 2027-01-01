@@ -33,6 +33,7 @@ pub mod delegation;
 pub(crate) mod external;
 pub(crate) mod inference;
 mod inference_batch;
+pub(crate) mod decisions;
 pub(crate) mod chat_aggregate;
 mod chat_admission;
 pub(crate) mod raw_chat;
@@ -395,6 +396,7 @@ pub(crate) fn core_router() -> Router<Arc<AppState>> {
         .merge(seats::router())
         .merge(inference::router())
         .merge(inference_batch::router())
+        .merge(decisions::router())
         .merge(traces::router())
         .merge(addon_token::router())
         .merge(addon_access::router())

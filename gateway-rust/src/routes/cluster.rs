@@ -5636,7 +5636,8 @@ struct PlacementBody {
     tls: Option<bool>,
     env: Option<Value>,
     desired_state: Option<String>,
-    /// What the backend SERVES: chat (default) | embed | rerank. With the key
+    /// What the backend SERVES: chat (default) | embed | rerank | decision
+    /// (an engine with `constrained_choice` only). With the key
     /// (node, backend, ROLE), the role NAMES the placement: a place with no
     /// role is the default role (`chat`; `harness` for the harness backend),
     /// never "whatever role the row happened to have".
@@ -5664,16 +5665,16 @@ struct PlacementBody {
     gpu: Option<Value>,
 }
 
-/// Which placements may be declared warm: an ollama chat model. vLLM and
-/// llama.cpp hold their one model for as long as they run, and an embedder
-/// is not loaded by a generate-shaped preload, so a flag there would be a
-/// promise nothing keeps.
+/// Which placements may be declared warm: an ollama chat or decision model,
+/// both asked over the chat API. vLLM and llama.cpp hold their one model for
+/// as long as they run, and an embedder is not loaded by a generate-shaped
+/// preload, so a flag there would be a promise nothing keeps.
 pub(crate) fn validate_keep_warm(backend: &str, role: &str, keep_warm: Option<bool>) -> Result<(), String> {
-    if keep_warm != Some(true) || (backend == "ollama" && role == "chat") {
+    if keep_warm != Some(true) || (backend == "ollama" && (role == "chat" || role == crate::coordinator::classes::DECISION_ROLE)) {
         return Ok(());
     }
     Err(format!(
-        "--keep-warm is for an ollama chat placement (this is {backend}, role {role}): vllm and llamacpp hold their model while they run"
+        "--keep-warm is for an ollama chat or decision placement (this is {backend}, role {role}): vllm and llamacpp hold their model while they run"
     ))
 }
 
@@ -6047,7 +6048,7 @@ fn staged_image_space_facts(dir: &std::path::Path, node: &Value, backend: &str, 
 }
 
 /// The roles a placement may name.
-pub const PLACEMENT_ROLES: &[&str] = &["chat", "embed", "rerank", "harness"];
+pub const PLACEMENT_ROLES: &[&str] = &["chat", "embed", "rerank", "decision", "harness"];
 
 /// The role a placement request names: explicit, else the backend's default
 /// (`harness` for the harness backend, `rerank` for the reranker, `chat` for
@@ -6058,6 +6059,9 @@ pub const PLACEMENT_ROLES: &[&str] = &["chat", "embed", "rerank", "harness"];
 /// form) is `rerank`, and any other role is refused. Until 0.6.30-rc.6 the
 /// bare form stored `chat`, so the reranker never routed. Any other backend
 /// may still be placed for `rerank`, as before.
+///
+/// A `decision` placement answers with one of a caller's listed options, so
+/// its engine must be able to hold an answer to a list of choices.
 pub(crate) fn resolve_role(backend: &str, role: Option<&str>) -> Result<String, String> {
     let r = match (backend, role.map(str::trim).filter(|r| !r.is_empty())) {
         ("harness", None) | ("harness", Some("harness")) => "harness",
@@ -6072,6 +6076,12 @@ pub(crate) fn resolve_role(backend: &str, role: Option<&str>) -> Result<String, 
     }
     if r == "harness" && backend != "harness" {
         return Err("role 'harness' belongs to the 'harness' backend only".into());
+    }
+    if r == crate::coordinator::classes::DECISION_ROLE && !crate::engine::has_constrained_choice(backend) {
+        return Err(format!(
+            "role 'decision' needs an engine that can hold an answer to a list of choices (constrained_choice), and '{backend}' cannot: place it on {}",
+            crate::engine::or_list(&crate::engine::constrained_choice_engines())
+        ));
     }
     Ok(r.to_string())
 }
@@ -10729,14 +10739,15 @@ mod placement_role_tests {
         ));
     }
 
-    /// Only an ollama chat placement can be declared warm; clearing is always
-    /// accepted.
+    /// Only an ollama chat or decision placement can be declared warm;
+    /// clearing is always accepted.
     #[test]
-    fn keep_warm_is_for_ollama_chat_only() {
+    fn keep_warm_is_for_ollama_chat_and_decision_only() {
         assert!(validate_keep_warm("ollama", "chat", Some(true)).is_ok());
-        for (b, r) in [("vllm", "chat"), ("llamacpp", "chat"), ("ollama", "embed"), ("ollama", "rerank"), ("harness", "harness")] {
+        assert!(validate_keep_warm("ollama", "decision", Some(true)).is_ok());
+        for (b, r) in [("vllm", "chat"), ("llamacpp", "chat"), ("vllm", "decision"), ("llamacpp", "decision"), ("ollama", "embed"), ("ollama", "rerank"), ("harness", "harness")] {
             let e = validate_keep_warm(b, r, Some(true)).unwrap_err();
-            assert!(e.contains("--keep-warm is for an ollama chat placement"), "{b}/{r}: {e}");
+            assert!(e.contains("--keep-warm is for an ollama chat or decision placement"), "{b}/{r}: {e}");
             assert!(validate_keep_warm(b, r, Some(false)).is_ok(), "{b}/{r}: --no-keep-warm is never refused");
             assert!(validate_keep_warm(b, r, None).is_ok());
         }
@@ -10881,6 +10892,23 @@ mod placement_role_tests {
             assert_eq!(e, reranker_role_refusal(r));
             assert!(e.contains("a reranker serves the rerank role only"), "{e}");
         }
+    }
+
+    /// A decision placement is on an engine that can hold an answer to a list
+    /// of choices; any other is refused, naming the engines that can.
+    #[test]
+    fn a_decision_placement_needs_an_engine_with_constrained_choice() {
+        for b in ["vllm", "vllm:b", "vllm-secondary", "ollama", "llamacpp"] {
+            assert_eq!(resolve_role(b, Some("decision")).unwrap(), "decision", "{b}");
+            assert_eq!(resolve_role(b, None).unwrap(), "chat", "{b}: only when it is named");
+        }
+        for b in ["airllm", "embedding"] {
+            let e = resolve_role(b, Some("decision")).expect_err(b);
+            assert!(e.contains(&format!("'{b}' cannot")) && e.contains("constrained_choice"), "{e}");
+            assert!(e.ends_with("place it on vllm, vllm-secondary, ollama or llamacpp"), "{e}");
+            assert!(resolve_role(b, None).is_ok(), "{b}: the rule is the decision role's");
+        }
+        assert_eq!(resolve_role("reranker", Some("decision")).unwrap_err(), reranker_role_refusal("decision"));
     }
 
     /// The reranker normalisation runs in the upsert's transaction, before it,

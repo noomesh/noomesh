@@ -25,6 +25,8 @@
 //!                                             node-agent (hardened
 //!                                             llama.cpp is the default)
 //!   - POST /api/external/classify          → chat model + structured output
+//!   - POST /api/external/decisions         → a choice from the caller's list, one
+//!                                             per item (`routes/decisions.rs`)
 //!   - POST /api/external/chat/completions  → vLLM (streaming passthrough)
 //!   - POST /api/external/inference         → typed multiplexer over the above
 //!   - GET  /api/external/capabilities      → availability discovery
@@ -110,14 +112,16 @@ fn audit(
     ));
 }
 
-/// 403 + audit when a key lacks the required scope.
-fn forbidden(
+/// 403 + audit when a key lacks the required scope. The decision kind counts
+/// it in its metrics too.
+pub(super) fn forbidden(
     state: &Arc<AppState>,
     consumer: &Consumer,
     endpoint: &'static str,
     scope: &str,
     started: Instant,
 ) -> Response {
+    state.metrics.decisions.lacked(scope);
     audit(
         state,
         &consumer.name,
@@ -1117,6 +1121,7 @@ async fn chat_completions(
 async fn typed_inference(
     State(state): State<Arc<AppState>>,
     Extension(consumer): Extension<Consumer>,
+    requester: Option<Extension<crate::auth::RequesterCtx>>,
     Json(body): Json<Value>,
 ) -> Response {
     let started = Instant::now();
@@ -1169,6 +1174,12 @@ async fn typed_inference(
                 Err(e) => refuse(&state, &consumer.name, EP, Some("classify"), None, Some("chat-structured"), started, e),
             }
         }
+        "decision" => {
+            if !crate::mcp_tool_access::may_decide(Some(&consumer), requester.as_deref()) {
+                return forbidden(&state, &consumer, EP, "decision", started);
+            }
+            super::decisions::typed(&state, &consumer, EP, input, started).await
+        }
         "chat" => {
             if !consumer.has_scope("chat") {
                 return forbidden(&state, &consumer, EP, "chat", started);
@@ -1185,7 +1196,7 @@ async fn typed_inference(
         }
         _ => (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": "unknown or missing 'kind' (chat|embedding|rerank|classify)", "type": "bad_request"}})),
+            Json(json!({"error": {"message": "unknown or missing 'kind' (chat|embedding|rerank|classify|decision)", "type": "bad_request"}})),
         )
             .into_response(),
     }
@@ -1216,7 +1227,11 @@ async fn do_chat_nonstream(
 
 // ──────────────────────────── capabilities ────────────────────────────
 
-async fn capabilities(State(state): State<Arc<AppState>>) -> Response {
+async fn capabilities(
+    State(state): State<Arc<AppState>>,
+    consumer: Option<Extension<Consumer>>,
+    requester: Option<Extension<crate::auth::RequesterCtx>>,
+) -> Response {
     // Configured-availability (not a live health probe): chat depends on a
     // resolvable backend; embeddings are a core controller service; rerank is
     // on iff a mesh node advertises it; classify rides the chat backend.
@@ -1290,6 +1305,8 @@ async fn capabilities(State(state): State<Arc<AppState>>) -> Response {
         mesh_targets(&state, "rerank", "rerank", 8).await.into_iter().map(|t| t.node_id).collect()
     };
     let rerank = rerank_capability(&advertising, &routable);
+    let named = super::decisions::sees_placements(consumer.as_deref(), requester.as_deref());
+    let decision = super::decisions::capability(&state, named).await;
 
     Json(json!({
         "chat": {
@@ -1303,7 +1320,8 @@ async fn capabilities(State(state): State<Arc<AppState>>) -> Response {
             "available": chat_ok,
             "models": chat_models,
             "method": "chat-structured"
-        }
+        },
+        "decision": decision
     }))
     .into_response()
 }

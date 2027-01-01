@@ -235,7 +235,7 @@ mod tests {
         for s in ["external", "v1", "api"] {
             assert!(interactive(s), "{s}");
         }
-        for s in ["", "batch", "heartbeat", "ingest", "External"] {
+        for s in ["", "batch", crate::routes::decisions::SOURCE, "heartbeat", "ingest", "External"] {
             assert!(!interactive(s), "{s}");
         }
     }

@@ -89,10 +89,11 @@ func TestPrimaryPlacementOrdering(t *testing.T) {
 	aa := placement{Backend: "ollama", Role: "aaa", Model: "a"}
 	ch := placement{Backend: "ollama", Model: "c"} // empty role = chat
 	got := []string{}
-	for _, p := range orderPlacements([]placement{zz, rr, aa, em, ch}) {
+	de := placement{Backend: "ollama", Role: "decision", Model: "d"}
+	for _, p := range orderPlacements([]placement{zz, de, rr, aa, em, ch}) {
 		got = append(got, p.Model)
 	}
-	if !reflect.DeepEqual(got, []string{"c", "e", "r", "a", "z"}) {
+	if !reflect.DeepEqual(got, []string{"c", "e", "r", "d", "a", "z"}) {
 		t.Errorf("order = %v", got)
 	}
 	if primaryPlacement([]placement{em, rr}).Model != "e" {

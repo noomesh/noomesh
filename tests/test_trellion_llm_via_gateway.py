@@ -54,7 +54,7 @@ def test_worker_llm_callers_send_a_purpose_to_the_gateway() -> None:
     m = re.search(r"pub const PURPOSE_ALIASES: \[&str; \d+\] = \[([^\]]*)\]", rs)
     assert m, "PURPOSE_ALIASES not found in classes.rs"
     from noomesh import llm_purposes
-    assert {llm_purposes.KNOWLEDGE, llm_purposes.GRAPH} == set(re.findall(r'"([^"]+)"', m.group(1)))
+    assert {llm_purposes.KNOWLEDGE, llm_purposes.GRAPH, llm_purposes.DECISION} == set(re.findall(r'"([^"]+)"', m.group(1)))
 
 
 def test_v1_chat_completions_routes_on_the_requested_model() -> None:

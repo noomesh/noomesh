@@ -214,8 +214,7 @@ jobs:
             -t "$REF:$DATE_TAG" \
             ${{ matrix.extra_args }} \
             "${{ matrix.context }}"
-          d="$(docker buildx imagetools inspect "$REF:$DATE_TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          [ -n "$d" ] || { echo "::error::$REF:$DATE_TAG does not resolve after the push"; exit 1; }
+          d="$(scripts/pushed-digest.sh "$REF:$DATE_TAG")"
           echo "DIGEST=$d" >> "$GITHUB_ENV"
 
       # Same pinned, checksum-verified install as ci.yml's security-scan; the

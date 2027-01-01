@@ -182,6 +182,12 @@ inference:
   # gateway, all batches together. Default 8; zero turns batch inference off.
   # Not an env switch; read at startup.
   # batch_slots: 8
+  # Decision items (POST /api/inference/decisions) that may be with a model at
+  # once on this gateway, all calls together. Default 4; zero turns the
+  # decision kind off. They go to the chat models without chat admission
+  # (chat_slots) and count toward those models' load. Not an env switch; read
+  # at startup.
+  # decision_slots: 4
   # Caller affinity: a request is steered to the engine that last served that
   # caller, for this many seconds (default 600; zero turns it off): found by
   # the OpenAI `user` field when sent, else by the prompt's leading messages.
@@ -210,6 +216,16 @@ heartbeat:
 # node_timing:
 #   leftover_grace_secs: 600    # 120 to 86400
 #   reconcile_every_secs: 300   # 30 to 300
+
+# How long the node phase of `noo upgrade --nodes` / `--all` holds a node back
+# for the others of its model classes and embedding spaces, and how long the
+# staged nodes then have to report. Read by the CLI at each roll, no restart.
+# Out of range, or another key, refuses the roll before it changes anything.
+# These are the defaults (docs/reference/config.md, `roll_timing`).
+# roll_timing:
+#   apply_wait_secs: 600   # 120 to 7200
+#   serve_wait_secs: 900   # 180 to 7200
+#   report_wait_secs: 600  # 180 to 7200
 
 cluster:
   default_backend: vllm

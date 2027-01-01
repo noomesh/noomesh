@@ -115,11 +115,14 @@ pub const BUILTIN_ALIASES: [&str; 2] = ["default", "auto"];
 /// of a model name, so which model serves that purpose is a preference in
 /// the DB, not a value in the caller's env. trellion's answers and page
 /// extraction send `knowledge`; the worker's conversation (temporal)
-/// extraction sends `graph`. Undeclared, each one means [`CHAT_DEFAULT`]
-/// (the whole mesh) and is NOT a fallback: no preference was unmet. Unlike
-/// the built-ins they may be declared (`noo cluster class set <class> …
+/// extraction sends `graph`; a decision call that names no model sends
+/// `decision`. Undeclared, each one means [`CHAT_DEFAULT`] (the whole mesh)
+/// and is NOT a fallback here: no preference was unmet (the decision route
+/// itself asks the [`DECISION_ROLE`] placements first, and labels a chat
+/// model that answers an undeclared `decision` as a fallback). Unlike the
+/// built-ins they may be declared (`noo cluster class set <class> …
 /// --alias knowledge`), and the declaration wins.
-pub const PURPOSE_ALIASES: [&str; 2] = ["knowledge", "graph"];
+pub const PURPOSE_ALIASES: [&str; 3] = ["knowledge", "graph", "decision"];
 
 /// The node agent's heartbeat cadence (node-agent-go `config.HeartbeatInterval`
 /// default, seconds). A record older than twice this is a node the gateway
@@ -349,13 +352,18 @@ impl Lane {
     pub fn from_value(v: &Value) -> Option<Lane> {
         let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
         let backend = text("backend");
-        let placed = text("model");
-        let model = if placed.starts_with('/') { placed.rsplit('/').next().unwrap_or("").to_string() } else { placed };
+        let model = model_name(&text("model")).to_string();
         if backend.is_empty() || model.is_empty() {
             return None;
         }
         Some(Lane { backend, model, role: text("role"), state: LaneState::parse(&text("state")), reason: text("reason") })
     }
+}
+
+/// The name a placed model is served under: an absolute path is named by its
+/// file, anything else is the name itself (see [`Lane::from_value`]).
+fn model_name(placed: &str) -> &str {
+    if placed.starts_with('/') { placed.rsplit('/').next().unwrap_or("") } else { placed }
 }
 
 /// A node's lane for `(backend, model)`, when its agent reports lanes.
@@ -572,7 +580,7 @@ pub fn norm_model(m: &str) -> String {
     m.strip_suffix(":latest").map(str::to_string).unwrap_or(m)
 }
 
-fn same_model(a: &str, b: &str) -> bool {
+pub(crate) fn same_model(a: &str, b: &str) -> bool {
     norm_model(a) == norm_model(b)
 }
 
@@ -1058,9 +1066,11 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
         for &(i, ref dc, lane_of_kind) in &expand_declared(nodes, d) {
             let placed_model = placements
                 .iter()
-                .filter(|(n, b, _, _)| n == &dc.node_id && b == &dc.backend)
+                .filter(|(n, b, _, role)| n == &dc.node_id && b == &dc.backend && role != DECISION_ROLE)
                 // Several roles may share the backend: a chat class names
-                // the CHAT row's model, else the first row.
+                // the CHAT row's model, else the first row. A decision
+                // model joins a class only when the class names it
+                // (`=model`).
                 .min_by_key(|(_, _, _, role)| if role == "chat" { 0 } else { 1 })
                 .and_then(|(_, _, m, _)| m.clone());
             let node = nodes.iter().find(|n| n.node_id == dc.node_id);
@@ -1167,6 +1177,119 @@ pub fn build_table(nodes: &[NodeFacts], placements: &[PlacementRow], decl: &Decl
         .collect();
     let first_beat_due = nodes.iter().filter_map(|n| Some((n.node_id.clone(), n.first_beat_due_secs?))).collect();
     ClassTable { classes, aliases, all_chat, nodes: node_ids, skipped_lanes, first_beat_due }
+}
+
+// ── the decision role ────────────────────────────────────────────────────
+
+/// The placement role of a model that answers decision calls. Such a
+/// placement is in no chat class ([`build_table`] admits chat models only);
+/// the decision route asks for it here ([`load_decision_pool`]).
+pub const DECISION_ROLE: &str = "decision";
+
+/// The `class_label` of a [`DecisionPool`] candidate: how the logs name it,
+/// and how the decision route tells it from a chat candidate.
+pub const DECISION_PLACED: &str = "decision(placed)";
+
+/// The running placements with role [`DECISION_ROLE`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DecisionPool {
+    /// Those that can be asked now, in the dynamic default's order
+    /// ([`rank_key`]), each labelled [`DECISION_PLACED`].
+    pub serving: Vec<Candidate>,
+    /// The rest, as `(node, model, why)`.
+    pub waiting: Vec<(String, String, String)>,
+}
+
+/// Whether an agent that sends no `lanes` reports `backend` running `model`.
+/// One ollama holds several models and names one of them, so there the node's
+/// model list decides, when it sends one.
+fn reported_running(n: &NodeFacts, backend: &str, model: &str) -> bool {
+    let mut running = n.running.iter().filter(|(b, _)| b == backend);
+    if crate::backend_key::is_kind(backend, "ollama") {
+        running.next().is_some() && (n.available_models.is_empty() || n.available_models.iter().any(|m| same_model(m, model)))
+    } else {
+        running.any(|(_, m)| same_model(m, model))
+    }
+}
+
+/// One decision placement as a candidate, or why it cannot be asked now.
+fn decision_candidate(node: Option<&NodeFacts>, backend: &str, model: &str) -> Result<Candidate, String> {
+    let n = node.ok_or("no heartbeat record")?;
+    if model.is_empty() {
+        return Err("the placement names no model".into());
+    }
+    if !crate::engine::has_constrained_choice(backend) {
+        return Err(format!("{backend} cannot hold an answer to a list of choices"));
+    }
+    if backend_held(&n.node_id, &n.paused_backends, backend) {
+        return Err("its GPU is held by another workload".into());
+    }
+    if n.lanes.is_some() {
+        match lane_of(n, backend, model) {
+            None => return Err("its agent does not report it yet".into()),
+            Some(l) if l.state.rank().is_none() => return Err(lane_why(l)),
+            Some(_) => {}
+        }
+    } else if !reported_running(n, backend, model) {
+        return Err("its agent does not report it running".into());
+    }
+    let c = candidate(n, backend, model, 0, false, CandidateStatus::Placed);
+    if c.healthy { Ok(c) } else { Err(c.health) }
+}
+
+/// The decision placements among `placements` (running rows), split by
+/// whether they can be asked now. An unhealthy one waits rather than ranking
+/// last: a chat model that is up answers before a node that is not. Pure but
+/// for the two live callbacks, as [`select_with`].
+pub fn decision_pool(
+    nodes: &[NodeFacts],
+    placements: &[PlacementRow],
+    busy: &dyn Fn(&Candidate) -> usize,
+    stalled: &dyn Fn(&Candidate) -> bool,
+) -> DecisionPool {
+    let mut serving: Vec<Candidate> = Vec::new();
+    let mut waiting: Vec<(String, String, String)> = Vec::new();
+    for (node_id, backend, placed, _) in placements.iter().filter(|(_, _, _, role)| role == DECISION_ROLE) {
+        let model = model_name(placed.as_deref().unwrap_or("").trim());
+        match decision_candidate(nodes.iter().find(|n| &n.node_id == node_id), backend, model) {
+            Ok(c) => serving.push(c),
+            Err(why) => waiting.push((node_id.clone(), model.to_string(), why)),
+        }
+    }
+    let class = Class { name: DECISION_ROLE.into(), declared: false, candidates: serving, pool: false, dynamic: true };
+    let serving = rank(&class, &|_| false, busy, stalled)
+        .order
+        .into_iter()
+        .map(|c| Candidate { class_label: DECISION_PLACED.into(), rank: rank_reason(c, busy(c), stalled(c)), ..c.clone() })
+        .collect();
+    DecisionPool { serving, waiting }
+}
+
+/// [`decision_pool`] over the live facts. A mesh with no such placement is
+/// answered from the cached placements, with no read of the nodes.
+pub async fn load_decision_pool(state: &AppState) -> Result<DecisionPool> {
+    let (_, placements) = declared_and_placements(state).await?;
+    if !placements.iter().any(|(_, _, _, role)| role == DECISION_ROLE) {
+        return Ok(DecisionPool::default());
+    }
+    let nodes = kv_node_facts(state, &placements).await;
+    Ok(decision_pool(&nodes, &placements, &|c| in_flight(&c.url, &c.backend), &|c| recently_stalled(&c.url, &c.backend)))
+}
+
+/// The chat model behind a node's reported `(backend, model)`: `reported`,
+/// unless it is placed there for another role and a chat model is placed
+/// beside it. One ollama serves every role and reports one model, which may
+/// be the other role's. `reported` stands when the placements cannot be read.
+pub async fn placed_chat_model(state: &AppState, node: &str, backend: &str, reported: String) -> String {
+    match declared_and_placements(state).await {
+        Ok((_, placements)) => chat_model_beside(&placements, node, backend, reported),
+        Err(_) => reported,
+    }
+}
+
+fn chat_model_beside(placements: &[PlacementRow], node: &str, backend: &str, reported: String) -> String {
+    let n = NodeFacts { node_id: node.to_string(), ..Default::default() };
+    chat_model_for(&n, placements, backend, &reported).unwrap_or(reported)
 }
 
 /// Past the expected first beat, how much longer a held request waits for
@@ -3485,6 +3608,8 @@ mod tests {
         assert!(sel.candidates[1].rank.starts_with("fallback,"), "{:?}", sel.candidates[1]);
         // `graph` is still undeclared: the mesh, best node first.
         assert_eq!(first_node(&select_with(&t, Some("graph"), None, false, &|_| false, &idle, &fresh).unwrap()), "node-mac");
+        // The class of a decision call that names none is one of the purposes.
+        assert!(PURPOSE_ALIASES.contains(&crate::decision::DEFAULT_CLASS));
         // Purposes are declarable (the built-ins are not).
         assert!(valid_name("knowledge").is_ok());
     }
@@ -4233,6 +4358,178 @@ mod lane_tests {
         let t = build_table(&[n], &[], &Declarations::default());
         assert!(t.class("gemma4:12b").is_some() && t.class("gemma4:e2b").is_some());
         assert_eq!(t.all_chat.as_ref().unwrap().candidates[0].model, "gemma4:12b");
+    }
+
+    // ── the decision role ──
+
+    fn row(node: &str, backend: &str, model: &str, role: &str) -> PlacementRow {
+        (node.into(), backend.into(), Some(model.into()), role.into())
+    }
+
+    fn pool(nodes: &[NodeFacts], placements: &[PlacementRow]) -> DecisionPool {
+        decision_pool(nodes, placements, &|_| 0, &|_| false)
+    }
+
+    /// An older agent's record: `running_backends` and no lanes. The non-chat
+    /// pairs come from the placements, as [`kv_node_facts`] passes them.
+    fn laneless(id: &str, running: Value, extra: Value, placements: &[PlacementRow]) -> NodeFacts {
+        let mut r = rec(id, "100.64.0.1", json!([]), extra);
+        r["running_backends"] = running;
+        r.as_object_mut().expect("a record").remove("lanes");
+        node_facts_from_kv(id, &r, &non_chat_pairs(placements), 1001.0)
+    }
+
+    fn chat_models(t: &ClassTable) -> Vec<&str> {
+        t.classes.iter().flat_map(|c| &c.candidates).chain(t.all_chat.iter().flat_map(|c| &c.candidates)).map(|c| c.model.as_str()).collect()
+    }
+
+    /// A model placed for decisions is in no chat class and not in the
+    /// default, alone on its node or beside a chat model, from an agent that
+    /// sends lanes and from one that does not.
+    #[test]
+    fn a_decision_model_is_never_a_chat_candidate() {
+        let alone = [row("n1", "ollama", "small-decider:4b", "decision")];
+        let both = [row("n1", "ollama", "small-decider:4b", "decision"), row("n1", "ollama", "local-chat:12b", "chat")];
+        let table =|n: NodeFacts, p: &[PlacementRow]| build_table(&[n], p, &Declarations::default());
+        let decider = || lane("ollama", "small-decider:4b", "decision", "serving", "");
+        let running = || json!({"ollama": "small-decider:4b"});
+
+        let t = table(facts(&rec("n1", "100.64.0.1", json!([decider()]), json!({}))), &alone);
+        assert!(t.all_chat.is_none() && t.classes.is_empty(), "lanes, alone: {t:?}");
+        let t = table(laneless("n1", running(), json!({}), &alone), &alone);
+        assert!(t.all_chat.is_none() && t.classes.is_empty(), "no lanes, alone: {t:?}");
+        let lanes = json!([decider(), lane("ollama", "local-chat:12b", "chat", "serving", "")]);
+        for (case, n) in [("lanes", facts(&rec("n1", "100.64.0.1", lanes, json!({})))), ("no lanes", laneless("n1", running(), json!({}), &both))] {
+            let t = table(n, &both);
+            let models = chat_models(&t);
+            assert!(!models.is_empty() && models.iter().all(|m| *m == "local-chat:12b"), "{case}, beside a chat model: {models:?}");
+        }
+        // Placed for both roles, it is a chat model as well.
+        let twice = [row("n1", "ollama", "small-decider:4b", "decision"), row("n1", "ollama", "small-decider:4b", "chat")];
+        assert!(chat_models(&table(laneless("n1", running(), json!({}), &twice), &twice)).contains(&"small-decider:4b"));
+
+        // A declared class that names the backend only takes its chat model,
+        // and has nothing to route to while the decision model is alone there.
+        // One that names the model has it.
+        let declared = |n: NodeFacts, p: &[PlacementRow], model: Option<&str>| {
+            let c = DeclaredCandidate { node_id: "n1".into(), backend: "ollama".into(), model: model.map(str::to_string), degraded: false };
+            let d = DeclaredClass { name: "fast".into(), candidates: vec![c], pool: false };
+            let t = build_table(&[n], p, &Declarations { classes: vec![d], aliases: Vec::new() });
+            t.classes.into_iter().find(|c| c.name == "fast").expect("the declared class")
+        };
+        // The node has the model on disk, so naming it would make it routable.
+        let on_disk = || json!({"available_models": ["small-decider:4b", "local-chat:12b"]});
+        let with_lanes = |chat: bool| {
+            let mut lanes = vec![decider()];
+            if chat {
+                lanes.push(lane("ollama", "local-chat:12b", "chat", "serving", ""));
+            }
+            facts(&rec("n1", "100.64.0.1", json!(lanes), on_disk()))
+        };
+        for (case, n) in [("lanes", with_lanes(false)), ("no lanes", laneless("n1", running(), on_disk(), &alone))] {
+            let c = declared(n.clone(), &alone, None);
+            assert_eq!((c.routable_count(), c.candidates[0].model.as_str()), (0, ""), "{case}, alone: {c:?}");
+            let c = declared(n, &alone, Some("small-decider:4b"));
+            assert_eq!((c.routable_count(), c.candidates[0].model.as_str()), (1, "small-decider:4b"), "{case}, named: {c:?}");
+        }
+        for (case, n) in [("lanes", with_lanes(true)), ("no lanes", laneless("n1", running(), on_disk(), &both))] {
+            let c = declared(n, &both, None);
+            assert_eq!((c.routable_count(), c.candidates[0].model.as_str()), (1, "local-chat:12b"), "{case}, beside a chat model: {c:?}");
+        }
+    }
+
+    /// A chat pinned to a node is sent to the node's chat model, not to the
+    /// decision model its one ollama reports.
+    #[test]
+    fn a_pinned_chat_takes_the_placed_chat_model() {
+        let both = [row("n1", "ollama", "small-decider:4b", "decision"), row("n1", "ollama", "local-chat:12b", "chat")];
+        let on = |node: &str, reported: &str| chat_model_beside(&both, node, "ollama", reported.to_string());
+        assert_eq!(on("n1", "small-decider:4b"), "local-chat:12b");
+        assert_eq!(on("n1", "local-chat:12b"), "local-chat:12b");
+        assert_eq!(on("n2", "small-decider:4b"), "small-decider:4b", "another node's placement says nothing here");
+    }
+
+    #[test]
+    fn the_decision_pool_is_the_placements_that_serve() {
+        let place = [row("n1", "ollama", "small-decider:4b", "decision")];
+        let on = |state: &str, extra: Value| {
+            let lanes = json!([lane("ollama", "local-chat:12b", "chat", "serving", ""), lane("ollama", "small-decider:4b", "decision", state, "why")]);
+            pool(&[facts(&rec("n1", "100.64.0.1", lanes, extra))], &place)
+        };
+        for state in ["serving", "on_demand"] {
+            let p = on(state, json!({}));
+            assert!(p.waiting.is_empty(), "{state}: {:?}", p.waiting);
+            let c = &p.serving[0];
+            assert_eq!((c.node_id.as_str(), c.backend.as_str(), c.model.as_str(), c.class_label.as_str()), ("n1", "ollama", "small-decider:4b", DECISION_PLACED));
+            assert!(c.rank.starts_with("rank="), "{}", c.rank);
+        }
+        let held = json!({"gpu_contention": {"paused_backends": ["ollama"]}});
+        let old = json!({"last_heartbeat": 100.0});
+        for (state, extra, why) in [
+            ("loading", json!({}), "lane loading: why"),
+            ("down", json!({}), "lane down: why"),
+            ("serving", held, "its GPU is held by another workload"),
+            ("serving", old, "heartbeat 901s old"),
+        ] {
+            let p = on(state, extra);
+            assert!(p.serving.is_empty(), "{state}: {:?}", p.serving);
+            assert_eq!(p.waiting, vec![("n1".to_string(), "small-decider:4b".to_string(), why.to_string())]);
+        }
+        // Placed, and the node or its lane is not reported.
+        assert_eq!(pool(&[], &place).waiting[0].2, "no heartbeat record");
+        let n = facts(&rec("n1", "100.64.0.1", json!([lane("ollama", "local-chat:12b", "chat", "serving", "")]), json!({})));
+        assert_eq!(pool(&[n], &place).waiting[0].2, "its agent does not report it yet");
+        // An engine that cannot do it, whatever the row says.
+        let n = facts(&rec("n1", "100.64.0.1", json!([lane("airllm", "m", "decision", "serving", "")]), json!({})));
+        let p = pool(&[n], &[row("n1", "airllm", "m", "decision")]);
+        assert!(p.serving.is_empty() && p.waiting[0].2.contains("list of choices"), "{p:?}");
+        // No other role is in it.
+        let n = facts(&rec("n1", "100.64.0.1", json!([lane("ollama", "local-chat:12b", "chat", "serving", "")]), json!({})));
+        assert_eq!(pool(&[n], &[row("n1", "ollama", "local-chat:12b", "chat")]), DecisionPool::default());
+    }
+
+    /// A node that drains for a GPU hold is out of the pool although its
+    /// heartbeat still says it serves; the next placement answers, and the
+    /// node is back once the drain ends.
+    #[test]
+    fn a_draining_card_is_not_in_the_decision_pool() {
+        let (draining, other) = ("decision-drain-a", "decision-drain-b");
+        let n = |id: &str, ip: &str, state: &str| facts(&rec(id, ip, json!([lane("ollama", "small-decider:4b", "decision", state, "")]), json!({})));
+        let nodes = [n(draining, "100.64.0.1", "serving"), n(other, "100.64.0.2", "on_demand")];
+        let place = [row(draining, "ollama", "small-decider:4b", "decision"), row(other, "ollama", "small-decider:4b", "decision")];
+        let serving = |p: &DecisionPool| p.serving.iter().map(|c| c.node_id.clone()).collect::<Vec<_>>();
+        assert_eq!(serving(&pool(&nodes, &place)), [draining, other]);
+        set_node_draining(draining, true);
+        let during = pool(&nodes, &place);
+        set_node_draining(draining, false);
+        assert_eq!(serving(&during), [other]);
+        assert_eq!(during.waiting, vec![(draining.to_string(), "small-decider:4b".to_string(), "its GPU is held by another workload".to_string())]);
+        assert_eq!(serving(&pool(&nodes, &place)), [draining, other], "the drain is over");
+    }
+
+    /// Without lanes, the runtime must report the placed model itself, or (an
+    /// ollama, which names one of its models) hold it.
+    #[test]
+    fn the_decision_pool_reads_an_agent_without_lanes() {
+        let serves = |backend: &str, running: Value, extra: Value| {
+            let place = [row("n1", backend, "/models/small-decider.gguf", "decision")];
+            !pool(&[laneless("n1", running, extra, &place)], &place).serving.is_empty()
+        };
+        assert!(serves("llamacpp", json!({"llamacpp": "small-decider.gguf"}), json!({})));
+        assert!(!serves("llamacpp", json!({"llamacpp": "chat.gguf"}), json!({})), "still on the model before it");
+        assert!(serves("ollama", json!({"ollama": "local-chat:12b"}), json!({"available_models": ["small-decider.gguf"]})));
+        assert!(!serves("ollama", json!({"ollama": "local-chat:12b"}), json!({"available_models": ["local-chat:12b"]})), "not on the node");
+        assert!(!serves("ollama", json!({"vllm": "m"}), json!({})), "the engine is not running");
+    }
+
+    /// The pool is ranked as the dynamic default is: a serving lane before
+    /// one that pays a load.
+    #[test]
+    fn the_decision_pool_is_ranked() {
+        let n = |id: &str, ip: &str, state: &str| facts(&rec(id, ip, json!([lane("ollama", "small-decider:4b", "decision", state, "")]), json!({})));
+        let place = [row("a", "ollama", "small-decider:4b", "decision"), row("b", "ollama", "small-decider:4b", "decision")];
+        let p = pool(&[n("a", "100.64.0.1", "on_demand"), n("b", "100.64.0.2", "serving")], &place);
+        assert_eq!(p.serving.iter().map(|c| c.node_id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
     }
 }
 

@@ -42,6 +42,9 @@ pub struct ChatAggregator {
     frames: usize,
     done: bool,
     error: Option<String>,
+    /// The error frame was the node agent's word that its stop cut this call:
+    /// how long to wait before sending it again (node_restart).
+    restart: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -87,6 +90,7 @@ impl ChatAggregator {
         if let Some(err) = f.get("error").filter(|e| !e.is_null()) {
             let msg = err.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| err.to_string());
             self.error = Some(msg);
+            self.restart = crate::node_restart::restart_wait_in_stream(f);
             return;
         }
         self.frames += 1;
@@ -163,6 +167,15 @@ impl ChatAggregator {
         self.error.as_deref()
     }
 
+    /// The error frame as the reader's failure, if the backend sent one.
+    fn failure(&self) -> Option<ReadFailure> {
+        let msg = self.error()?;
+        Some(match self.restart {
+            Some(wait) => ReadFailure::NodeRestarting(wait),
+            None => ReadFailure::Backend(msg.to_string()),
+        })
+    }
+
     /// Frames parsed so far (a stream with none produced nothing).
     pub fn frames(&self) -> usize {
         self.frames
@@ -231,6 +244,8 @@ pub enum ReadFailure {
     Truncated,
     /// The backend sent an error frame.
     Backend(String),
+    /// The node agent's stop cut the call: send it again after this long.
+    NodeRestarting(Duration),
 }
 
 /// Read a streamed chat answer to the end and fold it. `first_wait` is how
@@ -261,8 +276,8 @@ pub async fn read_aggregated(
             Ok(Some(Ok(bytes))) => {
                 got_any = true;
                 agg.push(&bytes);
-                if let Some(msg) = agg.error() {
-                    return Err(ReadFailure::Backend(msg.to_string()));
+                if let Some(failure) = agg.failure() {
+                    return Err(failure);
                 }
                 if agg.is_done() {
                     break;
@@ -271,8 +286,8 @@ pub async fn read_aggregated(
         }
     }
     agg.flush();
-    if let Some(msg) = agg.error() {
-        return Err(ReadFailure::Backend(msg.to_string()));
+    if let Some(failure) = agg.failure() {
+        return Err(failure);
     }
     if !agg.complete() || agg.frames() == 0 {
         return Err(ReadFailure::Truncated);
@@ -366,5 +381,18 @@ mod tests {
         b.push(&frame(json!({"error":{"message":"CUDA out of memory"}})));
         assert_eq!(b.error(), Some("CUDA out of memory"));
         assert!(!b.complete());
+        assert_eq!(b.failure(), Some(ReadFailure::Backend("CUDA out of memory".into())));
+    }
+
+    #[test]
+    fn a_node_restarting_frame_keeps_its_wait_also_after_content() {
+        let mut a = ChatAggregator::new();
+        a.push(b": queued ahead=0\n\n");
+        assert_eq!(a.failure(), None);
+        a.push(&frame(json!({"choices":[{"delta":{"content":"partial"}}]})));
+        a.push(&frame(json!({"error":{"code":"node_restarting","message":"restarting","status":503,"retry_after":7}})));
+        a.push(b"data: [DONE]\n\n");
+        assert_eq!(a.failure(), Some(ReadFailure::NodeRestarting(Duration::from_secs(7))));
+        assert!(!a.complete(), "a cut answer is never a whole one");
     }
 }

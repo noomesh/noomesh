@@ -39,8 +39,8 @@ use crate::usage::UsageActor;
 ///
 /// Internal callers (JWT subject / cluster HMAC / legacy env key / dev
 /// bypass) resolve to `Consumer::all`, whose scope set already contains
-/// "chat"/"embeddings"/"rerank"/"classify", so `has_scope` returns true for
-/// them and this is never hit. Only narrowly-scoped named service keys can.
+/// "chat"/"embeddings"/"rerank"/"classify"/"decision", so `has_scope` returns
+/// true for them and this is never hit. Only narrowly-scoped named service keys can.
 fn forbidden_v1(scope: &str) -> axum::response::Response {
     (
         StatusCode::FORBIDDEN,
@@ -1028,7 +1028,11 @@ pub(crate) async fn node_chat_backend(state: &AppState, node_id: &str) -> NodeCh
         };
         match pick_chat_backend(id, rb, &non_chat) {
             Ok((bt, m)) => match crate::node_link::NodeLink::for_node_ip(id, ip) {
-                Ok(link) => return NodeChat::Serves(bt, m, link.base().to_string()),
+                Ok(link) => {
+                    let base = link.base().to_string();
+                    let m = crate::coordinator::classes::placed_chat_model(state, id, &bt, m).await;
+                    return NodeChat::Serves(bt, m, base);
+                }
                 // The address is another node's in the gateway's book
                 // (i1174): this node is not served at it.
                 Err(_) => continue,
@@ -2099,6 +2103,20 @@ mod pinned_no_chat_tests {
 
     fn non_chat(pairs: &[(&str, &str)]) -> HashSet<(String, String)> {
         pairs.iter().map(|(n, b)| (n.to_string(), b.to_string())).collect()
+    }
+
+    /// The model a pinned chat is sent to is the placed chat model beside what
+    /// the node reports (`classes::placed_chat_model`, which has its own test).
+    /// A source check: the node record is read from the bus, which no test has.
+    #[test]
+    fn a_pinned_chat_asks_for_the_placed_chat_model() {
+        let own = crate::test_src::own_code(include_str!("inference.rs"));
+        let f = crate::test_src::fn_body(&own, "async fn node_chat_backend(");
+        let picked = f.find("match pick_chat_backend(id, rb, &non_chat)").expect("picks from what the node reports");
+        let placed = f.find("let m = crate::coordinator::classes::placed_chat_model(state, id, &bt, m).await;").expect("reads the placed chat model");
+        let sent = f.find("return NodeChat::Serves(bt, m, base);").expect("answers with it");
+        assert!(picked < placed && placed < sent, "{f}");
+        assert_eq!(f.matches("NodeChat::Serves(").count(), 1, "no other way out names a model");
     }
 
     #[test]

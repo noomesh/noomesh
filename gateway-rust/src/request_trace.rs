@@ -1262,8 +1262,9 @@ mod tests {
     #[test]
     fn both_doors_note_their_caller_and_the_inner_hop_continues_the_trace() {
         let ext = crate::test_src::own_code(include_str!("mcp_external.rs"));
-        let auth = crate::test_src::fn_body(&ext, "async fn authenticate(");
-        let resolved = auth.find("service_keys::resolve(").expect("the key check");
+        assert!(crate::test_src::fn_body(&ext, "async fn authenticate(").contains("service_keys::resolve(&state.db, &bearer)"), "the key check");
+        let auth = crate::test_src::fn_body(&ext, "async fn authenticate_with<");
+        let resolved = auth.find("lookup(bearer").expect("the key check");
         let noted = auth.find("request_trace::note_principal(&crate::bus_principal::for_consumer(&consumer))").expect("user door notes its caller");
         assert!(resolved < noted && noted < auth.find("admit(consumer").expect("the quota"), "{auth}");
         let exec = crate::test_src::fn_body(&ext, "async fn execute_spec(");

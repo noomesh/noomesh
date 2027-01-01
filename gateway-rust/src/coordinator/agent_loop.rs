@@ -781,6 +781,9 @@ pub(crate) struct StreamedResponse {
     /// is still in the fields above. A cut is a backend error for the
     /// iteration, never an empty answer to nudge.
     pub cut: Option<String>,
+    /// The cut was the node agent's stop and it said so in the stream
+    /// (node_restart): how long to wait before the call goes to it again.
+    pub restart: Option<Duration>,
     /// `until` passed while the answer was still arriving.
     pub deadline_hit: bool,
 }
@@ -838,9 +841,10 @@ pub(crate) async fn collect_streaming_response(resp: reqwest::Response, started:
     let mut content_filter = super::gemma_channel::ChannelFilter::content();
 
     let mut cut: Option<String> = None;
+    let mut restart: Option<Duration> = None;
     let mut deadline_hit = false;
     let mut stream = resp.bytes_stream();
-    loop {
+    'read: loop {
         let next = match tokio::time::timeout_at(tokio::time::Instant::from_std(until), stream.next()).await {
             Ok(n) => n,
             Err(_) => {
@@ -867,6 +871,20 @@ pub(crate) async fn collect_streaming_response(resp: reqwest::Response, started:
             let data = &line[6..];
             if data == "[DONE]" { continue; }
             let Ok(chunk_json) = serde_json::from_str::<Value>(data) else { continue };
+
+            // The node agent's stop cut this call and the stream then ends
+            // cleanly: what arrived is not the answer.
+            if let Some(wait) = crate::node_restart::restart_wait_in_stream(&chunk_json) {
+                let why = format!(
+                    "the model stream was cut after {}s: the node agent is restarting (retry after {}s)",
+                    started.elapsed().as_secs(),
+                    wait.as_secs()
+                );
+                tracing::warn!(cut = %why, "SSE stream cut by a node restart");
+                cut = Some(why);
+                restart = Some(wait);
+                break 'read;
+            }
 
             let delta = chunk_json.get("choices")
                 .and_then(|c| c.get(0))
@@ -1013,6 +1031,7 @@ pub(crate) async fn collect_streaming_response(resp: reqwest::Response, started:
         total_tokens,
         prefill_ms,
         cut,
+        restart,
         deadline_hit,
     })
 }
@@ -2050,6 +2069,34 @@ fn cap_output_to_reserve(body: &mut Value, reserve: u64, ollama: bool) {
     }
 }
 
+/// What a re-send knows of the cut it follows (the non-streaming loop only).
+#[derive(Clone, Copy)]
+struct NodeCut {
+    /// How long the node agent asked to wait; `None` when the stream just
+    /// stopped (a node agent that says nothing of its restart, a lost link).
+    wait: Option<Duration>,
+}
+
+/// Wait out a node agent's restart before its call goes to it again: `wait`,
+/// within what is left of node_restart::MAX_WAIT for this call (`waited` is
+/// what it already used) and of the turn. False, at once, when nothing is
+/// left or too many calls already wait on this node.
+async fn wait_out_restart(url: &str, wait: Duration, waited: &mut Duration, until: Instant) -> bool {
+    let left = crate::node_restart::MAX_WAIT.saturating_sub(*waited).min(until.saturating_duration_since(Instant::now()));
+    let w = wait.min(left);
+    if w.is_zero() {
+        return false;
+    }
+    let Some(_place) = crate::node_restart::try_wait(url) else {
+        tracing::warn!(backend = %url, "llm_node_restart_waiters_full");
+        return false;
+    };
+    tracing::info!(backend = %url, wait_ms = w.as_millis() as u64, "llm_wait_node_restart");
+    tokio::time::sleep(w).await;
+    *waited += w;
+    true
+}
+
 /// Send one LLM request, falling back to the next viable backend on
 /// unreachable-backend failures.
 ///
@@ -2077,6 +2124,11 @@ fn cap_output_to_reserve(body: &mut Value, reserve: u64, ollama: bool) {
 /// public-internet client with the provider's auth instead of the node
 /// hint, and retries 429/5xx/transport failures on the same provider
 /// within the same bounded attempts (`send_cloud_attempt`).
+///
+/// `cut`: this is the re-send of a call `backend` answered and then cut. A
+/// cut the node agent called its restart goes to another backend at once, or
+/// waits that restart out; and a refused connection right after a cut is the
+/// same restart, waited out once (node_restart).
 #[allow(clippy::too_many_arguments)]
 async fn send_llm_with_fallback<R: HarnessRuntime, S: crate::websocket::TurnSink>(
     rt: &R,
@@ -2090,6 +2142,7 @@ async fn send_llm_with_fallback<R: HarnessRuntime, S: crate::websocket::TurnSink
     until: Instant,
     phase: Option<(&S, &mut Option<Value>)>,
     resend_whole: bool,
+    cut: Option<NodeCut>,
 ) -> Result<reqwest::Response> {
     // The console's `routed` frame (super::phase), sent before each attempt
     // on a new backend; the last one is handed back for the stream reader's
@@ -2107,6 +2160,27 @@ async fn send_llm_with_fallback<R: HarnessRuntime, S: crate::websocket::TurnSink
     // What this call already waited out of a node agent's restart, in all
     // (bounded by node_restart::MAX_WAIT).
     let mut restart_waited = std::time::Duration::ZERO;
+    // The backend whose last word on this call was a cut: the next attempt
+    // there finding nobody is its restart.
+    let mut cut_by: Option<String> = cut.map(|_| backend.url.clone());
+    if let Some(wait) = cut.and_then(|c| c.wait) {
+        let cut_url = backend.url.clone();
+        failed_urls.push(cut_url.clone());
+        let elsewhere = rt.resolve_backend_excluding(effective_model, failed_urls).await;
+        // The caller reads the re-send as it read the cut answer, so only a
+        // backend that speaks the same wire takes it over.
+        let wire = super::backend::wire_format(backend);
+        match elsewhere {
+            Ok(b) if !super::backend::is_cloud_backend(&b) && !failed_urls.contains(&b.url) && super::backend::wire_format(&b) == wire => {
+                tracing::info!(cut_by = %cut_url, next = %b.url, "llm_cut_call_moved_on");
+                *backend = b;
+            }
+            _ => {
+                wait_out_restart(&cut_url, wait, &mut restart_waited, until).await;
+                failed_urls.retain(|u| u != &cut_url);
+            }
+        }
+    }
     for attempt in 1..=MAX_LLM_BACKEND_ATTEMPTS {
         // The whole call, streamed body included, ends with the turn — not
         // at the client's fixed backend timeout, which cut a slow answer
@@ -2179,6 +2253,7 @@ async fn send_llm_with_fallback<R: HarnessRuntime, S: crate::websocket::TurnSink
         let _call = super::classes::OpenCall::open(&backend.url, &backend.backend_type);
         // The turn deadline, not the client's fixed backend timeout (#177).
         let mut restart: Option<std::time::Duration> = None;
+        let was_cut = cut_by.take().is_some_and(|u| u == backend.url);
         let failure = match req.json(&body).timeout(remaining).send().await {
             Ok(resp) => {
                 let status = resp.status();
@@ -2195,6 +2270,12 @@ async fn send_llm_with_fallback<R: HarnessRuntime, S: crate::websocket::TurnSink
                 let headers = resp.headers().clone();
                 let err_body = resp.text().await.unwrap_or_default();
                 restart = crate::node_restart::restart_wait(status.as_u16(), &headers, &err_body);
+                if resend_whole && restart.is_some() {
+                    cut_by = Some(backend.url.clone());
+                }
+                if was_cut && (door_lost || crate::tunnel_door::no_live_tunnel(status.as_u16(), &headers)) {
+                    restart = Some(crate::node_restart::DEFAULT_WAIT);
+                }
                 tracing::error!(
                     status = %status,
                     backend = %backend.url,
@@ -2249,6 +2330,9 @@ async fn send_llm_with_fallback<R: HarnessRuntime, S: crate::websocket::TurnSink
                     // same memory the raw chat failover writes.
                     super::classes::note_stall(&backend.url, &backend.backend_type);
                 }
+                if was_cut && e.is_connect() {
+                    restart = Some(crate::node_restart::DEFAULT_WAIT);
+                }
                 e.to_string()
             }
         };
@@ -2268,19 +2352,9 @@ async fn send_llm_with_fallback<R: HarnessRuntime, S: crate::websocket::TurnSink
         // the call goes to it again once its Retry-After has passed.
         let usable = matches!(&resolved, Ok(f) if !super::backend::is_cloud_backend(f) && !failed_urls.contains(&f.url));
         if let Some(wait) = restart.filter(|_| !usable) {
-            let left = crate::node_restart::MAX_WAIT.saturating_sub(restart_waited).min(until.saturating_duration_since(Instant::now()));
-            let w = wait.min(left);
-            if !w.is_zero() {
-                match crate::node_restart::try_wait(&failed_url) {
-                    Some(_place) => {
-                        tracing::info!(backend = %failed_url, wait_ms = w.as_millis() as u64, attempt, "llm_wait_node_restart");
-                        tokio::time::sleep(w).await;
-                        restart_waited += w;
-                        failed_urls.retain(|u| u != &failed_url);
-                        continue;
-                    }
-                    None => tracing::warn!(backend = %failed_url, "llm_node_restart_waiters_full"),
-                }
+            if wait_out_restart(&failed_url, wait, &mut restart_waited, until).await {
+                failed_urls.retain(|u| u != &failed_url);
+                continue;
             }
         }
         match resolved {
@@ -2854,7 +2928,7 @@ async fn run_streaming_on_bound<R: HarnessRuntime, S: crate::websocket::TurnSink
             rt, &mut backend, &mut failed_backend_urls, effective_model,
             &session.messages, Some(&offered), true, enable_thinking, turn_ends,
             // Its tokens reach the console as they come: never re-sent whole.
-            Some((writer, &mut routed_frame)), false,
+            Some((writer, &mut routed_frame)), false, None,
         ).await {
             Ok(r) => {
                 if backend.url != pre_send_url {
@@ -4155,7 +4229,7 @@ async fn run_inner_bound<R: HarnessRuntime>(
         let resp = match send_llm_with_fallback(
             rt, &mut backend, &mut failed_backend_urls, effective_model,
             &session.messages, Some(&offered), false, enable_thinking, turn_ends,
-            None::<(&crate::websocket::NullSink, &mut Option<Value>)>, true,
+            None::<(&crate::websocket::NullSink, &mut Option<Value>)>, true, None,
         ).await {
             Ok(r) => r,
             Err(e) => {
@@ -4166,7 +4240,7 @@ async fn run_inner_bound<R: HarnessRuntime>(
         };
         let use_streaming = super::backend::wire_format(&backend) == "openai";
         // Open until the answer is read (a `break` closes it too).
-        let mut call = super::classes::OpenCall::open(&backend.url, &backend.backend_type);
+        let mut call = Some(super::classes::OpenCall::open(&backend.url, &backend.backend_type));
 
         let (assistant_msg, content, mut tool_calls) = if use_streaming {
             // The non-streaming loop: nothing of this answer has reached the
@@ -4182,16 +4256,20 @@ async fn run_inner_bound<R: HarnessRuntime>(
                 };
                 if resend_whole_after_cut(&s, resent, Instant::now(), ends_at) {
                     resent = true;
+                    // The cut call is over: a wait before the re-send holds
+                    // no open call.
+                    drop(call.take());
+                    let node_cut = NodeCut { wait: s.restart };
                     tracing::warn!(conversation_id = %turn_conv, iteration, cut = ?s.cut, "loop.model_call_resent_whole");
                     resp = match send_llm_with_fallback(
                         rt, &mut backend, &mut failed_backend_urls, effective_model,
                         &session.messages, Some(&offered), false, enable_thinking, turn_ends,
-                        None::<(&crate::websocket::NullSink, &mut Option<Value>)>, true,
+                        None::<(&crate::websocket::NullSink, &mut Option<Value>)>, true, Some(node_cut),
                     ).await {
                         Ok(r) => r,
                         Err(e) => break Err(e),
                     };
-                    call = super::classes::OpenCall::open(&backend.url, &backend.backend_type);
+                    call = Some(super::classes::OpenCall::open(&backend.url, &backend.backend_type));
                     continue;
                 }
                 break Ok(s);
@@ -6008,8 +6086,69 @@ mod node_restart_wiring {
             total_tokens: 0,
             prefill_ms: None,
             cut: cut.map(str::to_string),
+            restart: None,
             deadline_hit,
         }
+    }
+
+    /// Read `frames` as a node's streamed answer that ends cleanly.
+    async fn collected(frames: &[&str]) -> StreamedResponse {
+        let body: String = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
+        let resp = reqwest::Response::from(axum::http::Response::new(body));
+        collect_streaming_response(resp, Instant::now(), Instant::now() + Duration::from_secs(30)).await.expect("read")
+    }
+
+    const HALF: &str = r#"{"choices":[{"index":0,"delta":{"content":"half"}}]}"#;
+    const REST: &str = r#"{"choices":[{"index":0,"delta":{"content":" more"},"finish_reason":"stop"}]}"#;
+
+    /// The node agent's stop cut the call and said so, and the stream then
+    /// ended cleanly: a cut to send again, with the wait it gave, and nothing
+    /// after the event is read.
+    #[tokio::test]
+    async fn a_restart_event_then_a_clean_end_is_a_cut_with_its_wait() {
+        let event = r#"{"error":{"code":"node_restarting","message":"m","retry_after":3,"status":503,"type":"node_agent_proxy_error"}}"#;
+        for frames in [vec![HALF, event, "[DONE]"], vec![event, "[DONE]"], vec![HALF, event, REST]] {
+            let s = collected(&frames).await;
+            assert_eq!(s.restart, Some(Duration::from_secs(3)), "{frames:?}");
+            assert!(s.cut.as_deref().is_some_and(|c| c.contains("the node agent is restarting")), "{:?}", s.cut);
+            assert!(!s.deadline_hit && !s.content.contains("more"), "{:?}", s.content);
+            let now = Instant::now();
+            assert!(resend_whole_after_cut(&s, false, now, now + Duration::from_secs(60)), "sent again, not returned");
+        }
+    }
+
+    /// No event, or another error frame: read as before, no cut.
+    #[tokio::test]
+    async fn no_other_frame_is_a_cut() {
+        let other = r#"{"error":{"code":"backend_error","message":"node_restarting","status":502,"type":"node_agent_proxy_error"}}"#;
+        for frames in [vec![HALF, REST, "[DONE]"], vec![HALF, other, REST, "[DONE]"]] {
+            let s = collected(&frames).await;
+            assert_eq!((s.cut, s.restart, s.deadline_hit), (None, None, false), "{frames:?}");
+            assert_eq!((s.content.as_str(), s.finish_reason.as_str()), ("half more", "stop"));
+        }
+    }
+
+    /// One call's waits add up to at most MAX_WAIT, never pass the turn's
+    /// end, and take a place among the node's waiters.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_wait_is_bounded_in_all_by_the_turn_and_by_the_nodes_places() {
+        use crate::node_restart::{try_wait, MAX_WAIT, MAX_WAITERS_PER_NODE};
+        let url = "https://restart-wait.test:8081";
+        let far = Instant::now() + Duration::from_secs(3600);
+        let mut waited = Duration::ZERO;
+        let t0 = tokio::time::Instant::now();
+        assert!(wait_out_restart(url, Duration::from_secs(20), &mut waited, far).await);
+        assert!(wait_out_restart(url, Duration::from_secs(20), &mut waited, far).await, "the 10 s that are left");
+        assert_eq!(waited, MAX_WAIT);
+        assert!(t0.elapsed() >= MAX_WAIT && t0.elapsed() < MAX_WAIT + Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert!(!wait_out_restart(url, Duration::from_secs(1), &mut waited, far).await, "nothing left");
+
+        let mut fresh = Duration::ZERO;
+        assert!(!wait_out_restart(url, Duration::from_secs(5), &mut fresh, Instant::now()).await, "the turn is over");
+        let places: Vec<_> = (0..MAX_WAITERS_PER_NODE).filter_map(|_| try_wait(url)).collect();
+        assert_eq!(places.len(), MAX_WAITERS_PER_NODE, "the waits gave their places back");
+        assert!(!wait_out_restart(url, Duration::from_secs(5), &mut fresh, far).await, "no place");
+        assert_eq!(fresh, Duration::ZERO);
     }
 
     /// The non-streaming loop sends a cut answer again whole, once, inside
@@ -6041,8 +6180,12 @@ mod node_restart_wiring {
         assert!(headers < restart);
         assert!(send.contains("if restart.is_none() && !door_lost && !is_retryable_llm_http_error(status.as_u16(), &err_body) {"), "past the bail");
         let wait = &send[send.find("if let Some(wait) = restart.filter(|_| !usable) {").expect("the wait")..];
-        for step in ["crate::node_restart::MAX_WAIT.saturating_sub(restart_waited)", "crate::node_restart::try_wait(&failed_url)", "failed_urls.retain(|u| u != &failed_url);", "continue;"] {
+        for step in ["wait_out_restart(&failed_url, wait, &mut restart_waited, until).await", "failed_urls.retain(|u| u != &failed_url);", "continue;"] {
             assert!(wait.contains(step), "{step}");
+        }
+        let bounded = crate::test_src::fn_body(&code, "async fn wait_out_restart(");
+        for step in ["crate::node_restart::MAX_WAIT.saturating_sub(*waited)", "crate::node_restart::try_wait(url)"] {
+            assert!(bounded.contains(step), "{step}");
         }
         assert_eq!(code.matches("None::<(&crate::websocket::NullSink, &mut Option<Value>)>, true,").count(), 2, "the non-streaming loop's call and its re-send are marked");
         assert!(code.contains("Some((writer, &mut routed_frame)), false,"), "the streaming loop is not");

@@ -1512,6 +1512,16 @@ pub(crate) fn reranker_role(backend: &str, role: Option<&str>) -> Result<Option<
     }
 }
 
+/// Whether `--role` names a role a model may be placed for. The gateway judges
+/// the engine (`decision` needs one with `constrained_choice`).
+pub(crate) fn check_model_role(role: &str) -> Result<(), &'static str> {
+    if matches!(role, "chat" | "embed" | "rerank" | "decision") {
+        Ok(())
+    } else {
+        Err("--role must be chat, embed, rerank or decision")
+    }
+}
+
 /// `noo cluster place NODE BACKEND MODEL [--on cpu|gpu] [--env KEY=VALUE]... [--port P] [--tls]
 /// [--image IMG] [--stopped]` — PUT /api/cluster/nodes/{node}/placements/{backend}.
 /// Declares that NODE should run BACKEND with MODEL; the node-agent
@@ -1566,18 +1576,18 @@ pub fn cluster_place(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
             Some(&format!("noo cluster place {node} reranker {model}"))),
     }
     if let Some(r) = &role {
-        if !matches!(r.as_str(), "chat" | "embed" | "rerank" | "harness") {
-            crate::output::fail(g.json, crate::output::ExitCode::Usage, "bad_role",
-                "--role must be chat, embed or rerank", None);
-        }
-        if r == "harness" && backend != "harness" {
-            crate::output::fail(g.json, crate::output::ExitCode::Usage, "bad_role",
-                "--role harness belongs to the `harness` backend only", None);
+        if r == "harness" {
+            if backend != "harness" {
+                crate::output::fail(g.json, crate::output::ExitCode::Usage, "bad_role",
+                    "--role harness belongs to the `harness` backend only", None);
+            }
+        } else if let Err(why) = check_model_role(r) {
+            crate::output::fail(g.json, crate::output::ExitCode::Usage, "bad_role", why, None);
         }
     }
-    if keep_warm == Some(true) && !(backend == "ollama" && role.as_deref().is_none_or(|r| r == "chat")) {
+    if keep_warm == Some(true) && !can_keep_warm(backend, role.as_deref()) {
         crate::output::fail(g.json, crate::output::ExitCode::Usage, "bad_keep_warm",
-            "--keep-warm is for an ollama chat placement: vllm and llamacpp hold their model while they run", None);
+            "--keep-warm is for an ollama chat or decision placement: vllm and llamacpp hold their model while they run", None);
     }
     if on.is_some() && backend == "harness" {
         crate::output::fail(g.json, crate::output::ExitCode::Usage, "bad_target",
@@ -1898,6 +1908,12 @@ pub(crate) fn place_json(resp: &mut serde_json::Value, node: &str, backend: &str
         format!("noo cluster verify {node} --wait")
     };
     resp["next"] = serde_json::json!([crate::output::next_cmd(&next, &[node])]);
+}
+
+/// Whether `--keep-warm` fits this placement: an ollama model asked over the
+/// chat API. No role is the chat role. The controller checks the same.
+pub(crate) fn can_keep_warm(backend: &str, role: Option<&str>) -> bool {
+    backend == "ollama" && matches!(role, None | Some("chat") | Some("decision"))
 }
 
 /// `keep_warm` on the place body, only when a flag asked: absent, the
@@ -2243,6 +2259,24 @@ mod placement_env_tests {
         assert_eq!(super::reranker_role("llamacpp", Some("rerank")).unwrap().as_deref(), Some("rerank"));
         assert_eq!(super::reranker_role("ollama", Some("embed")).unwrap().as_deref(), Some("embed"));
         assert_eq!(super::reranker_role("harness", Some("harness")).unwrap().as_deref(), Some("harness"));
+    }
+
+    /// The roles `place` and `import-model` take, and the ones their usage
+    /// lines name, are the same list.
+    #[test]
+    fn a_model_role_is_chat_embed_rerank_or_decision() {
+        for r in ["chat", "embed", "rerank", "decision"] {
+            assert!(super::check_model_role(r).is_ok(), "{r}");
+        }
+        for r in ["", "harness", "Decision", "vision"] {
+            assert_eq!(super::check_model_role(r), Err("--role must be chat, embed, rerank or decision"), "{r:?}");
+        }
+        for path in [["cluster", "place"], ["cluster", "unplace"], ["cluster", "import-model"]] {
+            let (_, syntax, _) = crate::usage::USAGE.iter().find(|(p, _, _)| **p == path).expect("a usage line");
+            assert!(syntax.contains("[--role chat|embed|rerank|decision]"), "{path:?}: {syntax}");
+        }
+        assert_eq!(super::reranker_role("ollama", Some("decision")).unwrap().as_deref(), Some("decision"));
+        assert!(super::reranker_role("reranker", Some("decision")).is_err(), "a reranker serves rerank only");
     }
 
     use super::{capabilities_cell, chat_context_line, current_env_for, merge_placement_env, other_role_for_same_model, parse_env_change, removed_engine_refusal, render_fit, role_capabilities_section, role_capabilities_section_with, target_cell, usage_cell, memory_limit_line, mem_cell, harness_cell, harness_show_cell, node_timing_cell, vendor_kinds_row};
@@ -4880,7 +4914,7 @@ mod load_cell_tests {
 
 #[cfg(test)]
 mod keep_warm_tests {
-    use super::{apply_keep_warm, desired_cell, keep_warm_line, parse_place_with};
+    use super::{apply_keep_warm, can_keep_warm, desired_cell, keep_warm_line, parse_place_with};
     use crate::args::Args;
     use serde_json::json;
 
@@ -4897,6 +4931,15 @@ mod keep_warm_tests {
         assert_eq!(parse(&["n", "ollama", "gemma4:12b", "--no-keep-warm"]).unwrap(), Some(false));
         let e = parse(&["n", "ollama", "m", "--keep-warm", "--no-keep-warm"]).unwrap_err();
         assert!(e.contains("contradict"), "{e}");
+    }
+
+    #[test]
+    fn keep_warm_fits_an_ollama_chat_or_decision_placement() {
+        for role in [None, Some("chat"), Some("decision")] {
+            assert!(can_keep_warm("ollama", role), "{role:?}");
+            assert!(!can_keep_warm("vllm", role) && !can_keep_warm("llamacpp", role), "{role:?}");
+        }
+        assert!(!can_keep_warm("ollama", Some("embed")) && !can_keep_warm("ollama", Some("rerank")));
     }
 
     fn parse_env(args: &[&str]) -> Result<Vec<(String, Option<String>)>, String> {
