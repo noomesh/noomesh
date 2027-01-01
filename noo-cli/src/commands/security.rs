@@ -44,6 +44,33 @@ const TIMEOUT: u64 = 15;
 /// So is `decision`; a gateway without decisions refuses the word as well.
 const SERVICE_KEY_SCOPES: &[&str] = &["chat", "embeddings", "rerank", "classify", "mcp"];
 
+/// The words of a scope option's values: each value is split on `,` and
+/// trimmed, empty pieces are dropped, the order given is kept and a repeated
+/// word is kept once. So `a,b` means the same as the flag given twice.
+fn split_scope_list(values: Vec<String>) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for piece in values.iter().flat_map(|v| v.split(',')) {
+        let word = piece.trim_matches(|c: char| c.is_ascii_whitespace());
+        if !word.is_empty() && !words.iter().any(|w| w == word) {
+            words.push(word.to_string());
+        }
+    }
+    words
+}
+
+/// Every scope a scope option names. Empty only when the flag is absent: a
+/// flag that names no word (`--scopes ,`) is refused, so it never stands for
+/// the command's default.
+fn scope_values(a: &mut Args, names: &[&str]) -> Result<Vec<String>, ArgError> {
+    let values = a.values(names)?;
+    let given = !values.is_empty();
+    let words = split_scope_list(values);
+    if given && words.is_empty() {
+        return Err(ArgError::new(format!("{} needs at least one scope", names[0])));
+    }
+    Ok(words)
+}
+
 // ── shared helpers ──────────────────────────────────────────────────────────
 
 /// Python `_team_api` parity: a 2xx body carrying a truthy `error` field is a
@@ -232,7 +259,7 @@ pub fn security_user_list(g: &Globals, args: &[String]) -> Result<i32, Unhandled
 }
 
 pub(crate) fn parse_user_create_with(a: &mut Args) -> Result<(String, Vec<String>, bool), ArgError> {
-    let scopes = a.values(&["--scope"])?;
+    let scopes = scope_values(a, &["--scope"])?;
     let password_stdin = a.flag(&["--password-stdin"]);
     let username = a.one("<username>")?;
     Ok((username, scopes, password_stdin))
@@ -372,7 +399,7 @@ pub fn security_user_allowance(g: &Globals, args: &[String]) -> Result<i32, Unha
 }
 
 pub(crate) fn parse_set_scopes_with(a: &mut Args) -> Result<(String, Vec<String>), ArgError> {
-    let scopes = a.values(&["--scope", "-s"])?;
+    let scopes = scope_values(a, &["--scope", "-s"])?;
     let username = a.one("<username>")?;
     Ok((username, scopes))
 }
@@ -2263,7 +2290,7 @@ fn print_issued(body: &Value) {
 pub(crate) type IssueArgs = (String, Vec<String>, Option<String>, Option<i64>, Option<String>);
 
 pub(crate) fn parse_service_key_issue_with(a: &mut Args) -> Result<IssueArgs, ArgError> {
-    let scopes = a.values(&["--scopes"])?;
+    let scopes = scope_values(a, &["--scopes"])?;
     let note = a.value(&["--note"])?;
     let rpm = a.number::<i64>(&["--rpm"])?;
     let user = a.value(&["--user"])?;
@@ -2878,7 +2905,7 @@ pub fn security_service_key_self_revoke(g: &Globals, args: &[String]) -> Result<
 }
 
 pub(crate) fn parse_service_key_provision_with(a: &mut Args) -> Result<(String, Vec<String>, u64, bool), ArgError> {
-    let scopes = a.values(&["--scopes"])?;
+    let scopes = scope_values(a, &["--scopes"])?;
     let wait_secs = a.number::<u64>(&["--wait"])?.unwrap_or(90);
     let yes = a.flag(&["--yes", "-y"]);
     let name = a.one("<name>")?;
@@ -3556,7 +3583,7 @@ pub(crate) fn current_scopes(keys: &[Value], consumer: &str) -> Option<Vec<Strin
 }
 
 pub(crate) fn parse_service_key_rotate_with(a: &mut Args) -> Result<(String, Vec<String>, Option<String>), ArgError> {
-    let scopes = a.values(&["--scopes"])?;
+    let scopes = scope_values(a, &["--scopes"])?;
     let note = a.value(&["--note"])?;
     let consumer = a.one("<consumer>")?;
     Ok((consumer, scopes, note))
@@ -4333,6 +4360,53 @@ mod parse_pin_tests {
 
         let named_only = json!({ "active": false, "keys": [ { "name": "desktop" } ], "limit": 20 });
         assert!(self_keys_need_a_table(&named_only), "named keys without the unnamed one still list");
+    }
+
+    /// The scope list each scope-taking verb reads from `flags`, in the order
+    /// issue, rotate, provision, user create, set-scopes.
+    fn scopes_read(flags: &[&str]) -> [Result<Vec<String>, ArgError>; 5] {
+        let mut argv = sc(&["alice"]);
+        argv.extend(sc(flags));
+        // The two `user` verbs spell the flag `--scope`.
+        let user: Vec<String> = argv.iter().map(|a| if a == "--scopes" { st("--scope") } else { a.clone() }).collect();
+        [
+            parse_service_key_issue_with(&mut Args::new(&argv)).map(|p| p.1),
+            parse_service_key_rotate_with(&mut Args::new(&argv)).map(|p| p.1),
+            parse_service_key_provision_with(&mut Args::new(&argv)).map(|p| p.1),
+            parse_user_create_with(&mut Args::new(&user)).map(|p| p.1),
+            parse_set_scopes_with(&mut Args::new(&user)).map(|p| p.1),
+        ]
+    }
+
+    #[test]
+    fn a_scope_list_takes_commas_or_a_repeated_flag() {
+        let rows: &[(&[&str], &[&str])] = &[
+            (&["--scopes", "mcp,decision"], &["mcp", "decision"]),
+            (&["--scopes", "mcp", "--scopes", "decision"], &["mcp", "decision"]),
+            (&["--scopes", "mcp,decision", "--scopes", "chat"], &["mcp", "decision", "chat"]),
+            (&["--scopes", "mcp, decision"], &["mcp", "decision"]),
+            (&["--scopes", ",mcp,,decision,"], &["mcp", "decision"]),
+            (&["--scopes", "mcp,decision", "--scopes", "mcp"], &["mcp", "decision"]),
+            (&["--scopes", "mcp:operator"], &["mcp:operator"]),
+            (&[], &[]),
+        ];
+        for (flags, want) in rows {
+            for (verb, got) in scopes_read(flags).into_iter().enumerate() {
+                assert_eq!(got, Ok(sc(want)), "verb {verb} {flags:?}");
+            }
+        }
+        let short = parse_set_scopes_with(&mut Args::new(&sc(&["alice", "-s", "read,write"])));
+        assert_eq!(short.map(|p| p.1), Ok(sc(&["read", "write"])));
+    }
+
+    #[test]
+    fn a_scope_flag_that_names_no_scope_is_refused() {
+        for value in [",", "", " , "] {
+            for (verb, got) in scopes_read(&["--scopes", value]).into_iter().enumerate() {
+                let flag = if verb < 3 { "--scopes" } else { "--scope" };
+                assert_eq!(got, Err(ArgError::new(format!("{flag} needs at least one scope"))), "verb {verb} {value:?}");
+            }
+        }
     }
 
     #[test]

@@ -267,7 +267,10 @@ exchanged from one or an agent's credential gets 403.
 Scopes are `chat`, `embeddings`, `rerank`, `classify`, `mcp` (all of them when
 `--scopes` is omitted) and `decision`, which a key carries only when you name it
 (`--scopes decision`, on `issue` or `rotate`; with `mcp`, `--scopes mcp,decision
---user <account>`, it also opens the `noo_decide` tool on the user MCP door). The raw key is printed once under
+--user <account>`, it also opens the `noo_decide` tool on the user MCP door).
+Wherever a command takes scopes (`--scopes` on `service-key`, `--scope` on
+`user create` and `set-scopes`), a list may be given with commas or by
+repeating the flag. The raw key is printed once under
 `raw key (shown once, store it now)` — it is the only line `--quiet`
 emits — together with the client config (`base_url=https://<controller>:8080/api/external`,
 `Authorization: Bearer <key>`); a key with the `mcp` or `mcp:operator` scope
