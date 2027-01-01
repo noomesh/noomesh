@@ -229,7 +229,8 @@ gateway's own working directory. Both are gone. Roots are now **only**
 `tools.allowed_paths`, the watched-folder mounts and the workspace — and an
 install that declares nothing can read nothing.
 
-If anything depended on reading a path outside those three, declare it now.
+If anything depended on reading a path outside those three, declare it now,
+signed in as an admin with `noo auth login` (`noo config set tools '{"allowed_paths": […]}'`).
 A deny-list sits behind the declaration and cannot be opened by config, so
 declaring `/` still does not hand the model the gateway's keys.
 
