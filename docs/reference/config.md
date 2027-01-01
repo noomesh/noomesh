@@ -158,7 +158,7 @@ override is listed.
 
 | Key | Env override | Default | Purpose |
 |---|---|---|---|
-| `database_url` | `DATABASE_URL` | `postgresql://noo:noo@postgres:5432/noomesh` | gateway Postgres DSN (compose injects the `noo_app` credential); `sslmode=verify-ca` is appended automatically when `NOO_TLS_CA` exists |
+| `database_url` | `DATABASE_URL` | `postgresql://noo:noo@postgres:5432/noomesh` | gateway Postgres DSN (compose injects the `noo_app` credential); `sslmode=verify-full`, the cluster CA and the client certificate are added from `NOO_TLS_*` where the DSN does not name its own |
 | `nats_url` | `NATS_URL` | `tls://nats:4222` | NATS server; the bus serves mTLS only (`state.rs`, `preflight.rs`) |
 | `redis_url` | `REDIS_URL` | `rediss://redis:6379` | Redis (optional: without it, rate limiting and caching are disabled) |
 | `ollama_url` | `OLLAMA_URL` | `https://stunnel-ollama:11434` | static Ollama fallback when no mesh backend answers; ollama has no TLS of its own, so its door is the stunnel sidecar (the old `http://localhost:11434` default was dead inside the container) |

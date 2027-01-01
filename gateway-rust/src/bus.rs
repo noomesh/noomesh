@@ -16,9 +16,9 @@ use anyhow::Result;
 
 use crate::nats_credentials::NatsCredential;
 
-/// Connect to `url`. With `NOO_TLS_CA` set and present, TLS is pinned to
-/// the cluster CA and `NOO_TLS_CERT`/`NOO_TLS_KEY` add mTLS when both
-/// exist; without a CA, TLS is still required against the system store.
+/// Connect to `url` over TLS: with the install's CA and client certificate
+/// (`NOO_TLS_*`), or not at all when they are set and cannot be used
+/// ([`tls_options`]).
 ///
 /// `in_background`: return at once and keep connecting (the gateway, i301
 /// a.3: it serves degraded without NATS instead of exiting, and catches up
@@ -31,12 +31,36 @@ pub async fn connect(
     request_timeout: Duration,
     in_background: bool,
 ) -> Result<async_nats::Client> {
-    let ca_path = crate::tls::ca_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let cert_path = std::env::var("NOO_TLS_CERT").unwrap_or_default();
-    let key_path = std::env::var("NOO_TLS_KEY").unwrap_or_default();
-    if let Some(why) = missing_credential(&[&ca_path, &cert_path, &key_path], |p| std::path::Path::new(p).exists()) {
+    let mut opts = tls_options()?
+        .request_timeout(Some(request_timeout))
+        .custom_inbox_prefix(inbox_prefix)
+        .event_callback(crate::state::nats_event_logger);
+    tracing::info!(url = %crate::redact::scrub_url_userinfo(url), "NATS connecting with TLS");
+    if let Some(c) = cred {
+        opts = opts.user_and_password(c.user, c.password);
+    }
+    if in_background {
+        opts = opts.retry_on_initial_connect();
+    }
+    Ok(opts.connect(url).await?)
+}
+
+/// The bus connection's trust and identity, from the install's material
+/// ([`crate::tls::cluster_material`]): the cluster CA as the only root, and
+/// the client certificate when there is one. Material that is set and cannot
+/// be used is an error naming the setting. With none of `NOO_TLS_*` set, TLS
+/// is still required, against the system store.
+fn tls_options() -> Result<async_nats::ConnectOptions> {
+    let [cert, key] = ["NOO_TLS_CERT", "NOO_TLS_KEY"].map(|v| std::env::var(v).unwrap_or_default());
+    let ca = crate::tls::ca_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // First: it names the unit that did not load the file.
+    if let Some(why) = missing_credential(&[&ca, &cert, &key], |p| std::path::Path::new(p).exists()) {
         anyhow::bail!(why);
     }
+    let Some(material) = crate::tls::cluster_material_or_refusal()? else {
+        tracing::warn!("NATS connecting WITHOUT cluster CA — set NOO_TLS_CA for full TLS");
+        return Ok(async_nats::ConnectOptions::new().require_tls(true));
+    };
 
     // Hand async-nats the PATHS and let it build the TLS config, rather
     // than building a rustls ClientConfig ourselves.
@@ -64,37 +88,12 @@ pub async fn connect(
     // touched. It is also the right posture: this connection trusts the
     // CLUSTER CA and nothing else, so the system store has no business
     // being consulted, readable or not.
-    let mut opts = if !ca_path.is_empty() && std::path::Path::new(&ca_path).exists() {
-        tracing::info!(url = %crate::redact::scrub_url_userinfo(url), ca = %ca_path, "NATS connecting with TLS (cluster CA only)");
-        let mut o = async_nats::ConnectOptions::new()
-            .require_tls(true)
-            .add_root_certificates(std::path::PathBuf::from(&ca_path));
-        if !cert_path.is_empty()
-            && !key_path.is_empty()
-            && std::path::Path::new(&cert_path).exists()
-            && std::path::Path::new(&key_path).exists()
-        {
-            o = o.add_client_certificate(
-                std::path::PathBuf::from(&cert_path),
-                std::path::PathBuf::from(&key_path),
-            );
-        }
-        o
-    } else {
-        tracing::warn!("NATS connecting WITHOUT cluster CA — set NOO_TLS_CA for full TLS");
-        async_nats::ConnectOptions::new().require_tls(true)
-    };
-    opts = opts
-        .request_timeout(Some(request_timeout))
-        .custom_inbox_prefix(inbox_prefix)
-        .event_callback(crate::state::nats_event_logger);
-    if let Some(c) = cred {
-        opts = opts.user_and_password(c.user, c.password);
-    }
-    if in_background {
-        opts = opts.retry_on_initial_connect();
-    }
-    Ok(opts.connect(url).await?)
+    tracing::info!(ca = %material.ca.display(), "NATS trusts the cluster CA only");
+    let opts = async_nats::ConnectOptions::new().require_tls(true).add_root_certificates(material.ca);
+    Ok(match material.identity {
+        Some(id) => opts.add_client_certificate(id.cert, id.key),
+        None => opts,
+    })
 }
 
 /// The systemd credentials directories (`LoadCredential=`). The node harness
@@ -104,8 +103,8 @@ const CREDENTIALS_ROOT: &str = "/run/credentials/";
 /// Why a TLS path that names a systemd credential is not usable: it is in a
 /// credentials directory and not there, so the unit did not load it. The
 /// harness then stops and says so, naming the unit, instead of connecting
-/// without the cluster CA (the restart loop of finding 116). Any other path
-/// keeps today's behaviour.
+/// without the cluster CA (the restart loop of finding 116). Any other path is
+/// [`crate::tls::cluster_material`]'s to judge.
 fn missing_credential(paths: &[&str], exists: impl Fn(&str) -> bool) -> Option<String> {
     let p = paths.iter().find(|p| p.starts_with(CREDENTIALS_ROOT) && !exists(p))?;
     let unit = p.trim_start_matches(CREDENTIALS_ROOT).split('/').next().unwrap_or("");
@@ -117,7 +116,41 @@ fn missing_credential(paths: &[&str], exists: impl Fn(&str) -> bool) -> Option<S
 
 #[cfg(test)]
 mod tests {
-    use super::missing_credential;
+    use super::{connect, missing_credential, tls_options};
+    use crate::tls::cluster_client_material_tests::{with_settings, Files};
+    use futures::FutureExt as _;
+
+    /// What a NATS server says first: it wants TLS and a client certificate.
+    const INFO: &[u8] = b"INFO {\"server_id\":\"t\",\"server_name\":\"t\",\"version\":\"2.12.0\",\"go\":\"go1.25\",\"host\":\"localhost\",\"port\":4222,\"headers\":true,\"max_payload\":1048576,\"proto\":1,\"tls_required\":true,\"tls_verify\":true}\r\n";
+
+    /// The client completes a handshake with a server of the install's CA that
+    /// requires a client certificate of that CA.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_bus_client_uses_the_installs_ca_and_certificate() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let f = Files::new("bus");
+        let (port, accepted) = f.service(INFO).await;
+        let opts = f.with_valid(tls_options).unwrap();
+        // The server closes after the handshake: only that is judged here.
+        let client = tokio::spawn(async move { opts.connect(format!("tls://localhost:{port}")).await.map(|_| ()) });
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(20), accepted).await.expect("no handshake").unwrap();
+        client.abort();
+        assert!(accepted, "the server refused the client's certificate, or the client the server's");
+    }
+
+    /// Unusable material: no connection is tried, and the error names the
+    /// setting. `now_or_never`: the refusal comes before the first await.
+    #[test]
+    fn the_bus_client_refuses_unusable_material_by_name() {
+        let f = Files::new("bus-refusal");
+        for (what, ca, cert, key, named) in f.unusable() {
+            let t = std::time::Duration::from_secs(1);
+            let done = with_settings(ca, cert, key, || connect("tls://127.0.0.1:1", None, "_INBOX_t", t, false).now_or_never());
+            let e = done.unwrap_or_else(|| panic!("{what}: it went on to connect")).err().unwrap_or_else(|| panic!("{what}: connected")).to_string();
+            assert!(e.contains(named) && e.contains("cannot be used"), "{what}: {e}");
+        }
+        assert!(with_settings(None, None, None, tls_options).is_ok(), "no material is not a refusal");
+    }
 
     /// Finding 116: a credential the unit did not load stops the connect,
     /// naming the unit, instead of a silent connect without the cluster CA.
@@ -131,7 +164,7 @@ mod tests {
         assert!(missing_credential(&["", "", key], |p| p != key).is_some(), "the key is checked too");
     }
 
-    /// Any other path keeps today's behaviour: not this check's to refuse.
+    /// Any other path is not this check's to refuse.
     #[test]
     fn a_path_outside_the_credentials_directories_is_not_judged_here() {
         assert!(missing_credential(&["/etc/noo/pki/ca.crt", "", ""], |_| false).is_none());

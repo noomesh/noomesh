@@ -443,21 +443,20 @@ pub fn spawn_bus_objects(nats: async_nats::Client, js: async_nats::jetstream::Co
 /// bare DSN (yaml `services.database_url`, a dev override) lacks, each
 /// independently, from `NOO_TLS_CA` / `NOO_TLS_CERT` / `NOO_TLS_KEY` as
 /// `startup_tasks::stage_pki` published them. A param already in the URL
-/// wins; nothing is ever removed or weakened.
-pub fn with_cluster_tls(url: String) -> String {
-    let ca = crate::tls::ca_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut cert = std::env::var("NOO_TLS_CERT").unwrap_or_default();
-    let mut key = std::env::var("NOO_TLS_KEY").unwrap_or_default();
+/// wins; nothing is ever removed or weakened. Material that is set and cannot
+/// be used is an `Err` naming the setting: no URL, so no connection without it.
+pub fn with_cluster_tls(url: String) -> Result<String> {
+    let material = crate::tls::cluster_material_or_refusal()?;
+    let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let ca = material.as_ref().map(|m| text(&m.ca));
+    let own = material.as_ref().and_then(|m| m.identity.as_ref()).map(|id| (text(&id.cert), text(&id.key)));
     // Postgres requires the client certificate's CN to BE the role being
     // asked for (pg_hba `clientcert=verify-full`), so a bare DSN presents the
     // leaf issued for its user (`$NOO_TLS_PG_DIR/<user>.crt|key`) when there
     // is one, and the gateway's own leaf otherwise — which a role with a
     // `verify-full` rule refuses at the handshake, naming the CN.
-    if let Some((c, k)) = pg_role_leaf(&url, &std::env::var("NOO_TLS_PG_DIR").unwrap_or_default()) {
-        cert = c;
-        key = k;
-    }
-    complete_pg_tls(url, &ca, &cert, &key)
+    let pair = pg_role_leaf(&url, &std::env::var("NOO_TLS_PG_DIR").unwrap_or_default()).or(own);
+    Ok(complete_pg_tls(url, ca.as_deref(), pair.as_ref().map(|(c, k)| (c.as_str(), k.as_str()))))
 }
 
 /// `<dir>/<user>.crt` and `.key` for the user in a `scheme://user[:pw]@host/…`
@@ -476,14 +475,12 @@ pub(crate) fn pg_role_leaf(url: &str, dir: &str) -> Option<(String, String)> {
     (std::path::Path::new(&cert).exists() && std::path::Path::new(&key).exists()).then_some((cert, key))
 }
 
-/// The pure half of [`with_cluster_tls`]: `ca`/`cert`/`key` are used only
-/// when non-empty AND present on disk, so a stale path never turns into a
-/// connection that fails on a file sqlx cannot open.
-pub(crate) fn complete_pg_tls(url: String, ca: &str, cert: &str, key: &str) -> String {
+/// The pure half of [`with_cluster_tls`]: the CA file and the
+/// (certificate, key) files to name, already judged usable by the caller.
+pub(crate) fn complete_pg_tls(url: String, ca: Option<&str>, pair: Option<(&str, &str)>) -> String {
     let has = |name: &str| url.contains(&format!("?{name}=")) || url.contains(&format!("&{name}="));
-    let present = |p: &str| !p.is_empty() && std::path::Path::new(p).exists();
     let mut add: Vec<String> = Vec::new();
-    if present(ca) {
+    if let Some(ca) = ca {
         if !has("sslmode") {
             add.push("sslmode=verify-full".into());
         }
@@ -491,7 +488,7 @@ pub(crate) fn complete_pg_tls(url: String, ca: &str, cert: &str, key: &str) -> S
             add.push(format!("sslrootcert={ca}"));
         }
     }
-    if present(cert) && present(key) && !has("sslcert") && !has("sslkey") {
+    if let (Some((cert, key)), false, false) = (pair, has("sslcert"), has("sslkey")) {
         add.push(format!("sslcert={cert}"));
         add.push(format!("sslkey={key}"));
     }
@@ -525,14 +522,14 @@ impl AppState {
     }
 
     pub async fn new(config: &AppConfig) -> Result<Self> {
-        // Postgres — auto-enable TLS when cluster CA exists (no flag needed)
+        // Postgres: TLS with the install's material (no flag needed).
         let mut db_url = crate::config::env_or_yaml(
             "DATABASE_URL",
             |c| c.services.database_url.clone(),
             "postgresql://noo:noo@postgres:5432/noomesh",
         );
 
-        db_url = with_cluster_tls(db_url);
+        db_url = with_cluster_tls(db_url)?;
 
         // The pool pins its search_path: mesh's tables (schema `mesh` on
         // fresh installs, `public` on legacy ones) and the legacy
@@ -812,46 +809,42 @@ fn load_tool_schemas_cached() -> (Vec<Value>, Value) {
 
 #[cfg(test)]
 mod pg_tls_url_tests {
-    use super::complete_pg_tls;
+    use super::{complete_pg_tls, with_cluster_tls};
+    use crate::tls::cluster_client_material_tests::{with_settings, Files};
 
-    /// Three real files in a per-test directory (no tempfile crate here):
-    /// the completion only adds a param whose file exists.
-    fn files() -> (std::path::PathBuf, String, String, String) {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let d = std::env::temp_dir().join(format!("noo-pg-tls-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let mk = |n: &str| {
-            let p = d.join(n);
-            std::fs::write(&p, "x").unwrap();
-            p.to_string_lossy().into_owned()
-        };
-        let (ca, cert, key) = (mk("ca.crt"), mk("gateway.crt"), mk("gateway.key"));
-        (d, ca, cert, key)
-    }
+    const CA: &str = "/pki/ca.crt";
+    const PAIR: (&str, &str) = ("/pki/gateway.crt", "/pki/gateway.key");
 
+    /// The decision over real files: the install's material completes a bare
+    /// DSN, none leaves it alone, and unusable material gives no DSN.
     #[test]
-    fn a_bare_dsn_gets_verify_full_and_the_client_pair() {
-        let (_d, ca, cert, key) = files();
-        let out = complete_pg_tls("postgresql://u:p@postgres:5432/db".into(), &ca, &cert, &key);
-        assert_eq!(out, format!("postgresql://u:p@postgres:5432/db?sslmode=verify-full&sslrootcert={ca}&sslcert={cert}&sslkey={key}"));
+    fn a_dsn_is_completed_from_usable_material_or_refused_by_name() {
+        let f = Files::new("pg");
+        let bare = || with_cluster_tls("postgresql://u:p@postgres:5432/db".into());
+        let (ca, cert, key) = (f.ca.display(), f.cert.display(), f.key.display());
+        assert_eq!(
+            f.with_valid(bare).unwrap(),
+            format!("postgresql://u:p@postgres:5432/db?sslmode=verify-full&sslrootcert={ca}&sslcert={cert}&sslkey={key}")
+        );
+        assert_eq!(with_settings(None, None, None, bare).unwrap(), "postgresql://u:p@postgres:5432/db");
+        for (what, ca, cert, key, named) in f.unusable() {
+            let e = with_settings(ca, cert, key, bare).err().unwrap_or_else(|| panic!("{what}: a DSN was built")).to_string();
+            assert!(e.contains(named) && e.contains("cannot be used"), "{what}: {e}");
+        }
     }
 
     #[test]
     fn a_compose_dsn_that_carries_everything_is_untouched() {
-        let (_d, ca, cert, key) = files();
         let url = "postgresql://u:p@postgres:5432/db?options=-c%20search_path%3Dmesh&sslmode=verify-full&sslrootcert=/app/pki/ca.crt&sslcert=/app/pki/gateway/gateway.crt&sslkey=/app/pki/gateway/gateway.key";
-        assert_eq!(complete_pg_tls(url.into(), &ca, &cert, &key), url);
+        assert_eq!(complete_pg_tls(url.into(), Some(CA), Some(PAIR)), url);
     }
 
-    /// The 2026-09-28 gap in the old builder: `url.contains("sslmode")`
-    /// returned early, so a DSN with sslmode but no client pair connected
-    /// without a certificate — which pg_hba now refuses.
+    /// Each param is completed on its own: a DSN that names an sslmode keeps
+    /// it and still gains the client pair.
     #[test]
     fn sslmode_alone_still_gains_the_client_pair() {
-        let (_d, ca, cert, key) = files();
-        let out = complete_pg_tls("postgresql://u:p@postgres:5432/db?sslmode=verify-ca".into(), &ca, &cert, &key);
-        assert!(out.ends_with(&format!("?sslmode=verify-ca&sslrootcert={ca}&sslcert={cert}&sslkey={key}")), "{out}");
+        let out = complete_pg_tls("postgresql://u:p@postgres:5432/db?sslmode=verify-ca".into(), Some(CA), Some(PAIR));
+        assert!(out.ends_with(&format!("?sslmode=verify-ca&sslrootcert={CA}&sslcert={}&sslkey={}", PAIR.0, PAIR.1)), "{out}");
         assert_eq!(out.matches("sslmode=").count(), 1);
     }
 
@@ -859,8 +852,8 @@ mod pg_tls_url_tests {
     /// and a user with no leaf (or a hostile one) falls back unchanged.
     #[test]
     fn a_bare_dsn_presents_the_leaf_of_its_own_role() {
-        let (d, ca, gw_cert, gw_key) = files();
-        let pg = d.join("pg");
+        let f = Files::new("pg-role");
+        let pg = f.dir.join("pg");
         std::fs::create_dir_all(&pg).unwrap();
         for f in ["noo_app.crt", "noo_app.key"] {
             std::fs::write(pg.join(f), "x").unwrap();
@@ -868,21 +861,25 @@ mod pg_tls_url_tests {
         let dir = pg.to_string_lossy().into_owned();
         let (c, k) = crate::state::pg_role_leaf("postgresql://noo_app:pw@postgres:5432/db", &dir).expect("noo_app has a leaf");
         assert_eq!((c.as_str(), k.as_str()), (format!("{dir}/noo_app.crt").as_str(), format!("{dir}/noo_app.key").as_str()));
-        let out = complete_pg_tls("postgresql://noo_app:pw@postgres:5432/db".into(), &ca, &c, &k);
-        assert!(out.contains(&format!("sslcert={dir}/noo_app.crt")) && !out.contains(&gw_cert), "{out}");
+        let out = f.with_valid(|| {
+            std::env::set_var("NOO_TLS_PG_DIR", &dir);
+            let out = with_cluster_tls("postgresql://noo_app:pw@postgres:5432/db".into());
+            std::env::remove_var("NOO_TLS_PG_DIR");
+            out.unwrap()
+        });
+        assert!(out.contains(&format!("sslcert={dir}/noo_app.crt")) && !out.contains("gw.crt"), "{out}");
         assert!(crate::state::pg_role_leaf("postgresql://noo@postgres/db", &dir).is_none(), "no leaf for `noo` here: fall back");
         assert!(crate::state::pg_role_leaf("postgresql://../x@postgres/db", &dir).is_none());
         assert!(crate::state::pg_role_leaf("postgresql://noo_app@postgres/db", "").is_none(), "no NOO_TLS_PG_DIR: unchanged behaviour");
         assert!(crate::state::pg_role_leaf("postgresql://postgres/db", &dir).is_none(), "no user in the DSN");
-        let _ = gw_key;
     }
 
+    /// A CA with no client identity completes the trust half only.
     #[test]
-    fn a_missing_file_adds_nothing_for_that_param() {
-        let (_d, ca, _cert, key) = files();
-        let out = complete_pg_tls("postgresql://u:p@postgres:5432/db".into(), &ca, "/nope/gateway.crt", &key);
-        assert_eq!(out, format!("postgresql://u:p@postgres:5432/db?sslmode=verify-full&sslrootcert={ca}"));
-        assert_eq!(complete_pg_tls("postgresql://u:p@h/db".into(), "", "", ""), "postgresql://u:p@h/db");
+    fn a_ca_alone_adds_no_client_pair() {
+        let out = complete_pg_tls("postgresql://u:p@postgres:5432/db".into(), Some(CA), None);
+        assert_eq!(out, format!("postgresql://u:p@postgres:5432/db?sslmode=verify-full&sslrootcert={CA}"));
+        assert_eq!(complete_pg_tls("postgresql://u:p@h/db".into(), None, None), "postgresql://u:p@h/db");
     }
 }
 

@@ -201,29 +201,8 @@ fn every_cluster_client_carries_the_node_pin() {
     assert!(f.contains("crate::node_pin::NodePinVerifier::new("), "{f}");
     assert!(f.contains(".with_custom_certificate_verifier("), "{f}");
     assert!(!f.contains(".with_root_certificates("), "a stock verifier would skip the pin: {f}");
-    // Each shared client is that one or a refusal, never a plain one; and
-    // both processes that hold them check the material at start.
-    for accessor in ["pub fn cluster_client(", "pub fn cluster_stream_client(", "pub fn failover_client("] {
-        let f = crate::test_src::fn_body(&own, accessor);
-        assert!(f.contains("cluster_client_or_refusal(ClientTimeouts::"), "{accessor}: {f}");
-        assert!(!f.contains("plain_client("), "{accessor}: {f}");
-    }
-    let f = crate::test_src::fn_body(&own, "fn cluster_client_or_refusal(");
-    assert!(f.contains("refusing_client(") && !f.contains("plain_client(") && !f.contains("unwrap_or_default("), "{f}");
-    // The gateway before its config (so before migrations or any loop), the
-    // harness before it connects to anything in the cluster.
-    for (file, src, start, then) in [
-        ("main.rs", include_str!("main.rs"), "async fn main(", "config::load_config()"),
-        ("harness_main.rs", include_str!("harness_main.rs"), "pub async fn run(", "crate::bus::connect("),
-    ] {
-        let own = crate::test_src::own_code(src);
-        let body = crate::test_src::fn_body(&own, start);
-        let check = body
-            .find("tls::require_cluster_client_material()")
-            .unwrap_or_else(|| panic!("{file} must check the material at start"));
-        let next = body.find(then).unwrap_or_else(|| panic!("this guard is stale: {file} has no `{then}`"));
-        assert!(check < next, "{file}: the material is checked before `{then}`");
-    }
+    // That each shared client is this one or a refusal, and that both
+    // processes check the material at start, is run in `start_check_tests`.
 }
 
 /// The three shared clients' builder, over real material: each refuses

@@ -158,11 +158,9 @@ async fn run() -> (i32, serde_json::Value) {
 }
 
 async fn provision(p: &Prepared) -> (i32, serde_json::Value) {
-    let Some(dsn) = crate::mesh_migrate::migration_dsn() else {
-        return (
-            1,
-            failure("no migration DSN (NOO_MIGRATIONS_DSN/PAGEINDEX_DSN/PGVECTOR_URL/DATABASE_URL): is this the gateway container?"),
-        );
+    let dsn = match crate::mesh_migrate::migration_dsn() {
+        Ok(dsn) => dsn,
+        Err(e) => return (1, failure(e)),
     };
     let db = match sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&dsn).await {
         Ok(db) => db,

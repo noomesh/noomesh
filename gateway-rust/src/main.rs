@@ -72,6 +72,8 @@ mod harness;
 mod harness_main;
 mod tasks;
 #[cfg(test)]
+mod start_check_tests;
+#[cfg(test)]
 mod test_bus;
 #[cfg(test)]
 mod test_src;
@@ -306,26 +308,18 @@ async fn health_probe() -> ! {
     // Verify. This probe decides whether Docker calls the
     // gateway alive, and with verification off it could not tell the
     // gateway from anything else that binds :8080 in the namespace. The
-    // gateway's leaf is cluster-CA signed and names `localhost`, so the
-    // anchor is already on disk at NOO_TLS_CA — nothing had to be shipped.
+    // gateway's leaf is cluster-CA signed and names `localhost`, so the CA
+    // at NOO_TLS_CA is the only root.
     //
-    // A configured-but-unusable NOO_TLS_CA exits non-zero with a named
-    // reason, rather than reporting healthy against an unidentified peer:
+    // Without a usable NOO_TLS_CA it exits non-zero with a named reason,
+    // rather than reporting healthy against an unidentified peer:
     // "unhealthy because I cannot establish who answered" is the honest
     // verdict, and the message says which file to fix.
-    let mut builder = tls::client_builder().timeout(Duration::from_secs(5));
-    match tls::cluster_ca_certificate() {
-        Ok(Some(cert)) => builder = builder.tls_certs_merge([cert]),
-        Ok(None) => {}
-        Err(e) => {
-            eprintln!("health: {e}");
-            std::process::exit(1);
-        }
-    }
-    let client = match builder.build() {
+    let timeouts = tls::ClientTimeouts { total: Some(Duration::from_secs(5)), ..tls::ClientTimeouts::self_call() };
+    let client = match tls::self_call_client(timeouts) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("health: client build failed: {e}");
+            eprintln!("health: {e}");
             std::process::exit(1);
         }
     };

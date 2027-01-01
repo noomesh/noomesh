@@ -797,7 +797,7 @@ pub(crate) async fn execute_spec(
     // NOO_SELF_URL. A misconfiguration pointing off-host would then be
     // silently unauthenticated rather than a loud TLS error.
     // The gateway's ONE shared self-call client (`tls::loopback_client`,
-    // CA merged once, verifying): a new client per tool call meant a new TCP
+    // the cluster CA its only root): a new client per tool call meant a new TCP
     // + TLS handshake to 127.0.0.1 and a CA file read on every call (speed
     // review 2026-11-11). Its 30 s default is overridden per request below
     // by the tool's own timeout.

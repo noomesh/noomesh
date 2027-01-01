@@ -3324,7 +3324,10 @@ pub async fn apply(db: &PgPool) -> Result<(), String> {
 /// so both engines migrate as the SAME role. Diverging here would mean the
 /// two paths create tables with different owners, and the role migrations
 /// (033/034/038) assume one.
-pub(crate) fn migration_dsn() -> Option<String> {
+///
+/// `Err` when there is no DSN, or when the install's TLS material cannot be
+/// used (`state::with_cluster_tls`).
+pub(crate) fn migration_dsn() -> Result<String, String> {
     for key in [
         "NOO_MIGRATIONS_DSN",
         "PAGEINDEX_DSN",
@@ -3339,11 +3342,11 @@ pub(crate) fn migration_dsn() -> Option<String> {
                     .replace("postgresql+psycopg://", "postgresql://");
                 // Same TLS treatment as the runtime pool — see
                 // state::with_cluster_tls.
-                return Some(crate::state::with_cluster_tls(v));
+                return crate::state::with_cluster_tls(v).map_err(|e| e.to_string());
             }
         }
     }
-    None
+    Err("no migration DSN (NOO_MIGRATIONS_DSN/PAGEINDEX_DSN/PGVECTOR_URL/DATABASE_URL): is this the gateway container?".into())
 }
 
 /// Startup entry point: migrate when we own the schema.
@@ -3359,8 +3362,7 @@ pub(crate) fn migration_dsn() -> Option<String> {
 pub async fn run() -> Result<(), String> {
     match Engine::from_env() {
         Engine::Sqlx => {
-            let dsn = migration_dsn()
-                .ok_or_else(|| "no migration DSN (NOO_MIGRATIONS_DSN/PAGEINDEX_DSN/PGVECTOR_URL/DATABASE_URL)".to_string())?;
+            let dsn = migration_dsn()?;
             let admin = sqlx::postgres::PgPoolOptions::new()
                 .max_connections(1)
                 .connect(&dsn)

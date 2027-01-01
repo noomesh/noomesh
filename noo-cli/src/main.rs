@@ -82,6 +82,7 @@ mod release_sig;
 mod release_gate;
 mod engines;
 mod envfile;
+mod gateway_log;
 #[cfg(test)]
 mod hint_lint;
 mod lock_holder;

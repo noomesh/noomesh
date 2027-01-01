@@ -281,14 +281,20 @@ const NAME_MISMATCH: &str = "TLS: its certificate does not name the address the 
 const OWN_MATERIAL: &str = "the gateway's own cluster TLS material (NOO_TLS_*) cannot be used; the node was not judged";
 
 /// What the operator alert says and what it tells them to run, by the probe
-/// reason. The class keeps the observed fact; the next step is always
-/// `noo cluster verify <node>`, whose `agent certificate` row owns the
+/// reason. The class keeps the observed fact; the next step for a node is
+/// always `noo cluster verify <node>`, whose `agent certificate` row owns the
 /// remedy (one place, so i1174's change to what push-nodes mints touches
 /// only that row). Never `noo cluster provision`: provision re-issues for
 /// the ENROLLMENT address, which a node that moved no longer has (i1173).
+/// The gateway's own material is the controller's to look at, not the node's.
 fn alert_advice(node: &str, why: &str) -> (&'static str, String) {
     if why == OWN_MATERIAL {
-        (OWN_MATERIAL, format!("noo cluster verify {node}"))
+        (
+            "the gateway's own cluster TLS material (NOO_TLS_*) cannot be used, so the node was not \
+             judged; check the controller's certificates, then run `noo stack restart gateway`, which \
+             names the file if it still cannot be used",
+            "noo security pki status".into(),
+        )
     } else if why == NAME_MISMATCH {
         (
             "its certificate does not cover the address it now reports: its address \
@@ -531,7 +537,9 @@ mod tests {
         assert_eq!(why, OWN_MATERIAL);
         assert!(!why.contains("certificate"), "{why}");
         let (class, next) = alert_advice("node-b", &why);
-        assert_eq!((class, next.as_str()), (OWN_MATERIAL, "noo cluster verify node-b"));
+        assert_eq!(next, "noo security pki status", "the next step looks at the controller, not the node");
+        assert!(class.contains("the gateway's own") && class.contains("not judged"), "{class}");
+        assert!(class.contains("then run `noo stack restart gateway`"), "{class}");
 
         let port = serve(&leaf).await;
         let e = crate::tls::plain_client(t).get(format!("https://localhost:{port}/health")).send().await.expect_err("an unknown CA");
