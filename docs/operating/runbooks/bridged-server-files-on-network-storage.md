@@ -40,7 +40,7 @@ does not change that. Nothing here makes a link that works without a key.
    account directories (mode 0700) and files (mode 0600) inside it, and reads the
    mode back after each is made.
 
-3. Give the path to the stack and restart the gateway:
+3. Signed in as an admin, give the path to the stack and restart the gateway:
 
    ```bash
    noo config set compose_env '{"MCP_FILES_DIR": "/mnt/store/mcp-files"}'

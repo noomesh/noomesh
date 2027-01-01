@@ -913,6 +913,12 @@ compose_env:
   VLLM_MODEL: google/gemma-4-12B-it-qat-w4a16-ct
 ```
 
+Over the API, `compose_env` is written only by an **admin person** with their
+own login, through `PUT /api/config/compose_env` and `PUT /api/settings` alike.
+Any other role, a cluster credential, a service, an MCP door token and an
+agent's run are refused `403` with the reason, which `noo config set
+compose_env` prints.
+
 An already-set environment variable always wins (`NODE_ID=other noo stack
 start` still overrides). A key present in **both** `.env` and
 `compose_env` is reported loudly at every launch — two sources with a

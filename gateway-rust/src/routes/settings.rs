@@ -628,13 +628,15 @@ pub(crate) fn config_with_legacy_mirrors(doc: &Value) -> Value {
 ///   same downgrade.
 /// - `tls` — `tls.cert` / `tls.key` / `tls.ca`: which material this process
 ///   would trust.
+/// - `compose_env` — values the launcher passes to the stack's compose files:
+///   images, mounts, ports.
 ///
 /// This is a deny-list, not an allow-list, because the route is the general
 /// config surface and most sections are ordinary settings. A new gate-bearing
 /// section must be added here; `gated_config_sections_are_real()` pins each
-/// name against `config.rs` so a rename cannot quietly empty the list.
+/// name against the code that reads it so a rename cannot quietly empty the list.
 pub(crate) const GATED_CONFIG_SECTIONS: &[&str] =
-    &["security", "tls", "tools", "workspace", "watched_folders", "addon_delegation", "addon_trust", "integrations"];
+    &["security", "tls", "tools", "workspace", "watched_folders", "addon_delegation", "addon_trust", "integrations", "compose_env"];
 
 /// Who may write a gate-bearing config section: an Admin **person**, and only
 /// over their own credential.
@@ -677,6 +679,35 @@ pub(crate) fn config_section_guard(
         None => Some(format!(
             "config section '{section}' holds security gates — an authenticated \
              admin is required."
+        )),
+    }
+}
+
+/// Sections a person writes over their own credential
+/// (`task_guard::origin_of_requester`), on `PUT /api/config/{section}` and on
+/// `PUT /api/settings`. Each is in [`GATED_CONFIG_SECTIONS`] as well, which asks
+/// for the admin role and keeps its `config:<section>` scope from being issued.
+const PERSON_CONFIG_SECTIONS: &[&str] = &["compose_env"];
+
+/// The refusal of a write to `section` by this caller:
+/// [`config_section_guard`], then the person rule of [`PERSON_CONFIG_SECTIONS`].
+fn config_section_refusal(
+    section: &str,
+    requester: Option<&crate::auth::RequesterCtx>,
+    cluster_caller: bool,
+) -> Option<String> {
+    if let Some(reason) = config_section_guard(section, requester.map(|r| r.role), cluster_caller) {
+        return Some(reason);
+    }
+    if !PERSON_CONFIG_SECTIONS.contains(&section) {
+        return None;
+    }
+    match crate::task_guard::origin_of_requester(requester) {
+        crate::task_guard::Origin::Person { .. } => None,
+        crate::task_guard::Origin::Agent { via, .. } => Some(format!(
+            "config section '{section}' holds security gates — an admin person \
+             writes it, not an agent: this credential is {via}. Log in as an admin \
+             (noo auth login) and retry with your own credential."
         )),
     }
 }
@@ -750,11 +781,7 @@ async fn config_update_section(
     // rather than weaken the running gate.
     let refusal = config_write_refused(&section, &body).or_else(|| {
         // ...then the section wall: who may write a gate-bearing section.
-        config_section_guard(
-            &section,
-            requester.as_ref().map(|r| r.0.role),
-            cluster.is_some(),
-        )
+        config_section_refusal(&section, requester.as_ref().map(|r| &r.0), cluster.is_some())
     });
     // Third wall: no credential-shaped key with a value, at any depth.
     let creds = credential_paths(&body);
@@ -877,12 +904,31 @@ async fn settings_get(
 ///
 /// Replaces Python worker.settings.update (SettingsStore.restore()).
 /// Accepts a partial or full config object, deep-merges into the existing
-/// config, writes to disk, and updates the in-memory cache.
+/// config, writes to disk, and updates the in-memory cache. A body with a
+/// `compose_env` key follows the rule of `PUT /api/config/compose_env`; a
+/// refusal is for the whole body.
 async fn settings_update(
     State(state): State<Arc<AppState>>,
     actor: Option<Extension<AuthActor>>,
+    requester: Option<Extension<crate::auth::RequesterCtx>>,
+    cluster: Option<Extension<crate::auth::ClusterNode>>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    let refusal = PERSON_CONFIG_SECTIONS
+        .iter()
+        .filter(|section| body.get(**section).is_some())
+        .find_map(|section| config_section_refusal(section, requester.as_ref().map(|r| &r.0), cluster.is_some()));
+    if let Some(reason) = refusal {
+        crate::audit::record(
+            &state.db,
+            AuditEvent::new(AuditKind::ConfigUpdateRefused, &actor_name(&actor), "config")
+                .outcome(crate::audit::Outcome::custom("refused"))
+                .details(json!({ "keys": top_level_keys(&body), "reason": reason })),
+        )
+        .await;
+        tracing::warn!(target: "security", actor = %actor_name(&actor), "config_update_refused");
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
+    }
     let creds = credential_paths(&body);
     if !creds.is_empty() {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(credential_write_refusal(&creds))).into_response();
@@ -2990,8 +3036,88 @@ mod tests {
         }
     }
 
+    fn requester(sub: &str, role: Role) -> crate::auth::RequesterCtx {
+        crate::auth::RequesterCtx {
+            sub: sub.into(),
+            scopes: role.legacy_scopes().iter().map(|s| s.to_string()).collect(),
+            role,
+            harness: None,
+            act: None,
+        }
+    }
+
+    /// The requester the auth layer makes of an admin's agent credentials, each
+    /// from the claims its own mint signs: both MCP doors and an agent's run.
+    fn admin_agents() -> Vec<(&'static str, crate::auth::RequesterCtx)> {
+        let of = |c: Value| crate::auth::RequesterCtx {
+            sub: c["sub"].as_str().expect("a subject").into(),
+            harness: c["harness"].as_str().map(String::from),
+            act: serde_json::from_value(c["act"].clone()).expect("an actor"),
+            ..requester("", Role::Admin)
+        };
+        let door = |consumer: &str| of(crate::mcp_external::caller_claims("alice", Role::Admin, &[], consumer, None, 0));
+        let admin = crate::bus_principal::Principal::user("alice", Role::Admin, vec![]);
+        let run = crate::worker_delegation::claims(&admin, "run-1", 120, "config-section-test-secret-not-a-real-one");
+        vec![
+            ("operator door", door("operator:laptop")),
+            ("user door", door("laptop")),
+            ("agent run", of(run.expect("claims"))),
+        ]
+    }
+
+    /// `compose_env` is written by an admin person: not by an operator or a
+    /// user, a cluster credential, a caller with no credential, a service, or
+    /// an agent that acts for an admin.
+    #[test]
+    fn compose_env_is_written_only_by_an_admin_person() {
+        let admin = requester("alice", Role::Admin);
+        assert_eq!(config_section_refusal("compose_env", Some(&admin), false), None);
+        for lesser in [Role::Operator, Role::User] {
+            let r = config_section_refusal("compose_env", Some(&requester("bob", lesser)), false).unwrap_or_else(|| panic!("{}", lesser.as_str()));
+            assert!(r.contains("'compose_env'") && r.contains("admin required"), "{r}");
+        }
+        for who in [None, Some(&admin)] {
+            let r = config_section_refusal("compose_env", who, true).expect("a cluster credential");
+            assert!(r.contains("cluster credential"), "{r}");
+        }
+        let r = config_section_refusal("compose_env", None, false).expect("no credential");
+        assert!(r.contains("authenticated admin"), "{r}");
+        assert!(config_section_refusal("compose_env", Some(&requester("svc:x", Role::Admin)), false).is_some());
+        for (name, agent) in admin_agents() {
+            let r = config_section_refusal("compose_env", Some(&agent), false).expect(name);
+            assert!(r.contains("not an agent") && r.contains("noo auth login"), "{name}: {r}");
+        }
+    }
+
+    /// An ordinary section stays open to an operator and to an admin's agent.
+    #[test]
+    fn an_ordinary_section_is_written_by_an_operator_and_by_an_agent() {
+        for section in ["heartbeat", "services", "compose"] {
+            assert_eq!(config_section_refusal(section, Some(&requester("bob", Role::Operator)), false), None, "{section}");
+            for (name, agent) in admin_agents() {
+                assert_eq!(config_section_refusal(section, Some(&agent), false), None, "{section}: {name}");
+            }
+        }
+    }
+
+    /// The person rule holds for the sections its list names, and those are
+    /// gated. For `tools` the answer is the guard's.
+    #[test]
+    fn the_person_rule_follows_its_list() {
+        assert_eq!(PERSON_CONFIG_SECTIONS, &["compose_env"]);
+        assert!(PERSON_CONFIG_SECTIONS.iter().all(|s| GATED_CONFIG_SECTIONS.contains(s)));
+        for (name, r) in admin_agents() {
+            assert_eq!(config_section_refusal("tools", Some(&r), false), config_section_guard("tools", Some(r.role), false), "{name}");
+        }
+    }
+
+    /// Gated sections that are not an `AppConfig` field, each with the source
+    /// of the gateway code that reads it out of the raw document.
+    const READ_FROM_THE_DOCUMENT: &[(&str, &str)] = &[("compose_env", include_str!("../chat_context.rs"))];
+
     /// A deny-list is only as good as its spelling. Each entry must be a real
-    /// `AppConfig` field — a renamed section would otherwise leave a guard
+    /// `AppConfig` field, or a section the gateway reads from the raw document
+    /// by that name — a renamed section would otherwise leave a guard
     /// entry that matches nothing and a live section with no guard, and every
     /// test above would still pass.
     #[test]
@@ -2999,6 +3125,13 @@ mod tests {
         let cfg = crate::test_src::own_code(include_str!("../config.rs"));
         let body = crate::test_src::fn_body(&cfg, "pub struct AppConfig ");
         for section in GATED_CONFIG_SECTIONS {
+            if let Some((_, reader)) = READ_FROM_THE_DOCUMENT.iter().find(|(s, _)| s == section) {
+                assert!(
+                    crate::test_src::own_code(reader).contains(&format!("config.get(\"{section}\")")),
+                    "nothing reads '{section}' from the document — the deny-list entry guards nothing"
+                );
+                continue;
+            }
             assert!(
                 body.contains(&format!("pub {section}:")),
                 "'{section}' is not an AppConfig field — the deny-list entry \
@@ -3388,7 +3521,7 @@ mod node_timing_write_tests {
             let stray = json!({"leftover_grace_sec": 120});
             let whole = json!({"node_timing": stray.clone()});
             let section = config_update_section(State(state.clone()), Path("node_timing".into()), None, None, None, Json(stray)).await;
-            let whole = settings_update(State(state.clone()), None, Json(whole)).await;
+            let whole = settings_update(State(state.clone()), None, None, None, Json(whole)).await;
             for (route, resp) in [("section", section.into_response()), ("whole config", whole.into_response())] {
                 assert_eq!(resp.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{route}");
                 let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.expect("the body reads");
@@ -3396,6 +3529,51 @@ mod node_timing_write_tests {
                 assert_eq!(answer, json!({"error": why}), "{route}");
             }
             assert_eq!(*state.config_yaml.read().await, held);
+        });
+        crate::audit_spool::reset_for_test();
+    }
+
+    /// Both config write routes ask who is writing `compose_env`: 403 with the
+    /// rule for an operator, for an admin's MCP-door token and for a cluster
+    /// credential. An admin person passes, and the body's credential-shaped key
+    /// then answers 422, so nothing is written here either way.
+    #[test]
+    fn both_write_routes_take_compose_env_from_an_admin_person_only() {
+        use crate::auth::{ClusterKind, ClusterNode, RequesterCtx, Role};
+        let _g = crate::audit_spool::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(async {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let db = sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(200))
+                .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+                .expect("lazy pool");
+            let state = Arc::new(AppState::for_router_harness(&crate::config::AppConfig::default(), db).await.expect("state"));
+            let person = |role: Role| RequesterCtx { sub: "alice".into(), scopes: vec![], role, harness: None, act: None };
+            let door = RequesterCtx { harness: Some("mcp-external:operator:laptop".into()), ..person(Role::Admin) };
+            let node = ClusterNode("gateway".into(), ClusterKind::Internal);
+            for (who, requester, cluster, want) in [
+                ("operator", Some(person(Role::Operator)), None, StatusCode::FORBIDDEN),
+                ("operator door", Some(door), None, StatusCode::FORBIDDEN),
+                ("cluster credential", None, Some(node), StatusCode::FORBIDDEN),
+                ("admin person", Some(person(Role::Admin)), None, StatusCode::UNPROCESSABLE_ENTITY),
+            ] {
+                let (requester, cluster) = (requester.map(Extension), cluster.map(Extension));
+                let values = json!({"X_PASSWORD": "x"});
+                let whole = json!({"heartbeat": {}, "compose_env": values.clone()});
+                let section = config_update_section(
+                    State(state.clone()), Path("compose_env".into()), None, requester.clone(), cluster.clone(), Json(values),
+                )
+                .await;
+                let whole = settings_update(State(state.clone()), None, requester, cluster, Json(whole)).await;
+                for (route, resp) in [("section", section.into_response()), ("whole config", whole.into_response())] {
+                    assert_eq!(resp.status(), want, "{who}: {route}");
+                    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.expect("the body reads");
+                    let answer: Value = serde_json::from_slice(&bytes).expect("json");
+                    let why = answer["error"].as_str().expect("a sentence");
+                    assert_eq!(why.contains("config section 'compose_env'"), want == StatusCode::FORBIDDEN, "{who}: {route}: {why}");
+                }
+            }
         });
         crate::audit_spool::reset_for_test();
     }

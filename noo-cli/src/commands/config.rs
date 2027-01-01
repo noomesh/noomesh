@@ -7,7 +7,7 @@
 //! (reads noomesh.yaml — no gateway, no auth), mirroring the Python CLI's
 //! `load_config()` search path.
 
-use crate::http::{get_json, get_json_opt, put_json};
+use crate::http::{detail_of, get_json, get_json_opt, remote_error_message, request_answer};
 use crate::output::{fail, ExitCode};
 use crate::{Globals, Unhandled};
 use crate::ui;
@@ -168,7 +168,13 @@ pub fn config_set(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     if let Some(why) = crate::commands::roll_timing::write_refused(section, &parsed) {
         fail(g.json, ExitCode::Generic, "invalid_value", &why, None);
     }
-    let resp = put_json(g, &format!("/api/config/{section}"), &parsed, true, 10);
+    let path = format!("/api/config/{section}");
+    let resp = request_answer(g, "PUT", &path, Some(&parsed), true, 10).unwrap_or_else(|(status, text)| {
+        if status == 403 {
+            fail(g.json, ExitCode::AuthFailed, "forbidden", &forbidden_line(section, &text), None);
+        }
+        fail(g.json, ExitCode::RemoteError, "remote_error", &remote_error_message(status, &path, &text), None)
+    });
     if g.json {
         println!("{resp}");
         return Ok(0);
@@ -180,6 +186,15 @@ pub fn config_set(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         ("noo config export-effective", "the whole effective config, for the record"),
     ]);
     Ok(0)
+}
+
+/// What `config set` prints for a 403: the gateway's sentence, which says who
+/// may write the section. An answer with no body is about the account's role.
+fn forbidden_line(section: &str, text: &str) -> String {
+    if text.trim().is_empty() {
+        return format!("this account may not write config section '{section}' (it needs an operator or admin login)");
+    }
+    detail_of(403, text)
 }
 
 /// The places `noo config show` looks, in order, when no path is given:
@@ -443,6 +458,28 @@ pub fn config_export_effective(g: &Globals, args: &[String]) -> Result<i32, Unha
         None => println!("{rendered}"),
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod forbidden_tests {
+    use super::*;
+
+    /// A 403 prints the gateway's own sentence; one with no body still names the section.
+    #[test]
+    fn a_refused_section_prints_the_gateways_sentence() {
+        let why = "config section 'compose_env' holds security gates — role 'operator' may not write it (admin required).";
+        assert_eq!(forbidden_line("compose_env", &serde_json::json!({"error": why}).to_string()), why);
+        let bare = forbidden_line("compose_env", "");
+        assert!(bare.contains("'compose_env'") && bare.contains("operator or admin"), "{bare}");
+    }
+
+    #[test]
+    fn config_set_reads_the_403_itself() {
+        let code = crate::test_src::own_code(include_str!("config.rs"));
+        let set = crate::test_src::fn_body(&code, "pub fn config_set(");
+        assert!(set.contains("request_answer(g, \"PUT\", &path, Some(&parsed), true, 10)"), "{set}");
+        assert!(set.contains("&forbidden_line(section, &text)"), "{set}");
+    }
 }
 
 #[cfg(test)]
