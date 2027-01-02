@@ -114,6 +114,30 @@ func spoolRemoveSuffix(dir, suffix string) int {
 	return n
 }
 
+// spoolRemoveOlder unlinks every entry of dir that ends in suffix and was
+// written before limit, and returns how many it removed.
+func spoolRemoveOlder(dir, suffix string, limit time.Time) int {
+	d, err := openSpoolDir(dir)
+	if err != nil {
+		return 0
+	}
+	defer d.Close()
+	all, err := d.names()
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, name := range all {
+		if !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		if at, err := d.modTime(name); err == nil && at.Before(limit) && d.remove(name) == nil {
+			n++
+		}
+	}
+	return n
+}
+
 // cmdFileRe is the shape of a command file name every producer mints
 // (<time_ns>-<hex>.cmd.json, or a caller-chosen stem of the same alphabet).
 // Anything else in the spool is ignored.

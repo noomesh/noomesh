@@ -63,12 +63,19 @@ func (j *JournalSource) setStatus(s string) {
 // Run keeps the follower alive and tails its output.
 func (j *JournalSource) Run(ctx context.Context, emit func(Entry)) {
 	go j.keepFollower(ctx)
-	t := newTailer(filepath.Join(j.spool, hostd.JournalFollowFile), filepath.Join(j.stateDir, "logship", "journal.offset"))
-	t.run(ctx, 500*time.Millisecond, func(line string) {
+	j.tailer().run(ctx, 500*time.Millisecond, func(line string) {
 		if e, ok := ParseJournalLine(line); ok {
 			emit(e)
 		}
 	})
+}
+
+// tailer follows the file hostd writes, and reads it by hostd's rule for its
+// files.
+func (j *JournalSource) tailer() *tailer {
+	t := newTailer(filepath.Join(j.spool, hostd.JournalFollowFile), filepath.Join(j.stateDir, "logship", "journal.offset"))
+	t.openOnly(hostd.OpenAnswer)
+	return t
 }
 
 // keepFollower checks the hostd heartbeat every `every` and requests the
@@ -98,11 +105,18 @@ func (j *JournalSource) check(ctx context.Context) {
 				slog.Warn("noo-hostd refused journal-follow", "stderr", res.Stderr)
 				j.status = "hostd refused journal-follow: " + res.Stderr
 			}
+		} else if !os.IsNotExist(err) {
+			slog.Warn("the result of journal-follow is not read", "error", err)
+			j.pendingCmd = ""
 		}
 	}
 	j.mu.Unlock()
 
 	hb, err := hostd.ReadHeartbeat(j.spool)
+	if err != nil && !os.IsNotExist(err) {
+		j.setStatus("hostd heartbeat not read: " + err.Error())
+		return
+	}
 	if err != nil {
 		j.setStatus("no hostd heartbeat at " + j.spool)
 		return
@@ -116,6 +130,15 @@ func (j *JournalSource) check(ctx context.Context) {
 		return
 	}
 	if hb.JournalFollow != nil && hb.JournalFollow.Running {
+		// The tailer passes over a file it does not read: say so here.
+		f, err := hostd.OpenAnswer(filepath.Join(j.spool, hostd.JournalFollowFile))
+		if err != nil && !os.IsNotExist(err) {
+			j.setStatus("hostd follows the journal, but its file is not read: " + err.Error())
+			return
+		}
+		if err == nil {
+			_ = f.Close()
+		}
 		j.setStatus("running")
 		return
 	}

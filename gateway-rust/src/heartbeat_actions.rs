@@ -4298,40 +4298,24 @@ async fn cert_auto_rotate_in(
         .get("result_wait_seconds")
         .and_then(|v| v.as_i64())
         .unwrap_or(40);
-    // `strip_suffix`, not `trim_end_matches`: the latter strips EVERY trailing
-    // repetition, so a name ending `.cmd.json.cmd.json` would yield the wrong
-    // result path. Matches Python's `removesuffix` and the sibling
-    // `action_database_backup`, which errors on an unexpected filename rather
-    // than polling a path that can never appear.
-    let cmd_path = std::path::Path::new(&path);
-    let stem = cmd_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_suffix(".cmd.json"))
-        .ok_or_else(|| format!("Cert auto-rotate: unexpected spool filename {path}"))?;
-    let result_path = cmd_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(format!("{stem}.result.json"));
-
-    for _ in 0..(wait_seconds.max(0) / 5) {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        if result_path.exists() {
-            match std::fs::read_to_string(&result_path) {
-                Ok(body) => lines.push(format!("  Host-side result: {}", body.trim())),
-                Err(_) => lines.push(format!(
-                    "  Host-side result file unreadable: {}",
-                    result_path.display()
-                )),
-            }
-            return Ok(lines.join("\n"));
-        }
-    }
-    lines.push(format!(
-        "  Rotation running host-side; result will land at {}",
-        result_path.display()
-    ));
+    // An unexpected filename is an error, as in `action_database_backup`, and
+    // not a wait for a result that can never appear.
+    let (spool, name) =
+        crate::spool_read::request_of(&path).ok_or_else(|| format!("Cert auto-rotate: unexpected spool filename {path}"))?;
+    let looks = u32::try_from(wait_seconds.max(0) / 5).unwrap_or(u32::MAX);
+    let result = crate::spool_read::wait_result(&spool, &name, looks, std::time::Duration::from_secs(5)).await;
+    lines.push(rotation_line(result, &spool.join(format!("{name}.result.json"))));
     Ok(lines.join("\n"))
+}
+
+/// What the run says about the rotation for what it found at `result_path`.
+fn rotation_line(result: Result<Value, crate::spool_read::Unread>, result_path: &std::path::Path) -> String {
+    use crate::spool_read::Unread;
+    match result {
+        Ok(v) => format!("  Host-side result: {v}"),
+        Err(Unread::Refused(why)) => format!("  Host-side result is not read: {why}"),
+        Err(Unread::Absent) => format!("  Rotation running host-side; result will land at {}", result_path.display()),
+    }
 }
 
 #[cfg(test)]
@@ -4371,6 +4355,15 @@ mod cert_action_tests {
             expires: "2026-09-01".to_string(),
             days_left: days,
         }
+    }
+
+    #[test]
+    fn a_rotations_result_that_is_not_read_is_said() {
+        use crate::spool_read::Unread;
+        let p = std::path::Path::new("/spool/1-a.result.json");
+        assert_eq!(rotation_line(Ok(json!({"ok": true})), p), r#"  Host-side result: {"ok":true}"#);
+        assert_eq!(rotation_line(Err(Unread::Refused("x is a link".into())), p), "  Host-side result is not read: x is a link");
+        assert!(rotation_line(Err(Unread::Absent), p).ends_with("result will land at /spool/1-a.result.json"));
     }
 
     #[test]

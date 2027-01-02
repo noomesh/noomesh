@@ -413,7 +413,8 @@ func TestExpectBundleDirByOS(t *testing.T) {
 
 // noo-apply accepts a newly delivered hostd only when a heartbeat written
 // after the install contains the marker it greps for (scripts/noo-apply.sh,
-// the hostd-binary block: `grep -q '<marker>' "$HB"`). Today that marker is
+// the hostd-binary block: it greps what `noo-hostd status` says; an applier of
+// an earlier release greps the file itself). Today that marker is
 // `swap-agent`, which is why the design kept the op NAMED after retiring
 // it. Every applier already on a node checks this, so a heartbeat without
 // the marker makes that applier revert this binary. The test reads the
@@ -424,14 +425,22 @@ func TestWorkerHeartbeatCarriesTheAppliersHostdMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := regexp.MustCompile(`grep -q '([A-Za-z0-9_.-]+)' "\$HB"`).FindSubmatch(src)
+	m := regexp.MustCompile(`"\$HOSTD" status --spool "\$\{HB%/\*\}" [^|]*\| grep -q '([A-Za-z0-9_.-]+)'`).FindSubmatch(src)
 	if m == nil {
-		t.Fatal(`noo-apply.sh no longer probes the hostd heartbeat with grep -q '<marker>' "$HB" — this guard is reading the wrong thing; update it`)
+		t.Fatal(`noo-apply.sh no longer probes the hostd heartbeat with "$HOSTD" status … | grep -q '<marker>' — this guard is reading the wrong thing; update it`)
 	}
 	marker := string(m[1])
-	hb, err := json.Marshal(Heartbeat{Ops: SupportedOpsFor(ModeWorker), Features: FeaturesFor(ModeWorker)})
+	beat := Heartbeat{TS: stamp(), Interval: 15, Ops: SupportedOpsFor(ModeWorker), Features: FeaturesFor(ModeWorker)}
+	hb, err := json.Marshal(beat)
 	if err != nil {
 		t.Fatal(err)
+	}
+	spool := t.TempDir()
+	if err := writeJSONAtomic(filepath.Join(spool, HeartbeatFile), beat); err != nil {
+		t.Fatal(err)
+	}
+	if said, err := Status(context.Background(), spool); err != nil || !strings.Contains(said, marker) {
+		t.Fatalf("status says %q (%v), without %q — noo-apply would revert this hostd", said, err, marker)
 	}
 	if !strings.Contains(string(hb), marker) {
 		t.Fatalf("the worker heartbeat %s lacks %q — every deployed noo-apply would revert this hostd", hb, marker)

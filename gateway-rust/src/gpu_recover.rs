@@ -22,7 +22,8 @@
 //!
 //! State decides, not the moment the card came back: the record and the results
 //! in the spool are read on every look, and the time of the last loss is kept
-//! in Redis, so a gateway restart loses only the count of good readings. A look
+//! in Redis, so a gateway restart loses only the count of good readings and of
+//! the tries whose file in the spool is not read ([`with_refused`]). A look
 //! is woken by each heartbeat of the controller's node; the loop's own period
 //! (`gpu_recovery.interval_secs`) covers the time without one.
 //!
@@ -40,6 +41,7 @@ use serde_json::{json, Value};
 use crate::config::GpuRecoveryConfig;
 use crate::host_daemon::{GpuFacts, GpuLine};
 use crate::operator_alert::OperatorAlert;
+use crate::spool_read;
 use crate::state::AppState;
 
 const OP: &str = "gpu-recover";
@@ -85,8 +87,6 @@ const LOOK_LIMIT: Duration = Duration::from_secs(120);
 const OTHERS_LIMIT: Duration = Duration::from_secs(30);
 /// The most of a helper's reason that is kept.
 const REASON_BYTES: usize = 400;
-/// Larger than any command or result.
-const SPOOL_FILE_BYTES: u64 = 256 * 1024;
 
 pub const KIND_DEGRADED: &str = "gpu_services.degraded";
 pub const KIND_MOVED: &str = "gpu_services.moved";
@@ -222,6 +222,15 @@ pub struct Seen {
     pub boot: i64,
 }
 
+/// A command of this gateway.
+#[derive(Debug, Clone)]
+struct Asked {
+    name: String,
+    at: i64,
+    /// When its result was first seen and not read.
+    refused_at: Option<i64>,
+}
+
 /// What is remembered between looks.
 #[derive(Debug, Clone, Default)]
 pub struct Memory {
@@ -249,6 +258,10 @@ pub struct Memory {
     move_since: Option<i64>,
     /// The gateway's last command, by name.
     asked: Option<String>,
+    /// Every command of this gateway, as long as its result can be there.
+    asks: Vec<Asked>,
+    /// Why files of the spool were not read at the last look, as logged.
+    refused: Vec<String>,
     /// Why the last command could not be written.
     not_queued: Option<String>,
     /// The last result, for the status of a look that reads none.
@@ -789,6 +802,7 @@ fn degraded_alert(lines: &[GpuLine], why: Option<Why>) -> OperatorAlert {
 fn not_moved_alert(tries: u32, day: bool, last: &Outcome) -> OperatorAlert {
     let embedder = last.services.iter().find(|s| s.service == EMBEDDER).map(|s| s.outcome.as_str());
     let how = match embedder {
+        _ if last.reason == NOT_READ => "the host helper's result is not read, so what the last one did is not known",
         _ if last.outcome == "fell_back" => "the embedder did not start with the GPU and runs on CPU again",
         Some("failed") => "a restart with the GPU did not work, so check that the embedder is running",
         _ => "a restart of nvidia-exporter with the GPU did not work",
@@ -920,7 +934,7 @@ type SpoolCache = HashMap<String, (i64, Option<Past>)>;
 
 /// One spool file as a recovery: a command of this operation, or its result.
 /// `Err` when it cannot be told.
-fn past_from(file: &str, raw: &[u8], written: i64) -> Result<Option<Past>, serde_json::Error> {
+fn past_from(file: &str, content: Value, written: i64) -> Result<Option<Past>, serde_json::Error> {
     #[derive(Deserialize)]
     struct SpoolFile {
         #[serde(default)]
@@ -934,7 +948,7 @@ fn past_from(file: &str, raw: &[u8], written: i64) -> Result<Option<Past>, serde
         gpu_recover: Option<Outcome>,
     }
     let Some(stem) = stem_of(file) else { return Ok(None) };
-    let f: SpoolFile = serde_json::from_slice(raw)?;
+    let f: SpoolFile = serde_json::from_value(content)?;
     if f.op != OP {
         return Ok(None);
     }
@@ -950,6 +964,50 @@ fn stem_of(file: &str) -> Option<&str> {
     [".cmd.json", ".cmd.json.processing", ".result.json"].into_iter().find_map(|s| file.strip_suffix(s))
 }
 
+/// What a listing of the spool gave.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Found {
+    /// The recoveries, oldest first.
+    past: Vec<Past>,
+    /// The command each file that was not read is named after, and why it was
+    /// not. What such a file says is not in `past`.
+    refused: Vec<(String, String)>,
+}
+
+/// The reason of a request of the gateway whose file is not read.
+const NOT_READ: &str = "its file in the spool is not read";
+
+/// The recoveries found, and as a try that did not work each request of this
+/// gateway whose file is there and not read: what it did is not known, and
+/// the limits on tries have to hold all the same. A file that is not read and
+/// is named after any other request counts for nothing. Each is logged once.
+fn with_refused(mem: &mut Memory, found: Found, now: i64) -> Vec<Past> {
+    let Found { mut past, refused } = found;
+    for (name, why) in &refused {
+        if !mem.refused.contains(why) {
+            tracing::warn!(%name, error = %why, "gpu_recover_file_not_read");
+        }
+    }
+    for ask in &mut mem.asks {
+        if !refused.iter().any(|(name, _)| *name == ask.name) {
+            continue;
+        }
+        let at = *ask.refused_at.get_or_insert(now);
+        // Still claimed: it is running.
+        if past.iter().any(|p| p.name == ask.name) {
+            continue;
+        }
+        // Not the reason in the log: it can quote the file, and the reasons
+        // here are searched for the helper's words.
+        let service = Moved { service: OP.into(), outcome: "failed".into(), reason: NOT_READ.into(), down_s: 0 };
+        let done = Outcome { outcome: "failed".into(), reason: NOT_READ.into(), services: vec![service] };
+        past.push(Past { name: ask.name.clone(), at, ours_queued: false, done: Some(done) });
+    }
+    past.sort_by(|a, b| (a.at, &a.name).cmp(&(b.at, &b.name)));
+    mem.refused = refused.into_iter().map(|(_, why)| why).collect();
+    past
+}
+
 /// Why a listing could not be read.
 struct Unread {
     /// A file was gone when its turn came.
@@ -961,12 +1019,19 @@ impl Unread {
     fn new(file: &str, e: &std::io::Error) -> Self {
         Unread { vanished: e.kind() == std::io::ErrorKind::NotFound, why: format!("{file}: {e}") }
     }
+
+    fn of(file: &str, e: spool_read::Unread) -> Self {
+        match e {
+            spool_read::Unread::Absent => Unread { vanished: true, why: format!("{file}: there is none") },
+            spool_read::Unread::Refused(why) => Unread { vanished: false, why },
+        }
+    }
 }
 
-/// The recoveries in the spool whose file was written at or after `from`,
-/// oldest first. `Err` names the file that could not be read: what went before
-/// is then not known.
-async fn read_past(dir: &Path, from: i64, now: i64, cache: &mut SpoolCache) -> Result<Vec<Past>, String> {
+/// The recoveries in the spool whose file was written at or after `from`, and
+/// the files that are not read. `Err` when the spool itself could not be read:
+/// what went before is then not known.
+async fn read_past(dir: &Path, from: i64, now: i64, cache: &mut SpoolCache) -> Result<Found, String> {
     let first = read_listing(dir, from, now, cache).await;
     if matches!(&first, Err(e) if e.vanished) {
         // The helper renamed or removed one meanwhile: the next listing has it.
@@ -975,19 +1040,21 @@ async fn read_past(dir: &Path, from: i64, now: i64, cache: &mut SpoolCache) -> R
     first.map_err(|e| e.why)
 }
 
-async fn read_listing(dir: &Path, from: i64, now: i64, cache: &mut SpoolCache) -> Result<Vec<Past>, Unread> {
+async fn read_listing(dir: &Path, from: i64, now: i64, cache: &mut SpoolCache) -> Result<Found, Unread> {
+    spool_read::listable(dir).map_err(|e| Unread::of("the spool", e))?;
     let mut entries = tokio::fs::read_dir(dir).await.map_err(|e| Unread::new("the spool", &e))?;
     let mut kept = SpoolCache::new();
     let mut out: Vec<Past> = Vec::new();
     let mut claimed: Vec<Past> = Vec::new();
+    let mut refused: Vec<(String, String)> = Vec::new();
     while let Some(e) = entries.next_entry().await.map_err(|e| Unread::new("the spool", &e))? {
         let file = e.file_name().to_string_lossy().into_owned();
-        if stem_of(&file).is_none() {
-            continue;
-        }
+        let Some(stem) = stem_of(&file).map(str::to_string) else { continue };
         let meta = e.metadata().await.map_err(|e| Unread::new(&file, &e))?;
-        // Nothing the helper or a requester writes is anything else.
-        if !meta.is_file() {
+        let result = file.strip_suffix(".result.json").map(str::to_string);
+        // No requester writes anything else. A result's name is the helper's,
+        // and what else has one is refused below.
+        if !meta.is_file() && result.is_none() {
             continue;
         }
         let modified = meta.modified().map_err(|e| Unread::new(&file, &e))?;
@@ -1000,8 +1067,26 @@ async fn read_listing(dir: &Path, from: i64, now: i64, cache: &mut SpoolCache) -
             kept.insert(file, known.clone());
             continue;
         }
-        let raw = crate::host_daemon::read_small(&e.path(), SPOOL_FILE_BYTES).await.map_err(|e| Unread::new(&file, &e))?;
-        let past = past_from(&file, &raw, written).map_err(|e| Unread { vanished: false, why: format!("{file}: {e}") })?;
+        let (spool, name) = (dir.to_path_buf(), file.clone());
+        let read = spool_read::off_thread(move || match result {
+            Some(request) => spool_read::result(&spool, &request),
+            None => spool_read::request(&spool, &name),
+        });
+        let content = match read.await {
+            Ok(content) => content,
+            Err(spool_read::Unread::Refused(why)) => {
+                refused.push((stem, why));
+                continue;
+            }
+            Err(gone) => return Err(Unread::of(&file, gone)),
+        };
+        let past = match past_from(&file, content, written) {
+            Ok(past) => past,
+            Err(e) => {
+                refused.push((stem, format!("{file}: {e}")));
+                continue;
+            }
+        };
         if file.ends_with(".processing") {
             claimed.extend(past);
             continue;
@@ -1017,7 +1102,7 @@ async fn read_listing(dir: &Path, from: i64, now: i64, cache: &mut SpoolCache) -
     out.extend(open);
     out.sort_by(|a, b| (a.at, &a.name).cmp(&(b.at, &b.name)));
     *cache = kept;
-    Ok(out)
+    Ok(Found { past: out, refused })
 }
 
 // ── One look ────────────────────────────────────────────────────────────
@@ -1032,7 +1117,7 @@ trait World: Sync {
     /// The host helper's record; `None` = it does not report.
     async fn facts(&self) -> Option<GpuFacts>;
     /// The recoveries written since `from`; `Err` says why they are not known.
-    async fn past(&self, from: i64, cache: &mut SpoolCache) -> Result<Vec<Past>, String>;
+    async fn past(&self, from: i64, cache: &mut SpoolCache) -> Result<Found, String>;
     /// When the card was last seen lost, as kept across restarts.
     async fn saved_loss(&self) -> Result<i64, String>;
     async fn save_loss(&self, at: i64) -> bool;
@@ -1089,9 +1174,9 @@ async fn take_back<W: World>(w: &W, mem: &mut Memory, past: Option<&[Past]>) {
 /// The results since `from`. A failure is logged once, until it changes.
 async fn read_spool<W: World>(w: &W, mem: &mut Memory, from: i64) -> Option<Vec<Past>> {
     match w.past(from, &mut mem.files).await {
-        Ok(past) => {
+        Ok(found) => {
             mem.unread = None;
-            Some(past)
+            Some(with_refused(mem, found, w.now()))
         }
         Err(why) => {
             if mem.unread.as_ref() != Some(&why) {
@@ -1191,7 +1276,9 @@ async fn look_on<W: World>(w: &W, mem: &mut Memory, set: &GpuRecoveryConfig) -> 
         let asked = w.ask().await;
         mem.not_queued = asked.as_ref().err().cloned();
         mem.asked = asked.ok();
-        next = if mem.asked.is_some() {
+        next = if let Some(name) = mem.asked.clone() {
+            mem.asks.retain(|a| now - a.at <= TOLD_FOR_SECS);
+            mem.asks.push(Asked { name, at: now, refused_at: None });
             tracing::info!(good_readings = card.good, "gpu_recover_asked");
             Next::Wait(Why::Running)
         } else {
@@ -1263,7 +1350,7 @@ impl World for Gateway<'_> {
         crate::host_daemon::gpu_facts().await
     }
 
-    async fn past(&self, from: i64, cache: &mut SpoolCache) -> Result<Vec<Past>, String> {
+    async fn past(&self, from: i64, cache: &mut SpoolCache) -> Result<Found, String> {
         read_past(Path::new(&crate::routes::admin::host_spool_dir()), from, unix_now(), cache).await
     }
 
@@ -1966,27 +2053,16 @@ mod tests {
         assert_eq!((read["failed_tries"].as_i64(), read["last"].is_null()), (Some(0), true), "{read}");
     }
 
-    struct Spool(std::path::PathBuf);
+    use crate::spool_read::TestSpool as Spool;
 
     impl Spool {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("gpu-recover-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Spool(dir)
-        }
-        fn put(&self, name: &str, body: &str) {
-            std::fs::write(self.0.join(name), body).unwrap();
-        }
         async fn read(&self, now: i64, cache: &mut SpoolCache) -> Result<Vec<Past>, String> {
-            let mut past = read_past(&self.0, 0, now, cache).await?;
+            let mut past = self.found(now, cache).await?.past;
             past.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(past)
         }
-    }
-
-    impl Drop for Spool {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+        async fn found(&self, now: i64, cache: &mut SpoolCache) -> Result<Found, String> {
+            read_past(&self.0, 0, now, cache).await
         }
     }
 
@@ -2006,7 +2082,7 @@ mod tests {
         // Claimed, and its result is there.
         s.put("3.cmd.json.processing", r#"{"op":"gpu-recover"}"#);
         s.put("hostd.heartbeat.json", "{");
-        std::fs::create_dir(s.0.join("9.result.json")).unwrap();
+        std::fs::create_dir(s.0.join("9.cmd.json")).unwrap();
         let mut cache = SpoolCache::new();
         let past = s.read(unix_now(), &mut cache).await.expect("readable");
         assert_eq!(past.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "4", "7", "8"]);
@@ -2018,18 +2094,35 @@ mod tests {
         // A claim nobody answered is of a helper that is gone.
         let later = s.read(unix_now() + CLAIM_LIFE_SECS + 1, &mut cache).await.expect("readable");
         assert!(!later.iter().any(|p| p.name == "8"));
-        assert_eq!(read_past(&s.0, unix_now() + 3600, unix_now(), &mut cache).await, Ok(vec![]), "older files are not read");
+        assert_eq!(read_past(&s.0, unix_now() + 3600, unix_now(), &mut cache).await, Ok(Found::default()), "older files are not read");
     }
 
     #[tokio::test]
-    async fn what_cannot_be_read_is_not_an_empty_history() {
+    async fn what_is_not_the_helpers_result_is_said_and_not_counted() {
         let s = Spool::new();
         s.put("1.result.json", RECOVERED);
-        assert!(s.read(unix_now(), &mut SpoolCache::new()).await.is_ok());
-        s.put("2.result.json", "{");
-        let why = s.read(unix_now(), &mut SpoolCache::new()).await.unwrap_err();
-        assert!(why.starts_with("2.result.json: "), "the log names the file: {why}");
-        assert!(read_past(&s.0.join("absent"), 0, unix_now(), &mut SpoolCache::new()).await.is_err());
+        s.link("2.result.json", RECOVERED);
+        std::fs::create_dir(s.0.join("3.result.json")).unwrap();
+        s.put("4.result.json", r#"{"op":"gpu-recover","status":"done","request":"5"}"#);
+        s.put("5.result.json", "{");
+        s.put("6.result.json", r#"{"op":"gpu-recover","status":7}"#);
+        let mut found = s.found(unix_now(), &mut SpoolCache::new()).await.expect("the others are read");
+        assert_eq!(found.past.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["1"]);
+        found.refused.sort();
+        let said = ["is a link", "is not a regular file", "is the result of another request", "is not JSON", "invalid type"];
+        assert_eq!(found.refused.len(), said.len(), "{:?}", found.refused);
+        for (i, ((name, why), want)) in found.refused.iter().zip(said).enumerate() {
+            assert_eq!(*name, (i + 2).to_string());
+            assert!(why.contains(&format!("{name}.result.json")) && why.contains(want), "the log names the file: {why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spool_that_cannot_be_read_is_not_an_empty_history() {
+        let (real, outer) = (Spool::new(), Spool::new());
+        assert!(read_past(&outer.0.join("absent"), 0, unix_now(), &mut SpoolCache::new()).await.is_err());
+        std::os::unix::fs::symlink(&real.0, outer.0.join("spool")).unwrap();
+        assert!(read_past(&outer.0.join("spool"), 0, unix_now(), &mut SpoolCache::new()).await.is_err());
     }
 
     #[tokio::test]
@@ -2053,7 +2146,7 @@ mod tests {
         let long = "x".repeat(5000);
         let raw = json!({"op": OP, "status": "failed", "gpu_recover": {"outcome": "failed", "reason": long,
             "services": [{"service": EMBEDDER, "outcome": "failed", "reason": long}]}});
-        let o = past_from("1.result.json", raw.to_string().as_bytes(), 1).unwrap().unwrap().done.unwrap();
+        let o = past_from("1.result.json", raw, 1).unwrap().unwrap().done.unwrap();
         assert_eq!((o.reason.len(), o.services[0].reason.len()), (REASON_BYTES, REASON_BYTES));
     }
 
@@ -2067,6 +2160,8 @@ mod tests {
         card: CardSeen,
         facts: Option<GpuFacts>,
         past: Mutex<Vec<Past>>,
+        /// The files that are not read: the command's name, and why.
+        refused: Mutex<Vec<(String, String)>>,
         unreadable: bool,
         /// The spool cannot be written.
         denied: bool,
@@ -2095,11 +2190,12 @@ mod tests {
         async fn facts(&self) -> Option<GpuFacts> {
             self.facts.clone()
         }
-        async fn past(&self, from: i64, _cache: &mut SpoolCache) -> Result<Vec<Past>, String> {
+        async fn past(&self, from: i64, _cache: &mut SpoolCache) -> Result<Found, String> {
             if self.unreadable {
-                return Err("1.result.json: unreadable".into());
+                return Err("the spool: unreadable".into());
             }
-            Ok(self.past.lock().unwrap().iter().filter(|p| p.at >= from).cloned().collect())
+            let past = self.past.lock().unwrap().iter().filter(|p| p.at >= from).cloned().collect();
+            Ok(Found { past, refused: self.refused.lock().unwrap().clone() })
         }
         async fn saved_loss(&self) -> Result<i64, String> {
             if self.no_redis {
@@ -2134,8 +2230,9 @@ mod tests {
             if self.denied {
                 return Err("Permission denied".into());
             }
-            self.past.lock().unwrap().push(Past { name: "asked".into(), at: self.now, ours_queued: true, done: None });
-            Ok("asked".into())
+            let name = format!("asked-{}", self.now);
+            self.past.lock().unwrap().push(Past { name: name.clone(), at: self.now, ours_queued: true, done: None });
+            Ok(name)
         }
         async fn withdraw(&self, name: &str) -> bool {
             if !self.claimed {
@@ -2265,6 +2362,44 @@ mod tests {
         }
         assert_eq!(asked, 6, "twice the limit, in about 20 hours");
         assert!(w.told(|s| matches!(s, Say::GaveUp { tries: 6, day: true, .. })));
+    }
+
+    /// A file that is not read and that no request of the gateway is named
+    /// after holds nothing back.
+    #[tokio::test]
+    async fn a_file_of_someone_else_that_is_not_read_does_not_stop_the_move() {
+        let (w, mut m) = (Fake { card: good(T0), ..Fake::new() }, Memory::default());
+        w.refused.lock().unwrap().push(("theirs".into(), "theirs.result.json is a link".into()));
+        let v = look_on(&w, &mut m, &set()).await;
+        assert_eq!((&v["state"], w.queued()), (&json!("running"), 1), "{v}");
+        assert_eq!(v["failed_tries"], 0);
+        assert_eq!(m.refused, ["theirs.result.json is a link"], "said");
+    }
+
+    /// The helper answers each request and no answer is read: the limit holds.
+    #[tokio::test]
+    async fn a_request_whose_result_is_not_read_counts_as_a_try() {
+        for (each_lost, most) in [(false, 3), (true, 6)] {
+            let (mut w, mut m) = (Fake::new(), Memory::default());
+            let mut asked = 0;
+            // Less than a day.
+            for _ in 0..500 {
+                for _ in 0..4 {
+                    w.beat(&mut m, Card::Good).await;
+                }
+                if w.queued() == 1 {
+                    asked += 1;
+                    let ours = w.past.lock().unwrap().remove(0);
+                    w.refused.lock().unwrap().push((ours.name, format!("it says {UNCHANGED}")));
+                }
+                w.beat(&mut m, if each_lost { Card::Lost } else { Card::Good }).await;
+            }
+            assert_eq!(asked, most, "the card lost each time: {each_lost}");
+            let day = each_lost;
+            assert!(w.told(|s| matches!(s, Say::GaveUp { day: d, last, .. } if *d == day && last.reason == NOT_READ)));
+        }
+        let last = Outcome { outcome: "failed".into(), reason: NOT_READ.into(), services: vec![] };
+        assert!(not_moved_alert(3, false, &last).summary.contains("is not read, so what the last one did is not known"));
     }
 
     #[tokio::test]
@@ -2429,7 +2564,7 @@ mod tests {
         assert!(look.contains("timeout(LOOK_LIMIT, look_on("), "{look}");
         assert!(include_str!("main.rs").contains("gpu_recover::spawn(state.clone());"));
         let admin = crate::test_src::own_code(include_str!("routes/admin.rs"));
-        assert!(crate::test_src::fn_body(&admin, "async fn mesh_operations(").contains("\"gpu_recovery\": crate::gpu_recover::status()"));
+        assert!(crate::test_src::fn_body(&admin, "async fn mesh_operations(").contains("all[\"gpu_recovery\"] = crate::gpu_recover::status();"));
     }
 
     /// Every way the gateway sends a chat to a node or to the embedder's door

@@ -43,7 +43,7 @@ def test_the_swap_op_name_stays_advertised_for_the_applier() -> None:
     that (v0.2.101 included), so dropping the NAME from the op table would
     make the old applier revert the new hostd. The name stays; its op refuses."""
     applier = (ROOT / "scripts/noo-apply.sh").read_text()
-    assert re.search(r"grep -q 'swap-agent' \"\$HB\"", applier), (
+    assert re.search(r'"\$HOSTD" status --spool "\$\{HB%/\*\}" [^|]*\| grep -q \'swap-agent\'', applier), (
         "the applier no longer keys its hostd check on swap-agent — if that is deliberate, "
         "this test (and the op-table entry kept for it) can go"
     )

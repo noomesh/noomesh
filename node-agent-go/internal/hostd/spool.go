@@ -53,7 +53,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -332,18 +331,35 @@ func WriteCommand(spool, name string, c Command) error {
 }
 
 // ReadResult loads the result the daemon wrote for a command name, if it has
-// finished. os.IsNotExist(err) means "still pending".
+// finished, by the rule of spool_answer.go. os.IsNotExist(err) means "still
+// pending"; any other error says why the file there is not taken.
+//
+// A result that names another request is not taken. One without a name is from
+// a daemon of an earlier release, which a roll can still have running, and is.
 func ReadResult(spool, name string) (*Result, error) {
-	b, err := os.ReadFile(filepath.Join(spool, name+resultSuffix))
+	b, err := readAnswer(spool, name+resultSuffix)
 	if err != nil {
 		return nil, err
 	}
-	var r Result
+	var r struct {
+		Result
+		Request json.RawMessage `json:"request"`
+	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, fmt.Errorf("result unreadable: %w", err)
 	}
-	return &r, nil
+	if r.Request != nil {
+		var of string
+		if err := json.Unmarshal(r.Request, &of); err != nil || of != name {
+			return nil, fmt.Errorf("%s %w", filepath.Join(spool, name+resultSuffix), errOtherRequest)
+		}
+		r.Result.Request = of
+	}
+	return &r.Result, nil
 }
+
+// errOtherRequest is ReadResult's answer to a result that names another request.
+var errOtherRequest = errors.New("is the result of another request")
 
 // WriteResult records the outcome of a command for the caller to poll.
 func WriteResult(spool, name string, r Result) error {
@@ -356,13 +372,15 @@ func WriteResult(spool, name string, r Result) error {
 	return writeJSONAtomic(filepath.Join(spool, name+resultSuffix), r)
 }
 
-// ReadHeartbeat loads and freshness-checks the daemon heartbeat.
+// ReadHeartbeat loads the daemon heartbeat, by the rule of spool_answer.go.
+// os.IsNotExist(err) means that there is none; any other error says why the
+// file there is not read, and nothing about whether the daemon runs.
 //
 // Exposed so the gateway side (and `noo-hostd status`) share ONE definition of
 // "is the host daemon alive", rather than each growing its own staleness
 // constant that drifts from the publish interval.
 func ReadHeartbeat(spool string) (*Heartbeat, error) {
-	b, err := os.ReadFile(filepath.Join(spool, HeartbeatFile))
+	b, err := readAnswer(spool, HeartbeatFile)
 	if err != nil {
 		return nil, err
 	}

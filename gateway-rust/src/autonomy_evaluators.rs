@@ -1004,77 +1004,60 @@ async fn queue_disk_reclaim(state: &AppState, watermark: f64, dry_run: bool, cac
     // Poll briefly for the watcher's result file (prunes usually finish in
     // seconds). Timing out is fine — the result lands in the spool dir and
     // the next breach's alert re-surfaces the state.
-    let cmd_path = std::path::Path::new(&path);
-    let Some(stem) = cmd_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_suffix(".cmd.json"))
-    else {
+    let Some((spool, name)) = crate::spool_read::request_of(&path) else {
         tracing::warn!(path = %path, "autonomy.disk_reclaim.unexpected_spool_filename");
         return;
     };
-    let result_path = cmd_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(format!("{stem}.result.json"));
-
-    for _ in 0..12 {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        if !result_path.exists() {
-            continue;
-        }
-        let (ok, report) = match std::fs::read_to_string(&result_path)
-            .ok()
-            .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
-        {
-            Some(v) => (
-                v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false),
-                v.get("stderr")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("(no detail)")
-                    .to_string(),
-            ),
-            None => (false, format!("result file unreadable: {}", result_path.display())),
-        };
-        let header = if dry_run {
-            "💾 Disk reclaim DRY RUN (nothing removed — set `dry_run: false` \
-             on the disk_watermark location to act)"
-        } else if ok {
-            "💾 Disk reclaim completed"
-        } else {
-            "💾❗ Disk reclaim FAILED"
-        };
-        // The host's report (prune output, stderr) is evidence for the log;
-        // the channel gets the verdict.
-        crate::operator_alert::send_operator_alert_with(
-            state,
-            crate::operator_alert::OperatorAlert::new(
-                "autonomy.disk_reclaim",
-                "docker",
-                format!("{header}."),
-            )
-            .detail(report)
-            .investigate("noo autonomy audit"),
-            0, // outcome of an explicit action — always report
-        )
-        .await;
-        return;
-    }
+    let result = crate::spool_read::wait_result(&spool, &name, 12, std::time::Duration::from_secs(5)).await;
+    // The outcome of an explicit action: always report.
     crate::operator_alert::send_operator_alert_with(
         state,
-        crate::operator_alert::OperatorAlert::new(
-            "autonomy.disk_reclaim",
-            "docker",
+        reclaim_alert(result, dry_run, &spool.join(format!("{name}.result.json"))),
+        0,
+    )
+    .await;
+}
+
+/// The report of a queued reclaim, for what was found at `result_path`.
+fn reclaim_alert(
+    result: Result<serde_json::Value, crate::spool_read::Unread>,
+    dry_run: bool,
+    result_path: &std::path::Path,
+) -> crate::operator_alert::OperatorAlert {
+    use crate::spool_read::Unread;
+    let (summary, detail, look) = match result {
+        Ok(v) => {
+            let header = if dry_run {
+                "💾 Disk reclaim DRY RUN (nothing removed — set `dry_run: false` \
+                 on the disk_watermark location to act)"
+            } else if v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false) {
+                "💾 Disk reclaim completed"
+            } else {
+                "💾❗ Disk reclaim FAILED"
+            };
+            // The host's report (prune output, stderr) is evidence for the log;
+            // the channel gets the verdict.
+            let report = v.get("stderr").and_then(|s| s.as_str()).unwrap_or("(no detail)").to_string();
+            (format!("{header}."), report, "noo autonomy audit")
+        }
+        Err(Unread::Refused(why)) => (
+            format!(
+                "💾❗ Disk reclaim queued host-side (dry_run={dry_run}); its result is not \
+                 read, so the outcome is not known."
+            ),
+            why,
+            "noo logs search --name noo-hostd --since 1h",
+        ),
+        Err(Unread::Absent) => (
             format!(
                 "💾 Disk reclaim queued host-side (dry_run={dry_run}); no result \
                  after 60s — the host daemon's result and watcher log say why."
             ),
-        )
-        .detail(format!("result_path={}", result_path.display()))
-        .investigate("noo logs search --name noo-hostd --since 1h"),
-        0,
-    )
-    .await;
+            format!("result_path={}", result_path.display()),
+            "noo logs search --name noo-hostd --since 1h",
+        ),
+    };
+    crate::operator_alert::OperatorAlert::new("autonomy.disk_reclaim", "docker", summary).detail(detail).investigate(look)
 }
 
 /// failed_auth_spike — fire when more than 10 auth failures in the last
@@ -3330,6 +3313,22 @@ fn gpu_watchdog_faults(body: &serde_json::Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::confirm_drift;
+
+    /// A reclaim whose result is not read did not fail, and did not end in
+    /// silence either: the report says that the outcome is not known, and why.
+    #[test]
+    fn a_reclaims_result_that_is_not_read_is_said() {
+        use crate::spool_read::Unread;
+        let p = std::path::Path::new("/spool/1-a.result.json");
+        let a = super::reclaim_alert(Err(Unread::Refused("x is a link".into())), false, p);
+        assert!(a.summary.contains("its result is not read"), "{}", a.summary);
+        assert_eq!(a.detail, "x is a link");
+        let a = super::reclaim_alert(Err(Unread::Absent), false, p);
+        assert!(a.summary.contains("no result after 60s"), "{}", a.summary);
+        let v = serde_json::json!({"ok": true, "stderr": "freed 1 GB"});
+        let a = super::reclaim_alert(Ok(v), false, p);
+        assert_eq!((a.summary.as_str(), a.detail.as_str()), ("💾 Disk reclaim completed.", "freed 1 GB"));
+    }
 
     /// The controller ladder names the keep file only when the CLI wrote one,
     /// and only as the token hostd resolves on its own side of the mount.

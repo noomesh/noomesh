@@ -131,6 +131,7 @@ mod google_auth;
 mod connections;
 mod integrations;
 mod host_daemon;
+mod spool_read;
 mod door_limits;
 mod door_signin;
 mod mcp_external;

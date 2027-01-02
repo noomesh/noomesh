@@ -98,6 +98,9 @@ func HostServiceLogs(ctx context.Context, name string, tail int) (lines []string
 // service has been quiet.
 func logsViaHostd(ctx context.Context, unit string, tail int) (string, error) {
 	hb, err := hostd.ReadHeartbeat(hostd.WorkerSpoolDir)
+	if err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("the heartbeat of the node's privileged helper (noo-hostd) is not read, so its journal cannot be read: %w", err)
+	}
 	if err != nil {
 		return "", fmt.Errorf("the node's privileged helper (noo-hostd) is not running, so its journal cannot be read: %w", err)
 	}

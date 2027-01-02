@@ -195,6 +195,10 @@ func (r *Reclaimer) check(now time.Time) {
 		return
 	}
 	hb, err := hostd.ReadHeartbeat(r.spool)
+	if err != nil && !os.IsNotExist(err) {
+		r.status = "over watermark, but hostd's heartbeat is not read: " + err.Error()
+		return
+	}
 	if err != nil {
 		// The controller host runs hostd in controller mode, whose own
 		// ladder (queued by the gateway) already covers this disk.
@@ -228,6 +232,16 @@ func (r *Reclaimer) collect(now time.Time) (pending bool) {
 		return false
 	}
 	res, err := hostd.ReadResult(r.spool, r.pending)
+	if err != nil && !os.IsNotExist(err) {
+		// What the run did is not known. The file stays, and the next run has
+		// another name.
+		r.last = map[string]any{"finished": now.UTC().Format(time.RFC3339), "ok": false,
+			"report": "the result is not read: " + err.Error()}
+		r.pending = ""
+		r.status = "the last reclaim's result is not read — see last_result"
+		slog.Warn("diskreclaim.result_not_read", "error", err)
+		return false
+	}
 	if err != nil {
 		r.status = "reclaim queued, waiting for hostd"
 		return true

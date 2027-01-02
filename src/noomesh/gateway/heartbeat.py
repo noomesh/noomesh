@@ -2850,7 +2850,8 @@ class HeartbeatActionExecutor:
         if not leaf_expiring:
             return f"Cert auto-rotate: no leaf certificates expiring within {warn_days} days."
 
-        from . import host_spool
+        from . import host_spool, spool_read
+        from ..config import resolve_config_path
 
         path = host_spool.write_command(
             "rotate", "pki", requested_by="cert_auto_rotate"
@@ -2879,16 +2880,23 @@ class HeartbeatActionExecutor:
         name = os.path.basename(path).removesuffix(".cmd.json")
         result_path = os.path.join(os.path.dirname(path), f"{name}.result.json")
         wait_seconds = int(task.config.get("result_wait_seconds", 40))
+        config = resolve_config_path(None)
+        refused = None
         for _ in range(max(0, wait_seconds // 5)):
             await asyncio.sleep(5)
-            if os.path.exists(result_path):
-                try:
-                    with open(result_path, encoding="utf-8") as fh:
-                        result = json.loads(fh.read())
-                    lines.append(f"  Host-side result: {json.dumps(result)}")
-                except (OSError, ValueError):
-                    lines.append(f"  Host-side result file unreadable: {result_path}")
-                return "\n".join(lines)
+            try:
+                result = spool_read.read_result(os.path.dirname(path), name, config=config)
+            except FileNotFoundError:
+                refused = None
+                continue
+            except spool_read.Refused as e:
+                refused = str(e)
+                continue
+            lines.append(f"  Host-side result: {json.dumps(result)}")
+            return "\n".join(lines)
+        if refused:
+            lines.append(f"  Host-side result is not read: {refused}")
+            return "\n".join(lines)
 
         lines.append(
             "  Rotation running host-side; result will land at "

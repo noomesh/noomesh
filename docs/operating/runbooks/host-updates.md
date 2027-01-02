@@ -317,8 +317,15 @@ again when the first of them is a day old, or the host restarts. An answer that
 changed nothing is not a try: after `busy` it asks again in 1, 5 and then every
 15 minutes, after `still_lost` in 15, 30 and then every 60. The tries are read
 from the results in `.noo-host-spool`, and the time of the last loss is kept in
-Redis, so a gateway restart does not begin the count again. When the results
-cannot be read, it does not ask.
+Redis, so a gateway restart does not begin the count again. When the spool
+itself cannot be read, it does not ask, and the gateway's log says why
+(`gpu_recover_spool_unreadable`). A single file that is not read
+([which files it reads](backup-restore-secrets.md#is-not-read-with-a-file-of-the-spool))
+is named in the log with the reason (`gpu_recover_file_not_read`) and left out,
+and the recovery goes on with the results that are read. When that file is the
+answer to a request of the gateway's own, the request counts as a try that did
+not work, so the limits above hold; this count alone is kept in memory and
+begins again when the gateway restarts.
 
 After a move it asks the embedder for an embedding and alerts when none comes
 within 5 minutes. When a move has not ended after 10 minutes, or left the

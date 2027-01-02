@@ -151,6 +151,48 @@ func TestReclaimerExplainsWhyItCannotAct(t *testing.T) {
 	}
 }
 
+// linked puts text beside name in spool, and a link to it at name.
+func linked(t *testing.T, spool, name, text string) {
+	t.Helper()
+	p := filepath.Join(spool, name)
+	if err := os.WriteFile(p+".elsewhere", []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(p+".elsewhere", p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A heartbeat that is not read is said, and not taken for a missing one.
+func TestReclaimerSaysThatTheHeartbeatIsNotRead(t *testing.T) {
+	spool := t.TempDir()
+	linked(t, spool, hostd.HeartbeatFile, "{}")
+	r := New(spool)
+	r.disks = func() []hardware.DiskUsage { return disks(95) }
+	r.SetPolicy(&Policy{Enabled: true, Watermark: 85})
+	r.check(time.Now())
+	if s := r.State()["status"].(string); !strings.Contains(s, "heartbeat is not read") || !strings.Contains(s, "is a link") {
+		t.Errorf("status = %q", s)
+	}
+}
+
+// A result that is not read ends the wait: what the run did is not known, and
+// the next one has another name.
+func TestReclaimerSaysThatTheResultIsNotRead(t *testing.T) {
+	spool := t.TempDir()
+	linked(t, spool, "disk-reclaim-1.result.json", `{"ok": true}`)
+	r := New(spool)
+	r.pending = "disk-reclaim-1"
+	r.mu.Lock()
+	pending := r.collect(time.Now())
+	r.mu.Unlock()
+	st := r.State()
+	last, _ := st["last_result"].(map[string]any)
+	if pending || last == nil || last["ok"] != false || !strings.Contains(last["report"].(string), "the result is not read: ") {
+		t.Errorf("pending %v, state %v", pending, st)
+	}
+}
+
 // v0.2.88 rehearsal: hostd failed the run within seconds, but /health said
 // "reclaim queued" until the next 15-minute check. The poll path collects it,
 // and a failure is what the status says.

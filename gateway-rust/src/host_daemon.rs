@@ -28,6 +28,8 @@
 
 use serde::Deserialize;
 
+use crate::spool_read::{self, Unread};
+
 /// Heartbeat schema — mirrors `hostd.Heartbeat` in Go (and the `jq -n`
 /// object the retired bash watcher wrote). Unknown fields are ignored so a newer
 /// daemon can add one without breaking an older gateway.
@@ -113,13 +115,38 @@ fn spool_dir() -> String {
 /// watchdog's whole reason for existing is that Postgres is down; a liveness
 /// check that touched the database would be dead exactly when it is needed.
 pub async fn probe(op: &str) -> DaemonStatus {
-    let path = std::path::Path::new(&spool_dir()).join("hostd.heartbeat.json");
-    let raw = match tokio::fs::read(&path).await {
+    status_of(beat_of(spool_dir().into()).await, op)
+}
+
+/// The heartbeat in `spool`, by the gateway's rule for a file of noo-hostd.
+async fn beat_of(spool: std::path::PathBuf) -> Result<Vec<u8>, Unread> {
+    spool_read::off_thread(move || spool_read::heartbeat(&spool)).await
+}
+
+/// Why the heartbeat was not read the last time a fact was looked up in it.
+static BEAT_REFUSED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// [`beat_of`] the gateway's spool, for callers that have no place to say why
+/// there is none: a refused one is logged, once until that changes.
+async fn beat() -> Option<Vec<u8>> {
+    let (raw, why) = match beat_of(spool_dir().into()).await {
+        Ok(raw) => (Some(raw), None),
+        Err(Unread::Absent) => (None, None),
+        Err(Unread::Refused(why)) => (None, Some(why)),
+    };
+    if crate::routes::admin::note_spool_failure(&BEAT_REFUSED, why.clone()) {
+        tracing::warn!(error = ?why, "host_heartbeat_not_read");
+    }
+    raw
+}
+
+fn status_of(beat: Result<Vec<u8>, Unread>, op: &str) -> DaemonStatus {
+    let raw = match beat {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DaemonStatus::Absent,
-        Err(e) => {
+        Err(Unread::Absent) => return DaemonStatus::Absent,
+        Err(Unread::Refused(why)) => {
             return DaemonStatus::Unknown {
-                reason: format!("cannot read {}: {e}", path.display()),
+                reason: format!("its heartbeat is not read: {why}"),
             }
         }
     };
@@ -179,8 +206,7 @@ pub fn newest_backup_from(raw: &[u8]) -> Option<chrono::DateTime<chrono::Utc>> {
 
 /// [`newest_backup_from`] over the spool's heartbeat file.
 pub async fn newest_backup() -> Option<chrono::DateTime<chrono::Utc>> {
-    let path = std::path::Path::new(&spool_dir()).join("hostd.heartbeat.json");
-    newest_backup_from(&tokio::fs::read(&path).await.ok()?)
+    newest_backup_from(&beat().await?)
 }
 
 /// One service the launcher left without the GPU (`gpu_degraded` in the
@@ -229,34 +255,7 @@ pub fn gpu_facts_from(raw: &[u8], now: chrono::DateTime<chrono::Utc>) -> Option<
 
 /// [`gpu_facts_from`] over the spool's heartbeat file.
 pub async fn gpu_facts() -> Option<GpuFacts> {
-    let path = std::path::Path::new(&spool_dir()).join("hostd.heartbeat.json");
-    gpu_facts_from(&read_small(&path, HEARTBEAT_BYTES).await.ok()?, chrono::Utc::now())
-}
-
-/// Larger than any heartbeat the daemon writes.
-const HEARTBEAT_BYTES: u64 = 1024 * 1024;
-
-/// Read a file of the spool, where a person can put anything: a regular file
-/// of at most `cap` bytes. A link is not followed, and a FIFO is refused
-/// instead of waited for.
-pub async fn read_small(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::other("not a regular file"));
-        }
-        let mut out = Vec::new();
-        file.take(cap + 1).read_to_end(&mut out)?;
-        if out.len() as u64 > cap {
-            return Err(std::io::Error::other("larger than expected"));
-        }
-        Ok(out)
-    })
-    .await
-    .map_err(std::io::Error::other)?
+    gpu_facts_from(&beat().await?, chrono::Utc::now())
 }
 
 #[cfg(test)]
@@ -264,22 +263,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn only_a_small_regular_file_is_read() {
-        let dir = std::env::temp_dir().join(format!("read-small-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("file");
-        std::fs::write(&file, "12345").unwrap();
-        assert_eq!(read_small(&file, 5).await.unwrap(), b"12345");
-        assert!(read_small(&file, 4).await.is_err(), "too large");
-        assert!(read_small(&dir, 5).await.is_err(), "a directory");
-        std::os::unix::fs::symlink(&file, dir.join("link")).unwrap();
-        assert!(read_small(&dir.join("link"), 5).await.is_err(), "a link");
-        let fifo = std::ffi::CString::new(dir.join("fifo").to_str().unwrap()).unwrap();
-        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read_small(&dir.join("fifo"), 5)).await;
-        assert!(read.expect("a FIFO must not be waited for").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+    async fn a_heartbeat_that_is_not_read_is_neither_ready_nor_absent() {
+        let s = crate::spool_read::TestSpool::new();
+        let beat = format!(r#"{{"ts":"{}","interval_secs":15,"ops":["backup"],"version":"1"}}"#, now().to_rfc3339());
+        assert_eq!(status_of(beat_of(s.0.clone()).await, "backup"), DaemonStatus::Absent);
+        s.put("hostd.heartbeat.json", &beat);
+        assert!(status_of(beat_of(s.0.clone()).await, "backup").will_run());
+        std::fs::remove_file(s.0.join("hostd.heartbeat.json")).unwrap();
+        s.link("hostd.heartbeat.json", &beat);
+        let said = status_of(beat_of(s.0.clone()).await, "backup").remediation("backup");
+        assert!(said.contains("its heartbeat is not read: ") && said.contains("is a link"), "{said}");
+    }
+
+    /// Every lookup in the heartbeat goes through the one read.
+    #[test]
+    fn nothing_here_opens_a_file_itself() {
+        let src = crate::test_src::own_code(include_str!("host_daemon.rs"));
+        assert!(!src.contains("fs::"), "read a file of the spool through spool_read");
+        assert_eq!(src.matches("beat().await?").count(), 2, "newest_backup and gpu_facts");
     }
 
     #[test]
