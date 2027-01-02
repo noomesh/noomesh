@@ -257,6 +257,7 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     if !check_only {
         crate::env_reading::refuse_if_it_differs(g);
         crate::folder_preflight::refuse_if_an_entry_is_refused(g);
+        crate::folder_preflight::warn_of_folders_outside_the_list();
     }
 
     // Stage 2: we ARE the freshly-installed binary; run the stack/node

@@ -59,6 +59,7 @@ pub mod tailnet_policy;
 pub(crate) mod tailnet_merge;
 pub mod enroll;
 pub mod config;
+pub mod folders;
 pub mod launch_render;
 pub mod bind_sources;
 pub mod grafana_door;
@@ -171,6 +172,7 @@ pub use node_workloads::{node_workloads_approve, node_workloads_list, node_workl
 pub use node_mcp_secret::{node_mcp_secret_list, node_mcp_secret_set, node_mcp_secret_unset};
 pub use node_workloads::{node_workloads_controller_allow, node_workloads_controller_deny, node_workloads_controller_status};
 pub use config::{config_export_effective, config_get, config_launch_check, config_launch_render, config_set, config_show};
+pub use folders::{folders_allow, folders_list, folders_remove, folders_review};
 pub use graph::{graph_clusters_audit, graph_detail, graph_entity_cleanup, graph_prune_restore, graph_navigate, graph_neighbors, graph_recluster, graph_search, graph_stats};
 pub mod ops;
 pub use ops::{ops_cancel, ops_list, ops_show, ops_types};

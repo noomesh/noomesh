@@ -85,6 +85,7 @@ alike:
 | `watched_folders.enabled`, `watched_folders.folders` | folders the file tools may read, and write where `writable` is set |
 | `security.high_risk_tools`, `security.medium_risk_tools` | what the worker's tool risk classifier reads |
 | [`compose_env`](#compose_env--values-compose-interpolates), every key | what the stack's compose files are given |
+| [`allowed_folders`](#allowed_folders--the-folders-the-mesh-may-use), the whole list | the folders the mesh may use |
 
 A value that replaces one of these sections as a whole, `null` included, is a
 write of the settings listed for it.
@@ -96,7 +97,7 @@ One such setting in a `PUT /api/settings` body refuses the whole body. A
 `/api/v1/settings/user-dirs`, by a person; a `writable` one by an admin person.
 
 The body of either route is a JSON object; anything else is refused `400` and
-nothing is written.
+nothing is written. `PUT /api/config/allowed_folders` takes a list instead.
 
 ### The gateway has to be able to write the file
 
@@ -642,6 +643,64 @@ folder added or removed through `/api/v1/settings/user-dirs` leaves a
 `config_update` audit record (resource `config:watched_folders`) with who did
 it, the `host`, the `mount` and whether it is `writable`. An entry that does not
 follow the rule can be removed there.
+
+### `allowed_folders` — the folders the mesh may use
+
+One list of folders of the controller. A folder in use that is not on it is
+still mounted and used, with a warning; it stops being used in the next release.
+
+```yaml
+allowed_folders:
+  - {name: notes, path: /srv/notes}
+  - {name: ai-workspace, path: /var/lib/noo/ai-workspace, write: true}
+```
+
+| Field | Rule |
+|---|---|
+| `name` | letters, digits, `.`, `_` and `-`; each entry has its own |
+| `path` | a folder of the controller, as the rule below says; the folders inside it are covered with it |
+| `write` | `true` when an agent may write there without asking each time; `false` when left out |
+
+A `path` follows the rule for a `host` [above](#the-rule-for-a-folder-entry),
+and is none of these, for reading or for writing:
+
+- the whole filesystem, a system folder (`/etc`, `/usr`, `/var`, `/tmp`, …), or
+  a hidden folder or one inside it;
+- a whole home folder, the folder that holds them, or a whole Windows drive
+  (`/mnt/c`): list the folders inside it;
+- a network path: mount the share, and list the folder it is mounted at;
+- a folder that is, holds or is inside one the product keeps for itself: the
+  install, the state and service folders, the certificates, the backups, the
+  secret store's key and Docker's data. Another folder under the data root, such
+  as `ai-workspace`, is fine, and the data root itself is not.
+
+`noo folders allow` follows symbolic links and lists the folder they lead to.
+It checks all of the above on the controller's disk. The gateway sees only
+what is mounted into it, so a write through the API is checked by the text of
+the path; the next start and `noo cluster verify` check the rest.
+
+`noo folders list`, `allow`, `remove` and `review` read and change the list
+([recipes](../cli/stack-and-data.md#choose-the-folders-the-mesh-may-use)). A new
+install starts with `ai-workspace` under the data root, for writing. An existing
+install has no list until you add to it.
+
+What is compared with the list: the `host` of each `watched_folders.folders`
+entry and of `workspace`, when the section is enabled. A container path in
+`tools.allowed_paths` or `watched_folders.folders` with no folder mounted there
+has a warning of its own, as the list holds folders of the machine. The output
+folders of scheduled tasks are not compared.
+
+| Where the warning is | When |
+|---|---|
+| `noo stack start` | once, each start |
+| `noo upgrade` | before the release pin moves; the upgrade goes on |
+| `noo cluster verify` | the `allowed folders` row, WARN |
+| `PUT /api/config/{section}`, `PUT /api/settings`, `POST /api/v1/settings/user-dirs` | the answer's `warnings`, for the folders the write is about; the write is stored |
+
+The warning names the folder and the command that adds it, or why it cannot be
+added. An entry that does not follow the rule is refused `422` by the two `PUT`
+routes. In a file edited by hand it is a warning, and the list counts for
+nothing until the entry is corrected.
 
 ### `tools` — the Python tool registry, plus `allowed_paths`
 

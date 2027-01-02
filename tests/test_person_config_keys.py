@@ -19,6 +19,7 @@ SETTINGS = ROOT / "gateway-rust/src/routes/settings.rs"
 LOCAL_FILES = ROOT / "gateway-rust/src/local_files.rs"
 GATEWAY_CONFIG = ROOT / "gateway-rust/src/config.rs"
 LAUNCH_RENDER = ROOT / "noo-cli/src/commands/launch_render.rs"
+FOLDER_ENTRY = ROOT / "gateway-rust/src/folder_entry.rs"
 CONFIG = ROOT / "src/noomesh/config.py"
 WORKER_POOL = ROOT / "src/noomesh/gateway/worker_pool.py"
 
@@ -76,6 +77,14 @@ class PersonConfigKeys(unittest.TestCase):
             read = set(re.findall(rf'\b{var}\.get\("(\w+)"\)', body))
             self.assertTrue(read, section)
             self.assertLessEqual(read, listed[section], section)
+
+    def test_the_list_of_allowed_folders_is_a_persons_section(self) -> None:
+        """The list is a whole section, so it is in the lists of sections."""
+        read = re.findall(r'config\.get\("(\w+)"\)', between(FOLDER_ENTRY, "fn listed_folders(", "\n}\n"))
+        self.assertEqual(read, ["allowed_folders"])
+        for name in ("PERSON_CONFIG_SECTIONS", "GATED_CONFIG_SECTIONS"):
+            listed = between(SETTINGS, f"const {name}: &[&str] =", "];")
+            self.assertIn('"allowed_folders"', listed, name)
 
 
 if __name__ == "__main__":

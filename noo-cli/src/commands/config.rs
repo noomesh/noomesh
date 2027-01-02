@@ -181,6 +181,9 @@ pub fn config_set(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     }
     let msg = resp["message"].as_str().map(str::to_string);
     ui::done(&msg.unwrap_or_else(|| format!("updated {section}")));
+    for warning in resp["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
+        ui::warned(warning);
+    }
     ui::guide(&[
         (&format!("noo config get {section}"), "the section as the gateway now holds it"),
         ("noo config export-effective", "the whole effective config, for the record"),

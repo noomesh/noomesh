@@ -354,7 +354,7 @@ EOF
 # regen_compose_override — regenerate docker-compose.override.yml from the
 # `watched_folders:`/`workspace:` sections of ./noomesh.yaml.
 #
-# Moved out of noomesh-start.sh (unchanged in behaviour) so it can be
+# Moved out of noomesh-start.sh so it can be
 # called from a test with a fake `noo` on NOO_CLI_BIN, without sourcing
 # the whole launcher script (arg parsing, compose-file assembly, the
 # add-on block…). noomesh-start.sh sources this file before calling it;
@@ -372,8 +372,10 @@ EOF
 # entry against the folder rule and quotes each mount. Its answers:
 #
 #   0     the text. It goes to a temp file first and is moved into place, so
-#         a failure never truncates the file that is there.
-#   65    an entry does not follow the folder rule. Its sentence is printed
+#         a failure never truncates the file that is there. What it says on
+#         stderr is passed on: a folder in use that is not in
+#         allowed_folders. The start goes on.
+#   65   an entry does not follow the folder rule. Its sentence is printed
 #         and this returns 1: the start stops here, before any container is
 #         touched, and docker-compose.override.yml is as it was.
 #   else  the YAML does not parse, or this `noo` has no such subcommand. One
@@ -389,6 +391,7 @@ regen_compose_override() {
         _ov_said="$("$_ov_nb" config launch-render override noomesh.yaml 2>&1 >docker-compose.override.yml.tmp)" || _ov_rc=$?
         if [ "$_ov_rc" -eq 0 ]; then
             mv docker-compose.override.yml.tmp docker-compose.override.yml
+            if [ -n "$_ov_said" ]; then printf '%s\n' "$_ov_said" >&2; fi
             return 0
         fi
         rm -f docker-compose.override.yml.tmp

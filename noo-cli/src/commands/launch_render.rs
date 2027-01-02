@@ -383,6 +383,10 @@ pub fn run(section: &str, file: Option<&std::path::Path>) -> i32 {
         "override" => match render_override(&text) {
             Ok(out) => {
                 print!("{out}");
+                // The launcher passes these on; the overlay is the same.
+                for line in crate::allowed_folders::lines(&crate::allowed_folders::warnings_in(&text)) {
+                    eprintln!("{line}");
+                }
                 0
             }
             Err((code, why)) => {
@@ -420,6 +424,29 @@ pub fn run(section: &str, file: Option<&std::path::Path>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the list of allowed folders is compared with is what the start
+    /// mounts. Mutation: read a switch, a host or a mount of one of them in
+    /// another way.
+    #[test]
+    fn the_folders_in_use_are_the_folders_that_are_mounted() {
+        for on in ["true", "false", "1", "0", "'no'", "''", "null", "[]", "[1]"] {
+            let text = format!(
+                "watched_folders:\n  enabled: {on}\n  folders:\n  - {{host: /srv/a, mount: /user-dirs/a, writable: {on}}}\n  \
+                 - /user-dirs/b\n  - {{host: /srv/c}}\n  - {{host: 3, mount: /user-dirs/d}}\n\
+                 workspace: {{enabled: {on}, host: /srv/ws, mount: /workspace}}\n"
+            );
+            let doc: Value = serde_yaml::from_str(&text).expect("yaml");
+            let mounted: Vec<(String, String, bool)> =
+                declared_mounts(&doc).iter().map(|m| (m.host.to_string(), m.mount.to_string(), m.mode == "rw")).collect();
+            let config: serde_json::Value = serde_yaml::from_str(&text).expect("yaml");
+            let used: Vec<(String, String, bool)> = crate::folder_entry::folders_in_use(&config)
+                .into_iter()
+                .filter_map(|u| u.host.map(|host| (host, u.mount, u.write)))
+                .collect();
+            assert_eq!(used, mounted, "{on}");
+        }
+    }
 
     // ── systems ──────────────────────────────────────────────────────
 

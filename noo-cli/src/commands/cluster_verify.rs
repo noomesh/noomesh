@@ -36,6 +36,7 @@ use serde_json::Value;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+mod allowed_folders;
 mod image_family;
 mod off_by_choice;
 mod pg_memory;
@@ -10986,6 +10987,7 @@ pub fn cluster_verify(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
         }
         // A release's new data directory, missing here, refuses the stack roll.
         checks.push(storage_dirs_row(&crate::envfile::repo_root()));
+        checks.push(allowed_folders::row(&crate::envfile::repo_root()));
         // The cluster's certificates by name and days left: the gateway's
         // 30-day alert says how many; this row says which.
         let ca = crate::pki::ClusterCa::new(crate::pki::pki_dir());
