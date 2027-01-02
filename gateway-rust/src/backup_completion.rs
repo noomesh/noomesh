@@ -30,6 +30,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
 use crate::egress::OperatorAlert;
+use crate::spool_read::Unread;
 use crate::state::AppState;
 
 /// How long hostd gets to produce a result before the run is failed and an
@@ -220,8 +221,35 @@ pub struct PendingRun {
     pub run_id: String,
     pub task_id: String,
     pub started_at: DateTime<Utc>,
-    pub result_path: String,
+    /// Why the file at the run's result path is not read, when one is there.
+    pub refused: Option<String>,
 }
+
+/// The result file at `path`, by the gateway's rule for a file of noo-hostd:
+/// the result, or why the file there is not read. Neither when there is none.
+fn read_result(path: &str) -> (Option<Value>, Option<String>) {
+    let p = std::path::Path::new(path);
+    let name = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".result.json"));
+    let (Some(spool), Some(name)) = (p.parent(), name) else {
+        return (None, Some(format!("{path} does not name a result file")));
+    };
+    match crate::spool_read::result(spool, name) {
+        Ok(v) => (Some(v), None),
+        Err(Unread::Absent) => (None, None),
+        Err(Unread::Refused(why)) => (None, Some(why)),
+    }
+}
+
+/// The reason in the failure of a run whose result was there and not read.
+fn with_refusal(verdict: Verdict, refused: Option<&str>) -> Verdict {
+    match (verdict, refused) {
+        (Verdict::Failed { error }, Some(why)) => Verdict::Failed { error: format!("{error} (its result is not read: {why})") },
+        (v, _) => v,
+    }
+}
+
+/// Why a result was not read at the last look, for the log.
+static RESULT_REFUSED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The alert a verdict calls for: a real failure (the dump failed, or no result
 /// by the deadline) and nothing else. A pending or successful backup, however
@@ -297,7 +325,7 @@ pub async fn settle(
     result: Option<&Value>,
     visible_size: &(dyn Fn(&str) -> Option<u64> + Sync),
 ) -> Result<Option<OperatorAlert>, sqlx::Error> {
-    let verdict = judge(result, now - run.started_at, visible_size);
+    let verdict = with_refusal(judge(result, now - run.started_at, visible_size), run.refused.as_deref());
     let recorded = match &verdict {
         Verdict::Pending => return Ok(None),
         Verdict::Succeeded { text } => finish(db, run, now, "success", text, None).await?,
@@ -323,12 +351,13 @@ pub async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
     .await?;
     for (run_id, task_id, started_at, text) in rows {
         let Some(path) = pending_result_path(&text) else { continue };
-        let run = PendingRun { run_id, task_id, started_at, result_path: path.to_string() };
-        // A missing or half-written file is "not yet"; the next tick re-reads.
-        let result: Option<Value> = tokio::fs::read_to_string(&run.result_path)
-            .await
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok());
+        // A file that is missing or not read is "not yet"; the next tick looks
+        // again, and a failure at the deadline names the reason.
+        let (result, refused) = read_result(path);
+        if crate::routes::admin::note_spool_failure(&RESULT_REFUSED, refused.clone()) {
+            tracing::warn!(run_id = %run_id, error = ?refused, "database_backup_result_not_read");
+        }
+        let run = PendingRun { run_id, task_id, started_at, refused };
         if let Some(alert) = offsite_undecided_alert(result.as_ref(), &run.task_id) {
             crate::operator_alert::send_operator_alert_with(state, alert, OFFSITE_ALERT_COOLDOWN_SECS).await;
         }
@@ -504,7 +533,23 @@ mod tests {
     }
 
     fn a_run() -> PendingRun {
-        PendingRun { run_id: "r1".into(), task_id: "database_backup".into(), started_at: Utc::now(), result_path: "p".into() }
+        PendingRun { run_id: "r1".into(), task_id: "database_backup".into(), started_at: Utc::now(), refused: None }
+    }
+
+    #[test]
+    fn a_result_that_is_not_read_is_not_yet_and_named_at_the_deadline() {
+        let s = crate::spool_read::TestSpool::new();
+        let path = s.0.join("1-a.result.json").to_str().unwrap().to_string();
+        assert_eq!(read_result(&path), (None, None));
+        s.link("1-a.result.json", r#"{"ok": true, "artifact": "/b/pg.enc", "bytes": 9}"#);
+        let (result, refused) = read_result(&path);
+        let why = refused.expect("a reason");
+        assert!(result.is_none() && why.contains("is a link"), "{why}");
+        assert_eq!(with_refusal(judge(None, mins(5), &cant_see), Some(&why)), Verdict::Pending);
+        let late = with_refusal(judge(None, Duration::seconds(RESULT_DEADLINE_SECS + 1), &cant_see), Some(&why));
+        assert!(matches!(&late, Verdict::Failed { error } if error.contains("its result is not read: ") && error.contains(&why)), "{late:?}");
+        s.put("2-b.result.json", r#"{"ok": true, "request": "2-b"}"#);
+        assert_eq!(read_result(s.0.join("2-b.result.json").to_str().unwrap()).0.unwrap()["ok"], true);
     }
 
     #[test]
@@ -564,7 +609,7 @@ mod tests {
         crate::repo::heartbeat::record_run_start(db, run_id, "database_backup", "b", "database_backup", started_at).await.unwrap();
         let path = "/spool/x.result.json";
         assert!(park_run(db, run_id, &pending_text(path)).await.unwrap());
-        PendingRun { run_id: run_id.into(), task_id: "database_backup".into(), started_at, result_path: path.into() }
+        PendingRun { run_id: run_id.into(), task_id: "database_backup".into(), started_at, refused: None }
     }
 
     async fn row(db: &sqlx::PgPool, run_id: &str) -> (String, String, Option<String>) {

@@ -578,6 +578,28 @@ heartbeat is not read: <file> is a link, which is not followed`. That says
 nothing about whether noo-hostd runs. Move the file away: noo-hostd writes a new
 heartbeat within 15 seconds, and a new `hostd.log` once it is restarted.
 
+The gateway and the node agent read those files by the same rule, and say the
+same reason:
+
+- the gateway takes files of the spool's owner, of root and of the owner of
+  `noomesh.yaml`, and none of its own account unless that owns the spool. A
+  refused result shows in `GET /api/mesh/operations` as an operation with
+  `"status": "not read"`, the reason in `stderr` and a null `op` (only the file
+  says which operation it was), in the text of the
+  heartbeat run or alert that waited for it, and otherwise in the gateway's log
+  (`host_heartbeat_not_read`, `gpu_recover_file_not_read`,
+  `database_backup_result_not_read`);
+- the node agent takes files of root, of the owner of the directory its spool is
+  in and of its own account. The reason is in the node's `/health` (the
+  helper's `detail`, the disk reclaim's status, the journal's status) or in the
+  answer to the request that needed the file.
+
+A result counts only for the request it names in `request`. One that names none
+is from a noo-hostd of an earlier release and is taken.
+
+noo-hostd on the controller removes results (`*.result.json`) older than 30 days
+when it starts and once a day.
+
 ### `WARN hostd.log in the spool is not written`
 
 noo-hostd appends to a log in the spool only when it is a regular file with one

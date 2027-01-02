@@ -49,6 +49,8 @@ func (e *Engine) Run(ctx context.Context, poll, heartbeat time.Duration) error {
 	if n := spoolRemoveSuffix(e.Spool, ".rebuild.running"); n > 0 {
 		e.logf("cleared %d stale rebuild marker(s) from a previous run", n)
 	}
+	swept := nowUTC()
+	e.dropOldResults()
 
 	started := stamp()
 	e.logf("noo-hostd %s started; project_root=%s spool=%s port=%s ops=%v",
@@ -76,6 +78,10 @@ func (e *Engine) Run(ctx context.Context, poll, heartbeat time.Duration) error {
 			return ctx.Err()
 		case <-hbTicker.C:
 			e.writeHeartbeat(started, heartbeat)
+			if nowUTC().Sub(swept) >= resultSweep {
+				swept = nowUTC()
+				e.dropOldResults()
+			}
 		case <-pollTicker.C:
 		}
 	}

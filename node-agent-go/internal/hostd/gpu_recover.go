@@ -5,7 +5,6 @@ package hostd
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -865,7 +864,9 @@ func (e *Engine) gpuFinishInterrupted(ctx context.Context) {
 	e.gpuEndDeadResults("", services)
 }
 
-// gpuRunningResults names the gpu-recover results that say "running".
+// gpuRunningResults names the gpu-recover results that say "running". One that
+// ReadResult does not take is not this daemon's to end; the gateway, which
+// counts the recoveries, says which file that is.
 func (e *Engine) gpuRunningResults() map[string]Result {
 	out := map[string]Result{}
 	names, err := spoolNamesWithSuffix(e.Spool, resultSuffix)
@@ -873,10 +874,9 @@ func (e *Engine) gpuRunningResults() map[string]Result {
 		return out
 	}
 	for _, n := range names {
-		b, _, err := spoolReadFile(e.Spool, n, maxSpoolCommandBytes)
-		var r Result
-		if err == nil && json.Unmarshal(b, &r) == nil && r.Op == "gpu-recover" && r.Status == "running" {
-			out[strings.TrimSuffix(n, resultSuffix)] = r
+		name := strings.TrimSuffix(n, resultSuffix)
+		if r, err := ReadResult(e.Spool, name); err == nil && r.Op == "gpu-recover" && r.Status == "running" {
+			out[name] = *r
 		}
 	}
 	return out

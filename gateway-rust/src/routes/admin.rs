@@ -29,6 +29,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::measured::{put, put_into, Measured};
+use crate::spool_read::{self, Unread};
 use crate::state::AppState;
 use crate::redis_or_unavailable::redis_or_unavailable;
 use super::{logs_search, AppJson, AppError, AppResult};
@@ -2316,45 +2317,33 @@ async fn security_pki_rotate_expiring() -> AppJson {
         }
     };
 
-    let cmd_path = std::path::PathBuf::from(&path);
-    let result_path = cmd_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_suffix(".cmd.json"))
-        .map(|stem| {
-            cmd_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join(format!("{stem}.result.json"))
-        });
+    let Some((spool, name)) = spool_read::request_of(&path) else {
+        return Json(json!({"queued": true, "completed": false}));
+    };
+    let result = spool_read::wait_result(&spool, &name, 8, std::time::Duration::from_secs(5)).await;
+    Json(rotation_answer(result, &spool.join(format!("{name}.result.json"))))
+}
 
-    if let Some(result_path) = result_path {
-        for _ in 0..8 {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            if result_path.exists() {
-                if let Ok(body) = tokio::fs::read_to_string(&result_path).await {
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&body) {
-                        let mut out = serde_json::Map::new();
-                        out.insert("queued".into(), json!(true));
-                        out.insert("completed".into(), json!(true));
-                        out.extend(map);
-                        return Json(Value::Object(out));
-                    }
-                }
-                break;
-            }
+/// What [`security_pki_rotate_expiring`] answers for what it found at
+/// `result_path`.
+fn rotation_answer(result: Result<Value, Unread>, result_path: &std::path::Path) -> Value {
+    let note = match result {
+        Ok(Value::Object(map)) => {
+            let mut out = serde_json::Map::new();
+            out.insert("queued".into(), json!(true));
+            out.insert("completed".into(), json!(true));
+            out.extend(map);
+            return Value::Object(out);
         }
-        return Json(json!({
-            "queued": true,
-            "completed": false,
-            "note": format!(
-                "rotation running host-side (backup→rotate→reload→probe→\
-                 auto-revert); result will land at {}",
-                result_path.display()
-            ),
-        }));
-    }
-    Json(json!({"queued": true, "completed": false}))
+        Ok(_) => format!("the host-side result is not an object: {}", result_path.display()),
+        Err(Unread::Refused(why)) => format!("the host-side result is not read: {why}"),
+        Err(Unread::Absent) => format!(
+            "rotation running host-side (backup→rotate→reload→probe→\
+             auto-revert); result will land at {}",
+            result_path.display()
+        ),
+    };
+    json!({"queued": true, "completed": false, "note": note})
 }
 
 /// GET /api/security/pki/status — read PKI certificate files and check expiry.
@@ -3012,9 +3001,9 @@ pub(crate) fn host_spool_dir() -> String {
 /// the log only.
 static SPOOL_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Keep the outcome of a spool write. True = a failure that is not the one
-/// before it again: callers that retry on every look are logged once.
-fn note_spool_write(last: &std::sync::Mutex<Option<String>>, failure: Option<String>) -> bool {
+/// Keep the outcome of a spool write or read. True = a failure that is not the
+/// one before it again: callers that retry on every look are logged once.
+pub(crate) fn note_spool_failure(last: &std::sync::Mutex<Option<String>>, failure: Option<String>) -> bool {
     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
     let new = failure.is_some() && *last != failure;
     *last = failure;
@@ -3083,7 +3072,7 @@ pub(crate) async fn host_spool_queue(
     };
     match write.await {
         Ok(()) => {
-            note_spool_write(&SPOOL_FAILURE, None);
+            note_spool_failure(&SPOOL_FAILURE, None);
             tracing::info!(
                 op = %op, service = %service, requested_by = %requested_by,
                 path = %final_path.display(), "host_spool_command_written"
@@ -3092,7 +3081,7 @@ pub(crate) async fn host_spool_queue(
         }
         Err(e) => {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            if note_spool_write(&SPOOL_FAILURE, Some(e.to_string())) {
+            if note_spool_failure(&SPOOL_FAILURE, Some(e.to_string())) {
                 tracing::warn!(
                     op = %op, service = %service, spool_dir = %spool_dir,
                     error = %e, "host_spool_command_write_failed"
@@ -3200,14 +3189,34 @@ async fn mesh_stack_rebuild(
 /// `gpu_recovery` is what the gateway last decided about moving GPU services
 /// back to the card (`crate::gpu_recover::status`).
 async fn mesh_operations() -> AppJson {
-    let spool_dir = host_spool_dir();
+    let mut all = tokio::task::spawn_blocking(|| spool_operations(std::path::Path::new(&host_spool_dir())))
+        .await
+        .unwrap_or_else(|e| json!({"operations": [not_read("spool", &format!("the read did not end: {e}"))]}));
+    all["gpu_recovery"] = crate::gpu_recover::status();
+    Json(all)
+}
+
+/// The entry of [`mesh_operations`] for a file that is not read: an operation
+/// whose outcome is not known, with the reason where a failure's text is. `op`
+/// is null: only the file says which operation it was.
+fn not_read(name: &str, why: &str) -> Value {
+    json!({"name": name, "op": null, "status": "not read", "ok": false, "stderr": why})
+}
+
+/// The part of [`mesh_operations`] that is read from the spool.
+fn spool_operations(spool: &std::path::Path) -> Value {
+    let mut ops: Vec<Value> = Vec::new();
 
     // Single directory scan replaces Python's three globs.
     let mut result_names: Vec<String> = Vec::new();
     let mut pending: u64 = 0;
     let mut running: u64 = 0;
-    if let Ok(mut rd) = tokio::fs::read_dir(&spool_dir).await {
-        while let Ok(Some(entry)) = rd.next_entry().await {
+    let listable = spool_read::listable(spool);
+    if let Err(Unread::Refused(why)) = &listable {
+        ops.push(not_read("spool", why));
+    }
+    if let (Ok(()), Ok(rd)) = (listable, std::fs::read_dir(spool)) {
+        for entry in rd.flatten() {
             let fname = entry.file_name().to_string_lossy().into_owned();
             if fname.ends_with(".result.json") {
                 result_names.push(fname);
@@ -3221,18 +3230,17 @@ async fn mesh_operations() -> AppJson {
 
     // Filenames start with <time_ns>, so lexical sort is chronological.
     result_names.sort_by(|a, b| b.cmp(a));
-    let mut ops: Vec<Value> = Vec::new();
     for fname in result_names.into_iter().take(50) {
-        let name = fname.strip_suffix(".result.json").unwrap_or(&fname).to_string();
-        let path = std::path::Path::new(&spool_dir).join(&fname);
-        let Ok(raw) = tokio::fs::read_to_string(&path).await else { continue };
-        let Ok(mut data) = serde_json::from_str::<Value>(&raw) else { continue };
-        if let Some(obj) = data.as_object_mut() {
-            obj.insert("name".into(), json!(name));
-        } else {
-            continue;
-        }
-        ops.push(data);
+        let name = fname.strip_suffix(".result.json").unwrap_or(&fname);
+        ops.push(match spool_read::result(spool, name) {
+            Ok(Value::Object(mut data)) => {
+                data.insert("name".into(), json!(name));
+                Value::Object(data)
+            }
+            Ok(_) => not_read(name, &format!("{fname} is not an object")),
+            Err(Unread::Refused(why)) => not_read(name, &why),
+            Err(Unread::Absent) => continue,
+        });
     }
 
     // Live log tail for the newest stack rebuild that actually ran (a
@@ -3241,12 +3249,9 @@ async fn mesh_operations() -> AppJson {
     for op in &ops {
         if op.get("op").and_then(|v| v.as_str()) == Some("stack-rebuild") {
             let name = op.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let log_path = std::path::Path::new(&spool_dir).join(format!("{name}.rebuild.log"));
-            match tokio::fs::read(&log_path).await {
-                Ok(bytes) => {
-                    // errors="replace" equivalent: lossy UTF-8 decode. Tail is
-                    // the last 4000 chars, then the last 30 lines of that.
-                    let text = String::from_utf8_lossy(&bytes);
+            match spool_read::log_tail(spool, &format!("{name}.rebuild.log")) {
+                Ok(text) => {
+                    // The last 4000 chars, then the last 30 lines of that.
                     let chars: Vec<char> = text.chars().collect();
                     let start = chars.len().saturating_sub(4000);
                     let tail: String = chars[start..].iter().collect();
@@ -3255,18 +3260,21 @@ async fn mesh_operations() -> AppJson {
                     rebuild_log_tail = Some(lines[keep..].to_vec());
                     break;
                 }
-                Err(_) => continue,
+                Err(Unread::Refused(why)) => {
+                    rebuild_log_tail = Some(vec![format!("the build log is not read: {why}")]);
+                    break;
+                }
+                Err(Unread::Absent) => continue,
             }
         }
     }
 
-    Json(json!({
+    json!({
         "operations": ops,
         "pending_commands": pending,
         "rebuild_running": running > 0,
         "rebuild_log_tail": rebuild_log_tail,
-        "gpu_recovery": crate::gpu_recover::status(),
-    }))
+    })
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -5838,8 +5846,67 @@ mod pki_status_live_nodes_tests {
 }
 
 #[cfg(test)]
+mod spool_read_tests {
+    use super::{json, rotation_answer, spool_operations, Unread, Value};
+    use crate::spool_read::TestSpool;
+
+    #[test]
+    fn an_operation_whose_result_is_not_read_is_listed_with_the_reason() {
+        let s = TestSpool::new();
+        s.put("1-a.result.json", r#"{"op": "backup", "ok": true, "request": "1-a"}"#);
+        s.link("2-b.result.json", r#"{"op": "backup", "ok": true}"#);
+        s.put("3-c.result.json", r#"{"op": "backup", "ok": true, "request": "1-a"}"#);
+        s.put("4-d.cmd.json", "{}");
+        let v = spool_operations(&s.0);
+        let ops = v["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 3, "{v}");
+        assert_eq!((&ops[2]["name"], &ops[2]["ok"]), (&json!("1-a"), &json!(true)));
+        for (i, name, why) in [(0, "3-c", "is the result of another request"), (1, "2-b", "is a link")] {
+            assert_eq!((&ops[i]["name"], &ops[i]["status"], &ops[i]["ok"]), (&json!(name), &json!("not read"), &json!(false)));
+            assert_eq!(ops[i].get("op"), Some(&Value::Null), "the operation is not known");
+            assert!(ops[i]["stderr"].as_str().unwrap().contains(why), "{v}");
+        }
+        assert_eq!(v["pending_commands"], 1);
+    }
+
+    #[test]
+    fn a_rebuilds_log_is_read_by_the_same_rule() {
+        let s = TestSpool::new();
+        s.put("1-a.result.json", r#"{"op": "stack-rebuild", "ok": true}"#);
+        assert_eq!(spool_operations(&s.0)["rebuild_log_tail"], Value::Null);
+        s.put("1-a.rebuild.log", "one\ntwo\n");
+        assert_eq!(spool_operations(&s.0)["rebuild_log_tail"], json!(["one", "two"]));
+        s.mode("1-a.rebuild.log", 0o664);
+        let v = spool_operations(&s.0);
+        let said = v["rebuild_log_tail"][0].as_str().unwrap();
+        assert!(said.starts_with("the build log is not read: ") && said.contains("(mode 0664)"), "{said}");
+    }
+
+    #[test]
+    fn a_spool_that_is_a_link_is_not_an_empty_one() {
+        let (real, outer) = (TestSpool::new(), TestSpool::new());
+        let link = outer.0.join("spool");
+        std::os::unix::fs::symlink(&real.0, &link).unwrap();
+        assert_eq!(spool_operations(&link)["operations"][0]["status"], "not read");
+        assert_eq!(spool_operations(&outer.0.join("none"))["operations"], json!([]));
+    }
+
+    #[test]
+    fn a_rotation_whose_result_is_not_read_is_not_completed() {
+        let p = std::path::Path::new("/spool/1-a.result.json");
+        let done = rotation_answer(Ok(json!({"ok": true})), p);
+        assert_eq!((&done["completed"], &done["ok"]), (&json!(true), &json!(true)));
+        let refused = rotation_answer(Err(Unread::Refused("1-a is a link".into())), p);
+        assert_eq!(refused["completed"], false);
+        assert_eq!(refused["note"], "the host-side result is not read: 1-a is a link");
+        let none = rotation_answer(Err(Unread::Absent), p);
+        assert!(none["note"].as_str().unwrap().ends_with("result will land at /spool/1-a.result.json"), "{none}");
+    }
+}
+
+#[cfg(test)]
 mod spool_failure_tests {
-    use super::{note_spool_write, write_request_file};
+    use super::{note_spool_failure, write_request_file};
 
     /// The umask is the whole process's, so it is set in a child: this same
     /// test, run alone.
@@ -5879,11 +5946,11 @@ mod spool_failure_tests {
     fn a_repeated_failure_is_logged_once_until_it_changes_or_ends() {
         let last = std::sync::Mutex::new(None);
         let denied = || Some("Permission denied".to_string());
-        assert!(note_spool_write(&last, denied()));
-        assert!(!note_spool_write(&last, denied()), "the same one again");
-        assert!(note_spool_write(&last, Some("No space left on device".into())), "another one");
+        assert!(note_spool_failure(&last, denied()));
+        assert!(!note_spool_failure(&last, denied()), "the same one again");
+        assert!(note_spool_failure(&last, Some("No space left on device".into())), "another one");
         assert_eq!(last.lock().unwrap().as_deref(), Some("No space left on device"), "the one it is now");
-        assert!(!note_spool_write(&last, None), "a success is no failure");
-        assert!(note_spool_write(&last, Some("No space left on device".into())), "after a success it is new");
+        assert!(!note_spool_failure(&last, None), "a success is no failure");
+        assert!(note_spool_failure(&last, Some("No space left on device".into())), "after a success it is new");
     }
 }

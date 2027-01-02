@@ -39,6 +39,10 @@ func (d *spoolDir) readRequest(string, string, fileRule, int64) ([]byte, error) 
 	return nil, errNoSpoolFD
 }
 
+func (d *spoolDir) openAnswer(string) (*os.File, error)      { return nil, errNoSpoolFD }
+func (d *spoolDir) readAnswer(string, int64) ([]byte, error) { return nil, errNoSpoolFD }
+func (d *spoolDir) modTime(string) (time.Time, error)        { return time.Time{}, errNoSpoolFD }
+
 func readRegularFile(string, int64) ([]byte, error) { return nil, errNoSpoolFD }
 
 func (d *spoolDir) rename(string, string) error { return errNoSpoolFD }

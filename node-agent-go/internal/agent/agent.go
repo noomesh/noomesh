@@ -1049,6 +1049,10 @@ func hostServicesReport(state hostsvc.State, runtime, kind string) map[string]an
 // presence check would miss.
 func (a *Agent) hostdStatus() map[string]any {
 	hb, err := hostd.ReadHeartbeat(hostd.WorkerSpoolDir)
+	if err != nil && !os.IsNotExist(err) {
+		// There is one, and it is not read: that does not say whether hostd runs.
+		return map[string]any{"alive": false, "detail": "hostd heartbeat not read: " + err.Error()}
+	}
 	if err != nil {
 		// No file at all: either hostd was never installed here or it has
 		// never run. Both are worth saying out loud, and neither is a

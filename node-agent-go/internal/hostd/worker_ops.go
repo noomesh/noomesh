@@ -453,13 +453,13 @@ func opUnitLogs(ctx context.Context, e *Engine, name string, c *Command) (int, s
 }
 
 // ReadLogOut loads the payload an op wrote beside its result, and removes
-// it — a tail is read once and must not accumulate in the spool.
+// it — a tail is read once and must not accumulate in the spool. It is read by
+// the rule of spool_answer.go; one that is not read stays.
 func ReadLogOut(spool, name string) (string, error) {
-	p := filepath.Join(spool, name+LogOutSuffix)
-	b, err := os.ReadFile(p)
+	b, err := readAnswer(spool, name+LogOutSuffix)
 	if err != nil {
 		return "", err
 	}
-	_ = os.Remove(p)
+	_ = os.Remove(filepath.Join(spool, name+LogOutSuffix))
 	return string(b), nil
 }

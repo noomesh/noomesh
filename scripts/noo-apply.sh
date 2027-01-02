@@ -3282,10 +3282,15 @@ if [ -f "$WORK/files/hostd-binary" ]; then
         fi
         hostd_ok=0
         start_epoch=$(date +%s)
+        hb_said=""
         for _ in $(seq 1 20); do
             if [ -f "$HB" ]; then
                 hb_mtime=$(stat -c %Y "$HB" 2>/dev/null || echo 0)
-                if [ "$hb_mtime" -ge "$start_epoch" ] && grep -q 'swap-agent' "$HB"; then
+                # `status` reads the heartbeat by noo-hostd's rule for its files,
+                # and names the ops in it or the reason it is not read.
+                if [ "$hb_mtime" -ge "$start_epoch" ] \
+                    && hb_said="$("$HOSTD" status --spool "${HB%/*}" 2>&1)" \
+                    && printf '%s\n' "$hb_said" | grep -q 'swap-agent'; then
                     hostd_ok=1
                     break
                 fi
@@ -3297,7 +3302,7 @@ if [ -f "$WORK/files/hostd-binary" ]; then
             applied="$applied hostd-binary"; note_binary_sha hostd-binary "$WORK/files/hostd-binary"
             logger -t noo-apply "hostd upgraded (fresh heartbeat from the new binary)" 2>/dev/null || true
         else
-            echo "noo-apply: new hostd produced no fresh heartbeat in 60s — REVERTING" >&2
+            echo "noo-apply: new hostd produced no fresh heartbeat in 60s${hb_said:+ ($hb_said)} — REVERTING" >&2
             [ -f "$HOSTD.prev" ] && { mv "$HOSTD.prev" "$HOSTD"; "$HOSTD" install --mode worker >/dev/null 2>&1 || true; }
             NOO_REFUSAL=hostd_install_failed; exit 65
         fi

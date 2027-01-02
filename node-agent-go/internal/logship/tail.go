@@ -33,12 +33,30 @@ type tailer struct {
 	off        int64
 	maxLine    int
 	readBudget int64
+	// open and stat are how the file is looked at: by its path, or through
+	// openOnly.
+	open func(path string) (*os.File, error)
+	stat func(path string) (os.FileInfo, error)
 }
 
 func newTailer(path, offsetFile string) *tailer {
-	t := &tailer{path: path, offsetFile: offsetFile, maxLine: 1 << 20, readBudget: 4 << 20}
+	t := &tailer{path: path, offsetFile: offsetFile, maxLine: 1 << 20, readBudget: 4 << 20, open: os.Open, stat: os.Stat}
 	t.load()
 	return t
+}
+
+// openOnly makes every look at the file go through open, which judges the file
+// it opens: one that it refuses is passed over like one that is not there.
+func (t *tailer) openOnly(open func(path string) (*os.File, error)) {
+	t.open = open
+	t.stat = func(path string) (os.FileInfo, error) {
+		f, err := open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return f.Stat()
+	}
 }
 
 func (t *tailer) load() {
@@ -96,7 +114,7 @@ func (t *tailer) run(ctx context.Context, poll time.Duration, emit func(line str
 // readOnce does one pass: rotation/truncation handling, then reads new
 // complete lines.
 func (t *tailer) readOnce(emit func(string)) {
-	fi, err := os.Stat(t.path)
+	fi, err := t.stat(t.path)
 	if err != nil {
 		return
 	}
@@ -109,7 +127,7 @@ func (t *tailer) readOnce(emit func(string)) {
 		return
 	case ino != t.ino:
 		// Rotated. Drain the predecessor if it is our old inode.
-		if pfi, err := os.Stat(t.path + ".1"); err == nil && inodeOf(pfi) == t.ino {
+		if pfi, err := t.stat(t.path + ".1"); err == nil && inodeOf(pfi) == t.ino {
 			t.readFrom(t.path+".1", pfi.Size(), emit)
 		}
 		t.ino, t.off = ino, 0
@@ -124,7 +142,7 @@ func (t *tailer) readOnce(emit func(string)) {
 
 // readFrom reads complete lines from t.off up to size (bounded per pass).
 func (t *tailer) readFrom(path string, size int64, emit func(string)) {
-	f, err := os.Open(path)
+	f, err := t.open(path)
 	if err != nil {
 		return
 	}

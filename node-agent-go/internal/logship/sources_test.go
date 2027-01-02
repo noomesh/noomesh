@@ -205,6 +205,70 @@ func TestJournalSourceRequestsTheFollowerFromHostd(t *testing.T) {
 	}
 }
 
+// The journal's file is read by hostd's rule for its files, and one that is not
+// read is said.
+func TestJournalSourceReadsOnlyHostdsOwnFile(t *testing.T) {
+	spool, state := t.TempDir(), t.TempDir()
+	p := filepath.Join(spool, hostd.JournalFollowFile)
+	if err := os.WriteFile(p, []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	j := NewJournalSource(spool, state, nil)
+	tl := j.tailer()
+	var got []string
+	emit := func(l string) { got = append(got, l) }
+	tl.readOnce(emit) // first sight: from the end on
+	if err := os.WriteFile(p, []byte("one\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tl.readOnce(emit)
+	if strings.Join(got, ",") != "two" {
+		t.Fatalf("hostd's own file: %v", got)
+	}
+
+	b, _ := json.Marshal(hostd.Heartbeat{TS: time.Now().UTC().Format("2006-01-02T15:04:05Z"), Interval: 15,
+		Ops: []string{"journal-follow"}, JournalFollow: &hostd.JournalFollowState{Running: true}})
+	if err := os.WriteFile(filepath.Join(spool, hostd.HeartbeatFile), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	j.check(context.Background())
+	if j.Status() != "running" {
+		t.Fatalf("status = %q", j.Status())
+	}
+
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(other, []byte("not hostd's\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, p); err != nil {
+		t.Fatal(err)
+	}
+	tl.readOnce(emit)
+	tl.readOnce(emit)
+	if strings.Join(got, ",") != "two" {
+		t.Errorf("read through a link: %v", got)
+	}
+	j.check(context.Background())
+	if s := j.Status(); !strings.Contains(s, "its file is not read") || !strings.Contains(s, "is a link") {
+		t.Errorf("status = %q", s)
+	}
+}
+
+func TestJournalSourceSaysThatTheHeartbeatIsNotRead(t *testing.T) {
+	spool := t.TempDir()
+	if err := os.Symlink(filepath.Join(t.TempDir(), "other"), filepath.Join(spool, hostd.HeartbeatFile)); err != nil {
+		t.Fatal(err)
+	}
+	j := NewJournalSource(spool, t.TempDir(), nil)
+	j.check(context.Background())
+	if s := j.Status(); !strings.Contains(s, "hostd heartbeat not read") {
+		t.Errorf("status = %q", s)
+	}
+}
+
 // ── docker source ────────────────────────────────────────────────────────
 
 // frame builds one stdcopy frame.

@@ -6,6 +6,7 @@ package jobs
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -50,6 +51,9 @@ func (e *Executor) executeFetchBundle() (any, error) {
 	// nothing consumes leaves the caller believing a fetch is coming. Same
 	// guard, same reason, as the (retired) swap-agent producer had.
 	hb, err := hostd.ReadHeartbeat(hostd.WorkerSpoolDir)
+	if err != nil && !os.IsNotExist(err) {
+		return map[string]string{"status": "skipped", "reason": "worker hostd heartbeat not read: " + err.Error(), "note": timerNote}, nil
+	}
 	if err != nil {
 		return map[string]string{"status": "skipped", "reason": "no worker hostd heartbeat", "note": timerNote}, nil
 	}

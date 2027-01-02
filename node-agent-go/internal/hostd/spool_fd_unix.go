@@ -179,37 +179,59 @@ func (d *spoolDir) readFile(name string, max int64) ([]byte, time.Time, error) {
 // readJudged is readFile with a check of the open regular file (judge, when
 // not nil) before any of it is read. An error of judge is the answer.
 func (d *spoolDir) readJudged(name string, max int64, judge func(fd int) error) ([]byte, time.Time, error) {
-	// O_NONBLOCK so a planted FIFO cannot hang the open.
-	fd, err := unix.Openat(d.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	f, st, err := d.openJudged(name, judge)
 	if err != nil {
-		return nil, time.Time{}, d.perr("open", name, err)
+		return nil, time.Time{}, err
 	}
-	f := os.NewFile(uintptr(fd), filepath.Join(d.path, name))
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, time.Time{}, d.perr("fstat", name, err)
-	}
-	if !st.Mode().IsRegular() {
-		return nil, time.Time{}, d.perr("read", name, errNotRegular)
-	}
-	if judge != nil {
-		if err := judge(fd); err != nil {
-			return nil, time.Time{}, d.perr("read", name, err)
-		}
-	}
 	if st.Size() > max {
 		return nil, time.Time{}, d.perr("read", name, errTooLarge)
 	}
-	// Read at most max+1 so a file that grows after the fstat is caught.
-	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	b, err := d.readAtMost(f, name, max)
 	if err != nil {
-		return nil, time.Time{}, d.perr("read", name, err)
-	}
-	if int64(len(b)) > max {
-		return nil, time.Time{}, d.perr("read", name, errTooLarge)
+		return nil, time.Time{}, err
 	}
 	return b, st.ModTime(), nil
+}
+
+// openJudged opens the regular file name without following a symlink, and
+// closes it again when judge, when not nil, has an error for it.
+func (d *spoolDir) openJudged(name string, judge func(fd int) error) (*os.File, os.FileInfo, error) {
+	// O_NONBLOCK so a planted FIFO cannot hang the open.
+	fd, err := unix.Openat(d.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, d.perr("open", name, err)
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(d.path, name))
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, d.perr("fstat", name, err)
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, d.perr("read", name, errNotRegular)
+	}
+	if judge != nil {
+		if err := judge(fd); err != nil {
+			_ = f.Close()
+			return nil, nil, d.perr("read", name, err)
+		}
+	}
+	return f, st, nil
+}
+
+// readAtMost reads the open file f, which is name, of at most max bytes.
+func (d *spoolDir) readAtMost(f *os.File, name string, max int64) ([]byte, error) {
+	// Read at most max+1 so a file that grows while it is read is caught.
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, d.perr("read", name, err)
+	}
+	if int64(len(b)) > max {
+		return nil, d.perr("read", name, errTooLarge)
+	}
+	return b, nil
 }
 
 // readRegularFile reads the regular file at path, of at most max bytes;

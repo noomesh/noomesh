@@ -290,6 +290,9 @@ func (s *systemd) lifecycle(ctx context.Context, op string) error {
 // domain on Darwin.
 func lifecycleViaHostd(ctx context.Context, op string) error {
 	hb, err := hostd.ReadHeartbeat(hostd.WorkerSpoolDir)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("%w, as far as can be told: its heartbeat is not read (%v)", ErrNoHostd, err)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: no heartbeat at %s (%v)", ErrNoHostd, hostd.WorkerSpoolDir, err)
 	}
