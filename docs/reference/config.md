@@ -660,6 +660,18 @@ in with `noo` adds it to `allowed_paths` and restarts; or send the content as
 `text`. `allowed_paths` is [written only by an admin
 person](#settings-only-an-admin-person-writes).
 
+How the native `local_files` tool treats links:
+
+- a path is resolved first, and the resolved path must be inside an allowed
+  directory and outside the gateway's own config, PKI and secrets. A link that
+  ends at such a path can be read, and can be a folder on the way to a file;
+- a write never goes through a link at the file itself;
+- a link that does not resolve is refused for every action;
+- a file written to the top of the workspace goes to `requested/` there, and
+  that path follows the same rules;
+- the resolved path is opened without following any link, so what is opened is
+  the path that was checked.
+
 ### `memory`
 
 `enabled`, `min_score`, `session_top_k`, `global_top_k` and the Python
