@@ -325,13 +325,18 @@ pub fn hostd_newest_dump(heartbeat_json: &str) -> Option<i64> {
 }
 
 /// The dump timestamp the files witness reports: the directory when it can be
-/// read, else hostd's heartbeat.
-pub fn files_witness() -> Option<i64> {
+/// read, else hostd's heartbeat. `Err` says why that heartbeat is not read.
+pub fn files_witness() -> Result<Option<i64>, String> {
     if let Some((_, t)) = newest_dump() {
-        return Some(t);
+        return Ok(Some(t));
     }
-    let hb = crate::envfile::repo_root().join(".noo-host-spool").join("hostd.heartbeat.json");
-    hostd_newest_dump(&std::fs::read_to_string(hb).ok()?)
+    heartbeat_witness(&crate::envfile::repo_root().join(crate::host_spool::DIR))
+}
+
+/// The dump timestamp in the heartbeat of the helper that serves `spool`, read
+/// by the rule of [`crate::spool_read`].
+fn heartbeat_witness(spool: &std::path::Path) -> Result<Option<i64>, String> {
+    Ok(crate::spool_read::heartbeat(spool)?.and_then(|h| hostd_newest_dump(&h.text)))
 }
 
 /// Ask the gateway for the newest successful `database_backup` run.
@@ -368,7 +373,21 @@ fn now_unix() -> i64 {
 
 /// The live read: files + history against the clock.
 pub fn live_freshness(g: &Globals) -> Freshness {
-    freshness(files_witness(), history_witness(g), now_unix(), BACKUP_INTERVAL_SECS)
+    freshness_of(files_witness(), history_witness(g), now_unix())
+}
+
+/// [`freshness`] that also says why the files witness could not be read. It is
+/// never OK then: [`freshness`] warns when no dump is known.
+fn freshness_of(files: Result<Option<i64>, String>, history: History, now: i64) -> Freshness {
+    let (files, not_read) = match files {
+        Ok(t) => (t, None),
+        Err(why) => (None, Some(why)),
+    };
+    let mut f = freshness(files, history, now, BACKUP_INTERVAL_SECS);
+    if let Some(why) = not_read {
+        f.detail.push_str(&format!("; {why}"));
+    }
+    f
 }
 
 /// The line `noo cluster verify --controller` shows for the off-site decision.
@@ -809,6 +828,28 @@ mod tests {
         let hb = r#"{"pid":1,"backup":{"dir":"/b","newest_pg":"pg_1.sql.gz.enc","newest_ts":"2026-10-23T07:31:00Z","count":3}}"#;
         assert!(hostd_newest_dump(hb).is_some());
         assert!(hostd_newest_dump(r#"{"pid":1}"#).is_none(), "an older hostd carries no backup facts");
+    }
+
+    /// The heartbeat is read by the spool's rule, and a refused one is said in
+    /// the row's line, whatever the history says.
+    #[test]
+    fn a_heartbeat_that_is_not_read_is_said_beside_the_age() {
+        use super::{freshness_of, heartbeat_witness};
+        use crate::spool_read::{put, HEARTBEAT_FILE};
+        let d = crate::private_tmp::Dir::new("noo-backup-witness").unwrap();
+        assert_eq!(heartbeat_witness(d.path()), Ok(None), "no heartbeat");
+        let target = d.path().join("target");
+        put(&target, r#"{"backup": {"newest_ts": "2026-10-23T07:31:00Z"}}"#);
+        put(&d.path().join(HEARTBEAT_FILE), r#"{"backup": {"newest_ts": "2026-10-23T07:31:00Z"}}"#);
+        assert!(heartbeat_witness(d.path()).unwrap().is_some());
+        std::fs::remove_file(d.path().join(HEARTBEAT_FILE)).unwrap();
+        std::os::unix::fs::symlink(&target, d.path().join(HEARTBEAT_FILE)).unwrap();
+        for history in [History::At(NOW - 2 * H), History::NoSuccess, History::Unreachable] {
+            let f = freshness_of(heartbeat_witness(d.path()), history, NOW);
+            assert_eq!(f.level, Level::Warn, "{}", f.detail);
+            assert!(f.detail.contains("; noo-hostd's heartbeat is not read: ") && f.detail.ends_with("is a link, which is not followed"), "{}", f.detail);
+        }
+        assert!(!freshness_of(Ok(None), History::NoSuccess, NOW).detail.contains("not read"));
     }
 
     #[test]

@@ -51,6 +51,7 @@ package hostd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -99,6 +100,9 @@ type Rollback struct {
 // job finishes, so a caller polling the file can tell "still going" from
 // "finished successfully".
 type Result struct {
+	// Request is the name of the request this answers (WriteResult sets it), so
+	// that a reader can tell that the file under that name is its answer.
+	Request string `json:"request,omitempty"`
 	OK      bool   `json:"ok"`
 	Op      string `json:"op"`
 	Service string `json:"service"`
@@ -257,13 +261,25 @@ func ValidateSHA(s string) error {
 // don't handle", which for every op here degrades to the documented default,
 // whereas rejecting the whole command turns a forward-compatible addition into
 // a fleet-wide outage.
+//
+// The one exception is `rc`: every Result has it and no request does, so a file
+// with it is a result, whatever its name says, and errIsResult is returned.
 func ParseCommand(b []byte) (*Command, error) {
-	var c Command
+	var c struct {
+		Command
+		RC json.RawMessage `json:"rc"`
+	}
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("invalid json: %w", err)
 	}
-	return &c, nil
+	if c.RC != nil {
+		return nil, errIsResult
+	}
+	return &c.Command, nil
 }
+
+// errIsResult is ParseCommand's answer to a file that holds a Result.
+var errIsResult = errors.New("it is a result, not a request")
 
 // commandName strips the spool suffixes to recover the caller's command name,
 // which keys the result file back to the request.
@@ -334,6 +350,7 @@ func WriteResult(spool, name string, r Result) error {
 	if r.Status == "" {
 		r.Status = "done"
 	}
+	r.Request = name
 	r.Stderr = truncate(r.Stderr)
 	r.TS = stamp()
 	return writeJSONAtomic(filepath.Join(spool, name+resultSuffix), r)

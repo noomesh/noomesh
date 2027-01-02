@@ -788,10 +788,8 @@ fn upgrade_controller(g: &Globals) -> Result<i32, Unhandled> {
             ui::failed(&format!("{unit} is not active — check its journal"), None);
         }
     }
-    if let Ok(log) = std::fs::read_to_string(".noo-host-spool/hostd.log") {
-        if let Some(line) = log.lines().rev().find(|l| l.contains("started;")) {
-            println!("{}", ui::note(&format!("hostd: {}", line.trim())));
-        }
+    if let Some(line) = super::mesh::hostd_start_line(std::path::Path::new(crate::host_spool::DIR)) {
+        println!("{}", ui::note(&line));
     }
     ui::done("controller daemons upgraded");
     ui::guide(&[

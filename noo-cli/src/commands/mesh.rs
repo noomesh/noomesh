@@ -1357,14 +1357,85 @@ fn latest_rebuild(dir: &std::path::Path) -> Option<(String, serde_json::Value)> 
         .unwrap_or_default();
     result_files.sort_by(|a, b| b.cmp(a)); // newest first (time_ns-prefixed names)
     result_files.iter().find_map(|fname| {
-        let data: serde_json::Value = serde_json::from_slice(&crate::spool_read::read(dir, fname).ok()?).ok()?;
-        (data["op"].as_str() == Some("stack-rebuild")).then(|| (fname.trim_end_matches(".result.json").to_string(), data))
+        let name = fname.strip_suffix(".result.json")?;
+        let data = crate::spool_read::result(dir, name).ok()?;
+        (data["op"].as_str() == Some("stack-rebuild")).then(|| (name.to_string(), data))
     })
+}
+
+/// The last 15 lines of the log of the rebuild `name`, `None` when there is no
+/// log. `Err` is a sentence that says which file is not read, and why.
+fn rebuild_log(dir: &std::path::Path, name: &str) -> Result<Option<Vec<String>>, String> {
+    use crate::spool_read::Unread;
+    match crate::spool_read::log_tail(dir, &format!("{name}.rebuild.log")) {
+        Ok(text) => {
+            let lines: Vec<&str> = text.lines().collect();
+            Ok(Some(lines[lines.len().saturating_sub(15)..].iter().map(|s| s.to_string()).collect()))
+        }
+        Err(Unread::Absent) => Ok(None),
+        Err(Unread::Refused(why)) => Err(format!("the build log is not read: {why}")),
+    }
+}
+
+/// Add the log to the JSON answer: its lines, or why there are none.
+fn with_log(mut payload: serde_json::Value, log: &Result<Option<Vec<String>>, String>) -> serde_json::Value {
+    match log {
+        Ok(Some(lines)) => payload["log_tail"] = serde_json::json!(lines),
+        Ok(None) => {}
+        Err(why) => payload["log_not_read"] = serde_json::json!(why),
+    }
+    payload
+}
+
+/// What noo-hostd last logged of its start in the spool `dir`, for a caller
+/// that restarted it; `None` when its log has no such line. A log that is not
+/// read gives the sentence that says so.
+pub(crate) fn hostd_start_line(dir: &std::path::Path) -> Option<String> {
+    use crate::spool_read::Unread;
+    match crate::spool_read::log_tail(dir, "hostd.log") {
+        Ok(text) => text.lines().rev().find(|l| l.contains("started;")).map(|l| format!("hostd: {}", l.trim())),
+        Err(Unread::Absent) => None,
+        Err(Unread::Refused(why)) => Some(format!("noo-hostd's log is not read: {why}")),
+    }
 }
 
 #[cfg(test)]
 mod latest_rebuild_tests {
-    use super::latest_rebuild;
+    use super::{hostd_start_line, latest_rebuild, rebuild_log, with_log};
+
+    #[test]
+    fn the_rebuild_log_is_its_last_lines_and_a_refused_one_is_said() {
+        let d = crate::private_tmp::Dir::new("noo-rebuild-log").unwrap();
+        let answer = || with_log(serde_json::json!({"op": "stack-rebuild"}), &rebuild_log(d.path(), "1-a"));
+        assert_eq!(answer(), serde_json::json!({"op": "stack-rebuild"}), "no log yet");
+        let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let p = d.path().join("1-a.rebuild.log");
+        crate::spool_read::put(&p, &text);
+        let shown = answer();
+        let lines = shown["log_tail"].as_array().unwrap();
+        assert_eq!((lines.len(), lines[0].as_str(), lines[14].as_str()), (15, Some("line 6"), Some("line 20")));
+        let target = d.path().join("target");
+        std::fs::rename(&p, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        let shown = answer();
+        let why = shown["log_not_read"].as_str().unwrap();
+        assert!(why.starts_with("the build log is not read: ") && why.ends_with("1-a.rebuild.log is a link, which is not followed"), "{why}");
+        assert!(shown.get("log_tail").is_none(), "{shown}");
+    }
+
+    #[test]
+    fn the_helpers_last_start_is_shown_and_a_refused_log_is_said() {
+        let d = crate::private_tmp::Dir::new("noo-hostd-log").unwrap();
+        assert_eq!(hostd_start_line(d.path()), None, "no log");
+        let p = d.path().join("hostd.log");
+        crate::spool_read::put(&p, "noo-hostd 1 started; a\nOK\n  noo-hostd 2 started; b\nOK\n");
+        assert_eq!(hostd_start_line(d.path()).as_deref(), Some("hostd: noo-hostd 2 started; b"));
+        let target = d.path().join("target");
+        std::fs::rename(&p, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        let said = hostd_start_line(d.path()).unwrap();
+        assert!(said.starts_with("noo-hostd's log is not read: ") && said.ends_with("hostd.log is a link, which is not followed"), "{said}");
+    }
 
     #[test]
     fn the_newest_rebuild_is_found_and_a_link_is_none() {
@@ -1375,6 +1446,7 @@ mod latest_rebuild_tests {
         put("2-b.result.json", r#"{"op": "stack-rebuild", "status": "running"}"#);
         put("3-c.result.json", r#"{"op": "restart"}"#);
         put("4-d.result.json", "not json");
+        put("6-f.result.json", r#"{"request": "1-a", "op": "stack-rebuild", "status": "done"}"#);
         std::os::unix::fs::symlink(d.path().join("1-a.result.json"), d.path().join("5-e.result.json")).unwrap();
         let (name, data) = latest_rebuild(d.path()).unwrap();
         assert_eq!((name.as_str(), data["status"].as_str()), ("2-b", Some("running")));
@@ -1407,25 +1479,13 @@ pub fn mesh_rebuild_status(g: &Globals, args: &[String]) -> Result<i32, Unhandle
     if status == "done" && data["ok"].as_bool() != Some(true) {
         status = "failed".into();
     }
-    let log_path = dir.join(format!("{name}.rebuild.log"));
-    let log_tail = || -> Vec<String> {
-        std::fs::read(&log_path)
-            .map(|b| {
-                let text = String::from_utf8_lossy(&b);
-                let lines: Vec<&str> = text.lines().collect();
-                lines.iter().rev().take(15).rev().map(|s| s.to_string()).collect()
-            })
-            .unwrap_or_default()
-    };
+    let log = rebuild_log(&dir, &name);
 
     if g.json {
         let mut payload = data.clone();
         payload["name"] = name.into();
         payload["status"] = status.into();
-        if log_path.is_file() {
-            payload["log_tail"] = serde_json::json!(log_tail());
-        }
-        print_json(&payload);
+        print_json(&with_log(payload, &log));
         return Ok(0);
     }
 
@@ -1450,19 +1510,29 @@ pub fn mesh_rebuild_status(g: &Globals, args: &[String]) -> Result<i32, Unhandle
         println!("  {}", ui::muted(stderr));
     }
 
-    if !log_path.is_file() {
-        return Ok(0);
-    }
+    let lines = match log {
+        Ok(Some(lines)) => lines,
+        Ok(None) => return Ok(0),
+        Err(why) => {
+            ui::warned(&why);
+            return Ok(0);
+        }
+    };
     if follow && status == "running" {
-        println!("{}", ui::section(&format!("tailing {} (Ctrl-C to stop)", log_path.display())));
-        let _ = Command::new("tail").arg("-f").arg(&log_path).status();
-    } else {
-        let lines = log_tail();
-        if !lines.is_empty() {
-            println!("{}", ui::section(&format!("last {} log lines", lines.len())));
-            for line in &lines {
-                println!("  {line}");
+        // tail is given the file this CLI opened, not its name.
+        let file = format!("{name}.rebuild.log");
+        match crate::spool_read::open(&dir, &file) {
+            Ok(f) => {
+                println!("{}", ui::section(&format!("tailing {} (Ctrl-C to stop)", dir.join(&file).display())));
+                let _ = Command::new("tail").arg("-f").stdin(Stdio::from(f)).status();
             }
+            Err(crate::spool_read::Unread::Absent) => {}
+            Err(crate::spool_read::Unread::Refused(why)) => ui::warned(&format!("the build log is not read: {why}")),
+        }
+    } else if !lines.is_empty() {
+        println!("{}", ui::section(&format!("last {} log lines", lines.len())));
+        for line in &lines {
+            println!("  {line}");
         }
     }
     Ok(0)

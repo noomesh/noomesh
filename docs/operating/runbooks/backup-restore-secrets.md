@@ -563,6 +563,21 @@ A command file that noo-hostd cannot take stays queued. The noo-hostd log says
 `cannot claim <file>` once, with the reason, and the `host spool` row warns when
 one has waited for more than two minutes.
 
+A command file with an `rc` field is refused with `the file is a result, not a
+request; nothing was run`. noo-hostd writes `rc` into each result, and the name
+of the request it answers as `request`.
+
+### `is not read`, with a file of the spool
+
+`noo` reads what noo-hostd puts in the spool (its results, its heartbeat
+`hostd.heartbeat.json`, `hostd.log`, a rebuild's log) only as a regular file
+with one name, without following a link, that belongs to the owner of the
+directory the spool is in, root or the account running `noo`, and that only its
+owner can write. Otherwise it names the file and the reason: `noo-hostd's
+heartbeat is not read: <file> is a link, which is not followed`. That says
+nothing about whether noo-hostd runs. Move the file away: noo-hostd writes a new
+heartbeat within 15 seconds, and a new `hostd.log` once it is restarted.
+
 ### `WARN hostd.log in the spool is not written`
 
 noo-hostd appends to a log in the spool only when it is a regular file with one

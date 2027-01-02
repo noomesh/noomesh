@@ -174,6 +174,9 @@ func (e *Engine) sayUnclaimed(name string, err error) {
 // install's own writers.
 const otherWriterText = "the request's writer is not one this helper takes requests from; nothing was run"
 
+// isResultText is the result of a request file that holds a result.
+const isResultText = "the file is a result, not a request; nothing was run"
+
 // processCommand executes one claimed command file (a bare name inside the
 // spool) and writes its result.
 func (e *Engine) processCommand(ctx context.Context, claimedName string) {
@@ -202,6 +205,11 @@ func (e *Engine) processCommand(ctx context.Context, claimedName string) {
 	}
 
 	cmd, err := ParseCommand(raw)
+	if errors.Is(err, errIsResult) {
+		e.logf("REJECT %s: %v", name, err)
+		e.writeResult(name, Result{Op: "unknown", RC: 1, Stderr: isResultText})
+		return
+	}
 	if err != nil {
 		// Historically this also fired when the gateway (uid 65532) wrote a
 		// file the watcher (uid 1000) could not read — "not valid JSON" was

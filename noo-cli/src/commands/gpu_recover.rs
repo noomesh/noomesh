@@ -315,10 +315,22 @@ fn helper_has_op(heartbeat: Option<&str>) -> Option<bool> {
     Some(v["ops"].as_array()?.iter().any(|o| o == OP))
 }
 
-/// What noo-hostd wrote as the result of the command `name`; `None` when there
-/// is none yet, or none that [`crate::spool_read`] takes.
-fn result_in(spool: &Path, name: &str) -> Option<Value> {
-    serde_json::from_slice(&crate::spool_read::read(spool, &format!("{name}.result.json")).ok()?).ok()
+/// The text of the heartbeat in `spool`, if there is one, and the sentence that
+/// says so when it is not read: the helper is then simply asked.
+fn heartbeat_in(spool: &Path) -> (Option<String>, Option<String>) {
+    match crate::spool_read::heartbeat(spool) {
+        Ok(h) => (h.map(|h| h.text), None),
+        Err(why) => (None, Some(why)),
+    }
+}
+
+/// The end of a wait, with the reason when the last result there was not one
+/// this CLI reads.
+fn with_reason(text: String, not_read: Option<&str>) -> String {
+    match not_read {
+        Some(why) => format!("{text}; the result is not read: {why}"),
+        None => text,
+    }
 }
 
 /// A recovery that is going on, by its result in the spool: noo-hostd ends the
@@ -329,7 +341,7 @@ fn running_recovery(spool: &Path) -> Option<String> {
         .flatten()
         .filter_map(|f| {
             let name = f.file_name().into_string().ok()?.strip_suffix(".result.json")?.to_string();
-            let v = result_in(spool, &name)?;
+            let v = crate::spool_read::result(spool, &name).ok()?;
             (v["op"] == OP && v["status"] == "running").then_some(name)
         })
         .collect();
@@ -397,7 +409,11 @@ fn wait_for_answer(name: &str) -> Result<Result<Recovery, String>, String> {
     let began = Instant::now();
     let (mut looked, mut misses, mut taken_at) = (0, 0, None);
     let end = loop {
-        let read = result_in(&spool_dir(), name);
+        let (read, not_read) = match crate::spool_read::result(&spool_dir(), name) {
+            Ok(v) => (Some(v), None),
+            Err(crate::spool_read::Unread::Absent) => (None, None),
+            Err(crate::spool_read::Unread::Refused(why)) => (None, Some(why)),
+        };
         if let Some(end) = read.as_ref().and_then(ended) {
             break Ok(end);
         }
@@ -415,7 +431,7 @@ fn wait_for_answer(name: &str) -> Result<Result<Recovery, String>, String> {
         }
         if let Some(why) = give_up(stage, elapsed, taken_for, misses >= 2) {
             // The rename that takes a command and this removal cannot both win.
-            break Err(stopped_text(why, std::fs::remove_file(&command).is_ok(), name));
+            break Err(with_reason(stopped_text(why, std::fs::remove_file(&command).is_ok(), name), not_read.as_deref()));
         }
         poll.set_reason(if stage == Stage::Running { "noo-hostd is at it" } else { "queued" });
         poll.tick(elapsed);
@@ -440,7 +456,10 @@ pub fn stack_gpu_recover(g: &Globals, args: &[String]) -> Result<i32, Unhandled>
             "noo-hostd is not running, so nothing would carry the recovery out; it is installed or restarted by noo onboard --only services",
             Some("noo stack start   # does the same in the foreground, for the whole stack"));
     }
-    let heartbeat = std::fs::read_to_string(spool_dir().join("hostd.heartbeat.json")).ok();
+    let (heartbeat, not_read) = heartbeat_in(&spool_dir());
+    if let Some(why) = not_read {
+        ui::warned(&why);
+    }
     if helper_has_op(heartbeat.as_deref()) == Some(false) {
         fail(g.json, ExitCode::Generic, "hostd_too_old",
             "the noo-hostd that runs here has no gpu-recover operation; noo upgrade --all brings it to this release",
@@ -735,7 +754,31 @@ mod tests {
         // A link is no result of noo-hostd's.
         std::os::unix::fs::symlink(dir.path().join("5-e.result.json"), dir.path().join("6-f.result.json")).unwrap();
         assert_eq!(running_recovery(dir.path()).as_deref(), Some("5-e"));
-        assert!(result_in(dir.path(), "5-e").is_some() && result_in(dir.path(), "6-f").is_none());
+        // Nor is a result that names another command.
+        put("7-g.result.json", r#"{"request": "5-e", "op": "gpu-recover", "status": "running"}"#);
+        assert_eq!(running_recovery(dir.path()).as_deref(), Some("5-e"));
+        put("8-h.result.json", r#"{"request": "8-h", "op": "gpu-recover", "status": "running"}"#);
+        assert_eq!(running_recovery(dir.path()).as_deref(), Some("8-h"));
+    }
+
+    #[test]
+    fn a_heartbeat_that_is_not_read_is_said_and_the_helper_is_asked() {
+        let dir = crate::private_tmp::Dir::new("noo-gpu-heartbeat-test").unwrap();
+        assert_eq!(heartbeat_in(dir.path()), (None, None));
+        let (beat, target) = (dir.path().join(crate::spool_read::HEARTBEAT_FILE), dir.path().join("target"));
+        crate::spool_read::put(&beat, r#"{"ops": ["backup"]}"#);
+        assert_eq!(heartbeat_in(dir.path()), (Some(r#"{"ops": ["backup"]}"#.to_string()), None));
+        std::fs::rename(&beat, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &beat).unwrap();
+        let (text, said) = heartbeat_in(dir.path());
+        assert_eq!(helper_has_op(text.as_deref()), None, "it is asked");
+        assert!(said.is_some_and(|why| why.starts_with("noo-hostd's heartbeat is not read: ") && why.ends_with("is a link, which is not followed")));
+    }
+
+    #[test]
+    fn a_wait_that_stops_beside_a_refused_result_says_why_it_is_not_read() {
+        assert_eq!(with_reason("no answer".into(), None), "no answer");
+        assert_eq!(with_reason("no answer".into(), Some("x is a link")), "no answer; the result is not read: x is a link");
     }
 
     // ── the wait ──
