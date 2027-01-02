@@ -222,6 +222,7 @@ const CONTROLLER_ONLY: &[&[&str]] = &[
     &["security", "at-rest", "finalize"],
     &["db"],
     &["logs"],
+    &["folders"],
 ];
 
 /// Refuse a controller-only verb on a node-only box with a message that

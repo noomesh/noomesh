@@ -92,7 +92,8 @@ def _write_fake_noo(path: Path, mode: str) -> None:
                answers for a folder entry that does not follow the rule.
     sentinel — ignores its arguments and prints FAKE_NOO_SENTINEL, proving
                (when the test observes the sentinel) that noo — not the
-               python3 fallback — produced the output.
+               python3 fallback — produced the output. FAKE_NOO_SAYS, when
+               set, goes to stderr beside it.
     record   — appends its full argv to FAKE_NOO_RECORD_FILE and prints
                minimal valid output for whichever section was asked for,
                so the caller's success path is taken (no fallback masks
@@ -113,6 +114,7 @@ def _write_fake_noo(path: Path, mode: str) -> None:
                 ;;
               sentinel)
                 printf '%s' "$FAKE_NOO_SENTINEL"
+                if [ -n "${FAKE_NOO_SAYS:-}" ]; then printf '%s\\n' "$FAKE_NOO_SAYS" >&2; fi
                 exit 0
                 ;;
               record)
@@ -431,6 +433,18 @@ def test_override_stops_the_start_on_an_entry_noo_refuses(tmp_path, repo_overrid
     assert "ERROR: noomesh.yaml, workspace: mount must be" in result.stderr, result.stderr
     assert _override_out(repo_override) == existing
     assert not (repo_override / "docker-compose.override.yml.tmp").exists()
+
+
+@pytest.mark.parametrize("says", ["", "WARNING: /srv/ws is not in allowed_folders.\nTo go through the folders"])
+def test_override_passes_on_what_noo_says_and_the_start_goes_on(tmp_path, repo_override, says):
+    """Status 0 with lines on stderr: they are printed, they are not in the
+    file, and the launcher goes on under `set -e`."""
+    env = _override_env(tmp_path, "sentinel")
+    env.update({"FAKE_NOO_SENTINEL": "services: {}\n", "FAKE_NOO_SAYS": says})
+    result = _run(f"set -eu\nsource {LIB_CONFIG}\nregen_compose_override\necho went-on\n", repo_override, env)
+    assert result.returncode == 0 and "went-on" in result.stdout, result.stdout + result.stderr
+    assert result.stderr == (f"{says}\n" if says else ""), result.stderr
+    assert _override_out(repo_override) == "services: {}\n"
 
 
 def test_override_noo_present_and_succeeds_is_primary(tmp_path, repo_override):

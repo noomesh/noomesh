@@ -1,6 +1,6 @@
 # Stack & data
 
-Covers: the Docker stack on THIS host — start/stop/restart/clean/status (`stack`), schema migrations (`db`), log aggregation (`logs`), runtime configuration (`config`), the cron scheduler for automated tasks (`heartbeat`), token-usage summaries (`usage`), the test suite (`test`) and plugin management (`plugins`).
+Covers: the Docker stack on THIS host — start/stop/restart/clean/status (`stack`), schema migrations (`db`), log aggregation (`logs`), runtime configuration (`config`), the folders the mesh may use (`folders`), the cron scheduler for automated tasks (`heartbeat`), token-usage summaries (`usage`), the test suite (`test`) and plugin management (`plugins`).
 
 Does not cover: the fleet of nodes (`noo cluster`), or moving a controller between devices (`noo migrate` — `noo db upgrade` is schema migrations only).
 
@@ -191,6 +191,23 @@ locations, KB rules and grants — meant for reading, not for seeding.
 See [config.md](../reference/config.md); some settings are
 [written only by an admin person](../reference/config.md#settings-only-an-admin-person-writes).
 
+### Choose the folders the mesh may use
+
+```sh
+noo folders list                       # the list, and the folders in use that are not on it
+noo folders review                     # a yes or no for each of those, then one write
+noo folders allow /srv/notes           # read only
+noo folders allow /srv/out --write     # an agent may write there without asking each time
+noo folders remove notes               # by name or path; the files stay
+```
+
+The list is `allowed_folders` in `noomesh.yaml`. Run these on the controller,
+signed in as an admin person. `allow` sets the entry as the command says, so
+without `--write` a listed folder becomes read only. `--json` works for all but
+`review`, which asks questions. What a listed folder may be, and where a folder
+that is not listed is warned about, is in
+[config.md](../reference/config.md#allowed_folders--the-folders-the-mesh-may-use).
+
 ### Schedule a recurring task
 
 ```sh
@@ -326,6 +343,14 @@ skipped unless `--integration`. See [testing.md](../development/developer-guide.
 | `noo config launch-check` | `bind-sources [--data-root <dir>] [--no-deps] [--skip <service>]... [<service>...] \| system-credentials [<noomesh.yaml>] \| secrets-at-rest [<dir>] \| state-root [<dir>]` | Hidden: pre-start refusals: bind sources, credentials, plaintext secrets, closed volume |
 | `noo config show` | `[--config <path>]` | Print noomesh.yaml: --config, $NOO_CONFIG, ./noomesh.yaml, ~/.config/mesh/config.yaml |
 | `noo config export-effective` | `[-o <file>]` | Export the effective runtime config (autonomy + KB rules/grants) as YAML |
+
+### `noo folders` — The folders of this controller the mesh may use: list, allow, remove, review
+| Command | Arguments | What it does |
+|---|---|---|
+| `noo folders list` | — | List the allowed folders, and the folders in use that are not on the list |
+| `noo folders allow` | `<path> [--write] [--name <name>]` | Put a folder on the list, read only unless --write; set again, it replaces the entry |
+| `noo folders remove` | `<name\|path>` | Take a folder off the list; the files in it stay as they are |
+| `noo folders review` | — | Ask about each folder in use that is not on the list, then write the list once |
 
 ### `noo heartbeat` — Cron scheduler for automated tasks
 | Command | Arguments | What it does |

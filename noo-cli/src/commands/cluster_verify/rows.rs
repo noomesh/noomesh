@@ -111,6 +111,17 @@ pub(crate) const ROWS: &[Row] = &[
         doc: None,
     },
     Row {
+        id: "allowed_folders",
+        name: "allowed folders",
+        scope: Scope::Controller,
+        verdicts: &[Verdict::Warn],
+        meaning: "Whether `allowed_folders` in `noomesh.yaml` covers every folder in use: the watched folders, the workspace, and the container paths in `tools.allowed_paths`. It warns for each folder that is not listed, is listed for reading only and used for writing, or cannot be listed; for a container path with no folder mounted there; and for a listed folder that does not exist or now leads somewhere else. A folder that is not listed stops being used in the next release.",
+        clears: "Run `noo folders review`, which asks about each one, or the `noo folders allow <path>` command the row names. `noo folders list` shows the list.",
+        findings: &[],
+        shown_as: None,
+        doc: None,
+    },
+    Row {
         id: "agent_address",
         name: "agent address",
         scope: Scope::Node,

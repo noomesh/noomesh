@@ -4013,6 +4013,36 @@ pub fn storage(ctx: &mut Ctx) {
 
     // User dirs + workspace
     configure_user_dirs(ctx);
+
+    list_first_folder(ctx, Path::new(&chosen_root), &|path| {
+        crate::allowed_folders::check(path, &crate::allowed_folders::protected(&serde_json::Value::Null))
+    });
+}
+
+/// The folder of the data root a new install lists for agents to write to.
+const FIRST_FOLDER: &str = "ai-workspace";
+
+/// A new install starts with one entry in `allowed_folders`: `ai-workspace`
+/// under the data root, for writing. A configured install, and a
+/// `noomesh.yaml` that has a list, are left as they are. `check` is
+/// `allowed_folders::check` for this machine.
+fn list_first_folder(ctx: &Ctx, data_root: &Path, check: &dyn Fn(&str) -> Result<String, String>) {
+    if ctx.state.was_configured || ctx.state.mode == "worker" || yamlcfg::has_allowed_folders(ctx) {
+        return;
+    }
+    let folder = data_root.join(FIRST_FOLDER);
+    if ctx.dry_run {
+        ctx.dry(&format!("create {} and list it in allowed_folders", folder.display()));
+        return;
+    }
+    let listed = create_storage_dir(FIRST_FOLDER, &folder)
+        .map_err(|e| e.to_string())
+        .and_then(|()| check(&folder.to_string_lossy()))
+        .and_then(|path| yamlcfg::list_allowed_folder(ctx, FIRST_FOLDER, &path).map(|()| path));
+    match listed {
+        Ok(path) => ctx.info(&format!("{path} is the first folder of allowed_folders, for writing (`noo folders list`)")),
+        Err(why) => ctx.warn(&format!("{} is not listed in allowed_folders: {why}", folder.display())),
+    }
 }
 
 /// i10a: detect a TPM and ask whether to encrypt data at rest.
@@ -10515,6 +10545,39 @@ mod folder_step_tests {
         for why in ["NOO_USER_DIRS: folder not added: host must be an absolute path", "NOO_WORKSPACE_DIR: workspace not set: host must not contain '$'"] {
             assert!(said.iter().any(|s| s.starts_with("Error") && s.contains(why)), "{why}: {said:?}");
         }
+    }
+
+    /// Mutations: list the folder on a configured install; write over a list
+    /// that is there; list a folder the check refuses.
+    #[test]
+    fn a_new_install_lists_one_folder_an_agent_may_write_to() {
+        let accept = |_: &str| -> Result<String, String> { Ok("/srv/noo/ai-workspace".into()) };
+        let yaml = "cluster: {}\n";
+        let said = with_install("first", yaml, &[], false, |ctx, dir| {
+            super::list_first_folder(ctx, dir, &accept);
+            assert!(dir.join("ai-workspace").is_dir());
+            let cfg: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(dir.join("noomesh.yaml")).unwrap()).unwrap();
+            assert_eq!(cfg["allowed_folders"], serde_json::json!([{"name": "ai-workspace", "path": "/srv/noo/ai-workspace", "write": true}]));
+            assert!(cfg.get("cluster").is_some(), "{cfg}");
+        });
+        assert!(said.iter().any(|s| s.contains("/srv/noo/ai-workspace is the first folder of allowed_folders")), "{said:?}");
+
+        with_install("first-configured", yaml, &[], false, |ctx, dir| {
+            ctx.state.was_configured = true;
+            super::list_first_folder(ctx, dir, &accept);
+            assert_eq!(std::fs::read_to_string(dir.join("noomesh.yaml")).unwrap(), yaml);
+            assert!(!dir.join("ai-workspace").exists());
+        });
+        let empty = "allowed_folders: []\n";
+        with_install("first-listed", empty, &[], false, |ctx, dir| {
+            super::list_first_folder(ctx, dir, &accept);
+            assert_eq!(std::fs::read_to_string(dir.join("noomesh.yaml")).unwrap(), empty);
+        });
+        let said = with_install("first-refused", yaml, &[], false, |ctx, dir| {
+            super::list_first_folder(ctx, dir, &|_| Err("is the data root".into()));
+            assert_eq!(std::fs::read_to_string(dir.join("noomesh.yaml")).unwrap(), yaml);
+        });
+        assert!(said.iter().any(|s| s.starts_with("Warning") && s.contains("ai-workspace is not listed in allowed_folders: is the data root")), "{said:?}");
     }
 
     /// Mutation: drop the check in any of the three writers.

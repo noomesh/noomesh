@@ -22,13 +22,35 @@ const HINT: &str = "correct the `host` or `mount` of each of these entries in th
 /// Refuse the upgrade while the `noomesh.yaml` of the install the CLI targets,
 /// or of the standalone install, has an entry the start would stop on.
 pub(crate) fn refuse_if_an_entry_is_refused(g: &Globals) {
-    let roots = std::iter::once(crate::envfile::repo_root()).chain(crate::envfile::standalone_home());
-    for path in roots.map(|root| root.join("noomesh.yaml")) {
+    for path in noomesh_yamls() {
         let found = refused_in(&path);
         if !found.is_empty() {
             fail_with(g.json, ExitCode::Generic, "folder_entry_refused", &message(&path, &found), Some(HINT), fields(&found));
         }
     }
+}
+
+/// Say which folders in use `allowed_folders` does not cover, in the words of
+/// the start. The upgrade goes on.
+pub(crate) fn warn_of_folders_outside_the_list() {
+    for path in noomesh_yamls() {
+        for line in outside_in(&path) {
+            crate::ui::say_err(&line);
+        }
+    }
+}
+
+fn outside_in(path: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    crate::allowed_folders::lines(&crate::allowed_folders::warnings_in(&text))
+}
+
+/// The `noomesh.yaml` of the install the CLI targets, and the standalone
+/// install's when that is another.
+fn noomesh_yamls() -> Vec<std::path::PathBuf> {
+    let targeted = crate::envfile::repo_root().join("noomesh.yaml");
+    let standalone = crate::envfile::standalone_home().map(|root| root.join("noomesh.yaml")).filter(|p| *p != targeted);
+    std::iter::once(targeted).chain(standalone).collect()
 }
 
 fn refused_in(path: &Path) -> Vec<RefusedEntry> {
@@ -139,6 +161,28 @@ mod tests {
             ]})
         );
         assert!(HINT.contains("then run the upgrade again") && !HINT.contains("--"), "no flag skips it");
+    }
+
+    /// Mutation: drop the call, or let it end the upgrade. The folders in use
+    /// that the list does not cover are named, and nothing is refused.
+    #[test]
+    fn a_folder_outside_the_list_is_a_warning() {
+        let dir = crate::private_tmp::Dir::new("noo-folder-warning").expect("a folder");
+        let path = dir.path().join("noomesh.yaml");
+        assert!(outside_in(&path).is_empty(), "no file");
+        std::fs::write(&path, "workspace: {enabled: true, host: /srv/noo-preflight-test/ws, mount: /workspace}\n").unwrap();
+        let said = outside_in(&path);
+        assert!(said.len() == 2 && said[0].contains("`noo folders allow /srv/noo-preflight-test/ws --write`"), "{said:?}");
+        assert!(refused_in(&path).is_empty());
+
+        let src = crate::test_src::own_code(include_str!("commands/upgrade.rs"));
+        let up = crate::test_src::fn_body(&src, "pub fn upgrade(");
+        let refusal = up.find("folder_preflight::refuse_if_an_entry_is_refused(g);").expect("the refusal");
+        let warning = up.find("folder_preflight::warn_of_folders_outside_the_list();").expect("the warning");
+        assert!(refusal < warning && !up[refusal..warning].contains('}'), "in the same block");
+        let own = crate::test_src::own_code(include_str!("folder_preflight.rs"));
+        let body = crate::test_src::fn_body(&own, "pub(crate) fn warn_of_folders_outside_the_list(");
+        assert!(body.contains("outside_in(&path)") && !body.contains("fail") && !body.contains("exit"), "{body}");
     }
 
     /// `fail_with` ends the process, so the order is read, not run: the check

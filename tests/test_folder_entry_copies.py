@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026 PersonifAI LLC
 
-"""One rule for a folder entry's host and mount, in both crates.
+"""One rule for a folder entry and for an allowed folder, in both crates.
 
 The gateway and noo-cli are binary crates that share no code, so each carries
 `folder_entry.rs`, byte for byte the same, and runs every row of
@@ -51,6 +51,18 @@ class FolderEntryCopies(unittest.TestCase):
             self.assertIn('repo_file("tests/fixtures/folder_entry_cases.json")', text)
             self.assertIn("fn every_shared_case_holds()", text)
             self.assertRegex((path.parent / "main.rs").read_text(), r"(?m)^mod folder_entry;$")
+
+    def test_both_copies_run_the_shared_cases_of_an_allowed_folder(self) -> None:
+        cases = json.loads(CASES.read_text())["allowed"]
+        names = [c["name"] for c in cases]
+        self.assertEqual(len(names), len(set(names)), "each case has its own name")
+        for field in ("name", "path"):
+            of_field = [c for c in cases if c["field"] == field]
+            self.assertTrue(any("refused" in c for c in of_field) and any("refused" not in c for c in of_field), field)
+        refused = {c["value"] for c in cases if "refused" in c}
+        self.assertLessEqual({"/", "/home/alice/", "/mnt/c", "/mnt/c/users/alice"}, refused)
+        for path in COPIES:
+            self.assertIn("fn every_shared_allowed_case_holds()", path.read_text())
 
     def test_no_service_mount_is_at_or_around_a_folder_prefix(self) -> None:
         """A folder's mount never covers one of the product's own."""

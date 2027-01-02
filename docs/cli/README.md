@@ -19,7 +19,7 @@ has a page here with its command reference.
 |---|---|
 | [Setup & host](setup-and-host.md) | `whoami`, `onboard`, `enroll`, `offboard`, `upgrade`, `doctor`, `health`, `migrate`, `controller`, `bundle`, `systems`, `addons`, `kiosk`, `backups`, `node` |
 | [Fleet](fleet.md) | `cluster`, `models`, `tools`, `inference`, `jobs`, `autonomy`, `skills`, `browser` |
-| [Stack & data](stack-and-data.md) | `stack`, `db`, `logs`, `config`, `heartbeat`, `usage`, `plugins` |
+| [Stack & data](stack-and-data.md) | `stack`, `db`, `logs`, `config`, `folders`, `heartbeat`, `usage`, `plugins` |
 | [Memory & knowledge](memory-and-knowledge.md) | `memory`, `rag`, `recall`, `graph`, `walks`, `ops`, `prompt-skills` |
 | [Agents & channels](agents-and-channels.md) | `chat`, `agents`, `tasks`, `workflow`, `voice`, `channels`, `proactive`, `approval`, `mcp` |
 | [Security](security.md) | `security`, `auth` |
@@ -59,6 +59,7 @@ has a page here with its command reference.
 - `noo db` — Schema migrations: mesh via the gateway's native runner, memory via alembic in trellion
 - `noo logs` — Log aggregation
 - `noo config` — Runtime configuration
+- `noo folders` — The folders of this controller the mesh may use: list, allow, remove, review
 - `noo heartbeat` — Cron scheduler for automated tasks
 - `noo usage` — Token-usage summary
 - `noo plugins` — Plugin management

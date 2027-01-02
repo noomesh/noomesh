@@ -642,13 +642,15 @@ pub(crate) fn config_with_legacy_mirrors(doc: &Value) -> Value {
 ///   would trust.
 /// - `compose_env` — values the launcher passes to the stack's compose files:
 ///   images, mounts, ports.
+/// - `allowed_folders` — the folders the mesh may use, and where an agent may
+///   write without asking.
 ///
 /// This is a deny-list, not an allow-list, because the route is the general
 /// config surface and most sections are ordinary settings. A new gate-bearing
 /// section must be added here; `gated_config_sections_are_real()` pins each
 /// name against the code that reads it so a rename cannot quietly empty the list.
 pub(crate) const GATED_CONFIG_SECTIONS: &[&str] =
-    &["security", "tls", "tools", "workspace", "watched_folders", "addon_delegation", "addon_trust", "integrations", "compose_env"];
+    &["security", "tls", "tools", "workspace", "watched_folders", "addon_delegation", "addon_trust", "integrations", "compose_env", "allowed_folders"];
 
 /// Who may write a gate-bearing config section: an Admin **person**, and only
 /// over their own credential.
@@ -699,7 +701,7 @@ pub(crate) fn config_section_guard(
 /// (`task_guard::origin_of_requester`), on `PUT /api/config/{section}` and on
 /// `PUT /api/settings`. Each is in [`GATED_CONFIG_SECTIONS`] as well, which asks
 /// for the admin role and keeps its `config:<section>` scope from being issued.
-const PERSON_CONFIG_SECTIONS: &[&str] = &["compose_env"];
+const PERSON_CONFIG_SECTIONS: &[&str] = &["allowed_folders", "compose_env"];
 
 /// Single keys under the rule of [`PERSON_CONFIG_SECTIONS`], as
 /// `(section, key)`:
@@ -799,12 +801,14 @@ fn body_shape_refusal(body: &Value, target: &str) -> Option<String> {
 
 /// The refusal of a write of `value` to `section` when a folder in it does not
 /// follow the folder rule ([`crate::folder_entry`]): an entry of
+/// `allowed_folders`, which is written as a whole list, an entry of
 /// `watched_folders.folders`, or the host or the mount of `workspace`. A
 /// folder entry is an object with a text `host` and `mount`, or plain text: a
 /// container path, which follows the rule for a mount. A `null` takes a key
 /// out, and an empty workspace host or mount is one that is not set.
 fn folder_write_refused(section: &str, value: &Value) -> Option<String> {
     match section {
+        "allowed_folders" => crate::folder_entry::allowed_folders(value).err(),
         "watched_folders" => {
             let folders = value.get("folders").filter(|f| !f.is_null())?;
             let Some(entries) = folders.as_array() else {
@@ -831,6 +835,51 @@ fn folder_write_refused(section: &str, value: &Value) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// Whether a write of `section` decides if `folder` is in use and listed.
+fn write_concerns(section: &str, folder: &crate::folder_entry::InUse) -> bool {
+    section == "allowed_folders" || folder.setting.split('.').next() == Some(section)
+}
+
+/// What to say, after a write, about the folders in use that it concerns and
+/// `allowed_folders` does not cover, each once. Nothing is refused for it.
+///
+/// The gateway sees the host's folders only as they are mounted, so it compares
+/// the text of the paths. noo-cli follows the links and knows the product's own
+/// folders; its start, `noo cluster verify` and `noo upgrade` say what it finds.
+fn folder_warnings(config: &Value, concerned: impl Fn(&crate::folder_entry::InUse) -> bool) -> Vec<String> {
+    use crate::folder_entry::{allowed_path_rule, container_path_warning, cover, folders_in_use, listed_folders, outside_warning, Cover};
+    let used: Vec<_> = folders_in_use(config).into_iter().filter(|folder| concerned(folder)).collect();
+    if used.is_empty() {
+        return Vec::new();
+    }
+    let list = match listed_folders(config) {
+        Ok(list) => list.unwrap_or_default(),
+        Err(why) => return vec![format!("{why}. The list counts for nothing until the entry is corrected.")],
+    };
+    let mut said: Vec<String> = Vec::new();
+    for folder in &used {
+        let line = match &folder.host {
+            None => Some(container_path_warning(folder.setting, &folder.mount)),
+            Some(host) => {
+                let cover = cover(&list, host, folder.write);
+                let rule = if cover == Cover::Listed { None } else { allowed_path_rule(host) };
+                outside_warning(host, folder.write, cover, rule)
+            }
+        };
+        said.extend(line.filter(|line| !said.contains(line)));
+    }
+    said
+}
+
+/// `answer` with `warnings`, when there are any; they are logged once, here.
+fn with_folder_warnings(mut answer: Value, warnings: &[String]) -> Value {
+    if !warnings.is_empty() {
+        tracing::warn!(target: "security", folders = %warnings.join(" "), "folder_not_in_allowed_folders");
+        answer["warnings"] = json!(warnings);
+    }
+    answer
 }
 
 /// The `writable` flag on a watched folder, on the OTHER route that can set it.
@@ -930,7 +979,9 @@ async fn config_update_section(
             "config_update_refused");
         return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
     }
-    if let Some(reason) = body_shape_refusal(&body, &format!("settings for section '{section}'")) {
+    // `allowed_folders` is a list, and its own rule below says so.
+    let shape = if section == "allowed_folders" { None } else { body_shape_refusal(&body, &format!("settings for section '{section}'")) };
+    if let Some(reason) = shape {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response();
     }
     // A value outside its documented range, a `node_timing` key that is not
@@ -986,15 +1037,13 @@ async fn config_update_section(
     )
     .await;
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "updated",
-            "section": section,
-            "data": config.get(effective_config_section(&config, &section)),
-        })),
-    )
-        .into_response()
+    let answer = json!({
+        "status": "updated",
+        "section": section,
+        "data": config.get(effective_config_section(&config, &section)),
+    });
+    let warnings = folder_warnings(&config, |folder| write_concerns(&section, folder));
+    (StatusCode::OK, Json(with_folder_warnings(answer, &warnings))).into_response()
 }
 
 /// Actor name from the auth extension, or "unknown" (e.g. auth-disabled mode).
@@ -1069,7 +1118,7 @@ async fn settings_update(
                 .and_then(|sec| crate::node_timing::write_refused(crate::node_timing::SECTION, sec))
         })
         .or_else(|| {
-            ["watched_folders", "workspace"].into_iter().find_map(|sec| folder_write_refused(sec, body.get(sec)?))
+            ["allowed_folders", "watched_folders", "workspace"].into_iter().find_map(|sec| folder_write_refused(sec, body.get(sec)?))
         });
     if let Some(reason) = out_of_range {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": reason }))).into_response();
@@ -1097,11 +1146,9 @@ async fn settings_update(
     )
     .await;
 
-    (
-        StatusCode::OK,
-        Json(json!({ "status": "updated" })),
-    )
-        .into_response()
+    let written = top_level_keys(&body);
+    let warnings = folder_warnings(&config, |folder| written.iter().any(|section| write_concerns(section, folder)));
+    (StatusCode::OK, Json(with_folder_warnings(json!({ "status": "updated" }), &warnings))).into_response()
 }
 
 /// GET /api/settings/export, /api/v1/settings/export — Download full config as YAML file.
@@ -1622,7 +1669,8 @@ async fn audit_watched_folder(state: &AppState, actor: &str, change: &str, entry
 /// POST /api/v1/settings/user-dirs — Add a new folder entry.
 ///
 /// 400 when its host or mount does not follow the folder rule
-/// ([`crate::folder_entry`]); nothing is written then.
+/// ([`crate::folder_entry`]); nothing is written then. A folder that
+/// `allowed_folders` does not cover is added, and the answer's `warnings` say so.
 async fn user_dirs_add(
     State(state): State<Arc<AppState>>,
     actor: Option<Extension<AuthActor>>,
@@ -1678,7 +1726,7 @@ async fn add_watched_folder(
     // Dup-check + insert against the FRESH on-disk document, under the lock.
     let entry = new_folder.clone();
     let mount_key = mount.clone();
-    if let Err((status, err_body)) = mutate_config_at(state, path, move |doc| {
+    let config = match mutate_config_at(state, path, move |doc| {
         let mut folders = get_folders(doc);
         let already_exists = folders.iter().any(|f| {
             f.get("mount").and_then(|p| p.as_str()) == Some(mount_key.as_str())
@@ -1698,15 +1746,19 @@ async fn add_watched_folder(
     })
     .await
     {
-        return (status, err_body).into_response();
-    }
+        Ok(doc) => doc,
+        Err((status, err_body)) => return (status, err_body).into_response(),
+    };
     audit_watched_folder(state, actor, "added", &new_folder).await;
 
-    (
-        StatusCode::OK,
-        Json(json!({ "ok": true, "entry": new_folder, "needs_restart": true })),
-    )
-        .into_response()
+    // The added folder alone, against the list as it is on disk.
+    let added = json!({
+        "watched_folders": {"enabled": true, "folders": [&new_folder]},
+        "allowed_folders": config.get("allowed_folders"),
+    });
+    let warnings = folder_warnings(&added, |_| true);
+    let answer = json!({ "ok": true, "entry": new_folder, "needs_restart": true });
+    (StatusCode::OK, Json(with_folder_warnings(answer, &warnings))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3249,28 +3301,97 @@ mod tests {
         ]
     }
 
-    /// `compose_env` is written by an admin person: not by an operator or a
-    /// user, a cluster credential, a caller with no credential, a service, or
-    /// an agent that acts for an admin.
-    #[test]
-    fn compose_env_is_written_only_by_an_admin_person() {
+    /// `section` is written by an admin person: not by an operator or a user, a
+    /// cluster credential, a caller with no credential, a service, or an agent
+    /// that acts for an admin.
+    fn only_an_admin_person_writes(section: &str) {
         let admin = requester("alice", Role::Admin);
-        assert_eq!(config_section_refusal("compose_env", Some(&admin), false), None);
+        assert_eq!(config_section_refusal(section, Some(&admin), false), None);
         for lesser in [Role::Operator, Role::User] {
-            let r = config_section_refusal("compose_env", Some(&requester("bob", lesser)), false).unwrap_or_else(|| panic!("{}", lesser.as_str()));
-            assert!(r.contains("'compose_env'") && r.contains("admin required"), "{r}");
+            let r = config_section_refusal(section, Some(&requester("bob", lesser)), false).unwrap_or_else(|| panic!("{}", lesser.as_str()));
+            assert!(r.contains(&format!("'{section}'")) && r.contains("admin required"), "{r}");
         }
         for who in [None, Some(&admin)] {
-            let r = config_section_refusal("compose_env", who, true).expect("a cluster credential");
+            let r = config_section_refusal(section, who, true).expect("a cluster credential");
             assert!(r.contains("cluster credential"), "{r}");
         }
-        assert!(config_section_guard("compose_env", None, false).is_some(), "the guard itself refuses no credential");
-        let r = config_section_refusal("compose_env", None, false).expect("no credential");
+        assert!(config_section_guard(section, None, false).is_some(), "the guard itself refuses no credential");
+        let r = config_section_refusal(section, None, false).expect("no credential");
         assert!(r.contains("authenticated admin"), "{r}");
-        assert!(config_section_refusal("compose_env", Some(&requester("svc:x", Role::Admin)), false).is_some());
+        assert!(config_section_refusal(section, Some(&requester("svc:x", Role::Admin)), false).is_some());
         for (name, agent) in admin_agents() {
-            let r = config_section_refusal("compose_env", Some(&agent), false).expect(name);
+            let r = config_section_refusal(section, Some(&agent), false).expect(name);
             assert!(r.contains("not an agent") && r.contains("noo auth login"), "{name}: {r}");
+        }
+    }
+
+    #[test]
+    fn compose_env_is_written_only_by_an_admin_person() {
+        only_an_admin_person_writes("compose_env");
+    }
+
+    /// Mutation: take `allowed_folders` off either list.
+    #[test]
+    fn allowed_folders_is_written_only_by_an_admin_person() {
+        only_an_admin_person_writes("allowed_folders");
+        for value in [json!([]), json!([{"name": "docs", "path": "/srv/docs"}]), Value::Null] {
+            let body = json!({"heartbeat": {}, "allowed_folders": value});
+            assert_eq!(config_body_refusal(&body, Some(&requester("alice", Role::Admin)), false), None, "{body}");
+            for (name, agent) in admin_agents() {
+                assert!(config_body_refusal(&body, Some(&agent), false).is_some(), "{name}: whole config: {body}");
+            }
+        }
+    }
+
+    /// Mutations: say nothing for one of the settings; warn about a folder that
+    /// is listed, or that the write does not concern; say a line twice.
+    #[test]
+    fn a_write_warns_about_the_folders_it_concerns_that_are_not_listed() {
+        let mut config = json!({
+            "watched_folders": {"enabled": true, "folders": [
+                {"host": "/srv/docs", "mount": "/user-dirs/docs"},
+                {"host": "/srv/docs2", "mount": "/user-dirs/docs2"},
+                {"host": "/home/alice", "mount": "/user-dirs/alice"},
+                {"host": "/home/alice", "mount": "/user-dirs/alice-2"},
+            ]},
+            "workspace": {"enabled": true, "host": "/srv/ws", "mount": "/workspace"},
+            "tools": {"allowed_paths": ["/workspace", "/data"]},
+            "allowed_folders": [{"name": "docs", "path": "/srv/docs"}, {"name": "ws", "path": "/srv/ws"}],
+        });
+        let said = |config: &Value, section: &str| folder_warnings(config, |folder| write_concerns(section, folder));
+        let docs2 = "/srv/docs2 is not in allowed_folders. It stops being used in the next release. To add it: `noo folders allow /srv/docs2`.";
+        let watched = said(&config, "watched_folders");
+        assert_eq!(watched.len(), 2, "{watched:?}");
+        assert_eq!(watched[0], docs2);
+        assert!(watched[1].starts_with("/home/alice is not in") && watched[1].contains("cannot be added: it is a whole home folder"), "{watched:?}");
+        let workspace = said(&config, "workspace");
+        assert!(workspace.len() == 1 && workspace[0].contains("for reading only") && workspace[0].contains("/srv/ws --write"), "{workspace:?}");
+        let tools = said(&config, "tools");
+        assert!(tools.len() == 1 && tools[0].starts_with("\"/data\" in tools.allowed_paths"), "{tools:?}");
+        assert_eq!(said(&config, "allowed_folders").len(), 4);
+        assert!(said(&config, "heartbeat").is_empty());
+
+        config["allowed_folders"] = json!([{"name": "ws", "path": "/srv", "write": true}]);
+        assert!(said(&config, "workspace").is_empty());
+        config["allowed_folders"] = json!("/srv");
+        let broken = said(&config, "workspace");
+        assert!(broken.len() == 1 && broken[0].contains("must be a list"), "{broken:?}");
+        config.as_object_mut().expect("sections").remove("allowed_folders");
+        assert_eq!(said(&config, "workspace").len(), 1, "no list covers nothing");
+
+        assert_eq!(with_folder_warnings(json!({"ok": true}), &[]), json!({"ok": true}));
+        assert_eq!(with_folder_warnings(json!({"ok": true}), &["a".to_string()]), json!({"ok": true, "warnings": ["a"]}));
+    }
+
+    /// Both config routes put the warnings in the answer of the write.
+    #[test]
+    fn both_write_routes_answer_with_the_folder_warnings() {
+        let code = crate::test_src::own_code(include_str!("settings.rs"));
+        for sig in ["async fn config_update_section(", "async fn settings_update("] {
+            let body = crate::test_src::fn_body(&code, sig);
+            let write = body.find("mutate_config(").expect(sig);
+            let warn = body.find("folder_warnings(&config,").expect(sig);
+            assert!(write < warn && body[warn..].contains("with_folder_warnings("), "{sig}: {body}");
         }
     }
 
@@ -3408,7 +3529,7 @@ mod tests {
     /// those are gated. For `integrations` the answer is the guard's.
     #[test]
     fn the_person_rule_follows_its_list() {
-        assert_eq!(PERSON_CONFIG_SECTIONS, &["compose_env"]);
+        assert_eq!(PERSON_CONFIG_SECTIONS, &["allowed_folders", "compose_env"]);
         let keys: Vec<String> = PERSON_CONFIG_KEYS.iter().map(|(s, k)| format!("{s}.{k}")).collect();
         assert_eq!(
             keys,
@@ -3433,7 +3554,8 @@ mod tests {
 
     /// Gated sections that are not an `AppConfig` field, each with the source
     /// of the gateway code that reads it out of the raw document.
-    const READ_FROM_THE_DOCUMENT: &[(&str, &str)] = &[("compose_env", include_str!("../chat_context.rs"))];
+    const READ_FROM_THE_DOCUMENT: &[(&str, &str)] =
+        &[("allowed_folders", include_str!("../folder_entry.rs")), ("compose_env", include_str!("../chat_context.rs"))];
 
     /// A deny-list is only as good as its spelling. Each entry must be a real
     /// `AppConfig` field, or a section the gateway reads from the raw document
@@ -3907,7 +4029,10 @@ mod node_timing_write_tests {
     #[test]
     fn both_write_routes_take_the_person_sections_and_keys_from_an_admin_person_only() {
         with_state(|state| async move {
-            let mut cases: Vec<(&str, Value)> = vec![("compose_env", json!({"X_PASSWORD": "x"}))];
+            let mut cases: Vec<(&str, Value)> = vec![
+                ("compose_env", json!({"X_PASSWORD": "x"})),
+                ("allowed_folders", json!([{"name": "docs", "path": "/srv/docs", "X_PASSWORD": "x"}])),
+            ];
             for (section, key) in [
                 ("security", "high_risk_tools"),
                 ("security", "medium_risk_tools"),
@@ -4047,6 +4172,58 @@ mod node_timing_write_tests {
                 }
             }
             assert_eq!(*state.config_yaml.read().await, held);
+        });
+    }
+
+    /// Mutations: drop `allowed_folders` from either route's check; take a path
+    /// that is too wide. Both routes answer an admin person 422 with the entry
+    /// and the rule, and the live document is as it was.
+    #[test]
+    fn both_write_routes_answer_422_for_a_list_that_does_not_follow_the_rule() {
+        with_state(|state| async move {
+            let held = json!({"allowed_folders": [{"name": "docs", "path": "/srv/docs"}]});
+            *state.config_yaml.write().await = held.clone();
+            let admin = Some(requester("alice", Role::Admin));
+            let listed = |path: &str| json!([{"name": "good", "path": "/srv/good"}, {"name": "b", "path": path}]);
+            for (list, part) in [
+                (listed("/"), "allowed_folders[1]: path is the whole filesystem"),
+                (listed("/home/alice"), "allowed_folders[1]: path is a whole home folder"),
+                (listed("/mnt/c"), "allowed_folders[1]: path is a whole drive"),
+                (listed("docs"), "allowed_folders[1]: path must be an absolute path"),
+                (json!([{"name": "a b", "path": "/srv/a"}]), "allowed_folders[0]: name must be"),
+                (json!([{"name": "a", "path": "/srv/a", "write": "yes"}]), "write must be true or false"),
+                (json!({"docs": "/srv/docs"}), "must be a list"),
+                (Value::Null, "must be a list"),
+            ] {
+                for (route, status, why) in write_both(&state, &admin, &None, "allowed_folders", list.clone()).await {
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}: {list}: {why}");
+                    assert!(why.contains(part), "{route}: {list}: {why}");
+                }
+            }
+            assert_eq!(*state.config_yaml.read().await, held);
+        });
+    }
+
+    /// Mutations: refuse a folder that is not listed; leave `warnings` out. The
+    /// folder is stored, and the answer names it and the command; for a listed
+    /// one the answer has no `warnings`.
+    #[test]
+    fn adding_a_folder_that_is_not_listed_is_stored_with_a_warning() {
+        with_state(|state| async move {
+            let text = "allowed_folders:\n- name: docs\n  path: /srv/docs\nworkspace:\n  enabled: true\n  host: /srv/ws\n  mount: /workspace\n";
+            let (dir, path) = config_file("warned", text);
+            let warning = "/srv/notes is not in allowed_folders. It stops being used in the next release. To add it: `noo folders allow /srv/notes`.";
+            for (host, want) in [("/srv/notes", json!([warning])), ("/srv/docs/a", Value::Null)] {
+                let add = serde_json::from_value(json!({"host": host})).expect("body");
+                let resp = add_watched_folder(&state, path.clone(), "alice", add).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{host}");
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16).await.expect("the body reads");
+                let body: Value = serde_json::from_slice(&bytes).expect("json");
+                assert_eq!(body["warnings"], want, "{host}: {body}");
+                let stored = std::fs::read_to_string(&path).expect("config file");
+                assert!(stored.contains(&format!("host: {host}\n")), "{stored}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 

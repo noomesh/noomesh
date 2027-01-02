@@ -223,6 +223,31 @@ pub fn update_yaml_user_dirs(ctx: &Ctx, entries: &[(String, String)]) -> Result<
     Ok(())
 }
 
+/// Whether `noomesh.yaml` has an `allowed_folders` key, an empty list included.
+pub fn has_allowed_folders(ctx: &Ctx) -> bool {
+    config_path(ctx).is_some_and(|path| load(&path).get("allowed_folders").is_some())
+}
+
+/// `allowed_folders` = one entry an agent may write to. `Err` is what is wrong
+/// with the entry, or that there is no file; nothing is written then.
+pub fn list_allowed_folder(ctx: &Ctx, name: &str, folder: &str) -> Result<(), String> {
+    let why = crate::folder_entry::name_problem(name).or_else(|| crate::folder_entry::allowed_path_problem(folder));
+    if let Some(why) = why {
+        return Err(why);
+    }
+    let path = config_path(ctx).ok_or("there is no noomesh.yaml")?;
+    let mut data = load(&path);
+    let mut entry = Mapping::new();
+    entry.insert(key("name"), key(name));
+    entry.insert(key("path"), key(folder));
+    entry.insert(key("write"), Value::Bool(true));
+    if let Some(sections) = data.as_mapping_mut() {
+        sections.insert(key("allowed_folders"), Value::Sequence(vec![Value::Mapping(entry)]));
+    }
+    save(ctx, &path, &data);
+    Ok(())
+}
+
 /// Previously configured shared Drive ids `[(drive_id, label)]` — the
 /// reconfigure default, empty when the section is absent or disabled.
 pub fn read_yaml_watched_drives(ctx: &Ctx) -> Vec<(String, String)> {

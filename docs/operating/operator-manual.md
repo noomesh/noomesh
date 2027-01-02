@@ -120,7 +120,10 @@ published ports are free, creates the `noo-cluster` network, regenerates
 sections of `noomesh.yaml`, and — if `noo-ollama` is running — pulls
 `OLLAMA_MODEL`. A folder that does not follow
 [the rule for a folder entry](../reference/config.md#the-rule-for-a-folder-entry)
-stops the start with a sentence that names it, before a container changes. On a GPU host it appends `gpu-tier1` (≥10 GB VRAM) or
+stops the start with a sentence that names it, before a container changes. A folder
+in use that is not in
+[`allowed_folders`](../reference/config.md#allowed_folders--the-folders-the-mesh-may-use)
+is a `WARNING:` line with the command that adds it, and the start goes on. On a GPU host it appends `gpu-tier1` (≥10 GB VRAM) or
 `gpu-tier2` (4–10 GB) automatically.
 
 Before any `up`, `start`, `restart --force` and `rebuild` check every
@@ -219,6 +222,12 @@ stack stage. It names each entry with the field and the rule. Correct the `host`
 or `mount` of each named entry in `noomesh.yaml`, under
 `watched_folders.folders` or `workspace`, then run the upgrade again. No flag
 skips this. With `--json` the entries and reasons are in `entries`.
+
+At the same point it prints, on stderr, a `WARNING:` line for each folder in use
+that is not in
+[`allowed_folders`](../reference/config.md#allowed_folders--the-folders-the-mesh-may-use).
+Nothing is refused for it. Such a folder stops being used in the next release, so
+add the ones you want to keep: `noo folders review` asks about each.
 
 The node phase restarts nodes that share a model class or embedding space
 one at a time, and stages the next only once the previous one serves again

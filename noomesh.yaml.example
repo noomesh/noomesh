@@ -286,6 +286,13 @@ ocr:
   dpi: 150
   prompt: "<image>\n\n  Free OCR."
 
+# The folders of this machine the mesh may use. `noo onboard` lists one on a new
+# install; `noo folders list|allow|remove|review` change the list.
+# allowed_folders:
+#   - name: documents
+#     path: /path/to/your/documents
+#     write: false  # true: an agent may write there without asking each time
+
 # Edge devices (Tier 4): Jetson, RPi5, RK3588 — always-on, 3-8B models
 watched_folders:
   enabled: false

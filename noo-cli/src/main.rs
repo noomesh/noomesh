@@ -56,6 +56,7 @@ mod addon_decl_parse;
 mod age_key;
 mod addon_lock;
 mod addons;
+mod allowed_folders;
 mod args;
 mod auth;
 mod backend_key;
@@ -180,6 +181,10 @@ const NATIVE: &[(&[&str], Handler)] = &[
     // Hidden internal command — `commands::bind_sources`; the launchers
     // (scripts/lib-bind-sources.sh) call it before every `compose up`.
     (&["config", "launch-check"], commands::config_launch_check),
+    (&["folders", "list"], commands::folders_list),
+    (&["folders", "allow"], commands::folders_allow),
+    (&["folders", "remove"], commands::folders_remove),
+    (&["folders", "review"], commands::folders_review),
     (&["logs", "errors"], commands::logs_errors),
     (&["logs", "tail"], commands::logs_tail),
     (&["logs", "search"], commands::logs_search),
@@ -1089,7 +1094,7 @@ fn print_completions(shell: &str) -> i32 {
 const GROUP_SECTIONS: &[(&str, &[&str])] = &[
     ("Setup & host", &["whoami", "onboard", "enroll", "offboard", "upgrade", "doctor", "health", "migrate", "controller", "bundle", "systems", "addons", "kiosk", "backups", "node"]),
     ("Fleet", &["cluster", "models", "tools", "inference", "jobs", "autonomy", "skills", "browser"]),
-    ("Stack & data", &["stack", "db", "logs", "config", "heartbeat", "usage", "plugins"]),
+    ("Stack & data", &["stack", "db", "logs", "config", "folders", "heartbeat", "usage", "plugins"]),
     ("Memory & knowledge", &["memory", "rag", "recall", "graph", "walks", "ops", "prompt-skills"]),
     ("Agents & channels", &["chat", "agents", "tasks", "workflow", "voice", "channels", "proactive", "approval", "mcp"]),
     ("Security", &["security", "auth"]),
@@ -1269,6 +1274,7 @@ const GROUP_DESC: &[(&str, &str)] = &[
     ("recall", "Episodic recall (System 1 memory)"),
     ("security", "Users, secrets, PKI, scanning, CA trust"),
     ("config", "Runtime configuration"),
+    ("folders", "The folders of this controller the mesh may use: list, allow, remove, review"),
     ("heartbeat", "Cron scheduler for automated tasks"),
     ("mcp", "MCP server tools"),
     ("db", "Schema migrations: mesh via the gateway's native runner, memory via alembic in trellion"),
