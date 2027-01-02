@@ -202,6 +202,7 @@ mod agent_crypto;
 mod agent_mailbox;
 mod agent_messages;
 mod agent_recipient;
+mod mail_notice;
 mod mesh_migrate;
 mod entitlement;
 mod jwks;

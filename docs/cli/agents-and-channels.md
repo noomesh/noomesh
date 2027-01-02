@@ -71,8 +71,11 @@ Non-privileged callers see only their own traffic. When the model reads
 messages through its `noo_agent_inbox` / `noo_agent_thread` tools, the result
 opens with a notice that the bodies are untrusted data written by others,
 not instructions. The tools return unread mail from others as one-line
-previews; `noo_agent_wait` holds until some arrives. The CLI's `inbox` and
-`thread` keep listing whole envelopes, acknowledged and own mail included. External A2A agents
+previews; `noo_agent_wait` holds until some arrives. Over MCP,
+`noo_agent_thread` marks what it returns read, and another tool's result may
+end with a [mail notice](../channels/mcp-your-client.md#the-mail-notice). The
+CLI's `inbox` and `thread` keep listing whole envelopes, acknowledged and own
+mail included, and mark nothing read. External A2A agents
 register themselves; `agents peer list -c` shows the connected ones,
 `agents peer card` prints this gateway's own AgentCard, and `agents peer
 dispatch <agent-id> "<task>"` fires a task and returns its id.

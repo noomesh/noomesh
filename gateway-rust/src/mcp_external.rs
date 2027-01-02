@@ -1029,11 +1029,16 @@ async fn handle_rpc(
                 .and_then(Value::as_object)
                 .unwrap_or(&empty);
 
+            // The mailbox this call speaks for, when it names one.
+            let mut seat = session.clone();
+
+            // Every tool result leaves this block by `break`, so each one
+            // passes the one mail-notice step below it.
+            let result: Value = 'call: {
             // A tool that needs a scope of its own, judged by the scopes the
             // key has on this request.
             if let Some(scope) = crate::mcp_tool_access::lacks(&caller.scopes, name) {
-                let refused = refuse_tool(state, &caller, name, scope, &env).await;
-                return env.tool_result(started, refused, SERVER_NAME);
+                break 'call refuse_tool(state, &caller, name, scope, &env).await;
             }
 
             // External MCP tool: the bridge checks the
@@ -1041,7 +1046,7 @@ async fn handle_rpc(
             if name.starts_with(crate::mcp_bridge::PREFIX) {
                 let ids = match crate::mcp_bridge::server_ids(state).await {
                     Ok(ids) => ids,
-                    Err(e) => return env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                    Err(e) => break 'call json!({ "content": [{"type": "text", "text": e}], "isError": true }),
                 };
                 if let Some((server, tool_name)) = crate::mcp_bridge::split_name(name, &ids) {
                     // One of this key's bridged calls in flight
@@ -1050,9 +1055,9 @@ async fn handle_rpc(
                         return busy.response(req.id.clone());
                     }
                     let argv = Value::Object(args.clone());
-                    return match crate::mcp_bridge::call(state, Some(&caller.user), &server, &tool_name, &argv, &crate::mcp_bridge::Origin { door: crate::caller_assertion::Door::User, consumer: Some(&caller.consumer) }).await {
-                        Ok(reply) => env.tool_result(started, crate::mcp_bridge::door_result(&reply), SERVER_NAME),
-                        Err(e) => env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                    break 'call match crate::mcp_bridge::call(state, Some(&caller.user), &server, &tool_name, &argv, &crate::mcp_bridge::Origin { door: crate::caller_assertion::Door::User, consumer: Some(&caller.consumer) }).await {
+                        Ok(reply) => crate::mcp_bridge::door_result(&reply),
+                        Err(e) => json!({ "content": [{"type": "text", "text": e}], "isError": true }),
                     };
                 }
             }
@@ -1074,10 +1079,15 @@ async fn handle_rpc(
                         Ok(v) => (mcp_protocol::compact(&v), false),
                         Err(e) => (e, true),
                     };
-                    return env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
+                    break 'call json!({ "content": [{"type": "text", "text": text}], "isError": is_error });
                 }
             };
             let args = &args;
+            // A one-shot mailbox (the step left a note) is this send's
+            // alone: the caller stated none.
+            if note.is_none() {
+                seat.clone_from(&mailbox);
+            }
 
             tracing::info!(
                 consumer = %caller.consumer, user = %caller.user, tool = %name, era = env.era.as_str(),
@@ -1104,15 +1114,21 @@ async fn handle_rpc(
                 // Content is the raw gateway JSON, serialised, with no prose
                 // formatting layered on top. A list tool that cut its rows
                 // says so in `_meta` and in a second text block.
-                Ok((v, cut)) => env.tool_result(started, crate::door_limits::content(&v, cut.as_ref()), SERVER_NAME),
-                Err(e) => env.tool_result(started,
-                    json!({
-                        "content": [{"type": "text", "text": e}],
-                        "isError": true,
-                    }),
-                    SERVER_NAME,
-                ),
+                Ok((v, cut)) => crate::door_limits::content(&v, cut.as_ref()),
+                Err(e) => json!({
+                    "content": [{"type": "text", "text": e}],
+                    "isError": true,
+                }),
             }
+            };
+            let call = crate::mail_notice::Call {
+                account: &caller.user,
+                consumer: &caller.consumer,
+                mailbox: seat.as_deref(),
+                tool: name,
+            };
+            let result = crate::mail_notice::attach(&state.db, &call, result).await;
+            env.tool_result(started, result, SERVER_NAME)
         }
 
         _ => env.method_not_found(),

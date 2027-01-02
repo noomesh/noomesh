@@ -581,6 +581,9 @@ services:
       # delivered, from any loop, while the send path reported success.
       - NOO_AGENT_ALERT_CHANNEL=${NOO_AGENT_ALERT_CHANNEL:-google_chat}
       - NOO_AGENT_ALERT_RECIPIENT=${NOO_AGENT_ALERT_RECIPIENT:-}
+      # The mail notice at the end of an MCP tool result (mail_notice.rs).
+      # Empty = the default, on; 0 turns it off.
+      - NOO_AGENT_MAIL_NOTICE=${NOO_AGENT_MAIL_NOTICE:-}
       # Engine selector. The Python heartbeat firing loop it used to gate
       # was retired — the Rust loop owns cron firing, and a
       # worker handed `python` only logs a warning. Also used at build time

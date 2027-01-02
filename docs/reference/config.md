@@ -1150,7 +1150,10 @@ opened those endpoints.
 The `NOO_AGENT_*` gates and `NOO_SELF_DEVELOP_AUTO_RESTART` are not in this
 registry. The add-on that owns them reads them from its own container
 environment; a row here would be a switch on another process's behaviour that
-this one cannot honour.
+this one cannot honour. `NOO_AGENT_MAIL_NOTICE` is not one of those gates: the
+gateway reads it, from its own environment or a `noo_settings` row, on by
+default. It lets an MCP tool result end with a
+[mail notice](../channels/mcp-your-client.md#the-mail-notice).
 
 At-rest encryption (i10a) is opt-in, not yet validated on real hardware (decision 2026-10-26).
 `at_rest.unencrypted_accepted` records that a person has accepted this

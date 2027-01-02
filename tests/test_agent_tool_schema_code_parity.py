@@ -48,6 +48,9 @@ ACCEPTED_ELSEWHERE = {
     # HTTP-route options: refuse-unless-online and the owner's orphan view
     ("noo_agent_send", "online_only"): "the HTTP send route's option; the loop's send queues",
     ("noo_agent_inbox", "orphaned"): "the HTTP inbox's owner view of retired mailboxes",
+    # an MCP door sends it with the thread read; the loop's own thread read
+    # marks nothing, and the loop acknowledges with noo_agent_ack
+    ("noo_agent_thread", "mark_read"): "the HTTP list route's option, sent by an MCP door",
     # the ack route's path parameter; the native reader takes it as `id`/`message_id`
 }
 
