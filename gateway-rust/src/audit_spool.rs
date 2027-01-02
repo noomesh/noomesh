@@ -237,6 +237,12 @@ pub fn stamp_queued_at(details: &str) -> String {
 #[cfg(test)]
 pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
+/// The rows held right now, oldest first.
+#[cfg(test)]
+pub(crate) fn held_for_test() -> Vec<Pending> {
+    QUEUE.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default()
+}
+
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     if let Ok(mut q) = QUEUE.lock() {

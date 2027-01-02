@@ -3,7 +3,7 @@
 services:
   gateway:
     volumes:
-      - /home/op/docs:/data/docs:ro
+      - '/home/op/docs:/user-dirs/docs:ro'
   trellion:
     volumes:
-      - /home/op/docs:/data/docs:ro
+      - '/home/op/docs:/user-dirs/docs:ro'

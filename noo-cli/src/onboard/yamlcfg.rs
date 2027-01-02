@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use serde_yaml::{Mapping, Value};
 
 use super::Ctx;
+use crate::folder_entry::entry_problem;
 
 /// `noomesh.yaml` is the only config file; returns None when it does not
 /// exist (nothing to update). The `pai-assistant.yaml` fallback was retired
@@ -188,8 +189,13 @@ pub fn enable_cloud_config(ctx: &Ctx, provider: &str) {
 
 /// `watched_folders.folders` = `[{host,mount}]`, `watched_folders.enabled`, and
 /// `tools.allowed_paths` = container mounts. Parity with `_update_yaml_user_dirs`.
-pub fn update_yaml_user_dirs(ctx: &Ctx, entries: &[(String, String)]) {
-    let Some(path) = config_path(ctx) else { return };
+/// `Err` says what an entry that does not follow the folder rule
+/// (`folder_entry`) got wrong; nothing is written then.
+pub fn update_yaml_user_dirs(ctx: &Ctx, entries: &[(String, String)]) -> Result<(), String> {
+    if let Some(why) = entries.iter().find_map(|(h, m)| entry_problem(h, m)) {
+        return Err(why);
+    }
+    let Some(path) = config_path(ctx) else { return Ok(()) };
     let mut data = load(&path);
     {
         let wf = map_mut(&mut data, "watched_folders");
@@ -214,6 +220,7 @@ pub fn update_yaml_user_dirs(ctx: &Ctx, entries: &[(String, String)]) {
             .insert(key("allowed_paths"), Value::Sequence(allowed));
     }
     save(ctx, &path, &data);
+    Ok(())
 }
 
 /// Previously configured shared Drive ids `[(drive_id, label)]` — the
@@ -300,9 +307,12 @@ pub fn read_yaml_workspace(ctx: &Ctx) -> Option<String> {
 }
 
 /// `workspace = {enabled, host, mount}` + append the mount to `tools.allowed_paths`.
-/// Parity with `_update_yaml_workspace`.
-pub fn update_yaml_workspace(ctx: &Ctx, host: &str, container: &str) {
-    let Some(path) = config_path(ctx) else { return };
+/// Parity with `_update_yaml_workspace`. `Err` as [`update_yaml_user_dirs`].
+pub fn update_yaml_workspace(ctx: &Ctx, host: &str, container: &str) -> Result<(), String> {
+    if let Some(why) = entry_problem(host, container) {
+        return Err(why);
+    }
+    let Some(path) = config_path(ctx) else { return Ok(()) };
     let mut data = load(&path);
     {
         let m = data.as_mapping_mut().unwrap();
@@ -324,6 +334,7 @@ pub fn update_yaml_workspace(ctx: &Ctx, host: &str, container: &str) {
         }
     }
     save(ctx, &path, &data);
+    Ok(())
 }
 
 /// Read the `addons:` map — the ONE place an add-on's on/off state lives.

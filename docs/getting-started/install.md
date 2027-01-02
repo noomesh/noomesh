@@ -63,8 +63,9 @@ images; nothing Python is needed on the host for the launcher itself (the instal
 `noo` binary you just installed reads `noomesh.yaml` for it (compose_env,
 the add-on map, and the watched-folder/workspace mounts regenerated on
 every start). A host `python3` with PyYAML is only used as a fallback in a
-contributor checkout running the scripts directly without `noo` on PATH;
-with neither, the launcher prints one line naming what it skipped and keeps
+contributor checkout running the scripts directly without `noo` on PATH, and
+only for compose_env and the add-on map: the folder mounts are written by `noo`
+alone. For what it cannot read, the launcher prints one line naming what it skipped and keeps
 the previous mounts (harmless on a fresh install, stale after you add
 folders). `git` only for a contributor checkout.
 

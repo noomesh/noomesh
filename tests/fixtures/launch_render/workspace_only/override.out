@@ -3,7 +3,7 @@
 services:
   gateway:
     volumes:
-      - /home/op/ws:/workspace:rw
+      - '/home/op/ws:/workspace:rw'
   trellion:
     volumes:
-      - /home/op/ws:/workspace:rw
+      - '/home/op/ws:/workspace:rw'

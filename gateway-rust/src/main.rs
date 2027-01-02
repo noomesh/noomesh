@@ -65,6 +65,7 @@ mod birth_proof;
 mod bus;
 mod bus_principal;
 mod feed;
+mod folder_entry;
 mod harness_fit;
 mod harness_kinds;
 mod harness_profile;
@@ -77,6 +78,8 @@ mod start_check_tests;
 mod test_bus;
 #[cfg(test)]
 mod test_src;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod timer_ratchet;
 mod task_budget;

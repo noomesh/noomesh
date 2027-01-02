@@ -2,7 +2,7 @@ watched_folders:
   enabled: true
   folders:
     - host: /home/op/docs
-      mount: /data/docs
+      mount: /user-dirs/docs
     - host: /home/op/scratch
-      mount: /data/scratch
+      mount: /user-dirs/scratch
       writable: true

@@ -18,9 +18,10 @@
 //! is on every host that runs the launcher — it IS what invokes the
 //! launcher. So this is not a new reader, it is the ONE reader, exposed to
 //! the shell in the exact byte-for-byte shape the embedded Python blocks
-//! used to produce, so `lib-config.sh` / `lib-addons.sh` / the override
-//! regen in `noomesh-start.sh` do not have to change their parsing logic —
-//! only where the text comes from.
+//! used to produce, so `lib-config.sh` / `lib-addons.sh` do not have to
+//! change their parsing logic — only where the text comes from. The override
+//! has no second renderer: `regen_compose_override` (`lib-config.sh`) writes
+//! what this prints.
 //!
 //! This is a hidden/internal command: an operator has no reason to type it,
 //! it exists for the launcher scripts to call. It stays out of `noo --help`
@@ -179,24 +180,90 @@ pub fn render_addons(text: &str) -> String {
     out
 }
 
-/// `docker-compose.override.yml`'s full text, byte-compatible with the
-/// Python block `noomesh-start.sh` (~line 93-133) used to embed. `Err` on a
-/// YAML parse failure — the caller keeps the existing override file, as the
-/// Python path did (`|| echo "override regen failed…"`).
-pub fn render_override(text: &str) -> Result<String, String> {
-    let doc: Value = serde_yaml::from_str(text).map_err(|e| collapse(&e.to_string()))?;
+/// The exit status of `launch-render override` for an entry that does not
+/// follow the folder rule. `regen_compose_override` (lib-config.sh) stops the
+/// start on it, and on no other status.
+const ENTRY_REFUSED: i32 = 65;
 
-    let mut mounts: Vec<String> = Vec::new();
+/// One volume of `docker-compose.override.yml`: `host:mount:mode` as a
+/// single-quoted YAML scalar, or why the entry is refused
+/// ([`crate::folder_entry`]).
+pub(crate) fn volume_scalar(host: &str, mount: &str, mode: &str) -> Result<String, String> {
+    if let Some(why) = crate::folder_entry::entry_problem(host, mount) {
+        return Err(why);
+    }
+    let volume = format!("{host}:{mount}:{mode}");
+    Ok(format!("'{}'", volume.replace('\'', "''")))
+}
+
+/// The text of `docker-compose.override.yml`: `header`, then `volumes` (each
+/// from [`volume_scalar`]) on the gateway and on trellion, which runs the
+/// file executor.
+pub(crate) fn override_text(header: &[&str], volumes: &[String]) -> String {
+    let mut lines: Vec<String> = header.iter().map(|h| h.to_string()).collect();
+    if volumes.is_empty() {
+        lines.push("services: {}".to_string());
+    } else {
+        lines.push("services:".to_string());
+        for svc in ["gateway", "trellion"] {
+            lines.push(format!("  {svc}:"));
+            lines.push("    volumes:".to_string());
+            lines.extend(volumes.iter().map(|v| format!("      - {v}")));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// A folder `noomesh.yaml` asks the start to mount.
+struct DeclaredMount<'a> {
+    /// Where it is in the file: `watched_folders.folders entry 2`, `workspace`.
+    entry: String,
+    host: &'a str,
+    mount: &'a str,
+    mode: &'static str,
+}
+
+impl DeclaredMount<'_> {
+    fn volume(&self) -> Result<String, RefusedEntry> {
+        volume_scalar(self.host, self.mount, self.mode).map_err(|why| RefusedEntry { entry: self.entry.clone(), why })
+    }
+}
+
+/// An entry that does not follow the folder rule, and the rule it does not.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RefusedEntry {
+    pub(crate) entry: String,
+    pub(crate) why: String,
+}
+
+impl RefusedEntry {
+    /// The sentence the start and `noo upgrade` print.
+    pub(crate) fn sentence(&self) -> String {
+        format!("noomesh.yaml, {}: {}", self.entry, self.why)
+    }
+}
+
+/// Every entry of `noomesh.yaml`'s text that [`render_override`] refuses, in
+/// the file's order. None for text that does not parse: it has no entries.
+pub(crate) fn refused_entries(text: &str) -> Vec<RefusedEntry> {
+    let Ok(doc) = serde_yaml::from_str::<Value>(text) else { return Vec::new() };
+    declared_mounts(&doc).iter().filter_map(|m| m.volume().err()).collect()
+}
+
+/// What the enabled sections of `noomesh.yaml` mount. A folder given as plain
+/// text and a workspace without a host mount nothing.
+fn declared_mounts(doc: &Value) -> Vec<DeclaredMount<'_>> {
+    let mut mounts = Vec::new();
     if let Some(wf) = doc.get("watched_folders") {
         if wf.get("enabled").map(is_truthy).unwrap_or(false) {
             if let Some(Value::Sequence(folders)) = wf.get("folders") {
-                for f in folders {
+                for (i, f) in folders.iter().enumerate() {
                     let host = f.get("host").and_then(Value::as_str);
                     let mount = f.get("mount").and_then(Value::as_str);
                     if let (Some(host), Some(mount)) = (host, mount) {
                         let writable = f.get("writable").map(is_truthy).unwrap_or(false);
                         let mode = if writable { "rw" } else { "ro" };
-                        mounts.push(format!("{host}:{mount}:{mode}"));
+                        mounts.push(DeclaredMount { entry: format!("watched_folders.folders entry {}", i + 1), host, mount, mode });
                     }
                 }
             }
@@ -204,31 +271,36 @@ pub fn render_override(text: &str) -> Result<String, String> {
     }
     if let Some(ws) = doc.get("workspace") {
         if ws.get("enabled").map(is_truthy).unwrap_or(false) {
-            let host = ws.get("host").and_then(Value::as_str);
+            // An empty host is a workspace that is not set up.
+            let host = ws.get("host").and_then(Value::as_str).filter(|h| !h.is_empty());
             let mount = ws.get("mount").and_then(Value::as_str);
             if let (Some(host), Some(mount)) = (host, mount) {
-                mounts.push(format!("{host}:{mount}:rw"));
+                mounts.push(DeclaredMount { entry: "workspace".to_string(), host, mount, mode: "rw" });
             }
         }
     }
+    mounts
+}
 
-    let mut lines = vec![
-        "# Auto-generated by noo stack start from noomesh.yaml — do not edit".to_string(),
-        "# (watched_folders + workspace; regenerated on every start)".to_string(),
-    ];
-    if !mounts.is_empty() {
-        lines.push("services:".to_string());
-        for svc in ["gateway", "trellion"] {
-            lines.push(format!("  {svc}:"));
-            lines.push("    volumes:".to_string());
-            for m in &mounts {
-                lines.push(format!("      - {m}"));
-            }
-        }
-    } else {
-        lines.push("services: {}".to_string());
-    }
-    Ok(lines.join("\n") + "\n")
+/// `docker-compose.override.yml`'s full text from `noomesh.yaml`'s. `Err` is
+/// the exit status and the sentence: 1 when the YAML does not parse,
+/// [`ENTRY_REFUSED`] for the first entry of an enabled section that does not
+/// follow the folder rule, named.
+pub fn render_override(text: &str) -> Result<String, (i32, String)> {
+    let doc: Value = serde_yaml::from_str(text).map_err(|e| (1, collapse(&e.to_string())))?;
+    let mounts: Vec<String> = declared_mounts(&doc)
+        .iter()
+        .map(DeclaredMount::volume)
+        .collect::<Result<_, RefusedEntry>>()
+        .map_err(|refused| (ENTRY_REFUSED, refused.sentence()))?;
+
+    Ok(override_text(
+        &[
+            "# Auto-generated by noo stack start from noomesh.yaml — do not edit",
+            "# (watched_folders + workspace; regenerated on every start)",
+        ],
+        &mounts,
+    ))
 }
 
 /// `systems`: the variable NAMES each declared system reads, one line per
@@ -313,9 +385,9 @@ pub fn run(section: &str, file: Option<&std::path::Path>) -> i32 {
                 print!("{out}");
                 0
             }
-            Err(e) => {
-                eprintln!("noo config launch-render override: {e}");
-                1
+            Err((code, why)) => {
+                eprintln!("{why}");
+                code
             }
         },
         "monitoring" => {
@@ -481,17 +553,112 @@ watched_folders:
   enabled: true
   folders:
     - host: /home/op/docs
-      mount: /data/docs
+      mount: /user-dirs/docs
     - host: /home/op/scratch
-      mount: /data/scratch
+      mount: /user-dirs/scratch
       writable: true
 ";
         let out = render_override(y).unwrap();
         assert!(out.contains("services:"), "{out}");
         assert!(out.contains("  gateway:"), "{out}");
         assert!(out.contains("  trellion:"), "{out}");
-        assert!(out.contains("      - /home/op/docs:/data/docs:ro"), "{out}");
-        assert!(out.contains("      - /home/op/scratch:/data/scratch:rw"), "{out}");
+        assert!(out.contains("      - '/home/op/docs:/user-dirs/docs:ro'\n"), "{out}");
+        assert!(out.contains("      - '/home/op/scratch:/user-dirs/scratch:rw'\n"), "{out}");
+    }
+
+    /// The volumes of `svc` in a rendered override, as a YAML reader sees them.
+    fn volumes_of(out: &str, svc: &str) -> Vec<String> {
+        let doc: Value = serde_yaml::from_str(out).expect("the override parses");
+        let list = doc.get("services").and_then(|s| s.get(svc)).and_then(|s| s.get("volumes"));
+        let list = list.and_then(Value::as_sequence).expect("a list of volumes");
+        list.iter().map(|v| v.as_str().expect("a text volume").to_string()).collect()
+    }
+
+    /// Mutation: write the volume without its quotes, or without doubling a
+    /// quote inside it.
+    #[test]
+    fn override_reads_back_as_exactly_the_host_mount_and_mode() {
+        let hosts = [
+            "/home/op/My Documents",
+            "/home/op/it's here",
+            "/home/op/a \"quoted\" name",
+            "/home/op/a #1 folder",
+            "/home/op/{a}, [b] & *c",
+            "/home/op/a\\b",
+        ];
+        let folders: Vec<serde_json::Value> = hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| serde_json::json!({"host": h, "mount": format!("/user-dirs/it's {i} #x")}))
+            .collect();
+        let y = serde_json::json!({
+            "watched_folders": {"enabled": true, "folders": folders},
+            "workspace": {"enabled": true, "host": "/home/op/w's # s", "mount": "/workspace"},
+        });
+        let out = render_override(&y.to_string()).unwrap();
+        let mut want: Vec<String> =
+            hosts.iter().enumerate().map(|(i, h)| format!("{h}:/user-dirs/it's {i} #x:ro")).collect();
+        want.push("/home/op/w's # s:/workspace:rw".to_string());
+        assert_eq!(volumes_of(&out, "gateway"), want, "{out}");
+        assert_eq!(volumes_of(&out, "trellion"), want, "{out}");
+    }
+
+    /// A stored entry that does not follow the folder rule is named and there
+    /// is no text to write. Mutation: skip the entry, or render it.
+    #[test]
+    fn override_names_the_entry_that_does_not_follow_the_rule() {
+        let good = serde_json::json!({"host": "/home/op/docs", "mount": "/user-dirs/docs"});
+        for (host, mount, rule) in [
+            ("/home/op/a\nb", "/user-dirs/a", "host must not contain a control character"),
+            ("/home/op/${X}", "/user-dirs/a", "host must not contain '$'"),
+            ("/home/op/../b", "/user-dirs/a", "host must not contain a '..' segment"),
+            ("docs", "/user-dirs/a", "host must be an absolute path"),
+            ("/home/op/a", "/data/docs", "mount must be /user-dirs/<name> or /workspace"),
+            ("/home/op/a", "/app/noomesh.yaml", "mount must be /user-dirs/<name> or /workspace"),
+        ] {
+            let bad = serde_json::json!({"host": host, "mount": mount});
+            let y = serde_json::json!({"watched_folders": {"enabled": true, "folders": [good, bad]}});
+            let (code, why) = render_override(&y.to_string()).unwrap_err();
+            assert_eq!(code, 65, "{why}");
+            assert!(why.starts_with("noomesh.yaml, watched_folders.folders entry 2: ") && why.contains(rule), "{why}");
+            let y = serde_json::json!({"workspace": {"enabled": true, "host": host, "mount": mount}});
+            let (code, why) = render_override(&y.to_string()).unwrap_err();
+            assert_eq!(code, 65, "{why}");
+            assert!(why.starts_with("noomesh.yaml, workspace: ") && why.contains(rule), "{why}");
+        }
+    }
+
+    /// Only what would be mounted is checked: a section that is off, a folder
+    /// given as plain text and a workspace with no host mount nothing.
+    #[test]
+    fn override_checks_only_what_it_mounts() {
+        for y in [
+            "watched_folders: {enabled: false, folders: [{host: docs, mount: /app}]}\n",
+            "watched_folders: {enabled: true, folders: [/srv/docs]}\n",
+            "workspace: {enabled: false, host: docs, mount: /app}\n",
+            "workspace: {enabled: true, host: '', mount: /workspace}\n",
+        ] {
+            let out = render_override(y).unwrap_or_else(|(_, why)| panic!("{y}: {why}"));
+            assert!(out.ends_with("services: {}\n"), "{y}: {out}");
+        }
+    }
+
+    /// The launcher stops on 65 and keeps the last file on any other failure.
+    /// Mutation: one status for both.
+    #[test]
+    fn run_override_answers_65_for_an_entry_and_1_for_yaml_that_does_not_parse() {
+        let dir = std::env::temp_dir().join(format!("noo-launch-render-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("noomesh.yaml");
+        for (text, want) in [
+            ("workspace: {enabled: true, host: /home/op/ws, mount: /workspace}\n", 0),
+            ("workspace: {enabled: true, host: /home/op/ws, mount: /app}\n", 65),
+            ("workspace: {enabled: \n", 1),
+        ] {
+            std::fs::write(&f, text).unwrap();
+            assert_eq!(run("override", Some(&f)), want, "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -503,7 +670,7 @@ workspace:
   mount: /workspace
 ";
         let out = render_override(y).unwrap();
-        assert!(out.contains("      - /home/op/ws:/workspace:rw"), "{out}");
+        assert!(out.contains("      - '/home/op/ws:/workspace:rw'\n"), "{out}");
     }
 
     #[test]
@@ -513,7 +680,7 @@ watched_folders:
   enabled: false
   folders:
     - host: /home/op/docs
-      mount: /data/docs
+      mount: /user-dirs/docs
 ";
         let out = render_override(y).unwrap();
         assert!(out.contains("services: {}"), "{out}");
@@ -521,7 +688,8 @@ watched_folders:
 
     #[test]
     fn override_parse_error_is_err() {
-        let err = render_override("watched_folders: {enabled: \n").unwrap_err();
+        let (code, err) = render_override("watched_folders: {enabled: \n").unwrap_err();
+        assert_eq!(code, 1);
         assert!(!err.is_empty());
         assert_eq!(err.lines().count(), 1);
     }
@@ -558,7 +726,8 @@ watched_folders:
 /// `tests/fixtures/launch_render/<case>/noomesh.yaml` plus its committed
 /// `compose-env.out` / `addons.out` / `override.out` (or `override.err`)
 /// are the SAME goldens `tests/test_launch_render_parity.py` runs the
-/// python3 fallback blocks against. Two independent readers (this one,
+/// python3 fallback blocks of compose-env and addons against (the override has
+/// this renderer only). Two independent readers (this one,
 /// serde_yaml; that one, PyYAML) converging on one committed expectation
 /// is the actual parity proof — neither test needs the other language
 /// built or installed, which is why the original binary-vs-python parity
@@ -659,7 +828,7 @@ mod golden {
                 let contents = std::fs::read_to_string(&err_golden).unwrap();
                 assert_eq!(contents.trim(), "fail");
             } else {
-                let out = result.unwrap_or_else(|e| panic!("[{name}] unexpected Err: {e}"));
+                let out = result.unwrap_or_else(|(_, e)| panic!("[{name}] unexpected Err: {e}"));
                 assert!(out_golden.exists(), "[{name}] missing override.out golden");
                 let golden = std::fs::read_to_string(&out_golden).unwrap();
                 assert_eq!(out, golden, "[{name}] override rust output != golden");
