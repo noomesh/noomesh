@@ -29,7 +29,20 @@
 //!   that declares no roots can read nothing, which is the right
 //!   failure. `denied_roots()` is the second lock: those paths stay
 //!   unreachable even if an operator declares `/` or `/app` itself.
+//!
+//! Links: a path is resolved, and the resolved path is what the roots and
+//! `denied_roots()` are compared with. So a link may be read through, or be
+//! a folder on the way, when it ends inside the roots. A write never goes
+//! through a link at the file itself, and a link that does not resolve is
+//! refused for every action. The resolved path is then opened from `/` one
+//! component at a time without following a link, and the action works on
+//! that open file or directory.
 
+use std::ffi::{CString, OsStr};
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -100,7 +113,8 @@ impl FilePolicy {
 /// checks: canonicalize the deepest EXISTING ancestor (following
 /// symlinks), then re-append the non-existent tail. A `..` in the tail is
 /// rejected outright — the sanitizer upstream already blocks traversal
-/// patterns, and nothing legitimate writes through one.
+/// patterns, and nothing legitimate writes through one. A link that does not
+/// resolve is refused: it is there, so it is no part of the tail.
 fn resolve_for_check(path: &Path) -> Result<PathBuf, String> {
     if path
         .components()
@@ -122,6 +136,12 @@ fn resolve_for_check(path: &Path) -> Result<PathBuf, String> {
                 }
                 return Ok(out);
             }
+            Err(_) if is_link(&existing) => {
+                return Err(format!(
+                    "Access denied: {} goes through a link that does not resolve",
+                    path.display()
+                ));
+            }
             Err(_) => match (existing.parent(), existing.file_name()) {
                 (Some(parent), Some(name)) => {
                     tail.push(name.to_os_string());
@@ -133,6 +153,14 @@ fn resolve_for_check(path: &Path) -> Result<PathBuf, String> {
             },
         }
     }
+}
+
+/// Is `path` itself a link, whether or not its target exists? Asked of the
+/// plain components: with a trailing slash the file system would answer for
+/// the target.
+fn is_link(path: &Path) -> bool {
+    let plain: PathBuf = path.components().collect();
+    std::fs::symlink_metadata(plain).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// Paths `local_files` may never touch, whatever the operator declared.
@@ -195,15 +223,193 @@ fn is_under_any(resolved: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
+/// Resolve `path` and hold the result to the policy: inside an allowed root
+/// and outside every denied one. Every path the tool uses comes from here, a
+/// caller's path and a redirected one alike.
+fn permitted(policy: &FilePolicy, path: &Path) -> Result<PathBuf, String> {
+    let resolved = resolve_for_check(path)?;
+    // One message for both on purpose: the model learns "not yours", not the
+    // shape of the gateway's own layout.
+    if is_denied(&resolved) || !is_under_any(&resolved, &policy.allowed) {
+        return Err(format!(
+            "Access denied: {} is outside allowed directories",
+            path.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// [`permitted`], for a path that is written: the file itself is no link.
+fn permitted_to_write(policy: &FilePolicy, path: &Path) -> Result<PathBuf, String> {
+    let resolved = permitted(policy, path)?;
+    if is_link(path) {
+        return Err(format!(
+            "Write denied: {} is a link, and a write never goes through a link",
+            path.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Where a write to `path` goes: the resolved file to open, and the path to
+/// show. Changes nothing on disk.
+fn write_target(policy: &FilePolicy, path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let resolved = permitted_to_write(policy, path)?;
+    // Workspace convention: ad-hoc files land in requested/, not the
+    // workspace root. Only bare-root writes are redirected — an explicit
+    // subdirectory (research/, activity/, …) is respected as chosen.
+    let shown = match &policy.workspace_root {
+        Some(root) if resolved.parent() == Some(root.as_path()) => {
+            let name = resolved
+                .file_name()
+                .ok_or_else(|| format!("Write denied: {} has no file name", path.display()))?;
+            root.join("requested").join(name)
+        }
+        _ => resolved,
+    };
+    let target = permitted_to_write(policy, &shown)?;
+    if !is_under_any(&target, &policy.writable) {
+        return Err(format!(
+            "Write denied: {} is not in a writable directory. \
+             Toggle the directory to writable via the dashboard first.",
+            shown.display()
+        ));
+    }
+    Ok((target, shown))
+}
+
+/// How a directory on the way is opened. `O_PATH` asks for search permission
+/// only, which is what a lookup by path asks for.
+#[cfg(target_os = "linux")]
+const DIR_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_PATH;
+#[cfg(not(target_os = "linux"))]
+const DIR_FLAGS: libc::c_int = libc::O_DIRECTORY;
+/// Modes of a new file and a new directory, before the umask.
+const FILE_MODE: libc::c_uint = 0o666;
+const DIR_MODE: libc::mode_t = 0o777;
+
+/// Open `name` in the open directory `dir`. A link there is not followed: the
+/// open fails.
+fn open_at(dir: &OwnedFd, name: &OsStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    let name = CString::new(name.as_bytes())?;
+    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: a valid dirfd and NUL-terminated name; the result is checked.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, FILE_MODE) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a freshly opened descriptor this function owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Make the directory `name` in `dir`. One that is already there is fine.
+fn make_dir_at(dir: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: a valid dirfd and NUL-terminated name; the result is checked.
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), DIR_MODE) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        e if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        e => Err(e),
+    }
+}
+
+/// Open the directory `resolved` from `/` down, one component at a time. A
+/// resolved path holds no link, so a link met here is not the path that was
+/// checked, and the open fails. `create` makes the missing directories.
+fn open_dir(resolved: &Path, create: bool) -> io::Result<OwnedFd> {
+    if !resolved.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not an absolute path"));
+    }
+    let mut dir: OwnedFd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(DIR_FLAGS)
+        .open("/")?
+        .into();
+    for c in resolved.components() {
+        let name = match c {
+            Component::RootDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a resolved path")),
+        };
+        dir = match open_at(&dir, name, DIR_FLAGS) {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                make_dir_at(&dir, name)?;
+                open_at(&dir, name, DIR_FLAGS)?
+            }
+            opened => opened?,
+        };
+    }
+    Ok(dir)
+}
+
+/// Open the file `resolved` in its directory, opened by [`open_dir`].
+fn open_file(resolved: &Path, flags: libc::c_int, create_parents: bool) -> io::Result<std::fs::File> {
+    let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the path names no file"));
+    };
+    let dir = open_dir(parent, create_parents)?;
+    Ok(std::fs::File::from(open_at(&dir, name, flags)?))
+}
+
+fn read_resolved(resolved: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_file(resolved, libc::O_RDONLY, false)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_resolved(resolved: &Path, content: &[u8], append: bool) -> io::Result<()> {
+    let mode = if append { libc::O_APPEND } else { libc::O_TRUNC };
+    open_file(resolved, libc::O_WRONLY | libc::O_CREAT | mode, true)?.write_all(content)
+}
+
+/// The path that lists the open directory `dir`, which is `resolved`.
+#[cfg(target_os = "linux")]
+fn listing_path(dir: &OwnedFd, _resolved: &Path) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+/// No path names an open directory here: `resolved`, which [`open_dir`] has
+/// just walked.
+#[cfg(not(target_os = "linux"))]
+fn listing_path(_dir: &OwnedFd, resolved: &Path) -> PathBuf {
+    resolved.to_path_buf()
+}
+
+/// The entries of the open directory `dir`: is it a directory, and its name.
+fn entries_of(dir: &OwnedFd, resolved: &Path) -> io::Result<Vec<(bool, String)>> {
+    let listing = std::fs::read_dir(listing_path(dir, resolved))?;
+    Ok(listing
+        .map_while(Result::ok)
+        .map(|entry| {
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            (is_dir, entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect())
+}
+
+fn failed(e: impl std::fmt::Display) -> String {
+    format!("File operation failed: {e}")
+}
+
+/// Run file I/O off the async threads.
+async fn blocking<T: Send + 'static>(
+    op: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    match tokio::task::spawn_blocking(op).await {
+        Ok(done) => done,
+        Err(e) => Err(failed(e)),
+    }
+}
+
 /// Max chars returned by `read` before truncation — matches Python.
 const READ_TRUNCATE_CHARS: usize = 50_000;
 /// Max directory entries listed — matches Python.
 const LIST_LIMIT: usize = 100;
 
 /// Would this `local_files` write land inside the operator's writable
-/// allow-list? Mirrors `run()`'s write arm exactly — same resolver, same
-/// bare-root->`requested/` redirect, same prefix checks — without touching
-/// the filesystem. Used by the risk classifier: a write the policy already
+/// allow-list? The answer is [`write_target`]'s, which `run()`'s write arm
+/// uses too. Used by the risk classifier: a write the policy already
 /// authorizes needs no per-call human approval (a user who has approved the workspace or
 /// the task does not have to approve each time). Anything unparseable or unresolvable
 /// answers `false` — unknown stays gated.
@@ -216,20 +422,7 @@ pub fn write_targets_writable(policy: &FilePolicy, args: &Value) -> bool {
     else {
         return false;
     };
-    let Ok(resolved) = resolve_for_check(Path::new(path_str)) else {
-        return false;
-    };
-    if !is_under_any(&resolved, &policy.allowed) || is_denied(&resolved) {
-        return false;
-    }
-    let target = match &policy.workspace_root {
-        Some(root) if resolved.parent() == Some(root.as_path()) => match resolved.file_name() {
-            Some(name) => root.join("requested").join(name),
-            None => return false,
-        },
-        _ => resolved.clone(),
-    };
-    is_under_any(&target, &policy.writable)
+    write_target(policy, Path::new(path_str)).is_ok()
 }
 
 /// Execute one `local_files` action. `Ok` is the success output text,
@@ -259,29 +452,17 @@ pub async fn run(policy: &FilePolicy, args: &Value) -> Result<String, String> {
         .map(str::to_string);
 
     let file_path = PathBuf::from(&path_str);
-    let resolved = resolve_for_check(&file_path)?;
-
-    if is_denied(&resolved) {
-        // Same message as the allow-list denial on purpose: the model
-        // learns "not yours", not the shape of the gateway's own layout.
-        return Err(format!(
-            "Access denied: {path_str} is outside allowed directories"
-        ));
-    }
-    if !is_under_any(&resolved, &policy.allowed) {
-        return Err(format!(
-            "Access denied: {path_str} is outside allowed directories"
-        ));
-    }
 
     match action.as_str() {
         "read" => {
-            if !resolved.exists() {
-                return Err(format!("File not found: {path_str}"));
-            }
-            let bytes = tokio::fs::read(&resolved)
-                .await
-                .map_err(|e| format!("File operation failed: {e}"))?;
+            let resolved = permitted(policy, &file_path)?;
+            let bytes = blocking(move || {
+                read_resolved(&resolved).map_err(|e| match e.kind() {
+                    io::ErrorKind::NotFound => format!("File not found: {path_str}"),
+                    _ => failed(e),
+                })
+            })
+            .await?;
             let mut text = String::from_utf8_lossy(&bytes).into_owned();
             if text.chars().count() > READ_TRUNCATE_CHARS {
                 text = text.chars().take(READ_TRUNCATE_CHARS).collect::<String>()
@@ -291,63 +472,15 @@ pub async fn run(policy: &FilePolicy, args: &Value) -> Result<String, String> {
         }
 
         "write" | "save" | "append" => {
-            // Workspace convention: ad-hoc files land in requested/, not
-            // the workspace root. Only bare-root writes are redirected —
-            // an explicit subdirectory (research/, activity/, …) is
-            // respected as chosen.
-            let (target, display_path) = match &policy.workspace_root {
-                Some(root) if resolved.parent() == Some(root.as_path()) => {
-                    let name = resolved
-                        .file_name()
-                        .ok_or_else(|| format!("Write denied: {path_str} has no file name"))?;
-                    let t = root.join("requested").join(name);
-                    let d = t.clone();
-                    (t, d)
-                }
-                _ => (resolved.clone(), resolved.clone()),
-            };
-
-            if !is_under_any(&target, &policy.writable) {
-                return Err(format!(
-                    "Write denied: {} is not in a writable directory. \
-                     Toggle the directory to writable via the dashboard first.",
-                    display_path.display()
-                ));
-            }
+            let (target, display_path) = write_target(policy, &file_path)?;
             let content = content
                 .ok_or_else(|| "No content provided for write operation".to_string())?;
 
-            if let Some(parent) = target.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| format!("File operation failed: {e}"))?;
-            }
-            let (verb, written_len) = if action == "append" {
-                use tokio::io::AsyncWriteExt;
-                let mut f = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&target)
-                    .await
-                    .map_err(|e| format!("File operation failed: {e}"))?;
-                f.write_all(content.as_bytes())
-                    .await
-                    .map_err(|e| format!("File operation failed: {e}"))?;
-                // tokio::fs::File buffers internally and its Drop closes in
-                // the background with errors IGNORED — without this flush
-                // the append can report success and lose the bytes (caught
-                // twice by content_aliases_accepted_and_save_append_work as
-                // a "flake": read-back saw the pre-append content).
-                f.flush()
-                    .await
-                    .map_err(|e| format!("File operation failed: {e}"))?;
-                ("File appended", content.len())
-            } else {
-                tokio::fs::write(&target, content.as_bytes())
-                    .await
-                    .map_err(|e| format!("File operation failed: {e}"))?;
-                ("File written", content.len())
-            };
+            let append = action == "append";
+            let verb = if append { "File appended" } else { "File written" };
+            let written_len = content.len();
+            blocking(move || write_resolved(&target, content.as_bytes(), append).map_err(failed))
+                .await?;
 
             // Report workspace-relative ("requested/foo.txt") — that is
             // the name the operator sees in their synced folder.
@@ -361,21 +494,13 @@ pub async fn run(policy: &FilePolicy, args: &Value) -> Result<String, String> {
         }
 
         "list" => {
-            if !resolved.is_dir() {
-                return Err(format!("Not a directory: {path_str}"));
-            }
-            let mut rd = tokio::fs::read_dir(&resolved)
-                .await
-                .map_err(|e| format!("File operation failed: {e}"))?;
-            let mut entries: Vec<(bool, String)> = Vec::new();
-            while let Ok(Some(entry)) = rd.next_entry().await {
-                let is_dir = entry
-                    .file_type()
-                    .await
-                    .map(|t| t.is_dir())
-                    .unwrap_or(false);
-                entries.push((is_dir, entry.file_name().to_string_lossy().into_owned()));
-            }
+            let resolved = permitted(policy, &file_path)?;
+            let mut entries = blocking(move || {
+                let dir = open_dir(&resolved, false)
+                    .map_err(|_| format!("Not a directory: {path_str}"))?;
+                entries_of(&dir, &resolved).map_err(failed)
+            })
+            .await?;
             entries.sort_by(|a, b| a.1.cmp(&b.1));
             entries.truncate(LIST_LIMIT);
             let output = entries
@@ -390,9 +515,12 @@ pub async fn run(policy: &FilePolicy, args: &Value) -> Result<String, String> {
             })
         }
 
-        other => Err(format!(
-            "Unknown action: {other}. Use 'read', 'write', or 'list'"
-        )),
+        other => {
+            permitted(policy, &file_path)?;
+            Err(format!(
+                "Unknown action: {other}. Use 'read', 'write', or 'list'"
+            ))
+        }
     }
 }
 
@@ -400,6 +528,7 @@ pub async fn run(policy: &FilePolicy, args: &Value) -> Result<String, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::symlink;
 
     fn policy(root: &Path) -> FilePolicy {
         FilePolicy {
@@ -634,5 +763,216 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.starts_with("Not a directory:"), "{err}");
+    }
+
+    /// An empty workspace and an empty folder beside it, outside every root.
+    fn workspace_and_outside(name: &str) -> (PathBuf, PathBuf) {
+        let base = tmproot(name).canonicalize().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        let (ws, outside) = (base.join("ws"), base.join("outside"));
+        std::fs::create_dir_all(ws.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        (ws, outside)
+    }
+
+    async fn refusal(p: &FilePolicy, action: &str, path: &Path) -> String {
+        match run(p, &json!({"action": action, "path": path, "content": "new"})).await {
+            Err(why) => why,
+            Ok(out) => panic!("{action} {} went through: {out}", path.display()),
+        }
+    }
+
+    fn classified_writable(p: &FilePolicy, path: &Path) -> bool {
+        write_targets_writable(p, &json!({"action": "write", "path": path}))
+    }
+
+    #[tokio::test]
+    async fn a_link_that_does_not_resolve_is_refused_and_nothing_is_created() {
+        let (ws, outside) = workspace_and_outside("dangling");
+        let p = policy(&ws);
+        for (link, target) in [("out", outside.join("new.txt")), ("in", ws.join("d/new.txt"))] {
+            let link = ws.join("d").join(link);
+            symlink(&target, &link).unwrap();
+            for action in ["write", "save", "append", "read", "list"] {
+                let why = refusal(&p, action, &link).await;
+                assert!(why.starts_with("Access denied:") && why.ends_with("does not resolve"), "{action}: {why}");
+            }
+            // As a folder on the way.
+            let why = refusal(&p, "write", &link.join("x.txt")).await;
+            assert!(why.ends_with("does not resolve"), "{why}");
+            assert!(!classified_writable(&p, &link));
+            assert!(!target.exists(), "{} was created", target.display());
+        }
+    }
+
+    #[test]
+    fn a_link_is_seen_with_a_trailing_slash_too() {
+        let (ws, outside) = workspace_and_outside("slash");
+        let link = ws.join("l");
+        symlink(outside.join("none"), &link).unwrap();
+        assert!(is_link(&link));
+        assert!(is_link(Path::new(&format!("{}/", link.display()))));
+        assert!(!is_link(&ws) && !is_link(&ws.join("none")));
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_file_outside_is_neither_read_nor_written() {
+        let (ws, outside) = workspace_and_outside("file_out");
+        let p = policy(&ws);
+        let file = outside.join("f.txt");
+        std::fs::write(&file, "theirs").unwrap();
+        let link = ws.join("d/l.txt");
+        symlink(&file, &link).unwrap();
+        for action in ["read", "write", "append"] {
+            let why = refusal(&p, action, &link).await;
+            assert!(why.ends_with("is outside allowed directories"), "{action}: {why}");
+        }
+        assert!(!classified_writable(&p, &link));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+    }
+
+    #[tokio::test]
+    async fn a_link_that_stays_inside_is_read_and_never_written_through() {
+        let (ws, _) = workspace_and_outside("file_in");
+        let p = policy(&ws);
+        let file = ws.join("d/f.txt");
+        std::fs::write(&file, "mine").unwrap();
+        let link = ws.join("d/l.txt");
+        symlink(&file, &link).unwrap();
+        assert_eq!(run(&p, &json!({"action": "read", "path": link})).await.unwrap(), "mine");
+        for action in ["write", "append"] {
+            let why = refusal(&p, action, &link).await;
+            assert!(why.starts_with("Write denied:") && why.contains("is a link"), "{action}: {why}");
+        }
+        assert!(!classified_writable(&p, &link));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[tokio::test]
+    async fn a_linked_folder_on_the_way_is_followed_only_inside_the_roots() {
+        let (ws, outside) = workspace_and_outside("middle");
+        let p = policy(&ws);
+        std::fs::write(outside.join("f.txt"), "theirs").unwrap();
+        symlink(&outside, ws.join("out")).unwrap();
+        for (action, path) in [
+            ("read", "out/f.txt"),
+            ("write", "out/f.txt"),
+            ("write", "out/new/x.txt"),
+            ("list", "out"),
+        ] {
+            let why = refusal(&p, action, &ws.join(path)).await;
+            assert!(why.ends_with("is outside allowed directories"), "{action} {path}: {why}");
+        }
+        assert!(!outside.join("new").exists());
+        assert_eq!(std::fs::read_to_string(outside.join("f.txt")).unwrap(), "theirs");
+
+        symlink(ws.join("d"), ws.join("in")).unwrap();
+        let path = ws.join("in/new/x.txt");
+        run(&p, &json!({"action": "write", "path": path, "content": "x"})).await.unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("d/new/x.txt")).unwrap(), "x");
+        assert_eq!(run(&p, &json!({"action": "read", "path": path})).await.unwrap(), "x");
+        assert_eq!(run(&p, &json!({"action": "list", "path": ws.join("in")})).await.unwrap(), "[D] new");
+    }
+
+    /// The open follows no link, at the file or on the way, so what is used is
+    /// what was checked.
+    #[test]
+    fn a_link_put_in_place_after_the_check_is_not_followed() {
+        let (ws, outside) = workspace_and_outside("after_check");
+        let p = policy(&ws);
+        std::fs::write(outside.join("f.txt"), "theirs").unwrap();
+
+        // At the file.
+        let (file, _) = write_target(&p, &ws.join("d/f.txt")).unwrap();
+        symlink(outside.join("f.txt"), &file).unwrap();
+        assert!(read_resolved(&file).is_err());
+        assert!(write_resolved(&file, b"new", false).is_err());
+        assert!(write_resolved(&file, b"new", true).is_err());
+
+        // On the way.
+        std::fs::create_dir(ws.join("e")).unwrap();
+        let (file, _) = write_target(&p, &ws.join("e/f.txt")).unwrap();
+        let (deeper, _) = write_target(&p, &ws.join("e/new/f.txt")).unwrap();
+        let dir = permitted(&p, &ws.join("e")).unwrap();
+        std::fs::remove_dir(ws.join("e")).unwrap();
+        symlink(&outside, ws.join("e")).unwrap();
+        assert!(read_resolved(&file).is_err());
+        assert!(write_resolved(&file, b"new", false).is_err());
+        assert!(write_resolved(&deeper, b"new", false).is_err());
+        assert!(open_dir(&dir, false).is_err());
+
+        assert!(!outside.join("new").exists());
+        assert_eq!(std::fs::read_to_string(outside.join("f.txt")).unwrap(), "theirs");
+        assert!(open_dir(Path::new("d"), false).is_err(), "only an absolute path is walked");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listing_is_of_the_directory_that_was_opened() {
+        let (ws, outside) = workspace_and_outside("list_handle");
+        std::fs::write(ws.join("d/mine.txt"), "").unwrap();
+        std::fs::write(outside.join("theirs.txt"), "").unwrap();
+        let resolved = ws.join("d");
+        let dir = open_dir(&resolved, false).unwrap();
+        std::fs::rename(&resolved, ws.join("moved")).unwrap();
+        symlink(&outside, &resolved).unwrap();
+        assert_eq!(entries_of(&dir, &resolved).unwrap(), [(false, "mine.txt".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_redirected_path_is_checked_like_a_callers_path() {
+        let (ws, outside) = workspace_and_outside("redirect_link");
+        let p = policy(&ws);
+        let note = ws.join("note.txt");
+        let requested = ws.join("requested");
+
+        // The folder leads outside.
+        symlink(&outside, &requested).unwrap();
+        let why = refusal(&p, "write", &note).await;
+        assert!(why.ends_with("requested/note.txt is outside allowed directories"), "{why}");
+        assert!(!classified_writable(&p, &note));
+        assert!(!outside.join("note.txt").exists());
+
+        // The folder stays inside.
+        std::fs::remove_file(&requested).unwrap();
+        symlink(ws.join("d"), &requested).unwrap();
+        run(&p, &json!({"action": "write", "path": note, "content": "x"})).await.unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("d/note.txt")).unwrap(), "x");
+
+        // The file in it is a link.
+        std::fs::remove_file(&requested).unwrap();
+        std::fs::create_dir(&requested).unwrap();
+        symlink(ws.join("d/note.txt"), requested.join("note.txt")).unwrap();
+        let why = refusal(&p, "append", &note).await;
+        assert!(why.contains("requested/note.txt is a link"), "{why}");
+        assert!(!classified_writable(&p, &note));
+        assert_eq!(std::fs::read_to_string(ws.join("d/note.txt")).unwrap(), "x");
+    }
+
+    /// `/proc/self/environ` stands for every denied path: it exists wherever
+    /// this runs. The roots here are `/`, so only the deny-list refuses.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_denied_path_is_refused_through_a_link_inside_the_roots() {
+        let (ws, _) = workspace_and_outside("denied_link");
+        let p = FilePolicy {
+            allowed: vec![PathBuf::from("/")],
+            writable: vec![PathBuf::from("/")],
+            workspace_root: Some(ws.clone()),
+        };
+        symlink("/proc/self/environ", ws.join("d/file")).unwrap();
+        symlink("/proc/self", ws.join("d/folder")).unwrap();
+        symlink("/proc/self", ws.join("requested")).unwrap();
+        for (action, path) in [
+            ("read", "d/file"),
+            ("write", "d/file"),
+            ("read", "d/folder/environ"),
+            ("write", "d/folder/environ"),
+            // Redirected to requested/environ.
+            ("write", "environ"),
+        ] {
+            let why = refusal(&p, action, &ws.join(path)).await;
+            assert!(why.ends_with("is outside allowed directories"), "{action} {path}: {why}");
+        }
     }
 }
