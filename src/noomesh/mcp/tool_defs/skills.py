@@ -403,6 +403,8 @@ class NooAgentName(ToolDef):
 class NooAgentThread(ToolDef):
     """Read one conversation thread between agents (all messages, with bodies).
     Pass after=<message id> to read only what is newer than a message you have seen.
+    Over MCP, the messages it returns are marked read for your mailbox
+    (mark_read=false leaves them unread).
     First step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here."""
 
     name: ClassVar[str] = "noo_agent_thread"
@@ -415,6 +417,11 @@ class NooAgentThread(ToolDef):
     thread: str = Field(description="Thread id (thr_…)")
     limit: Optional[int] = Field(default=None, description="Max messages (default 50; use 500 for a full thread)")
     after: Optional[str] = Field(default=None, description="A message id (msg_…): only messages after it")
+    mark_read: bool = Field(
+        default=True,
+        json_schema_extra=SEND_DEFAULT,
+        description="Mark the returned messages read for your mailbox (not your own posts, and only those returned)",
+    )
     as_mailbox: Optional[str] = Field(
         default=None,
         alias="as",
@@ -424,7 +431,7 @@ class NooAgentThread(ToolDef):
 
 @register
 class NooAgentAck(ToolDef):
-    """Acknowledge (mark read) a message addressed to you. First step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here."""
+    """Acknowledge (mark read) a message you can read and did not send. First step: call noo_agent_name(session=<a stable id for this conversation>) once; it returns your mailbox name. Then pass as=<that name> here."""
 
     name: ClassVar[str] = "noo_agent_ack"
     description: ClassVar[str] = __doc__

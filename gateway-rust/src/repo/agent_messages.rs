@@ -49,7 +49,25 @@ pub async fn insert(db: &PgPool, e: &Envelope, sig_verified: bool) -> Result<(),
     // Wake every wait on a mailbox (`agent_mail_lean::wait_for`): the row is
     // readable now. A wait re-reads the table itself, so this carries no data.
     ARRIVED.notify_waiters();
+    mail_changed();
     Ok(())
+}
+
+/// Counts every write that can change what is unread: a message stored,
+/// marked read or deleted, a mailbox name taken, retired or resumed.
+/// Process-local, like [`ARRIVED`].
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Say that unread counts may have changed. Called after the write.
+pub fn mail_changed() {
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The change count now. A reader that keeps a count stores the value it saw
+/// BEFORE it queried: a write that lands during the query then still makes
+/// the kept count out of date.
+pub fn mail_changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Woken by [`insert`] when a message row lands. Process-local: a wait on a
@@ -286,7 +304,7 @@ fn where_clause(f: &Filter<'_>) -> Where {
     if let Some(v) = f.node { push(&mut sql, " AND from_node = $N", v); }
     if let Some(v) = f.harness { push(&mut sql, " AND from_harness = $N", v); }
     match f.orphans {
-        OrphanView::Hide => sql.push_str(" AND NOT EXISTS (SELECT 1 FROM noo_agent_orphans o WHERE o.message_id = noo_agent_messages.id)"),
+        OrphanView::Hide => sql.push_str(NOT_ORPHANED),
         OrphanView::OnlyOf(account) => push(&mut sql, " AND EXISTS (SELECT 1 FROM noo_agent_orphans o WHERE o.message_id = noo_agent_messages.id AND o.account = $N)", account),
     }
     // Past this point `push` is not used again, so its borrow of `n` is over.
@@ -302,11 +320,40 @@ fn where_clause(f: &Filter<'_>) -> Where {
 /// `read_at` (a privileged caller with no identity of its own).
 fn acked_expr(reader_idx: Option<usize>) -> String {
     match reader_idx {
-        Some(r) => format!(
-            "EXISTS (SELECT 1 FROM noo_agent_message_reads x WHERE x.message_id = noo_agent_messages.id AND x.reader = ${r})"
-        ),
+        Some(r) => acked_by(&format!("${r}")),
         None => "read_at IS NOT NULL".to_string(),
     }
+}
+
+/// "`reader` has acknowledged the message", as SQL. `reader` is a SQL
+/// expression (a placeholder or a column), never a value.
+fn acked_by(reader: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM noo_agent_message_reads x WHERE x.message_id = noo_agent_messages.id AND x.reader = {reader})")
+}
+
+/// Mail of a past holder of a name is in no ordinary view (migration 119).
+const NOT_ORPHANED: &str = " AND NOT EXISTS (SELECT 1 FROM noo_agent_orphans o WHERE o.message_id = noo_agent_messages.id)";
+
+/// What "unread" means, as SQL over one message: someone else sent it and the
+/// reader has not acknowledged it. `me` is a SQL expression, `acked` the SQL
+/// of "acknowledged". The one definition: the inbox listing, its totals and
+/// [`mailbox_unread`] all take it from here.
+fn unread_expr(me: &str, acked: &str) -> String {
+    format!("from_agent <> {me} AND NOT {acked}")
+}
+
+/// The WHERE condition (over `noo_agent_messages`, not aliased) that keeps
+/// what mailbox `me` has unread: its own view of the table ([`AGENT_CLAUSE`]:
+/// direct mail, mail to its account, posts in its threads), without mail of a
+/// past holder, and [`unread_expr`]. `me` is a SQL expression that holds the
+/// full mailbox name, never a value. Used by the directory and by
+/// [`unread_by_mailbox`], so both equal the inbox total.
+pub fn mailbox_unread(me: &str) -> String {
+    format!(
+        "1=1{}{NOT_ORPHANED} AND {}",
+        AGENT_CLAUSE.replace("$N", me),
+        unread_expr(me, &acked_by(me))
+    )
 }
 
 /// The condition a mailbox view keeps (without the leading `AND`), or `None`
@@ -315,11 +362,12 @@ fn acked_expr(reader_idx: Option<usize>) -> String {
 fn inbox_condition(v: &InboxView<'_>, acked: &str, me_idx: usize) -> Option<String> {
     let others = format!("from_agent <> ${me_idx}");
     let own = format!("from_agent = ${me_idx}");
+    let unread = unread_expr(&format!("${me_idx}"), acked);
     match (v.include_own, v.include_acknowledged) {
         (true, true) => None,
         (false, true) => Some(others),
-        (false, false) => Some(format!("{others} AND NOT {acked}")),
-        (true, false) => Some(format!("(({others} AND NOT {acked}) OR {own})")),
+        (false, false) => Some(unread),
+        (true, false) => Some(format!("(({unread}) OR {own})")),
     }
 }
 
@@ -401,10 +449,11 @@ pub async fn breakdown(db: &PgPool, f: &Filter<'_>, me: &str) -> Result<Breakdow
     });
     n += 1;
     let acked = acked_expr(reader_idx);
+    let unread = unread_expr(&format!("${n}"), &acked);
     let sql = format!(
         "SELECT COUNT(*) FILTER (WHERE from_agent = ${n}) AS own, \
                 COUNT(*) FILTER (WHERE from_agent <> ${n} AND {acked}) AS acknowledged, \
-                COUNT(*) FILTER (WHERE from_agent <> ${n} AND NOT {acked}) AS unread \
+                COUNT(*) FILTER (WHERE {unread}) AS unread \
          FROM noo_agent_messages WHERE 1=1{}",
         w.sql
     );
@@ -460,7 +509,95 @@ pub async fn mark_read(db: &PgPool, id: &str, reader: &str) -> Result<bool, sqlx
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    mail_changed();
     Ok(true)
+}
+
+/// The messages a reader was shown: `read_at` is set on those that came to
+/// the reader's side (its account, or a thread), because other readers of
+/// that column take it as "the addressee has seen it".
+const SHOWN_READ_AT: &str = "UPDATE noo_agent_messages SET read_at = COALESCE(read_at, now()), \
+         delivered_at = COALESCE(delivered_at, now()) \
+     WHERE id = ANY($1) AND read_at IS NULL \
+       AND (to_agent = 'thread' OR split_part(to_agent, '/', 1) = split_part($2, '/', 1))";
+
+/// Mark these messages read FOR `reader`: the same per-reader row as
+/// [`mark_read`]. The caller has checked that the reader may read each one.
+/// Returns how many were not read by this reader before.
+pub async fn mark_read_many(db: &PgPool, ids: &[String], reader: &str) -> Result<u64, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = db.begin().await?;
+    sqlx::query(SHOWN_READ_AT).bind(ids).bind(reader).execute(&mut *tx).await?;
+    let marked = sqlx::query(
+        "INSERT INTO noo_agent_message_reads (message_id, reader) \
+         SELECT id, $2 FROM noo_agent_messages WHERE id = ANY($1) \
+         ON CONFLICT (message_id, reader) DO NOTHING",
+    )
+    .bind(ids)
+    .bind(reader)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    mail_changed();
+    Ok(marked)
+}
+
+/// The newest unread message of a mailbox that is not a note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Newest {
+    pub id: String,
+    pub from: String,
+    pub ts: chrono::DateTime<chrono::Utc>,
+}
+
+/// What a mailbox has unread: counts and the newest message's envelope. No
+/// body, subject or preview is read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unread {
+    /// Equal to the inbox total.
+    pub unread: i64,
+    /// How many of them are notes.
+    pub notes: i64,
+    /// `None` when every unread message is a note, or there is none.
+    pub newest: Option<Newest>,
+}
+
+/// The statement of [`unread_by_mailbox`].
+fn unread_by_mailbox_sql() -> String {
+    format!(
+        "SELECT b.me, s.unread, s.notes, s.newest_id, s.newest_from, s.newest_ts \
+         FROM unnest($1::text[]) AS b(me) CROSS JOIN LATERAL ( \
+           SELECT COUNT(*) AS unread, COUNT(*) FILTER (WHERE kind = 'note') AS notes, \
+                  (array_agg(id ORDER BY ts DESC, id DESC) FILTER (WHERE kind <> 'note'))[1] AS newest_id, \
+                  (array_agg(from_agent ORDER BY ts DESC, id DESC) FILTER (WHERE kind <> 'note'))[1] AS newest_from, \
+                  (array_agg(ts ORDER BY ts DESC, id DESC) FILTER (WHERE kind <> 'note'))[1] AS newest_ts \
+           FROM noo_agent_messages WHERE {}) s",
+        mailbox_unread("b.me")
+    )
+}
+
+/// What each of these mailboxes (full names, `<account>/<label>`) has
+/// unread. Every name asked for is in the answer.
+pub async fn unread_by_mailbox(db: &PgPool, names: &[String]) -> Result<Vec<(String, Unread)>, sqlx::Error> {
+    use sqlx::Row;
+    let sql = unread_by_mailbox_sql();
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(names).fetch_all(db).await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let id: Option<String> = r.get("newest_id");
+            let from: Option<String> = r.get("newest_from");
+            let ts: Option<chrono::DateTime<chrono::Utc>> = r.get("newest_ts");
+            let newest = match (id, from, ts) {
+                (Some(id), Some(from), Some(ts)) => Some(Newest { id, from, ts }),
+                _ => None,
+            };
+            (r.get("me"), Unread { unread: r.get("unread"), notes: r.get("notes"), newest })
+        })
+        .collect())
 }
 
 /// The clause for "mail that is mine" given the name a caller holds: a
@@ -536,6 +673,7 @@ pub async fn delete_ids(db: &PgPool, ids: &[String]) -> Result<u64, sqlx::Error>
         .bind(ids)
         .execute(db)
         .await?;
+    mail_changed();
     Ok(res.rows_affected())
 }
 
@@ -768,6 +906,76 @@ mod inbox_view_tests {
         assert!(sql.contains("starts_with(from_agent, $1::text || '/')"), "the owner scope applies to the id: {sql}");
         assert_eq!(highest_placeholder(&sql), binds);
         assert_eq!(where_clause(&probe).binds, vec!["alice".to_string(), "msg_x".to_string()]);
+    }
+
+    /// What "unread" keeps is one piece of SQL: the listing, the totals and
+    /// the per-mailbox counts all hold it.
+    #[test]
+    fn unread_has_one_definition() {
+        assert_eq!(unread_expr("$1", "X"), "from_agent <> $1 AND NOT X");
+        let one = mailbox_unread("b.me");
+        assert!(one.ends_with(&format!(" AND {}", unread_expr("b.me", &acked_by("b.me")))), "{one}");
+        assert!(one.contains(&AGENT_CLAUSE.replace("$N", "b.me")) && one.contains(NOT_ORPHANED), "the mailbox's own view: {one}");
+        assert!(!one.contains('$'), "the name is an expression of the statement around it: {one}");
+        assert!(unread_by_mailbox_sql().contains(&one));
+        let src = crate::test_src::own_code(include_str!("agent_messages.rs"));
+        for f in ["fn inbox_condition(", "pub async fn breakdown(", "pub fn mailbox_unread("] {
+            assert!(crate::test_src::fn_body(&src, f).contains("unread_expr("), "{f}");
+        }
+    }
+
+    /// The counts behind a notice read no message text.
+    #[test]
+    fn the_unread_counts_select_no_message_text() {
+        let sql = unread_by_mailbox_sql();
+        for word in ["body", "subject", "enc", "refs", "sig"] {
+            assert!(!sql.contains(word), "{word}: {sql}");
+        }
+        assert!(sql.contains("FILTER (WHERE kind = 'note') AS notes"), "{sql}");
+        assert_eq!(sql.matches("FILTER (WHERE kind <> 'note'))[1]").count(), 3, "the newest is never a note: {sql}");
+    }
+
+    #[test]
+    fn every_write_that_changes_unread_counts_says_so_after_it() {
+        let src = crate::test_src::own_code(include_str!("agent_messages.rs"));
+        for (f, write) in [
+            ("pub async fn insert(", ".execute(db)"),
+            ("pub async fn mark_read(", "tx.commit()"),
+            ("pub async fn mark_read_many(", "tx.commit()"),
+            ("pub async fn delete_ids(", ".execute(db)"),
+        ] {
+            let body = crate::test_src::fn_body(&src, f);
+            let wrote = body.rfind(write).unwrap_or_else(|| panic!("{f}: no write"));
+            let said = body.rfind("mail_changed();").unwrap_or_else(|| panic!("{f}: the change is not counted"));
+            assert!(wrote < said, "{f}: count the change after the write");
+        }
+        let before = mail_changes();
+        mail_changed();
+        assert!(mail_changes() > before);
+    }
+
+    /// Against a database: marking many is this reader's own, and says how
+    /// many were new to it.
+    #[tokio::test]
+    async fn marking_many_read_changes_only_the_readers_own_count() {
+        let Some(db) = crate::repo::agent_names::fixtures::scratch().await else { return };
+        let acct = format!("many{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let (me, other, peer) = (format!("{acct}/claude-a"), format!("{acct}/claude-b"), "bob/codex-notes");
+        let thr = format!("thr_{}", uuid::Uuid::new_v4().simple());
+        // Both are in the thread, and mail to the account is in both views.
+        put(&db, &me, "thread", &thr, "in").await;
+        put(&db, &other, "thread", &thr, "in").await;
+        let post = put(&db, peer, "thread", &thr, "a post").await;
+        let to_account = put(&db, peer, &acct, &thr, "account mail").await;
+        let names = [me.clone(), other.clone()];
+        let unread = |v: Vec<(String, Unread)>| v.into_iter().collect::<std::collections::BTreeMap<_, _>>();
+        let before = unread(unread_by_mailbox(&db, &names).await.unwrap());
+        assert_eq!((before[&me].unread, before[&other].unread), (3, 3), "two from the peer, one from the other");
+        let ids = [post, to_account];
+        assert_eq!(mark_read_many(&db, &ids, &me).await.unwrap(), 2);
+        assert_eq!(mark_read_many(&db, &ids, &me).await.unwrap(), 0, "already read");
+        let after = unread(unread_by_mailbox(&db, &names).await.unwrap());
+        assert_eq!((after[&me].unread, after[&other].unread), (1, 3));
     }
 
     /// Storing a row wakes a wait: the insert fires the notify a wait sleeps

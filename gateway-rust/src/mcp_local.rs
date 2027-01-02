@@ -447,11 +447,16 @@ async fn dispatch(
                 .and_then(Value::as_object)
                 .unwrap_or(&empty);
 
+            // The mailbox this call speaks for, and the one mail-notice step
+            // every tool result passes, as on the user door.
+            let mailbox_consumer = format!("operator:{consumer}");
+            let mut seat = session.clone();
+            let result: Value = 'call: {
             // External MCP tool.
             if name.starts_with(crate::mcp_bridge::PREFIX) {
                 let ids = match crate::mcp_bridge::server_ids(state).await {
                     Ok(ids) => ids,
-                    Err(e) => return env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                    Err(e) => break 'call json!({ "content": [{"type": "text", "text": e}], "isError": true }),
                 };
                 if let Some((server, tool_name)) = crate::mcp_bridge::split_name(name, &ids) {
                     // One of this key's bridged calls in flight
@@ -461,9 +466,9 @@ async fn dispatch(
                     }
                     let user = Some(caller.user.as_str());
                     let argv = Value::Object(args.clone());
-                    return match crate::mcp_bridge::call(state, user, &server, &tool_name, &argv, &crate::mcp_bridge::Origin { door: crate::caller_assertion::Door::Operator, consumer: None }).await {
-                        Ok(reply) => env.tool_result(started, crate::mcp_bridge::door_result(&reply), SERVER_NAME),
-                        Err(e) => env.tool_result(started, json!({ "content": [{"type": "text", "text": e}], "isError": true }), SERVER_NAME),
+                    break 'call match crate::mcp_bridge::call(state, user, &server, &tool_name, &argv, &crate::mcp_bridge::Origin { door: crate::caller_assertion::Door::Operator, consumer: None }).await {
+                        Ok(reply) => crate::mcp_bridge::door_result(&reply),
+                        Err(e) => json!({ "content": [{"type": "text", "text": e}], "isError": true }),
                     };
                 }
             }
@@ -472,7 +477,6 @@ async fn dispatch(
             };
 
             // The agent mailbox (0.6.24), as on the user door.
-            let mailbox_consumer = format!("operator:{consumer}");
             let (args, mailbox, note) = match crate::agent_mailbox::door_step(
                 db, &caller.user, &mailbox_consumer, headers, session.as_deref(), name, args,
             )
@@ -484,10 +488,15 @@ async fn dispatch(
                         Ok(v) => (mcp_protocol::compact(&v), false),
                         Err(e) => (e, true),
                     };
-                    return env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
+                    break 'call json!({ "content": [{"type": "text", "text": text}], "isError": is_error });
                 }
             };
             let args = &args;
+            // A one-shot mailbox (the step left a note) is this send's
+            // alone: the caller stated none.
+            if note.is_none() {
+                seat.clone_from(&mailbox);
+            }
 
             // WHO the self-call runs as. The caller is a named admin: mint
             // their own five-minute JWT (as the user door does) so the
@@ -506,14 +515,11 @@ async fn dispatch(
             ) {
                 Some(t) => ("Authorization".to_string(), format!("Bearer {t}")),
                 None => {
-                    return env.tool_result(started,
-                        json!({
-                            "content": [{"type": "text", "text":
-                                "cannot mint caller credential (NOO_JWT_SECRET unset?)"}],
-                            "isError": true,
-                        }),
-                        SERVER_NAME,
-                    );
+                    break 'call json!({
+                        "content": [{"type": "text", "text":
+                            "cannot mint caller credential (NOO_JWT_SECRET unset?)"}],
+                        "isError": true,
+                    });
                 }
             };
 
@@ -531,21 +537,27 @@ async fn dispatch(
                     Ok(t) => (t, false),
                     Err(e) => (e, true),
                 };
-                return env.tool_result(started, json!({ "content": [{"type": "text", "text": text}], "isError": is_error }), SERVER_NAME);
+                break 'call json!({ "content": [{"type": "text", "text": text}], "isError": is_error });
             }
             match crate::door_limits::execute_bounded(spec, args, auth)
                 .await
                 .map(|(v, cut)| (crate::agent_mailbox::with_note(v, note), cut))
             {
-                Ok((v, cut)) => env.tool_result(started, crate::door_limits::content(&v, cut.as_ref()), SERVER_NAME),
-                Err(e) => env.tool_result(started,
-                    json!({
-                        "content": [{"type": "text", "text": e}],
-                        "isError": true,
-                    }),
-                    SERVER_NAME,
-                ),
+                Ok((v, cut)) => crate::door_limits::content(&v, cut.as_ref()),
+                Err(e) => json!({
+                    "content": [{"type": "text", "text": e}],
+                    "isError": true,
+                }),
             }
+            };
+            let call = crate::mail_notice::Call {
+                account: &caller.user,
+                consumer: &mailbox_consumer,
+                mailbox: seat.as_deref(),
+                tool: name,
+            };
+            let result = crate::mail_notice::attach(db, &call, result).await;
+            env.tool_result(started, result, SERVER_NAME)
         }
 
         _ => env.method_not_found(),

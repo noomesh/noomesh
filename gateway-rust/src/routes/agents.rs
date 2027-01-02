@@ -1234,18 +1234,117 @@ mod tests {
     // ── User-tier agent messaging: ack and thread seat ───────────────
 
     #[test]
-    fn a_user_acks_only_mail_addressed_to_their_own_identity() {
+    fn mail_to_an_address_the_caller_owns_is_acked_without_a_lookup() {
         let a = user_caller("alice");
-        assert!(may_ack(&a, "alice/claude-s1"));
-        assert!(may_ack(&a, "alice"));
-        assert!(!may_ack(&a, "bob"));
-        assert!(!may_ack(&a, "bob/claude-s1"));
-        assert!(!may_ack(&a, ""));
-        // A connection owns its own address; it does not own the bare account
-        // address (documented limit: such mail is acked by the bare account).
-        let conn = user_caller("alice/claude-s1");
-        assert!(may_ack(&conn, "alice/claude-s1"));
-        assert!(!may_ack(&conn, "alice"));
+        assert!(may_ack(&a, "bob/codex-notes", "alice/claude-notes", false, "alice"));
+        assert!(may_ack(&a, "bob/codex-notes", "alice", false, "alice"));
+        let conn = user_caller("alice/claude-notes");
+        assert!(may_ack(&conn, "bob/codex-notes", "alice/claude-notes", false, "alice/claude-notes"));
+    }
+
+    /// A mailbox acks what it reads and did not send: a thread post and mail
+    /// to its account.
+    #[test]
+    fn a_mailbox_acks_a_thread_post_and_mail_to_its_account() {
+        let me = "alice/claude-notes";
+        let conn = user_caller(me);
+        assert!(may_ack(&conn, "bob/codex-notes", "thread", true, me), "a post in a thread it is in");
+        assert!(may_ack(&conn, "bob/codex-notes", "alice", true, me), "mail to its account");
+        assert!(!may_ack(&conn, me, "thread", true, me), "not its own post");
+        assert!(!may_ack(&conn, "bob/codex-notes", "thread", true, ""), "a caller with no name to read as acks nothing");
+    }
+
+    #[test]
+    fn a_stranger_acks_nothing_outside_its_own_view() {
+        let me = "carol/claude-x";
+        let c = user_caller(me);
+        for to in ["thread", "alice", "alice/claude-notes", "bob", ""] {
+            assert!(!may_ack(&c, "bob/codex-notes", to, false, me), "{to}");
+        }
+    }
+
+    /// The route asks the record, not the message's own fields: the view is
+    /// the caller's listing scope with the id in it, before anything is written.
+    #[test]
+    fn the_ack_route_looks_the_message_up_in_the_callers_view_before_it_marks() {
+        let own = crate::test_src::own_code(include_str!("agents.rs"));
+        let ack = crate::test_src::fn_body(&own, "async fn messages_ack(");
+        let asked = ack.find("in_own_view(&state.db, &who, &id)").expect("the view lookup");
+        let refused = ack.find("if !may_ack(").expect("the refusal");
+        let wrote = ack.find("mark_read_many(").expect("the write");
+        assert!(asked < refused && refused < wrote, "look up, refuse, then mark");
+        let view = crate::test_src::fn_body(&own, "async fn in_own_view(");
+        assert!(view.contains("owner,") && view.contains("id: Some(id)"), "the id inside the owner scope");
+        assert!(view.contains("OrphanView::Hide"));
+    }
+
+    fn row(id: &str, from: &str) -> Value {
+        json!({ "id": id, "from": from, "to": "thread" })
+    }
+
+    /// `mark_read` marks the rows that were returned, and no other.
+    #[test]
+    fn a_listing_marks_only_the_messages_it_returned() {
+        let rows = [row("msg_1", "bob/codex-notes"), row("msg_2", "bob/codex-notes")];
+        let me = Some("alice/claude-notes");
+        assert_eq!(to_mark(true, true, me, &rows), ["msg_1", "msg_2"]);
+        assert_eq!(to_mark(true, true, me, &rows[..1]), ["msg_1"], "a row past the limit is not marked");
+        assert!(to_mark(true, true, me, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_reader_s_own_post_is_not_marked() {
+        let rows = [row("msg_mine", "alice/claude-notes"), row("msg_sibling", "alice/claude-other")];
+        assert_eq!(to_mark(true, true, Some("alice/claude-notes"), &rows), ["msg_sibling"]);
+    }
+
+    /// Off unless asked, and only for the caller's own mail under its own name.
+    #[test]
+    fn a_listing_marks_nothing_unless_asked_and_in_the_callers_own_scope() {
+        let rows = [row("msg_1", "bob/codex-notes")];
+        assert!(!lq("thread=thr_a").mark_read, "the route's default");
+        assert!(lq("thread=thr_a&mark_read=true").mark_read);
+        assert!(to_mark(false, true, Some("alice/claude-notes"), &rows).is_empty(), "not asked");
+        assert!(to_mark(true, false, Some("alice/claude-notes"), &rows).is_empty(), "all=true, agent=, a node's agents");
+        assert!(to_mark(true, true, None, &rows).is_empty(), "no name to read as");
+    }
+
+    #[test]
+    fn a_preview_does_not_mark_read() {
+        assert!(mark_read_refusal(true, true, false).is_some(), "previews");
+        assert!(mark_read_refusal(true, false, true).is_some(), "a wait");
+        assert_eq!(mark_read_refusal(true, false, false), None, "whole messages");
+        assert_eq!(mark_read_refusal(false, true, true), None, "not asked");
+    }
+
+    /// Both answers of the list route mark through [`to_mark`], with the own
+    /// scope and the reader of the listing itself.
+    #[test]
+    fn the_list_route_marks_the_rows_it_answers_with() {
+        let own = crate::test_src::own_code(include_str!("agents.rs"));
+        let body = crate::test_src::fn_body(&own, "async fn messages_list(");
+        assert_eq!(body.matches("to_mark(q.mark_read, owner.is_some(), reader.as_deref(), ").count(), 2);
+        assert_eq!(body.matches("mark_returned(&state.db, &ids, reader.as_deref())").count(), 2);
+        let refuse = body.find("mark_read_refusal(").expect("the refusal");
+        let read = body.find("read_inbox(").expect("the read");
+        assert!(refuse < read, "refuse before reading");
+    }
+
+    /// The thread tool of both doors asks for it; the inbox and the wait do not.
+    #[test]
+    fn only_the_thread_tool_asks_the_list_route_to_mark() {
+        for f in ["gateway-rust/mcp-tools.json", "gateway-rust/mcp-tools-local.json"] {
+            let src = std::fs::read_to_string(crate::test_support::repo_file(f)).expect("manifest is readable");
+            let v: Value = serde_json::from_str(&src).expect("manifest parses");
+            let prop = |tool: &str| {
+                v["tools"].as_array().and_then(|ts| ts.iter().find(|t| t["name"] == tool)).map(|t| t["input_schema"]["properties"]["mark_read"].clone())
+            };
+            let thread = prop("noo_agent_thread").unwrap_or_else(|| panic!("{f}: no thread tool"));
+            assert_eq!((&thread["default"], &thread["x-send-default"]), (&json!(true), &json!(true)), "{f}: {thread}");
+            for t in ["noo_agent_inbox", "noo_agent_wait"] {
+                assert_eq!(prop(t), Some(Value::Null), "{f}: {t}");
+            }
+        }
     }
 
     #[test]
@@ -1343,7 +1442,8 @@ mod tests {
     fn unread_and_ack_are_per_reader() {
         let repo = crate::test_src::own_code(include_str!("../repo/agent_messages.rs"));
         let list = crate::test_src::fn_body(&repo, "fn list_plan<'a>(");
-        let acked = crate::test_src::fn_body(&repo, "fn acked_expr(");
+        let acked = crate::test_src::fn_body(&repo, "fn acked_by(");
+        assert!(crate::test_src::fn_body(&repo, "fn acked_expr(").contains("acked_by("), "a known reader is the per-reader row");
         assert!(list.contains("acked_expr(") && acked.contains("noo_agent_message_reads") && acked.contains("x.reader ="),
             "unread must be computed from the per-reader reads table");
         let ack = crate::test_src::fn_body(&repo, "pub async fn mark_read(");
@@ -1985,9 +2085,34 @@ fn seat_in_thread<E: std::fmt::Display>(found: Result<Option<bool>, E>) -> Resul
     }
 }
 
-/// Ack is the recipient's act: the caller must own the address the mail was sent to.
-fn may_ack(who: &Caller, to: &str) -> bool {
-    who.owns(to)
+/// Ack is a reader's act. The caller may ack mail sent to an address it owns,
+/// and any other message in its own view of the record (`in_view`: a thread
+/// post, mail to its account) that it did not send itself. `reader` is the
+/// name it acks as; the ack is that reader's own and changes no one else's
+/// unread.
+fn may_ack(who: &Caller, from: &str, to: &str, in_view: bool, reader: &str) -> bool {
+    who.owns(to) || (in_view && !reader.is_empty() && from != reader)
+}
+
+/// Is message `id` in the caller's own view of the record: the scope its
+/// plain listing has ([`messages_list`])? An id that is not there and one the
+/// caller may not read are the same `false`.
+async fn in_own_view(db: &sqlx::PgPool, who: &Caller, id: &str) -> Result<bool, AppError> {
+    let owner = who.sub.as_deref();
+    let node_prefix = if owner.is_none() { who.node.as_deref() } else { None };
+    if owner.or(node_prefix).is_none_or(str::is_empty) {
+        return Ok(false);
+    }
+    let probe = crate::repo::agent_messages::Filter {
+        owner,
+        node_prefix,
+        id: Some(id),
+        limit: 1,
+        orphans: crate::repo::agent_messages::OrphanView::Hide,
+        ..Default::default()
+    };
+    let rows = crate::repo::agent_messages::list(db, &probe).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(!rows.is_empty())
 }
 
 pub(crate) fn same_owner(from: &str, to: &str) -> bool {
@@ -2628,6 +2753,28 @@ struct ListQuery {
     /// Hold the request up to this many seconds for unacknowledged mail from
     /// someone else (`noo_agent_wait`); implies the mailbox view.
     timeout_s: Option<u64>,
+    /// Mark the messages this call returns as read for the caller
+    /// (`noo_agent_thread` asks for it). Off unless asked; see [`to_mark`].
+    #[serde(default)]
+    mark_read: bool,
+}
+
+/// Why `mark_read` cannot apply, if it cannot: a preview is not a read, so
+/// only a listing that returns whole messages marks them.
+fn mark_read_refusal(asked: bool, compact: bool, waiting: bool) -> Option<&'static str> {
+    (asked && (compact || waiting)).then_some("mark_read marks messages returned whole: omit full=false and timeout_s")
+}
+
+/// Which of the returned `rows` a `mark_read` call marks for `reader`: the
+/// ones it did not send. Nothing when it was not asked for, when the listing
+/// is not of the caller's own mail (`own_scope`), or when the caller has no
+/// name to read as. A row that was not returned is never marked.
+fn to_mark(asked: bool, own_scope: bool, reader: Option<&str>, rows: &[Value]) -> Vec<String> {
+    let (true, true, Some(reader)) = (asked, own_scope, reader) else { return Vec::new() };
+    rows.iter()
+        .filter(|m| m["from"].as_str() != Some(reader))
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect()
 }
 
 /// Does this list call see the whole system (`true`) or only the caller's
@@ -2825,6 +2972,9 @@ async fn messages_list(
     }
     let view = inbox_view(&q, owner.is_some(), reader.as_deref());
     let compact = q.full.map_or(waiting, |f| !f);
+    if let Some(why) = mark_read_refusal(q.mark_read, compact, waiting) {
+        return Err(AppError::BadRequest(why.into()));
+    }
     let filter = crate::repo::agent_messages::Filter {
         agent,
         owner,
@@ -2860,12 +3010,31 @@ async fn messages_list(
     if compact || view.is_some() {
         let mut out = crate::agent_mail_lean::read_inbox(&state.db, &filter, compact).await.map_err(AppError::Internal)?;
         out["filter"] = applied_filter(&filter);
+        if q.mark_read {
+            let rows = out["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let ids = to_mark(q.mark_read, owner.is_some(), reader.as_deref(), rows);
+            out["marked_read"] = json!(mark_returned(&state.db, &ids, reader.as_deref()).await?);
+        }
         return Ok(Json(out));
     }
     let rows = crate::repo::agent_messages::list(&state.db, &filter)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
-    Ok(Json(json!({ "messages": rows, "count": rows.len(), "filter": applied_filter(&filter) })))
+    let mut out = json!({ "messages": rows, "count": rows.len(), "filter": applied_filter(&filter) });
+    if q.mark_read {
+        let ids = to_mark(q.mark_read, owner.is_some(), reader.as_deref(), &rows);
+        out["marked_read"] = json!(mark_returned(&state.db, &ids, reader.as_deref()).await?);
+    }
+    Ok(Json(out))
+}
+
+/// Mark what a `mark_read` listing returned. Answers how many of them this
+/// reader had not read before.
+async fn mark_returned(db: &sqlx::PgPool, ids: &[String], reader: Option<&str>) -> Result<u64, AppError> {
+    let Some(reader) = reader else { return Ok(0) };
+    crate::repo::agent_messages::mark_read_many(db, ids, reader)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))
 }
 
 /// `orphaned=true`: the unread mail of this account's retired names. The
@@ -2967,8 +3136,19 @@ async fn messages_ack(
         else {
             return Err(AppError::NotFound("message not found".into()));
         };
-        if !may_ack(&who, m["to"].as_str().unwrap_or("")) {
-            return Err(AppError::Forbidden("only the recipient can ack".into()));
+        let (from, to) = (m["from"].as_str().unwrap_or(""), m["to"].as_str().unwrap_or(""));
+        let reader = who.acting_agent(None).unwrap_or_default();
+        let in_view = !who.owns(to) && in_own_view(&state.db, &who, &id).await?;
+        if !may_ack(&who, from, to, in_view, &reader) {
+            return Err(AppError::Forbidden("you can ack a message you can read and did not send".into()));
+        }
+        if !who.owns(to) {
+            // Read, not addressed: only this reader's own row, and the
+            // message's shared `read_at` where it came to the reader's side.
+            crate::repo::agent_messages::mark_read_many(&state.db, std::slice::from_ref(&id), &reader)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            return Ok(Json(json!({ "acked": true, "id": id })));
         }
     }
     // The reader is the ACTING identity — a connection acks as itself, a

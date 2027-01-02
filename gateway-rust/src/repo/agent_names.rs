@@ -260,36 +260,59 @@ pub struct Entry {
 
 /// The directory of one account (`Some`) or every account (`None`, the
 /// operator view), most recently seen first. Retired names only when asked.
-pub async fn directory(db: &PgPool, account: Option<&str>, include_retired: bool) -> Result<Vec<Entry>, sqlx::Error> {
-    let rows = sqlx::query(
+///
+/// `unread` is the inbox total of that mailbox
+/// (`agent_messages::mailbox_unread`, the one definition). A retired name has
+/// no reader, so it has none: the mail it left is in [`orphan_counts`].
+fn directory_sql() -> String {
+    format!(
         "SELECT n.account, n.label, n.kind, n.gen, n.last_seen, n.retired_at, \
            (SELECT count(*) FROM noo_agent_name_keys k WHERE k.account = n.account AND k.label = n.label AND k.gen = n.gen) AS holders, \
-           (SELECT count(*) FROM noo_agent_messages m WHERE m.to_agent = n.account || '/' || n.label \
-              AND NOT EXISTS (SELECT 1 FROM noo_agent_message_reads r WHERE r.message_id = m.id AND r.reader = m.to_agent) \
-              AND NOT EXISTS (SELECT 1 FROM noo_agent_orphans o WHERE o.message_id = m.id)) AS unread \
+           CASE WHEN n.retired_at IS NOT NULL THEN 0::bigint \
+                ELSE (SELECT count(*) FROM noo_agent_messages WHERE {}) END AS unread \
          FROM noo_agent_names n \
          WHERE ($1::text IS NULL OR n.account = $1) AND ($2 OR n.retired_at IS NULL) \
          ORDER BY n.last_seen DESC",
+        super::agent_messages::mailbox_unread("(n.account || '/' || n.label)")
     )
-    .bind(account)
-    .bind(include_retired)
-    .fetch_all(db)
-    .await?;
+}
+
+/// See [`directory_sql`].
+pub async fn directory(db: &PgPool, account: Option<&str>, include_retired: bool) -> Result<Vec<Entry>, sqlx::Error> {
+    let sql = directory_sql();
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(account).bind(include_retired).fetch_all(db).await?;
     Ok(rows
         .iter()
         .map(|r| Entry { account: r.get("account"), row: name_row(r), holders: r.get("holders"), unread: r.get("unread") })
         .collect())
 }
 
+/// The statement of [`orphan_counts`].
+const ORPHAN_COUNTS: &str = "SELECT o.account, o.label, count(*) FROM noo_agent_orphans o \
+     JOIN noo_agent_messages m ON m.id = o.message_id \
+     WHERE o.unread AND ($1::text IS NULL OR o.account = $1) GROUP BY o.account, o.label ORDER BY o.account, o.label";
+
 /// Orphaned unread mail per retired name: of one account, or every account.
+/// Counts messages that are still stored.
 pub async fn orphan_counts(db: &PgPool, account: Option<&str>) -> Result<Vec<(String, String, i64)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT account, label, count(*) FROM noo_agent_orphans \
-         WHERE unread AND ($1::text IS NULL OR account = $1) GROUP BY account, label ORDER BY account, label",
-    )
-    .bind(account)
-    .fetch_all(db)
-    .await
+    sqlx::query_as(ORPHAN_COUNTS).bind(account).fetch_all(db).await
+}
+
+/// The statement of [`recent_for_consumer`]. It reads and never writes:
+/// a count of a mailbox's mail does not make the mailbox online.
+const RECENT_FOR_CONSUMER: &str = "SELECT label FROM noo_agent_names \
+     WHERE account = $1 AND last_consumer = $2 AND retired_at IS NULL \
+       AND last_seen > now() - make_interval(secs => $3) ORDER BY last_seen DESC LIMIT 20";
+
+/// The live mailboxes of `account` that `consumer` (a key) was the last to
+/// use, within `secs`, most recent first.
+pub async fn recent_for_consumer(db: &PgPool, account: &str, consumer: &str, secs: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(RECENT_FOR_CONSUMER)
+        .bind(account)
+        .bind(consumer)
+        .bind(secs as f64)
+        .fetch_all(db)
+        .await
 }
 
 /// Chosen names of an account seen within `secs`: what a refusal to a
@@ -321,6 +344,85 @@ pub async fn only_past_generation_in_thread(db: &PgPool, thread: &str, name: &st
     .fetch_one(db)
     .await?;
     Ok(past && !current)
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+    use crate::repo::agent_messages as messages;
+
+    #[test]
+    fn the_directory_counts_unread_the_way_the_inbox_does() {
+        let sql = directory_sql();
+        let inbox = messages::mailbox_unread("(n.account || '/' || n.label)");
+        assert!(sql.contains(&format!("(SELECT count(*) FROM noo_agent_messages WHERE {inbox})")), "{sql}");
+        assert!(sql.contains("WHEN n.retired_at IS NOT NULL THEN 0::bigint"), "a retired name has no reader: {sql}");
+    }
+
+    #[test]
+    fn the_orphaned_count_covers_stored_messages_only() {
+        assert!(ORPHAN_COUNTS.contains("JOIN noo_agent_messages m ON m.id = o.message_id"), "{ORPHAN_COUNTS}");
+    }
+
+    /// The key's live mailboxes in its own account, and a read only: a count
+    /// does not make a mailbox seen.
+    #[test]
+    fn a_keys_recent_mailboxes_are_its_own_accounts_and_only_read() {
+        for part in ["account = $1", "last_consumer = $2", "retired_at IS NULL", "last_seen > now()"] {
+            assert!(RECENT_FOR_CONSUMER.contains(part), "{part}");
+        }
+        assert!(RECENT_FOR_CONSUMER.starts_with("SELECT ") && !RECENT_FOR_CONSUMER.contains("UPDATE"), "{RECENT_FOR_CONSUMER}");
+    }
+
+    /// Against a database: direct mail, account mail, a thread post, a read
+    /// one and an own post give one number in the directory, in the inbox
+    /// total and in the notice's counts.
+    #[tokio::test]
+    async fn directory_inbox_and_notice_agree_on_unread() {
+        let Some(db) = fixtures::scratch().await else { return };
+        let a = format!("cnt{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let label = crate::agent_mailbox::register(&db, &a, "self:x", "claude", None, Some("general"), false).await.unwrap().label;
+        let me = format!("{a}/{label}");
+        let thread = format!("thr_{}", uuid::Uuid::new_v4().simple());
+        let put = |from: &str, to: &str, kind: &str| {
+            crate::agent_messages::Envelope::new(from, to, kind, serde_json::json!({ "text": "hi" }), Some(&thread), vec![])
+        };
+        let sent = [
+            put("bob/codex-notes", &me, "message"),
+            put("bob/codex-notes", &a, "message"),
+            put("bob/codex-notes", "thread", "message"),
+            put("bob/codex-notes", &me, "note"),
+            put(&me, "thread", "message"),
+            put("bob/codex-notes", &me, "message"),
+        ];
+        for e in &sent {
+            messages::insert(&db, e, false).await.unwrap();
+        }
+        assert!(messages::mark_read(&db, &sent[5].id, &me).await.unwrap());
+
+        let entry = directory(&db, Some(&a), false).await.unwrap().into_iter().find(|e| e.row.label == label).expect("listed");
+        let view = messages::InboxView { me: &me, include_own: false, include_acknowledged: false };
+        let f = messages::Filter { owner: Some(&me), reader: Some(&me), limit: 50, inbox: Some(view), ..Default::default() };
+        let total = messages::breakdown(&db, &f, &me).await.unwrap().unread;
+        let counted = messages::unread_by_mailbox(&db, std::slice::from_ref(&me)).await.unwrap().remove(0).1;
+        assert_eq!((entry.unread, total, counted.unread, counted.notes), (4, 4, 4, 1));
+        assert!(counted.newest.is_some_and(|n| n.from == "bob/codex-notes"));
+    }
+
+    /// Against a database: a message that is gone is not counted.
+    #[tokio::test]
+    async fn the_orphaned_count_drops_when_the_message_is_deleted() {
+        let Some(db) = fixtures::scratch().await else { return };
+        let a = format!("orp{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let label = crate::agent_mailbox::register(&db, &a, "self:x", "claude", None, Some("old"), false).await.unwrap().label;
+        let env = crate::agent_messages::Envelope::new("bob/x", &format!("{a}/{label}"), "message", serde_json::json!({}), None, vec![]);
+        messages::insert(&db, &env, false).await.unwrap();
+        fixtures::backdate(&db, &a, &label, 8 * 86_400).await;
+        retire_due(&db, 86_400, 7 * 86_400).await.unwrap();
+        assert_eq!(orphan_counts(&db, Some(&a)).await.unwrap(), vec![(a.clone(), label, 1)]);
+        messages::delete_ids(&db, std::slice::from_ref(&env.id)).await.unwrap();
+        assert!(orphan_counts(&db, Some(&a)).await.unwrap().is_empty());
+    }
 }
 
 /// Test fixtures: backdate a name, as if it had been quiet that long.

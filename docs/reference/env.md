@@ -214,6 +214,7 @@ override. Everything else below is env-only.
 | `NOO_CODING_TASK_ENABLED` | off | Python `gateway/coding_tool.py`. Enables the `coding_task` tool's Claude Code subprocess; default OFF so code execution is an explicit opt-in |
 | `NOO_SANDBOX_EXEC_NPROC`, `NOO_SANDBOX_EXEC_FILE_MB` | `96`, `32` | `sandbox/app.py`. Per-call process-count (`RLIMIT_NPROC`) and file-size limits inside the sandbox, beside `NOO_SANDBOX_EXEC_MEM_MB` |
 | `NOO_AGENT_ALERT_CHANNEL`, `NOO_AGENT_ALERT_RECIPIENT` | — | where operator alerts go (`operator_alert.rs`). The recipient is **required**; for `google_chat` it must be a space resource name (`spaces/<id>`). Unset, alerts are refused rather than sent. |
+| `NOO_AGENT_MAIL_NOTICE` | on | whether an MCP tool result may end with a [mail notice](../channels/mcp-your-client.md#the-mail-notice): counts of unread agent mail, never message text (`mail_notice.rs`). `0`, `false`, `no` or `off` turns it off; unset or empty is on. Overridable in `noo_settings` |
 | `NOO_APPROVAL_TELEGRAM_CHAT`, `NOO_APPROVAL_GCHAT_SPACE` | — | where exec-approval prompts are posted |
 | `TELEGRAM_BOT_TOKEN` | — | Telegram channel ([channels/telegram.md](../channels/telegram.md)); **token = secret store** |
 | `TELEGRAM_ALLOWED_USERS` | — | **retired.** It admits nobody and confers no approval authority; chat ingress is default-deny on `noo_user_channel_links` (`noo security user link <username> telegram <id>`). Compose no longer delivers it; the launcher warns while `.env` still carries it, and the gateway logs one WARN if it reaches it anyway |
