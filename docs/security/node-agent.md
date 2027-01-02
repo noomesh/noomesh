@@ -797,8 +797,8 @@ and whatever ran before keeps running. A provision bundle carries
 `ca.crt` + the node cert only; delivering service leaves on the rail is a
 deferred step — until then they are issued and copied by hand
 
-**Who dials, with what.** The agent's inference proxy, `/rerank` and
-`/embed` proxies, job executor, GPU-watchdog probe and heartbeat model
+**Who dials, with what.** The agent's inference proxy, `/rerank`, `/embed`
+and `/decide` proxies, job executor, GPU-watchdog probe and heartbeat model
 inventory all present the **node leaf** (`NOO_TLS_CERT`/`NOO_TLS_KEY`)
 and verify the door against the cluster CA. The gateway never dials a
 backend on a node directly: it dials the agent (`https://<ip>:8081`). Which
@@ -812,7 +812,9 @@ agent, or by compose before 2026-09-28): it is dialled plain, a
 `backend_door` refusal names it on the heartbeat, and the reconciler
 recreates it on its next tick (`BackendDoorGeneration` is part of the
 spec hash, so the binary roll itself is the trigger — once the leaf is
-there).
+there). `/decide` has no plain form: it dials `noo-stunnel-decider` and, where
+that door does not run, answers 503 `no_local_decider`. Its errors and log
+lines carry a status and never the text it was sent.
 
 **The retired switches.** `NOO_VLLM_TLS`, `NOO_LLAMACPP_TLS`,
 `NOO_OLLAMA_TLS`, `NOO_RERANKER_TLS` select nothing (`NOO_TEI_TLS` went with the TEI engine, removed in 0.6.30, and is ignored).

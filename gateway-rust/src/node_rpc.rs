@@ -708,6 +708,7 @@ mod tests {
             ("POST", "/v1/embeddings"),
             ("POST", "/embed"),
             ("POST", "/rerank"),
+            ("POST", "/decide"),
             ("GET", "/metrics"),
             ("POST", "/api/containers/start"),
             ("POST", "/api/containers/stop"),

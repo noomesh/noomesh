@@ -11,10 +11,16 @@
 //!
 //! THE GUARANTEE. An answer is always one of the caller's options. The schema
 //! asks the engine for that, and [`Request::check_answer`] checks it whatever
-//! the engine did: an [`Answer`] is made nowhere else. A reply that is not
-//! exactly one listed key fails that item and no other.
+//! the engine did; [`Request::check_native`] does the same for a decider. An
+//! [`Answer`] is made nowhere else. A reply that is not exactly one listed
+//! option fails that item and no other.
 //!
-//! KEYS. The model never answers with an option's own text. Options are shown
+//! A DECIDER is asked on its own wire ([`Request::native_body`]): it gets the
+//! options by their ids, in the order sent, and answers with an id and a
+//! probability per option. Its confidence is computed here from those
+//! probabilities, over the listed options only.
+//!
+//! KEYS. A chat model never answers with an option's own text. Options are shown
 //! under one-letter keys in the order sent (A, B, C, ...), the schema allows
 //! only those letters, and the letter is mapped back by position. A
 //! description is shown as a JSON string on the option's one line, so its
@@ -98,7 +104,8 @@ impl fmt::Display for Place {
     }
 }
 
-/// A part of the contract that is known and not served yet.
+/// A part of the contract that is known and not served yet, or not by the
+/// models there are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Feature {
     /// Asking a stronger model about the unsure items.
@@ -107,7 +114,7 @@ pub(crate) enum Feature {
     Picture,
     /// Several questions about one picture.
     Questions,
-    /// A probability for every option.
+    /// A probability for every option: only a decider gives them.
     Probabilities,
 }
 
@@ -148,6 +155,9 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
+    /// A request for probabilities that no model there is can give.
+    pub(crate) const NO_PROBABILITIES: Refusal = Refusal::NotAvailable { at: Place::Body, feature: Feature::Probabilities };
+
     /// The machine-readable code.
     pub(crate) fn code(&self) -> &'static str {
         match self {
@@ -245,6 +255,10 @@ pub(crate) struct Request {
     /// A class, an alias or a model name.
     pub(crate) model: String,
     pub(crate) reason: bool,
+    /// The caller asked for a probability per option. Whether a model that
+    /// gives them serves is the route's to know; with none it refuses the call
+    /// ([`Refusal::NO_PROBABILITIES`]).
+    pub(crate) probabilities: bool,
     pub(crate) timeout_secs: u64,
 }
 
@@ -314,7 +328,8 @@ fn is_plain_id(s: &str, extra: &[u8]) -> bool {
 }
 
 /// Read a request, or say why it is refused. A field of a part that is not
-/// served yet is refused by name ([`Refusal::NotAvailable`]), never ignored.
+/// served yet is refused by name ([`Refusal::NotAvailable`]), never ignored;
+/// `probabilities` is for the route to judge ([`Request::probabilities`]).
 pub(crate) fn parse(body: &Value) -> Result<Request, Refusal> {
     let at = Place::Body;
     let top = object(body, at, BODY_FIELDS)?;
@@ -323,9 +338,7 @@ pub(crate) fn parse(body: &Value) -> Result<Request, Refusal> {
             return Err(Refusal::NotAvailable { at, feature });
         }
     }
-    if flag(top, Feature::Probabilities.field())? {
-        return Err(Refusal::NotAvailable { at, feature: Feature::Probabilities });
-    }
+    let probabilities = flag(top, Feature::Probabilities.field())?;
     let reason = flag(top, "reason")?;
     let timeout_secs = match present(top, "timeout_s") {
         None => DEFAULT_TIMEOUT_SECS,
@@ -343,7 +356,7 @@ pub(crate) fn parse(body: &Value) -> Result<Request, Refusal> {
     }
     let items = parse_items(list(top, at, "items", 1, MAX_ITEMS)?)?;
     let spec = parse_spec(present(top, "spec").ok_or(Refusal::Missing { at, field: "spec" })?)?;
-    Ok(Request { items, spec, model, reason, timeout_secs })
+    Ok(Request { items, spec, model, reason, probabilities, timeout_secs })
 }
 
 fn parse_items(raw: &[Value]) -> Result<Vec<Item>, Refusal> {
@@ -501,6 +514,22 @@ impl Request {
             max_tokens: if self.reason { CHOICE_AND_REASON_TOKENS } else { CHOICE_TOKENS },
         }
     }
+
+    /// What a decider is asked for one item, on the node agent's decision
+    /// route: the item's text, the rule, and the options by their ids in the
+    /// order sent.
+    pub(crate) fn native_body(&self, model: &str, item: &Item) -> Value {
+        let options: Vec<Value> = self
+            .spec
+            .options
+            .iter()
+            .map(|o| match &o.description {
+                Some(d) => json!({"id": o.id, "description": d}),
+                None => json!({"id": o.id}),
+            })
+            .collect();
+        json!({"model": model, "text": item.text, "rule": self.spec.rule, "options": options})
+    }
 }
 
 // ───────────────────────────── the answer ─────────────────────────────
@@ -557,11 +586,22 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+/// How probable one option is, over the listed options.
+#[derive(Serialize)]
+struct OptionProbability {
+    id: String,
+    p: f64,
+}
+
 /// A checked answer: the id of an option of the request it was checked
-/// against. Only [`Request::check_answer`] makes one.
+/// against. Only [`Request::check_answer`] and [`Request::check_native`] make
+/// one.
 pub(crate) struct Answer {
     choice: String,
     reason: Option<String>,
+    /// One entry per listed option in the order sent; `None` when the caller
+    /// did not ask or the model gives none.
+    probabilities: Option<Vec<OptionProbability>>,
 }
 
 impl Answer {
@@ -609,9 +649,41 @@ impl Request {
         let option = self.spec.options.iter().enumerate().find(|(i, _)| key_of(*i) == key).map(|(_, o)| o);
         let choice = option.ok_or(Failure::InvalidChoice)?.id.clone();
         let reason = if self.reason { reply.reason.as_deref().and_then(short_reason) } else { None };
-        Ok(Answer { choice, reason })
+        Ok(Answer { choice, reason, probabilities: None })
+    }
+
+    /// Map a decider's reply to the one option it names, with its confidence:
+    /// the chosen option's probability as a share of all the listed options'.
+    /// The reply is `{"choice": "<id>", "probabilities": [{"id", "p"}, ...]}`.
+    /// The choice must be a listed id, and every listed option must have one
+    /// probability. An option nobody listed adds nothing to the sum. A decider
+    /// writes no text, so there is never a reason.
+    pub(crate) fn check_native(&self, reply: &Value) -> Result<(Answer, Confidence), Failure> {
+        let rows = reply.get("probabilities").and_then(Value::as_array).ok_or(Failure::InvalidChoice)?;
+        let mut given: HashMap<&str, f64> = HashMap::new();
+        for row in rows {
+            let id = row.get("id").and_then(Value::as_str).ok_or(Failure::InvalidChoice)?;
+            let p = row.get("p").and_then(Value::as_f64).filter(|p| (0.0..=MOST_PROBABLE).contains(p)).ok_or(Failure::InvalidChoice)?;
+            if given.insert(id, p).is_some() {
+                return Err(Failure::InvalidChoice);
+            }
+        }
+        let options = &self.spec.options;
+        let listed: Vec<f64> = options.iter().map(|o| given.get(o.id.as_str()).copied()).collect::<Option<_>>().ok_or(Failure::InvalidChoice)?;
+        let total: f64 = listed.iter().sum();
+        if total <= 0.0 {
+            return Err(Failure::InvalidChoice);
+        }
+        let choice = reply.get("choice").and_then(Value::as_str).ok_or(Failure::InvalidChoice)?;
+        let at = options.iter().position(|o| o.id == choice).ok_or(Failure::InvalidChoice)?;
+        let probabilities = self.probabilities.then(|| options.iter().zip(&listed).map(|(o, p)| OptionProbability { id: o.id.clone(), p: p / total }).collect());
+        Ok((Answer { choice: options[at].id.clone(), reason: None, probabilities }, Confidence::native(listed[at] / total)))
     }
 }
+
+/// The largest number taken as a probability. A server that computes in single
+/// precision can put a certain option a hair over 1.
+const MOST_PROBABLE: f64 = 1.000_01;
 
 /// The reason within [`MAX_REASON_CHARS`]; a cut one ends in an ellipsis, a
 /// blank one is none.
@@ -664,6 +736,10 @@ impl Confidence {
         Confidence::measured(p, ConfidenceSource::Native)
     }
 
+    pub(crate) fn source(self) -> ConfidenceSource {
+        self.source
+    }
+
     /// A value that is no probability is no confidence.
     fn measured(p: f64, source: ConfidenceSource) -> Confidence {
         if (0.0..=1.0).contains(&p) {
@@ -706,6 +782,9 @@ pub(crate) struct ItemResult {
     choice: Option<String>,
     confidence: Option<f64>,
     confidence_source: ConfidenceSource,
+    /// Only on an item a decider answered for a caller that asked for them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probabilities: Option<Vec<OptionProbability>>,
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ItemError>,
@@ -720,6 +799,7 @@ impl ItemResult {
             choice: Some(answer.choice),
             confidence: confidence.value,
             confidence_source: confidence.source,
+            probabilities: answer.probabilities,
             reason: answer.reason,
             error: None,
             served: Some(served),
@@ -734,6 +814,7 @@ impl ItemResult {
             choice: None,
             confidence: None,
             confidence_source: ConfidenceSource::None,
+            probabilities: None,
             reason: None,
             error: Some(ItemError { code: failure.code(), message: failure.message(), retry_safe: failure.retry_safe() }),
             served,
@@ -1112,18 +1193,128 @@ mod tests {
         let mut questions = request();
         questions["questions"] = json!([]);
         questions.as_object_mut().unwrap().remove("spec");
-        let mut probabilities = request();
-        probabilities["probabilities"] = json!(true);
         for (body, at, feature, path) in [
             (escalate, Place::Body, Feature::Escalation, "'escalate'"),
             (picture, Place::Item(0), Feature::Picture, "'items[0].image'"),
             (questions, Place::Body, Feature::Questions, "'questions'"),
-            (probabilities, Place::Body, Feature::Probabilities, "'probabilities'"),
         ] {
             let r = refused(&body);
             assert_eq!(r, Refusal::NotAvailable { at, feature });
             assert_eq!((r.status(), r.code()), (400, "not_available"));
             assert!(r.to_string().starts_with(path), "{r}");
+        }
+        // Probabilities depend on the models there are: the request says it
+        // asked, and the route has this refusal.
+        let mut probabilities = request();
+        assert!(!parse(&probabilities).unwrap().probabilities);
+        probabilities["probabilities"] = json!(true);
+        assert!(parse(&probabilities).unwrap().probabilities);
+        let r = Refusal::NO_PROBABILITIES;
+        assert_eq!((r.status(), r.code()), (400, "not_available"));
+        assert!(r.to_string().starts_with("'probabilities' "), "{r}");
+    }
+
+    // ── a decider's answer ──
+
+    /// The fixture the node agent's own tests read.
+    fn wire() -> Value {
+        let path = crate::test_support::repo_file("tests/fixtures/decision_wire.json");
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        serde_json::from_str(&text).expect("the fixture parses")
+    }
+
+    /// A request with the three options `a`, `b` and `c`.
+    fn abc(probabilities: bool) -> Request {
+        let mut b = request();
+        b["spec"]["options"] = json!([{"id": "a"}, {"id": "b"}, {"id": "c"}]);
+        b["probabilities"] = json!(probabilities);
+        parse(&b).unwrap()
+    }
+
+    fn native(choice: &str, rows: &[(&str, f64)]) -> Value {
+        let rows: Vec<Value> = rows.iter().map(|(id, p)| json!({"id": id, "p": p})).collect();
+        json!({"choice": choice, "probabilities": rows})
+    }
+
+    /// The request sent to the node agent and the reply read from it are the
+    /// fixture's, and the answer is the caller's option.
+    #[test]
+    fn a_native_answer_maps_to_the_callers_option() {
+        let wire = wire();
+        let sent = &wire["gateway_request"];
+        let body = json!({
+            "items": [{"id": "t-1", "text": sent["text"]}],
+            "spec": {"rule": sent["rule"], "options": sent["options"]},
+            "probabilities": true
+        });
+        let r = parse(&body).unwrap();
+        assert_eq!(r.native_body(sent["model"].as_str().unwrap(), &r.items[0]), *sent);
+        let (answer, confidence) = r.check_native(&wire["agent_reply"]).unwrap();
+        let v = serde_json::to_value(ItemResult::done(&r.items[0], answer, confidence, served())).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "id": "t-1", "state": "done", "choice": "question", "confidence": 0.5, "confidence_source": "native",
+                "probabilities": [{"id": "question", "p": 0.5}, {"id": "feature", "p": 0.25}, {"id": "account", "p": 0.25}],
+                "reason": null,
+                "served": {"model": "small-decider", "class": "decision", "fallback": false}
+            })
+        );
+        // By its id and not by its place in the list.
+        let r = abc(false);
+        for (choice, p) in [("a", 0.125), ("b", 0.625), ("c", 0.25)] {
+            let (answer, confidence) = r.check_native(&native(choice, &[("c", 0.25), ("a", 0.125), ("b", 0.625)])).unwrap();
+            assert_eq!((answer.choice(), confidence), (choice, Confidence::native(p)));
+        }
+    }
+
+    /// An option nobody listed has no share of the confidence, whatever the
+    /// server gave it, and a number the server calls its confidence is not
+    /// read.
+    #[test]
+    fn a_native_confidence_is_scaled_over_the_listed_options_only() {
+        let mut reply = native("a", &[("a", 0.25), ("b", 0.125), ("other", 0.5), ("c", 0.125)]);
+        reply["confidence"] = json!(0.01);
+        let (answer, confidence) = abc(true).check_native(&reply).unwrap();
+        assert_eq!(confidence, Confidence::native(0.5));
+        let rows = serde_json::to_value(&answer.probabilities).unwrap();
+        assert_eq!(rows, json!([{"id": "a", "p": 0.5}, {"id": "b", "p": 0.25}, {"id": "c", "p": 0.25}]), "one per listed option, in the order sent");
+        // A caller that did not ask gets the confidence and no list.
+        let (answer, confidence) = abc(false).check_native(&reply).unwrap();
+        assert!(answer.probabilities.is_none());
+        assert_eq!(confidence, Confidence::native(0.5));
+        // Single precision puts a certain option a hair over 1.
+        let (_, confidence) = abc(false).check_native(&native("b", &[("a", 0.0), ("b", 1.000_000_1), ("c", 0.0)])).unwrap();
+        assert_eq!(confidence, Confidence::native(1.0));
+    }
+
+    /// No option is guessed from a reply that names none, however probable it
+    /// calls one of them.
+    #[test]
+    fn a_native_reply_that_names_no_listed_option_is_no_answer() {
+        let sure = [("a", 0.9), ("b", 0.05), ("c", 0.05)];
+        let r = abc(true);
+        assert!(r.check_native(&native("a", &sure)).is_ok(), "the control");
+        for choice in ["other", "A", " a", ""] {
+            assert_eq!(r.check_native(&native(choice, &sure)).unwrap_err(), Failure::InvalidChoice, "{choice:?}");
+        }
+        let with_other = [("a", 0.1), ("b", 0.1), ("c", 0.1), ("other", 0.7)];
+        assert_eq!(r.check_native(&native("other", &with_other)).unwrap_err(), Failure::InvalidChoice, "it has a probability and was not listed");
+        for (case, reply) in [
+            ("no choice", json!({"probabilities": native("a", &sure)["probabilities"]})),
+            ("a choice that is no text", json!({"choice": 0, "probabilities": native("a", &sure)["probabilities"]})),
+            ("no probabilities", json!({"choice": "a"})),
+            ("probabilities as an object", json!({"choice": "a", "probabilities": {"a": 1.0, "b": 0.0, "c": 0.0}})),
+            ("a listed option without one", native("a", &[("a", 0.9), ("b", 0.1)])),
+            ("an option twice", native("a", &[("a", 0.9), ("a", 0.1), ("b", 0.0), ("c", 0.0)])),
+            ("one under 0", native("a", &[("a", 0.9), ("b", -0.1), ("c", 0.2)])),
+            ("one over 1", native("a", &[("a", 42.0), ("b", 0.0), ("c", 0.0)])),
+            ("one that is no number", json!({"choice": "a", "probabilities": [{"id": "a", "p": "0.9"}, {"id": "b", "p": 0.1}, {"id": "c", "p": 0.0}]})),
+            ("all zero", native("a", &[("a", 0.0), ("b", 0.0), ("c", 0.0)])),
+            ("a list", json!(["a"])),
+            ("nothing", Value::Null),
+        ] {
+            assert_eq!(r.check_native(&reply).unwrap_err(), Failure::InvalidChoice, "{case}");
         }
     }
 

@@ -42,6 +42,9 @@ pub enum Engine {
     Airllm,
     /// The cross-encoder placement (`noo cluster place <node> reranker`).
     Reranker,
+    /// A decision model's own server: it takes a text and a list of options
+    /// and answers with a probability per option, in no chat shape.
+    Decider,
     /// The node harness placement (a host service, not an inference engine).
     Harness,
     /// The retired TEI embedding engine: a stop still passes, a new placement
@@ -50,6 +53,29 @@ pub enum Engine {
     /// An OpenAI-compatible endpoint that is not on a node: only the harness
     /// probe names it, and it is never placed.
     Openai,
+}
+
+/// How an engine's answer is held to a list of choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstrainedChoice {
+    /// It cannot be.
+    No,
+    /// By a JSON schema a chat request carries (`response_format`).
+    JsonSchema,
+    /// The engine picks from the options it was given and says how probable
+    /// each is. It is asked on the decision wire, never on a chat one.
+    Native,
+}
+
+impl ConstrainedChoice {
+    /// The value as the engines route shows it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ConstrainedChoice::No => "none",
+            ConstrainedChoice::JsonSchema => "json_schema",
+            ConstrainedChoice::Native => "native",
+        }
+    }
 }
 
 /// What an engine can do. One per [`Engine`], in [`Engine::ALL`] order.
@@ -76,10 +102,9 @@ pub struct Descriptor {
     pub exposes_vllm_metrics: bool,
     /// `harness probe --backend` accepts it (exact name).
     pub harness_probe_wire: bool,
-    /// It can hold an answer to a JSON schema a chat request carries
-    /// (`response_format`), so an answer can be limited to a list of choices.
-    /// Says what the request can ask for; a caller still checks the answer.
-    pub constrained_choice: bool,
+    /// Whether an answer can be limited to a list of choices, and how. Says
+    /// what the request can ask for; a caller still checks the answer.
+    pub constrained_choice: ConstrainedChoice,
 }
 
 const fn d(
@@ -92,44 +117,54 @@ const fn d(
     agent_probed: bool,
     exposes_vllm_metrics: bool,
     harness_probe_wire: bool,
-    constrained_choice: bool,
+    constrained_choice: ConstrainedChoice,
 ) -> Descriptor {
     Descriptor { engine, name, placeable, removed, serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics, harness_probe_wire, constrained_choice }
 }
 
+// The three values, short enough for a table row.
+const NO: ConstrainedChoice = ConstrainedChoice::No;
+const SCHEMA: ConstrainedChoice = ConstrainedChoice::JsonSchema;
+const NATIVE: ConstrainedChoice = ConstrainedChoice::Native;
+
 /// The table, indexed by `Engine as usize`: the order of [`Engine::ALL`], and
 /// the order every derived list comes out in.
-const TABLE: [Descriptor; 9] = [
+const TABLE: [Descriptor; 10] = [
     // Constrained choice: the node agent forwards `response_format` to every
-    // engine that serves chat (as it is, or as Ollama's `format`). The others
-    // serve no chat schema: AirLLM has no known one, the reranker, harness and
-    // embedding kinds answer no chat request, and `openai` is only a probe
-    // wire with no known engine behind it.
+    // engine that serves chat (as it is, or as Ollama's `format`). The decider
+    // is asked on its own wire. The others serve no chat schema: AirLLM has no
+    // known one, the reranker, harness and embedding kinds answer no chat
+    // request, and `openai` is only a probe wire with no known engine behind
+    // it.
     //                                    placeable removed chat   job    probed metrics wire constrained
-    d(Engine::Vllm, "vllm", true, false, true, true, true, true, true, true),
+    d(Engine::Vllm, "vllm", true, false, true, true, true, true, true, SCHEMA),
     // Not probed: the probe names the backend in `X-Noo-Backend`, and the node
     // agent's inference proxy honours that hint only for a kind it has a port
     // for (`BackendPorts` has no `vllm-secondary`), so the probe would reach
     // some other backend and report this one reachable.
-    d(Engine::VllmSecondary, "vllm-secondary", true, false, true, true, false, true, false, true),
-    d(Engine::Ollama, "ollama", true, false, true, true, true, false, true, true),
-    d(Engine::Llamacpp, "llamacpp", true, false, true, true, true, false, true, true),
-    d(Engine::Airllm, "airllm", true, false, false, false, false, false, false, false),
-    d(Engine::Reranker, "reranker", true, false, false, false, false, false, false, false),
-    d(Engine::Harness, "harness", true, false, false, false, false, false, false, false),
-    d(Engine::Embedding, "embedding", true, true, false, false, false, false, false, false),
-    d(Engine::Openai, "openai", false, false, false, false, false, false, true, false),
+    d(Engine::VllmSecondary, "vllm-secondary", true, false, true, true, false, true, false, SCHEMA),
+    d(Engine::Ollama, "ollama", true, false, true, true, true, false, true, SCHEMA),
+    d(Engine::Llamacpp, "llamacpp", true, false, true, true, true, false, true, SCHEMA),
+    d(Engine::Airllm, "airllm", true, false, false, false, false, false, false, NO),
+    d(Engine::Reranker, "reranker", true, false, false, false, false, false, false, NO),
+    // Not placeable: the node agent speaks the decider's wire and has no
+    // container of it to start, so a placement would never run.
+    d(Engine::Decider, "decider", false, false, false, false, false, false, false, NATIVE),
+    d(Engine::Harness, "harness", true, false, false, false, false, false, false, NO),
+    d(Engine::Embedding, "embedding", true, true, false, false, false, false, false, NO),
+    d(Engine::Openai, "openai", false, false, false, false, false, false, true, NO),
 ];
 
 impl Engine {
     /// Every engine, in registry order.
-    pub const ALL: [Engine; 9] = [
+    pub const ALL: [Engine; 10] = [
         Engine::Vllm,
         Engine::VllmSecondary,
         Engine::Ollama,
         Engine::Llamacpp,
         Engine::Airllm,
         Engine::Reranker,
+        Engine::Decider,
         Engine::Harness,
         Engine::Embedding,
         Engine::Openai,
@@ -210,13 +245,20 @@ pub fn is_probe_backend(name: &str) -> bool {
 /// Whether the key's kind can hold an answer to a list of choices (any lane; a
 /// malformed key: no).
 pub fn has_constrained_choice(key: &str) -> bool {
-    Engine::from_key(key).is_some_and(|e| e.descriptor().constrained_choice)
+    Engine::from_key(key).is_some_and(|e| e.descriptor().constrained_choice != ConstrainedChoice::No)
+}
+
+/// Whether the key's kind answers on the decision wire, with a probability per
+/// option (any lane; a malformed key: no). Such an engine takes no chat
+/// request.
+pub fn is_native_choice(key: &str) -> bool {
+    Engine::from_key(key).is_some_and(|e| e.descriptor().constrained_choice == ConstrainedChoice::Native)
 }
 
 /// The engines a placement may name whose answers can be held to a list of
 /// choices: what a refusal for want of one lists.
 pub fn constrained_choice_engines() -> Vec<&'static str> {
-    names_where(|d| d.placeable && !d.removed && d.constrained_choice)
+    names_where(|d| d.placeable && !d.removed && d.constrained_choice != ConstrainedChoice::No)
 }
 
 /// The candidates whose engine can hold an answer to a list of choices, in the
@@ -259,7 +301,8 @@ pub fn check_placeable(key: &str) -> Result<Engine, String> {
 /// The registry as the read-only engines route serves it: `schema` says which
 /// shape this is (it grows by adding fields, never by changing one), and each
 /// engine carries its name and every capability of its [`Descriptor`] under
-/// the field names of the struct. A client derives "may be placed" as
+/// the field names of the struct. `constrained_choice` is the yes or no, and
+/// `constrained_choice_kind` says how. A client derives "may be placed" as
 /// `placeable && !removed`, the rule of [`known_engines`].
 pub fn registry_json() -> serde_json::Value {
     let engines: Vec<serde_json::Value> = TABLE
@@ -274,7 +317,8 @@ pub fn registry_json() -> serde_json::Value {
                 "agent_probed": d.agent_probed,
                 "exposes_vllm_metrics": d.exposes_vllm_metrics,
                 "harness_probe_wire": d.harness_probe_wire,
-                "constrained_choice": d.constrained_choice,
+                "constrained_choice": d.constrained_choice != ConstrainedChoice::No,
+                "constrained_choice_kind": d.constrained_choice.as_str(),
             })
         })
         .collect();
@@ -310,7 +354,7 @@ mod tests {
     fn the_registry_covers_every_engine_the_code_accepts() {
         // Every kind the gateway accepts today, by name: dropping one is a
         // change to this list.
-        let expected = ["vllm", "vllm-secondary", "ollama", "llamacpp", "airllm", "reranker", "harness", "embedding", "openai"];
+        let expected = ["vllm", "vllm-secondary", "ollama", "llamacpp", "airllm", "reranker", "decider", "harness", "embedding", "openai"];
         let names: Vec<&str> = Engine::ALL.iter().map(|e| e.name()).collect();
         assert_eq!(names, expected);
         for (i, e) in Engine::ALL.iter().enumerate() {
@@ -424,24 +468,43 @@ mod tests {
     #[test]
     fn every_engine_states_its_constrained_choice() {
         let stated = [
-            ("vllm", true),
-            ("vllm-secondary", true),
-            ("ollama", true),
-            ("llamacpp", true),
-            ("airllm", false),
-            ("reranker", false),
-            ("harness", false),
-            ("embedding", false),
-            ("openai", false),
+            ("vllm", "json_schema"),
+            ("vllm-secondary", "json_schema"),
+            ("ollama", "json_schema"),
+            ("llamacpp", "json_schema"),
+            ("airllm", "none"),
+            ("reranker", "none"),
+            ("decider", "native"),
+            ("harness", "none"),
+            ("embedding", "none"),
+            ("openai", "none"),
         ];
-        let table: Vec<(&str, bool)> = Engine::ALL.iter().map(|e| (e.name(), e.descriptor().constrained_choice)).collect();
+        let table: Vec<(&str, &str)> = Engine::ALL.iter().map(|e| (e.name(), e.descriptor().constrained_choice.as_str())).collect();
         assert_eq!(table, stated);
-        for (name, holds) in stated {
-            assert_eq!(has_constrained_choice(name), holds, "{name}");
-            assert_eq!(has_constrained_choice(&format!("{name}:b")), holds, "{name} on a lane");
+        for (name, kind) in stated {
+            for key in [name.to_string(), format!("{name}:b")] {
+                assert_eq!(has_constrained_choice(&key), kind != "none", "{key}");
+                assert_eq!(is_native_choice(&key), kind == "native", "{key}");
+            }
         }
-        for k in ["", ":", "vllm:", ":b", "vllm:b:c", "vllm:B", "Vllm", "rhaddon", "cloud-openai"] {
-            assert!(!has_constrained_choice(k), "{k:?} is no engine");
+        for k in ["", ":", "vllm:", ":b", "vllm:b:c", "vllm:B", "Vllm", "rhaddon", "cloud-openai", "decider:", "Decider"] {
+            assert!(!has_constrained_choice(k) && !is_native_choice(k), "{k:?} is no engine");
+        }
+    }
+
+    /// A decider answers decisions and nothing else: no list a chat, a job, a
+    /// probe or a metrics reader takes its engines from has it. It has no
+    /// container to start, so no placement and no refusal names it.
+    #[test]
+    fn a_decider_is_only_a_decision_engine() {
+        for key in ["decider", "decider:b"] {
+            assert!(has_constrained_choice(key) && is_native_choice(key), "{key}");
+            assert!(!serves_chat(key) && !is_user_job_backend(key) && !is_agent_probed(key), "{key}");
+            assert!(!exposes_vllm_metrics(key) && !is_probe_backend(key), "{key}");
+            assert!(check_placeable(key).is_err(), "{key}");
+        }
+        for list in [chat_kinds(), user_job_backends(), metrics_kinds(), probe_backends(), known_engines(), constrained_choice_engines()] {
+            assert!(!list.contains(&"decider"), "{list:?}");
         }
     }
 

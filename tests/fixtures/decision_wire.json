@@ -1,0 +1,49 @@
+{
+  "about": "One decision on its way to a decider and back. The gateway sends gateway_request to the node agent's POST /decide and reads agent_reply; the node agent sends engine_request to the decider's POST /v1/systemone and reads engine_reply. gateway-rust/src/decision.rs and node-agent-go/internal/api/decision_proxy_test.go both test against this file.",
+  "gateway_request": {
+    "model": "rh-decider-model",
+    "text": "How do I export a report?",
+    "rule": "Decide what kind of ticket this is.",
+    "options": [
+      {"id": "question", "description": "Asks how something works"},
+      {"id": "feature", "description": "A request for something new"},
+      {"id": "account"}
+    ]
+  },
+  "engine_request": {
+    "model": "rh-decider-model",
+    "state": "How do I export a report?",
+    "questions": {
+      "decision": {
+        "type": "choice",
+        "instructions": "Decide what kind of ticket this is.",
+        "criteria": {
+          "question": "Asks how something works",
+          "feature": "A request for something new",
+          "account": null
+        }
+      }
+    }
+  },
+  "engine_reply": {
+    "model": "rh-decider-model",
+    "answers": {
+      "decision": {
+        "type": "choice",
+        "choice": "question",
+        "probabilities": {"account": 0.25, "feature": 0.25, "question": 0.5},
+        "confidence": 0.0534
+      }
+    },
+    "usage": {"input_tokens": 174, "output_tokens": 1}
+  },
+  "agent_reply": {
+    "choice": "question",
+    "probabilities": [
+      {"id": "question", "p": 0.5},
+      {"id": "feature", "p": 0.25},
+      {"id": "account", "p": 0.25}
+    ],
+    "usage": {"prompt_tokens": 174, "completion_tokens": 1}
+  }
+}

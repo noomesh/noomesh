@@ -765,7 +765,7 @@ capped at 200 000 characters a turn. It is not the answer, which arrives as
 | POST | `/api/cluster/nodes/{node_id}/fit` | read-only memory-fit verdict for the node's placements, optionally with one more (`{"with": {backend, model, role, env, target, model_size_bytes}}`), one budget per pool (`budgets`: gpu and cpu) (`noo cluster fit`) |
 | POST | `/api/cluster/nodes/{node_id}/restart-agent`, `/pull`, `/clean` | agent operations, forwarded to `:8081` |
 | GET | `/api/cluster/backends`, `/api/cluster/gpu-metrics` | running backends; live GPU probe across nodes |
-| GET | `/api/cluster/engines` | operator: the engines the gateway knows, read-only: `{schema: 1, engines: [{name, placeable, removed, serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics, harness_probe_wire, constrained_choice}]}` (`constrained_choice`: the engine can hold a chat answer to a JSON schema); a placement may name an engine with `placeable` and not `removed`. A field may be added without a new `schema`; `schema` changes only if a field's meaning does. `noo cluster place` reads it and uses a built-in list when it is absent |
+| GET | `/api/cluster/engines` | operator: the engines the gateway knows, read-only: `{schema: 1, engines: [{name, placeable, removed, serves_chat, user_job_backend, agent_probed, exposes_vllm_metrics, harness_probe_wire, constrained_choice, constrained_choice_kind}]}` (`constrained_choice`: the engine can hold an answer to a list of choices; `constrained_choice_kind` says how: `json_schema` for a schema in a chat request, `native` for a decider, which takes the options themselves and answers decision calls only, `none`); a placement may name an engine with `placeable` and not `removed`. A field may be added without a new `schema`; `schema` changes only if a field's meaning does. `noo cluster place` reads it and uses a built-in list when it is absent |
 | POST | `/api/cluster/backends/start`, `/stop`, `/clear-cooldowns` | backend lifecycle; `start` (and `/api/models/pull`) take an engine kind, and a lane key is a 400 `backend_name_is_a_kind`: a lane starts and stops with its placement |
 | POST | `/api/cluster/suggest-placement` | hardware-fit recommendation |
 | POST | `/api/cluster/discover`, `/propose` (`proposed_by` is the authenticated caller; a body field of that name is ignored), `/proposals` (the list), `/proposals/decide`; GET `/proposals/{id}` | node discovery and the propose/approve enrollment flow (`enroll_now` and `proposals/{id}/retry` were removed; re-enroll with a new bootstrap token) |
@@ -1190,8 +1190,9 @@ with exactly one of the listed options, or with an error of its own.
 
 `items` and `spec` (its `rule` and `options`) are required. `spec.id` is your
 own label and is returned as `spec_id`. `reason: true` adds one short sentence
-per answer. `escalate`, `questions`, `probabilities: true` and an item's `image`
-are `400 not_available`: they are not served.
+per answer. `escalate`, `questions` and an item's `image` are `400
+not_available`: they are not served. So is `probabilities: true` while no
+decider serves what the call asks for ([Confidence](#confidence)).
 
 **Answer** (`200` once the call is accepted, results in the order sent):
 
@@ -1216,7 +1217,30 @@ with its rule and options is longer than the context of every model asked: send
 a shorter one), `deadline` (`timeout_s` ran out) or `backend_error` (no model
 answered, or its server turned the request down). The code is that of the last
 model asked. `retry_safe` is true for `deadline`, and for `backend_error` unless
-the server turned the request down. `confidence` is always null today.
+the server turned the request down.
+
+<a id="confidence"></a>**Confidence.** A chat model's answer has `confidence:
+null` and `confidence_source: none`. A decider, an engine whose
+`constrained_choice_kind` is `native`, gives each option a probability. On its
+answers `confidence` is the chosen option's probability as a share of all the
+listed options', from 0 to 1, and `confidence_source` is `native`. It writes no
+text, so `reason` is null there even when asked for.
+
+With `probabilities: true` a decider's answer also has one entry per listed
+option, in the order sent, scaled the same way:
+
+```json
+"probabilities": [{"id": "question", "p": 0.97}, {"id": "feature", "p": 0.03}]
+```
+
+The request is accepted when a decider serves the model or purpose it names. An
+item that a chat model answers in the decider's place (`served.fallback: true`)
+has no `probabilities` and a null `confidence`. A decider's reply that names no
+listed option, or gives a listed option no probability, is no answer: the next
+model is asked, and with none left the item is `invalid_choice`.
+
+The `decider` engine is not `placeable` in this version, so every answer comes
+from a chat model and `confidence` is null.
 
 **Which model.** `model` is a class, an alias or a served model. Absent, it is
 the purpose `decision`, asked in this order:
@@ -1224,7 +1248,8 @@ the purpose `decision`, asked in this order:
 1. the models placed for decisions that are serving (`noo cluster place <node>
    <engine> <model> --role decision`, see
    [Place a decision model](../cli/fleet.md#place-a-decision-model)):
-   `served.class` is `decision`, `served.fallback` false;
+   `served.class` is `decision`, `served.fallback` false. A decider goes before
+   a placed chat model;
 2. with none serving, or none that could answer, a chat model: the one `noo
    cluster prefer decision <model>` names (`served.fallback` false), else any
    live one (`chat-default`, `served.fallback` true).
@@ -1233,7 +1258,7 @@ A call that names a model or class gets that one first, then the placed decision
 models, then any live chat model; naming a placed decision model is asking for
 that placement. `served.fallback` is true whenever another model answered than
 was asked for. Only models of this mesh on an engine that can hold an answer to
-a JSON schema are asked (`constrained_choice` in `GET /api/cluster/engines`),
+a list of choices are asked (`constrained_choice` in `GET /api/cluster/engines`),
 never a cloud one.
 
 A model that is silent for a third of the time left (1 to 10 s) is left for the
@@ -1286,8 +1311,10 @@ times by fixed labels only
 
 `GET /api/external/capabilities` has a `decision` block: `available`, `state`
 (`ready`, `none` or `off`), `models`, `fallback` (would a call that names no
-model be answered by a fallback now), the item and option limits, and
-`escalate`, `image`, `questions` and `probabilities`, all false. Its `placement`
+model be answered by a fallback now), `method` (`native` when a decider would
+answer it, else `chat-structured`), the item and option limits, `probabilities`
+(would such a call be accepted with `probabilities: true` now), and `escalate`,
+`image` and `questions`, all false. Its `placement`
 says whether a model placed for decisions serves: `state` is `ready`,
 `not_serving` (placed, and none can be asked now), `none` or `unknown`, with a
 `reason` naming the nodes when it is not `ready`. A service key without the

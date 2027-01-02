@@ -61,6 +61,7 @@ fn text_of(body: &Value) -> String {
 
 #[derive(Default)]
 struct Seen {
+    paths: Mutex<Vec<String>>,
     bodies: Mutex<Vec<Value>>,
     now: AtomicUsize,
     most: AtomicUsize,
@@ -76,10 +77,11 @@ async fn model(says: impl Fn(&Value) -> Says + Send + Sync + 'static) -> (String
     let seen = Arc::new(Seen::default());
     let kept = seen.clone();
     let says = Arc::new(says);
-    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+    let app = Router::new().fallback(post(move |uri: axum::http::Uri, Json(body): Json<Value>| {
         let (seen, says) = (kept.clone(), says.clone());
         async move {
             let answer = says(&body);
+            seen.paths.lock().unwrap().push(uri.path().to_string());
             seen.bodies.lock().unwrap().push(body);
             let now = seen.now.fetch_add(1, Ordering::SeqCst) + 1;
             seen.most.fetch_max(now, Ordering::SeqCst);
@@ -328,6 +330,224 @@ async fn only_the_chat_models_behind_a_placement_are_asked_after_a_failure() {
     let (v, _) = call(&request(&["x"]), &*ordered(vec![placed_on("small-decider", &no)], classes::CHAT_DEFAULT, vec![candidate("vllm", "chat", &no)])).await;
     assert_eq!((&v["results"][0]["error"]["code"], &v["results"][0]["error"]["retry_safe"]), (&json!("backend_error"), &json!(false)), "{v}");
     assert_eq!(seen.asked(), 2, "each once");
+}
+
+// ───────────────────────────── a decider ─────────────────────────────
+
+/// A serving decider, as the class table hands it over.
+fn decider_on(url: &str) -> Candidate {
+    let mut c = candidate("decider", "rh-decider-model", url);
+    c.class_label = classes::DECISION_PLACED.to_string();
+    c
+}
+
+/// What the node agent answers for a decider: its choice, and how probable it
+/// finds `first` and `second`.
+fn picks(choice: &str, first: f64, second: f64) -> Says {
+    let reply = json!({
+        "choice": choice,
+        "probabilities": [{"id": "first", "p": first}, {"id": "second", "p": second}],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 1}
+    });
+    fails(200, reply.to_string())
+}
+
+/// The request of two options, asking for a probability per option.
+fn with_probabilities() -> Value {
+    let mut body = request(&["x"]);
+    body["probabilities"] = json!(true);
+    body
+}
+
+/// A placed decider answers a call that names no model, on its own route and
+/// with its confidence; the chat model behind it is not asked.
+#[tokio::test]
+async fn a_placed_decider_answers_first_and_natively() {
+    let (url, seen) = model(|_| picks("second", 0.2, 0.6)).await;
+    let (chat, chat_seen) = model(|_| chooses("A")).await;
+    let resolve = ordered(vec![decider_on(&url)], classes::CHAT_DEFAULT, vec![candidate("vllm", "chat", &chat)]);
+    let (v, d) = call(&with_probabilities(), &*resolve).await;
+    let item = &v["results"][0];
+    assert_eq!((&item["state"], &item["choice"], &item["confidence_source"]), (&json!("done"), &json!("second"), &json!("native")), "{v}");
+    let near = |v: &Value, want: f64| (v.as_f64().expect("a number") - want).abs() < 1e-9;
+    assert!(near(&item["confidence"], 0.75), "a share of the listed options: {v}");
+    assert_eq!((&item["probabilities"][0]["id"], &item["probabilities"][1]["id"]), (&json!("first"), &json!("second")));
+    assert!(near(&item["probabilities"][0]["p"], 0.25) && near(&item["probabilities"][1]["p"], 0.75), "{v}");
+    assert_eq!(item["served"], json!({"model": "rh-decider-model", "class": "decision", "fallback": false}));
+    assert_eq!(v["usage"], json!({"prompt_tokens": 20, "completion_tokens": 1}));
+    assert_eq!(d.by, Some(("rh-decider-model".to_string(), "decider".to_string())));
+    assert_eq!(*seen.paths.lock().unwrap(), ["/decide"]);
+    assert_eq!(
+        *seen.bodies.lock().unwrap(),
+        [json!({"model": "rh-decider-model", "text": "x", "rule": "Pick one.", "options": [{"id": "first"}, {"id": "second", "description": "the other"}]})]
+    );
+    assert_eq!(chat_seen.asked(), 0);
+    // Not asked for: the confidence is there and the list is not.
+    let (v, _) = call(&request(&["x"]), &*resolve).await;
+    assert!(near(&v["results"][0]["confidence"], 0.75) && v["results"][0].get("probabilities").is_none(), "{v}");
+}
+
+/// Whatever way a decider fails, the chat model answers, labelled, with no
+/// confidence and no probabilities, and each was asked once on its own route.
+#[tokio::test]
+async fn a_decider_that_fails_leaves_the_item_to_chat() {
+    let mut cases: Vec<(String, Says)> = [400, 404, 413, 429, 500, 502, 503, 504].into_iter().map(|s| (s.to_string(), fails(s, "no".to_string()))).collect();
+    cases.push(("not JSON".to_string(), fails(200, "no".to_string())));
+    cases.push(("an unlisted option".to_string(), picks("other", 0.5, 0.5)));
+    cases.push(("no probabilities".to_string(), fails(200, json!({"choice": "first"}).to_string())));
+    // Usable but for its size.
+    let rows = json!([{"id": "first", "p": 1.0}, {"id": "second", "p": 0.0}]);
+    cases.push(("over the size read".to_string(), fails(200, json!({"choice": "first", "probabilities": rows, "x": "x".repeat(MAX_NATIVE_REPLY)}).to_string())));
+    for (case, says) in cases {
+        let (status, said) = (says.status, says.body);
+        let (url, seen) = model(move |_| fails(status, said.clone())).await;
+        let (chat, chat_seen) = model(|_| chooses("B")).await;
+        let resolve = ordered(vec![decider_on(&url)], classes::CHAT_DEFAULT, vec![candidate("vllm", "chat", &chat)]);
+        let (v, _) = call(&with_probabilities(), &*resolve).await;
+        let item = &v["results"][0];
+        assert_eq!(item["choice"], "second", "{case}: {v}");
+        assert_eq!((&item["confidence"], &item["confidence_source"]), (&Value::Null, &json!("none")), "{case}");
+        assert!(item.get("probabilities").is_none(), "{case}: {v}");
+        assert_eq!(item["served"], json!({"model": "chat", "class": "chat-default", "fallback": true}), "{case}");
+        assert_eq!(*seen.paths.lock().unwrap(), ["/decide"], "{case}");
+        assert_eq!(*chat_seen.paths.lock().unwrap(), ["/v1/chat/completions"], "{case}");
+    }
+}
+
+/// With no model behind it, a decider's failure is the item's, by its code;
+/// never an option.
+#[tokio::test]
+async fn a_lone_deciders_failure_is_the_items() {
+    for (case, says, code, again) in [
+        ("an unlisted option", picks("other", 0.5, 0.5), "invalid_choice", false),
+        ("a listed option with no probability", fails(200, json!({"choice": "first", "probabilities": [{"id": "first", "p": 1.0}]}).to_string()), "invalid_choice", false),
+        ("not JSON", fails(200, "first".to_string()), "backend_error", true),
+        ("turned down", fails(400, "no".to_string()), "backend_error", false),
+        ("no such route", fails(404, "no".to_string()), "backend_error", true),
+        ("too long", fails(413, "no".to_string()), "context_too_small", false),
+        ("busy", fails(429, "no".to_string()), "backend_error", true),
+        ("loading", fails(503, "no".to_string()), "backend_error", true),
+    ] {
+        let (status, said) = (says.status, says.body);
+        let (url, seen) = model(move |_| fails(status, said.clone())).await;
+        let (v, _) = call(&request(&["x"]), &*ordered(vec![decider_on(&url)], classes::CHAT_DEFAULT, Vec::new())).await;
+        let item = &v["results"][0];
+        assert_eq!((&item["state"], &item["choice"], &item["confidence"]), (&json!("failed"), &Value::Null, &Value::Null), "{case}: {v}");
+        assert_eq!((&item["error"]["code"], &item["error"]["retry_safe"]), (&json!(code), &json!(again)), "{case}: {v}");
+        assert_eq!(seen.asked(), 1, "{case}");
+    }
+    // One that says nothing is ended by the call's time.
+    let (url, _) = model(|_| Says { after: Duration::from_secs(50), ..picks("first", 1.0, 0.0) }).await;
+    let mut body = request(&["x"]);
+    body["timeout_s"] = json!(1);
+    let (v, _) = call(&body, &*ordered(vec![decider_on(&url)], classes::CHAT_DEFAULT, Vec::new())).await;
+    assert_eq!((&v["results"][0]["error"]["code"], &v["results"][0]["choice"]), (&json!("deadline"), &Value::Null), "{v}");
+}
+
+/// A silent decider leaves time for the chat model, and is noted so the next
+/// calls ask it last, when its silence was long enough to say so.
+#[tokio::test]
+async fn a_silent_decider_is_passed_over_within_the_calls_time() {
+    let noted_after = |timeout_s: u64| async move {
+        let (silent, _) = model(|_| Says { after: Duration::from_secs(120), ..picks("first", 1.0, 0.0) }).await;
+        let (chat, _) = model(|_| chooses("B")).await;
+        let mut body = request(&["x"]);
+        body["timeout_s"] = json!(timeout_s);
+        let (v, _) = call(&body, &*ordered(vec![decider_on(&silent)], classes::CHAT_DEFAULT, vec![candidate("vllm", "chat", &chat)])).await;
+        assert_eq!((&v["results"][0]["choice"], &v["results"][0]["served"]["fallback"]), (&json!("second"), &json!(true)), "{v}");
+        classes::recently_stalled(&silent, "decider")
+    };
+    // About 2 s and 7 s of silence.
+    let (short, long) = tokio::join!(noted_after(6), noted_after(21));
+    assert!(!short && long, "{short} {long}");
+}
+
+/// A decider goes before the other placements, whatever their ranking; one
+/// that stalled goes last with them.
+#[test]
+fn a_decider_is_asked_before_the_other_placements() {
+    let placed = || vec![placed_on("small-decider", "http://a"), decider_on("http://b")];
+    let chat = || -> Ordered { Ok((classes::CHAT_DEFAULT.to_string(), vec![candidate("vllm", "own", "http://c")])) };
+    assert_eq!(names(in_order("decision", placed(), chat(), &|_| false)), ["rh-decider-model", "small-decider", "own"]);
+    assert_eq!(names(in_order("decision", placed(), chat(), &|c| c.url == "http://b")), ["small-decider", "own", "rh-decider-model"]);
+}
+
+/// The chat path is given the models around a decider and never the decider,
+/// wherever it stands in the order.
+#[tokio::test]
+async fn a_decider_behind_a_chat_model_is_still_asked_natively() {
+    for status in [500, 503] {
+        let (down, down_seen) = model(move |_| fails(status, "backend_unreachable".to_string())).await;
+        let (url, seen) = model(|_| picks("first", 0.5, 0.5)).await;
+        let (v, _) = call(&request(&["x"]), &*finds("decision", vec![candidate("vllm", "down", &down), decider_on(&url)])).await;
+        assert_eq!((&v["results"][0]["choice"], &v["results"][0]["confidence"]), (&json!("first"), &json!(0.5)), "{status}: {v}");
+        assert_eq!(*seen.paths.lock().unwrap(), ["/decide"], "{status}");
+        assert!(down_seen.paths.lock().unwrap().iter().all(|p| p == "/v1/chat/completions"), "{status}");
+    }
+}
+
+/// Asking for probabilities is refused where no decider serves what the call
+/// asks for, and no model is asked.
+#[tokio::test]
+async fn probabilities_need_a_decider() {
+    let (chat, seen) = model(|_| chooses("A")).await;
+    let (url, decider_seen) = model(|_| picks("first", 0.5, 0.5)).await;
+    let chat_model = || vec![candidate("vllm", "chat", &chat)];
+    let gate = Gate::new(1);
+    let mut named = with_probabilities();
+    named["model"] = json!("small");
+    for (case, gate, body, resolve) in [
+        ("chat alone", Some(&gate), with_probabilities(), ordered(Vec::new(), classes::CHAT_DEFAULT, chat_model())),
+        ("a placement that is no decider", Some(&gate), with_probabilities(), ordered(vec![placed_on("small-decider", &chat)], classes::CHAT_DEFAULT, chat_model())),
+        ("a chat class by name", Some(&gate), named, ordered(vec![decider_on(&url)], "small", chat_model())),
+        ("decisions off", None, with_probabilities(), ordered(Vec::new(), classes::CHAT_DEFAULT, chat_model())),
+    ] {
+        let r = refused(gate, &body, &*resolve).await;
+        assert_eq!((r.status, r.code), (StatusCode::BAD_REQUEST, "not_available"), "{case}");
+        assert!(r.message.starts_with("'probabilities' "), "{case}: {}", r.message);
+    }
+    assert_eq!((seen.asked(), decider_seen.asked()), (0, 0));
+    // The decider by its own name gives them.
+    let mut own = with_probabilities();
+    own["model"] = json!("rh-decider-model");
+    let (v, _) = call(&own, &*ordered(vec![decider_on(&url)], classes::CHAT_DEFAULT, chat_model())).await;
+    assert_eq!(v["results"][0]["probabilities"], json!([{"id": "first", "p": 0.5}, {"id": "second", "p": 0.5}]), "{v}");
+}
+
+#[test]
+fn the_capability_block_says_when_a_decider_answers() {
+    let lane = |c: Vec<Candidate>| Lane::of("decision", classes::CHAT_DEFAULT.to_string(), c).expect("a lane");
+    let chat = || candidate("vllm", "m1", "http://x");
+    for (case, c, method, probabilities) in [
+        ("first", vec![decider_on("http://a"), chat()], "native", true),
+        ("behind a chat model", vec![chat(), decider_on("http://a")], "chat-structured", true),
+        ("none", vec![placed_on("small-decider", "http://a"), chat()], "chat-structured", false),
+    ] {
+        let v = capability_of(4, Some(&lane(c)), false);
+        assert_eq!((&v["method"], &v["probabilities"]), (&json!(method), &json!(probabilities)), "{case}");
+        assert_eq!(v["models"], json!(["decision", "m1"]), "{case}");
+    }
+    let v = capability_of(0, Some(&lane(vec![decider_on("http://a")])), true);
+    assert_eq!((&v["method"], &v["probabilities"]), (&json!("chat-structured"), &json!(false)), "decisions are off");
+}
+
+/// The content rule on the decider's route: what its node agent says is in no
+/// log line and no error.
+#[tokio::test]
+async fn a_deciders_words_reach_no_log_line() {
+    let said = |b: &Value| b["text"].as_str().unwrap_or_default().to_string();
+    let (refuses, _) = model(move |b| fails(503, said(b))).await;
+    let (garbles, _) = model(move |b| fails(200, said(b))).await;
+    let (strays, _) = model(move |b| fails(200, json!({"choice": said(b), "probabilities": [{"id": said(b), "p": 1.0}]}).to_string())).await;
+    let (lines, _guard) = capture();
+    for url in [&refuses, &garbles, &strays] {
+        let (v, _) = call(&marked(), &*ordered(vec![decider_on(url)], classes::CHAT_DEFAULT, Vec::new())).await;
+        assert_eq!(v["results"][0]["state"], "failed", "{v}");
+        assert!(!v["results"][0]["error"].to_string().contains(MARKER), "{v}");
+    }
+    let log = lines.text();
+    assert_eq!(log.matches("decision_decider_not_answered").count(), 2, "{log}");
+    assert!(!log.contains(MARKER), "{log}");
 }
 
 /// With none serving, the chat class answers as it did and says so; with no
@@ -1244,6 +1464,8 @@ async fn each_decision_metric_moves_for_its_case() {
         ("noo_decision_items_total{code=\"deadline\"}", 1.0),
         ("noo_decision_items_served_total{lane=\"decision\"}", 2.0),
         ("noo_decision_items_served_total{lane=\"fallback\"}", 1.0),
+        ("noo_decision_items_confidence_total{source=\"none\"}", 3.0),
+        ("noo_decision_items_confidence_total{source=\"native\"}", 0.0),
         ("noo_decision_call_seconds_count", 6.0),
         ("noo_decision_slot_wait_seconds_count", 7.0),
     ] {
@@ -1251,6 +1473,13 @@ async fn each_decision_metric_moves_for_its_case() {
     }
     assert!(series(&scrape, "noo_decision_slot_wait_seconds_sum") > 0.5, "the wait for the held slot");
     assert!(series(&scrape, "noo_decision_call_seconds_sum") > 0.0);
+    // A decider's answer is counted by where its confidence comes from.
+    let (native, _) = model(|_| picks("first", 0.5, 0.5)).await;
+    let by_decider = ordered(vec![decider_on(&native)], classes::CHAT_DEFAULT, Vec::new());
+    assert!(decide(&state, &request(&["one"]), UsageActor::consumer("tester"), Some(&full), &*by_decider).await.is_ok());
+    let scrape = state.metrics.render().await;
+    assert_eq!(series(&scrape, "noo_decision_items_confidence_total{source=\"native\"}"), 1.0);
+    assert_eq!(series(&scrape, "noo_decision_items_confidence_total{source=\"none\"}"), 3.0);
     // The service-key lane counts its calls as the account lane does.
     let own = crate::test_src::own_code(include_str!("../decisions.rs"));
     for lane in ["async fn for_key(", "async fn for_account("] {
@@ -1277,6 +1506,7 @@ async fn decision_metrics_carry_only_fixed_labels() {
         ("noo_decision_calls_total", "outcome", &["answered", "refused", "unavailable", "forbidden"][..]),
         ("noo_decision_items_total", "code", &["done", "invalid_choice", "deadline", "backend_error", "context_too_small"][..]),
         ("noo_decision_items_served_total", "lane", &["decision", "fallback"][..]),
+        ("noo_decision_items_confidence_total", "source", &["none", "logprob", "native"][..]),
     ] {
         want.extend(values.iter().map(|v| format!("{name}{{{label}=\"{v}\"}}")));
     }
