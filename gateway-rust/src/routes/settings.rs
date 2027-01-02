@@ -325,8 +325,20 @@ pub async fn mutate_config<F>(
 where
     F: FnOnce(&mut Value) -> Result<(), (StatusCode, Json<Value>)> + Send + 'static,
 {
-    let path = config_path();
-    let doc = tokio::task::spawn_blocking(move || locked_mutate_yaml_file(&path, mutate))
+    mutate_config_at(state, config_path(), mutate).await
+}
+
+/// [`mutate_config`] on the config file at `path`.
+async fn mutate_config_at<F>(
+    state: &AppState,
+    path: String,
+    mutate: F,
+) -> Result<Value, (StatusCode, Json<Value>)>
+where
+    F: FnOnce(&mut Value) -> Result<(), (StatusCode, Json<Value>)> + Send + 'static,
+{
+    let file = path.clone();
+    let doc = tokio::task::spawn_blocking(move || locked_mutate_yaml_file(&file, mutate))
         .await
         .map_err(|e| cfg_err(format!("Config write task failed: {e}")))??;
     let mut cache = state.config_yaml.write().await;
@@ -336,7 +348,7 @@ where
     crate::web_search::refresh_live_config(&doc);
     // a write that lands on an orphaned mount reports success
     // and is lost at the next recreate. Say so now.
-    crate::config_mount::check_and_alert(state, &config_path(), "after config write").await;
+    crate::config_mount::check_and_alert(state, &path, "after config write").await;
     Ok(doc)
 }
 
@@ -785,6 +797,42 @@ fn body_shape_refusal(body: &Value, target: &str) -> Option<String> {
     (!body.is_object()).then(|| format!("the request body must be a JSON object of {target}; nothing was written"))
 }
 
+/// The refusal of a write of `value` to `section` when a folder in it does not
+/// follow the folder rule ([`crate::folder_entry`]): an entry of
+/// `watched_folders.folders`, or the host or the mount of `workspace`. A
+/// folder entry is an object with a text `host` and `mount`, or plain text: a
+/// container path, which follows the rule for a mount. A `null` takes a key
+/// out, and an empty workspace host or mount is one that is not set.
+fn folder_write_refused(section: &str, value: &Value) -> Option<String> {
+    match section {
+        "watched_folders" => {
+            let folders = value.get("folders").filter(|f| !f.is_null())?;
+            let Some(entries) = folders.as_array() else {
+                return Some("watched_folders.folders must be a list of folder entries".to_string());
+            };
+            entries.iter().enumerate().find_map(|(i, entry)| {
+                let text = |key: &str| entry.get(key).and_then(Value::as_str);
+                let why = match (entry.as_str(), text("host"), text("mount")) {
+                    (Some(path), _, _) => crate::folder_entry::mount_problem(path),
+                    (None, Some(host), Some(mount)) => crate::folder_entry::entry_problem(host, mount),
+                    _ => Some("an entry needs a host and a mount, both text".to_string()),
+                };
+                why.map(|why| format!("watched_folders.folders entry {}: {why}", i + 1))
+            })
+        }
+        "workspace" => ["host", "mount"].into_iter().find_map(|key| {
+            let why = match value.get(key).filter(|v| !v.is_null())?.as_str() {
+                None => Some(format!("{key} must be text")),
+                Some("") => None,
+                Some(host) if key == "host" => crate::folder_entry::host_problem(host),
+                Some(mount) => crate::folder_entry::mount_problem(mount),
+            };
+            why.map(|why| format!("workspace: {why}"))
+        }),
+        _ => None,
+    }
+}
+
 /// The `writable` flag on a watched folder, on the OTHER route that can set it.
 ///
 /// `user_dirs_add` edits `watched_folders` directly (its PUT
@@ -885,11 +933,13 @@ async fn config_update_section(
     if let Some(reason) = body_shape_refusal(&body, &format!("settings for section '{section}'")) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response();
     }
-    // A value outside its documented range, or a `node_timing` key that is not
-    // a setting, is refused by name before it is written, so the file never
-    // holds one the gateway would have to clamp or ignore.
+    // A value outside its documented range, a `node_timing` key that is not
+    // a setting, or a folder that does not follow the folder rule is refused by
+    // name before it is written, so the file never holds one the gateway would
+    // have to clamp or ignore, or the launcher would stop on.
     let out_of_range = crate::config::mcp_bridge_write_refused(&section, &body)
-        .or_else(|| crate::node_timing::write_refused(&section, &body));
+        .or_else(|| crate::node_timing::write_refused(&section, &body))
+        .or_else(|| folder_write_refused(&section, &body));
     if let Some(reason) = out_of_range {
         crate::audit::record(
             &state.db,
@@ -1017,6 +1067,9 @@ async fn settings_update(
         .or_else(|| {
             body.get(crate::node_timing::SECTION)
                 .and_then(|sec| crate::node_timing::write_refused(crate::node_timing::SECTION, sec))
+        })
+        .or_else(|| {
+            ["watched_folders", "workspace"].into_iter().find_map(|sec| folder_write_refused(sec, body.get(sec)?))
         });
     if let Some(reason) = out_of_range {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": reason }))).into_response();
@@ -1554,9 +1607,25 @@ struct AddFolderBody {
     writable: Option<bool>,
 }
 
+/// The audit row of a watched folder that was added or removed: who, and the
+/// entry's host, mount and `writable`.
+async fn audit_watched_folder(state: &AppState, actor: &str, change: &str, entry: &Value) {
+    let event = AuditEvent::new(AuditKind::ConfigUpdate, actor, "config:watched_folders").details(json!({
+        "change": change,
+        "host": entry.get("host"),
+        "mount": entry.get("mount"),
+        "writable": entry.get("writable").and_then(Value::as_bool).unwrap_or(false),
+    }));
+    crate::audit::record(&state.db, event).await;
+}
+
 /// POST /api/v1/settings/user-dirs — Add a new folder entry.
+///
+/// 400 when its host or mount does not follow the folder rule
+/// ([`crate::folder_entry`]); nothing is written then.
 async fn user_dirs_add(
     State(state): State<Arc<AppState>>,
+    actor: Option<Extension<AuthActor>>,
     requester: Option<Extension<crate::auth::RequesterCtx>>,
     cluster: Option<Extension<crate::auth::ClusterNode>>,
     Json(body): Json<AddFolderBody>,
@@ -1572,7 +1641,16 @@ async fn user_dirs_add(
     ) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
     }
+    add_watched_folder(&state, config_path(), &actor_name(&actor), body).await
+}
 
+/// [`user_dirs_add`] for a caller who may, on the config file at `path`.
+async fn add_watched_folder(
+    state: &AppState,
+    path: String,
+    actor: &str,
+    body: AddFolderBody,
+) -> axum::response::Response {
     // Auto-generate mount path from host basename if not provided or empty
     let mount = body.mount
         .filter(|m| !m.is_empty())
@@ -1583,6 +1661,9 @@ async fn user_dirs_add(
                 .unwrap_or_else(|| "user-dir".to_string());
             format!("/user-dirs/{}", dir_name)
         });
+    if let Some(why) = crate::folder_entry::entry_problem(&body.host, &mount) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": why }))).into_response();
+    }
 
     let label = body.label.unwrap_or_default();
     let writable = body.writable.unwrap_or(false);
@@ -1597,7 +1678,7 @@ async fn user_dirs_add(
     // Dup-check + insert against the FRESH on-disk document, under the lock.
     let entry = new_folder.clone();
     let mount_key = mount.clone();
-    if let Err((status, err_body)) = mutate_config(&state, move |doc| {
+    if let Err((status, err_body)) = mutate_config_at(state, path, move |doc| {
         let mut folders = get_folders(doc);
         let already_exists = folders.iter().any(|f| {
             f.get("mount").and_then(|p| p.as_str()) == Some(mount_key.as_str())
@@ -1619,6 +1700,7 @@ async fn user_dirs_add(
     {
         return (status, err_body).into_response();
     }
+    audit_watched_folder(state, actor, "added", &new_folder).await;
 
     (
         StatusCode::OK,
@@ -1635,6 +1717,7 @@ struct RemoveFolderBody {
 /// DELETE /api/v1/settings/user-dirs — Remove a folder entry by host path.
 async fn user_dirs_remove(
     State(state): State<Arc<AppState>>,
+    actor: Option<Extension<AuthActor>>,
     requester: Option<Extension<crate::auth::RequesterCtx>>,
     cluster: Option<Extension<crate::auth::ClusterNode>>,
     Json(body): Json<RemoveFolderBody>,
@@ -1643,22 +1726,40 @@ async fn user_dirs_remove(
     if let Some(reason) = user_dirs_person_refusal(&origin, cluster.is_some()) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
     }
+    remove_watched_folder(&state, config_path(), &actor_name(&actor), body).await
+}
+
+/// [`user_dirs_remove`] for a caller who may, on the config file at `path`. The
+/// host is matched as it is stored, so any entry can be removed.
+async fn remove_watched_folder(
+    state: &AppState,
+    path: String,
+    actor: &str,
+    body: RemoveFolderBody,
+) -> axum::response::Response {
     let host = body.host.clone();
-    if let Err((status, err_body)) = mutate_config(&state, move |doc| {
-        let mut folders = get_folders(doc);
-        let original_len = folders.len();
-        folders.retain(|f| f.get("host").and_then(|p| p.as_str()) != Some(host.as_str()));
-        if folders.len() == original_len {
+    let removed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let taken = removed.clone();
+    if let Err((status, err_body)) = mutate_config_at(state, path, move |doc| {
+        let (gone, kept): (Vec<Value>, Vec<Value>) = get_folders(doc)
+            .into_iter()
+            .partition(|f| f.get("host").and_then(|p| p.as_str()) == Some(host.as_str()));
+        if gone.is_empty() {
             return Err((
                 StatusCode::NOT_FOUND,
                 Json(json!({"error": format!("Directory not found: {}", host)})),
             ));
         }
-        put_folders(doc, folders)
+        *taken.lock().unwrap_or_else(|e| e.into_inner()) = gone;
+        put_folders(doc, kept)
     })
     .await
     {
         return (status, err_body).into_response();
+    }
+    let removed = std::mem::take(&mut *removed.lock().unwrap_or_else(|e| e.into_inner()));
+    for entry in &removed {
+        audit_watched_folder(state, actor, "removed", entry).await;
     }
 
     (
@@ -3095,10 +3196,15 @@ mod tests {
     fn both_user_dirs_mutations_check_the_person_before_writing() {
         let src = include_str!("settings.rs");
         let code = &crate::test_src::own_code(src);
-        for sig in ["async fn user_dirs_add(", "async fn user_dirs_remove("] {
+        for (sig, writer) in [
+            ("async fn user_dirs_add(", "add_watched_folder("),
+            ("async fn user_dirs_remove(", "remove_watched_folder("),
+        ] {
             let body = crate::test_src::fn_body(code, sig);
             let gate = body.find("user_dirs_person_refusal(&origin, cluster.is_some())").unwrap_or_else(|| panic!("{sig} has no person gate"));
-            let write = body.find("mutate_config(").expect(sig);
+            let write = body.find(writer).expect(sig);
+            assert!(!body.contains("mutate_config"), "{sig}: the write is in {writer}");
+            assert_eq!(code.matches(writer).count(), 2, "{writer}: its definition and the one call behind the gate");
             assert!(body.contains("resolve_origin(&state.db, &requester)"), "{sig}");
             assert!(gate < write, "{sig}: the person gate must come before the write");
         }
@@ -3886,6 +3992,182 @@ mod node_timing_write_tests {
             let (status, why) = answer(dotted.into_response()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{why}");
             assert_eq!(*state.config_yaml.read().await, held);
+        });
+    }
+
+    /// The rows of the shared case table: field, value, and the part of the
+    /// sentence a refused one is answered with.
+    fn folder_cases() -> Vec<(String, String, Option<String>)> {
+        // Read when the test runs: the table is a test file, not part of the build.
+        let path = crate::test_support::repo_file("tests/fixtures/folder_entry_cases.json");
+        let table: Value = serde_json::from_str(&std::fs::read_to_string(path).expect("the table is read")).expect("json");
+        let text = |case: &Value, key: &str| case[key].as_str().map(str::to_string);
+        let rows = table["cases"].as_array().expect("cases");
+        rows.iter()
+            .map(|case| {
+                let mut value = text(case, "value").expect("value");
+                let pad_to = case["pad_to"].as_u64().unwrap_or(0) as usize;
+                value.extend(std::iter::repeat_n('a', pad_to.saturating_sub(value.len())));
+                (text(case, "field").expect("field"), value, text(case, "refused"))
+            })
+            .collect()
+    }
+
+    /// A folder entry with `value` as its `field` and a good other half.
+    fn entry_with(field: &str, value: &str) -> Value {
+        let mut entry = json!({"host": "/srv/docs", "mount": "/user-dirs/docs"});
+        entry[field] = json!(value);
+        entry
+    }
+
+    /// Mutation: drop `folder_write_refused` from either route. Both answer an
+    /// admin person 422 with the entry, the field and the rule, for a folder
+    /// and for the workspace, and the live document is as it was.
+    #[test]
+    fn both_write_routes_answer_422_for_a_folder_that_does_not_follow_the_rule() {
+        with_state(|state| async move {
+            let held = json!({"heartbeat": {"enabled": true}});
+            *state.config_yaml.write().await = held.clone();
+            let admin = Some(requester("alice", Role::Admin));
+            let good = entry_with("mount", "/user-dirs/good");
+            for (field, value, refused) in folder_cases() {
+                let Some(part) = refused else { continue };
+                let folders = json!({"folders": [good.clone(), entry_with(&field, &value)]});
+                for (route, status, why) in write_both(&state, &admin, &None, "watched_folders", folders).await {
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}: {field} {value:?}: {why}");
+                    let start = format!("watched_folders.folders entry 2: {field} ");
+                    assert!(why.starts_with(&start) && why.contains(&part), "{route}: {value:?}: {why}");
+                }
+                if value.is_empty() {
+                    continue; // a workspace that is not set
+                }
+                for (route, status, why) in write_both(&state, &admin, &None, "workspace", json!({(field.as_str()): value})).await {
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}: {field} {value:?}: {why}");
+                    assert!(why.starts_with(&format!("workspace: {field} ")) && why.contains(&part), "{route}: {value:?}: {why}");
+                }
+            }
+            assert_eq!(*state.config_yaml.read().await, held);
+        });
+    }
+
+    /// What a write of the two sections may hold.
+    #[test]
+    fn a_folder_write_is_checked_by_its_shape_and_its_rule() {
+        for (field, value, refused) in folder_cases() {
+            let why = folder_write_refused("watched_folders", &json!({"folders": [entry_with(&field, &value)]}));
+            assert_eq!(why.is_some(), refused.is_some(), "{field} {value:?}: {why:?}");
+        }
+        for (section, value) in [
+            ("watched_folders", json!({"enabled": true})),
+            ("watched_folders", json!({"folders": null})),
+            ("watched_folders", json!({"folders": []})),
+            ("watched_folders", json!({"folders": ["/user-dirs/docs"]})),
+            ("workspace", json!({"enabled": false})),
+            ("workspace", json!({"host": null, "mount": ""})),
+            ("workspace", json!({"host": "/srv/ws", "mount": "/workspace"})),
+            ("tools", json!({"folders": "x", "host": "x"})),
+        ] {
+            assert_eq!(folder_write_refused(section, &value), None, "{section}: {value}");
+        }
+        for (section, value, part) in [
+            ("watched_folders", json!({"folders": "/srv"}), "must be a list"),
+            ("watched_folders", json!({"folders": {"host": "/srv"}}), "must be a list"),
+            ("watched_folders", json!({"folders": ["/app"]}), "entry 1: mount must be"),
+            ("watched_folders", json!({"folders": [{"host": "/srv"}]}), "entry 1: an entry needs a host and a mount"),
+            ("watched_folders", json!({"folders": [{"host": "/srv", "mount": 3}]}), "entry 1: an entry needs a host and a mount"),
+            ("watched_folders", json!({"folders": [null]}), "entry 1: an entry needs a host and a mount"),
+            ("workspace", json!({"host": ["/srv"]}), "workspace: host must be text"),
+            ("workspace", json!({"mount": 3}), "workspace: mount must be text"),
+        ] {
+            let why = folder_write_refused(section, &value).unwrap_or_default();
+            assert!(why.contains(part), "{section}: {value}: {why}");
+        }
+    }
+
+    /// A config file of this test's own, holding `text`.
+    fn config_file(tag: &str, text: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("noo-folder-routes-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("noomesh.yaml");
+        std::fs::write(&path, text).expect("config file");
+        (dir, path.to_string_lossy().into_owned())
+    }
+
+    /// The held audit rows about watched folders: event, actor and details.
+    fn folder_rows() -> Vec<(String, String, Value)> {
+        crate::audit_spool::held_for_test()
+            .into_iter()
+            .filter_map(|row| match row {
+                crate::audit_spool::Pending::Security { event_type, actor, resource, details, .. }
+                    if resource == "config:watched_folders" =>
+                {
+                    Some((event_type, actor, serde_json::from_str(&details).expect("details")))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Mutation: drop the check in `add_watched_folder`, or make it after the
+    /// write. 400 with the sentence; the file and the audit record are as they
+    /// were.
+    #[test]
+    fn adding_a_folder_that_does_not_follow_the_rule_answers_400_and_stores_nothing() {
+        with_state(|state| async move {
+            crate::audit_spool::reset_for_test();
+            let text = "heartbeat:\n  enabled: true\n";
+            let (dir, path) = config_file("refused", text);
+            for (field, value, refused) in folder_cases() {
+                let Some(part) = refused else { continue };
+                if field == "mount" && value.is_empty() {
+                    continue; // the mount is then made from the host's name
+                }
+                let body = serde_json::from_value(entry_with(&field, &value)).expect("body");
+                let (status, why) = answer(add_watched_folder(&state, path.clone(), "alice", body).await).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field} {value:?}: {why}");
+                assert!(why.starts_with(&format!("{field} ")) && why.contains(&part), "{value:?}: {why}");
+                assert_eq!(std::fs::read_to_string(&path).expect("config file"), text, "{field} {value:?}");
+            }
+            let rows = folder_rows();
+            assert!(rows.is_empty(), "{rows:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Mutation: drop either audit call, or a field of its details. One row
+    /// names who added or removed the folder, its host, its mount and whether
+    /// it is writable. An entry that does not follow the rule can be removed.
+    #[test]
+    fn adding_and_removing_a_folder_each_leave_one_audit_row() {
+        with_state(|state| async move {
+            crate::audit_spool::reset_for_test();
+            let (dir, path) = config_file("audit", "watched_folders:\n  enabled: true\n  folders:\n  - host: docs\n    mount: /data/docs\n");
+            let add = serde_json::from_value(json!({"host": "/srv/My notes", "writable": true})).expect("body");
+            let (status, why) = answer(add_watched_folder(&state, path.clone(), "alice", add).await).await;
+            assert_eq!(status, StatusCode::OK, "{why}");
+            for host in ["/srv/My notes", "docs"] {
+                let gone = serde_json::from_value(json!({"host": host})).expect("body");
+                let (status, why) = answer(remove_watched_folder(&state, path.clone(), "bob", gone).await).await;
+                assert_eq!(status, StatusCode::OK, "{host}: {why}");
+            }
+            let again = serde_json::from_value(json!({"host": "docs"})).expect("body");
+            let (status, _) = answer(remove_watched_folder(&state, path.clone(), "bob", again).await).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let rows = folder_rows();
+            let want = [
+                ("alice", "added", "/srv/My notes", "/user-dirs/My notes", true),
+                ("bob", "removed", "/srv/My notes", "/user-dirs/My notes", true),
+                ("bob", "removed", "docs", "/data/docs", false),
+            ];
+            assert_eq!(rows.len(), want.len(), "{rows:?}");
+            for ((event, actor, details), (who, change, host, mount, writable)) in rows.iter().zip(want) {
+                assert_eq!((event.as_str(), actor.as_str()), (AuditKind::ConfigUpdate.as_str(), who), "{details}");
+                for (key, value) in [("change", json!(change)), ("host", json!(host)), ("mount", json!(mount)), ("writable", json!(writable))] {
+                    assert_eq!(details[key], value, "{key}: {details}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 }

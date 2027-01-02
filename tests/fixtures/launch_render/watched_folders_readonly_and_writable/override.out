@@ -3,9 +3,9 @@
 services:
   gateway:
     volumes:
-      - /home/op/docs:/data/docs:ro
-      - /home/op/scratch:/data/scratch:rw
+      - '/home/op/docs:/user-dirs/docs:ro'
+      - '/home/op/scratch:/user-dirs/scratch:rw'
   trellion:
     volumes:
-      - /home/op/docs:/data/docs:ro
-      - /home/op/scratch:/data/scratch:rw
+      - '/home/op/docs:/user-dirs/docs:ro'
+      - '/home/op/scratch:/user-dirs/scratch:rw'

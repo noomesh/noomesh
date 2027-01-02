@@ -4,4 +4,4 @@ watched_folders:
   enabled: true
   folders:
     - host: /home/op/docs
-      mount: /data/docs
+      mount: /user-dirs/docs

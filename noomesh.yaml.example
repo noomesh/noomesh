@@ -292,7 +292,8 @@ watched_folders:
   folders: []
   # Example:
   # folders:
-  #   - /path/to/your/documents
+  #   - host: /path/to/your/documents
+  #     mount: /user-dirs/documents
   patterns:
     - "*.pdf"
     - "*.md"

@@ -693,6 +693,9 @@ mod live_config_tests {
     /// without a gateway recreate — and a removed key must stay removed.
     #[test]
     fn a_config_write_changes_the_provider_and_a_removal_sticks() {
+        // The tests that write a config file refresh the same live section,
+        // under this lock.
+        let _g = crate::audit_spool::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         refresh_live_config(&json!({"search": {"provider": "searxng", "searxng_url": "http://noo-searxng:8080"}}));
         assert_eq!(live_yaml_field("provider").as_deref(), Some("searxng"));
         assert_eq!(live_yaml_field("searxng_url").as_deref(), Some("http://noo-searxng:8080"));

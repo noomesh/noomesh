@@ -10,7 +10,9 @@ use std::process::Command;
 
 use super::prompt::Prompt;
 use super::{env, sh, util, yamlcfg, Ctx, SECRETS, STATE_SUBDIRS, STORAGE_SUBDIRS};
+use crate::commands::launch_render;
 use crate::envfile::ENROLLED_CONTROLLER_URL;
+use crate::folder_entry;
 use crate::pki::{ClusterCa, DEFAULT_DAYS};
 
 // ── Step 1: Prerequisites ────────────────────────────────────────────────
@@ -5210,10 +5212,18 @@ fn configure_user_dirs(ctx: &mut Ctx) {
     if ctx.non_interactive {
         // CI: NOO_USER_DIRS (colon-separated) for read dirs, NOO_WORKSPACE_DIR for workspace.
         let dirs = std::env::var("NOO_USER_DIRS").unwrap_or_default();
-        read_hosts = dirs.split(':').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+        for dir in dirs.split(':').filter(|s| !s.is_empty()) {
+            match folder_entry::host_problem(dir) {
+                Some(why) => ctx.error(&format!("NOO_USER_DIRS: folder not added: {why}")),
+                None => read_hosts.push(dir.to_string()),
+            }
+        }
         let ws = std::env::var("NOO_WORKSPACE_DIR").unwrap_or_default();
         if !ws.is_empty() && Path::new(&ws).is_dir() {
-            workspace = Some(ws);
+            match folder_entry::host_problem(&ws) {
+                Some(why) => ctx.error(&format!("NOO_WORKSPACE_DIR: workspace not set: {why}")),
+                None => workspace = Some(ws),
+            }
         }
     } else {
         ctx.info("");
@@ -5225,7 +5235,9 @@ fn configure_user_dirs(ctx: &mut Ctx) {
                 if p.is_empty() {
                     break;
                 }
-                if Path::new(&p).is_dir() {
+                if let Some(why) = folder_entry::host_problem(&p) {
+                    ctx.warn(&format!("Skipping: {why}"));
+                } else if Path::new(&p).is_dir() {
                     read_hosts.push(p);
                 } else {
                     ctx.warn(&format!("Skipping (not found): {p}"));
@@ -5238,7 +5250,12 @@ fn configure_user_dirs(ctx: &mut Ctx) {
         // typo'd path is caught HERE instead of shipping as a dead mount
         // (finding #24: "/src/storage/..." was accepted, create_dir_all
         // failed silently, and the wrong path went into the compose override).
-        let prev_ws = yamlcfg::read_yaml_workspace(ctx);
+        // A previous one that does not follow the folder rule is not offered.
+        let mut prev_ws = yamlcfg::read_yaml_workspace(ctx);
+        if let Some(why) = prev_ws.as_deref().and_then(folder_entry::host_problem) {
+            ctx.warn(&format!("The workspace in noomesh.yaml is not used: {why}"));
+            prev_ws = None;
+        }
         // Example path from the real data root
         // the bare prompt gave nothing to pattern a path against). Empty
         // still means skip — the example is copy, not a default.
@@ -5259,6 +5276,10 @@ fn configure_user_dirs(ctx: &mut Ctx) {
             let ws = ctx.asker.ask(&prompt);
             if ws.is_empty() {
                 break;
+            }
+            if let Some(why) = folder_entry::host_problem(&ws) {
+                ctx.warn(&why);
+                continue;
             }
             if !Path::new(&ws).is_dir() && !ctx.dry_run {
                 if !ctx.asker.confirm(&format!("{ws} does not exist — create it?"), true) {
@@ -5323,22 +5344,37 @@ fn configure_user_dirs(ctx: &mut Ctx) {
     }
 
     // One override write with BOTH read dirs (:ro) and the workspace (:rw).
-    generate_compose_override(ctx, &entries, workspace_pair.clone());
+    if let Err(why) = generate_compose_override(ctx, &entries, workspace_pair.clone()) {
+        ctx.error(&format!("No folders were configured: {why}"));
+        return;
+    }
     if !entries.is_empty() {
-        yamlcfg::update_yaml_user_dirs(ctx, &entries);
-        ctx.state.user_dir_count = entries.len();
-        ctx.success(&format!("{} read directories configured", entries.len()));
+        match yamlcfg::update_yaml_user_dirs(ctx, &entries) {
+            Ok(()) => {
+                ctx.state.user_dir_count = entries.len();
+                ctx.success(&format!("{} read directories configured", entries.len()));
+            }
+            Err(why) => ctx.error(&format!("Read directories not written to noomesh.yaml: {why}")),
+        }
     }
     if let Some((h, m)) = &workspace_pair {
-        yamlcfg::update_yaml_workspace(ctx, h, m);
-        ctx.success(&format!("Workspace: {h} -> {m} (read-write)"));
+        match yamlcfg::update_yaml_workspace(ctx, h, m) {
+            Ok(()) => ctx.success(&format!("Workspace: {h} -> {m} (read-write)")),
+            Err(why) => ctx.error(&format!("Workspace not written to noomesh.yaml: {why}")),
+        }
     }
 }
 
 /// Regenerate docker-compose.override.yml with the gateway volume mounts.
 /// `workspace` (rw) is appended when present. Read dirs are always :ro.
 /// Parity with `helpers._generate_compose_override` (+ workspace append).
-fn generate_compose_override(ctx: &Ctx, read_entries: &[(String, String)], workspace: Option<(String, String)>) {
+/// `Err` names what an entry that does not follow the folder rule got wrong;
+/// nothing is written then.
+fn generate_compose_override(
+    ctx: &Ctx,
+    read_entries: &[(String, String)],
+    workspace: Option<(String, String)>,
+) -> Result<(), String> {
     // Merge with any existing workspace already recorded in the override if we
     // are only writing read dirs, and vice-versa — but keep it simple: build
     // the file from the provided read_entries + workspace argument.
@@ -5346,10 +5382,10 @@ fn generate_compose_override(ctx: &Ctx, read_entries: &[(String, String)], works
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut mounts: Vec<String> = sorted
         .iter()
-        .map(|(h, m)| format!("      - {h}:{m}:ro"))
-        .collect();
+        .map(|(h, m)| launch_render::volume_scalar(h, m, "ro"))
+        .collect::<Result<_, _>>()?;
     if let Some((h, m)) = &workspace {
-        mounts.push(format!("      - {h}:{m}:rw"));
+        mounts.push(launch_render::volume_scalar(h, m, "rw")?);
     }
     // Both services: trellion runs the file executor
     // worker pool out of the gateway — a gateway-only mount left /workspace
@@ -5357,17 +5393,7 @@ fn generate_compose_override(ctx: &Ctx, read_entries: &[(String, String)], works
     // gateway keeps the mounts for ingest/scan paths. The launcher
     // regenerates this file from noomesh.yaml on every start, so this
     // shape only has to be right for the first boot after onboard.
-    let mut lines = vec![
-        "# Auto-generated by noo onboard — user directory mounts".to_string(),
-        "services:".to_string(),
-    ];
-    for svc in ["gateway", "trellion"] {
-        lines.push(format!("  {svc}:"));
-        lines.push("    volumes:".to_string());
-        lines.extend(mounts.iter().cloned());
-    }
-    lines.push(String::new());
-    let body = lines.join("\n");
+    let body = launch_render::override_text(&["# Auto-generated by noo onboard — user directory mounts"], &mounts);
     if ctx.dry_run {
         ctx.dry(&format!("write {}", ctx.override_file.display()));
     } else {
@@ -5377,6 +5403,7 @@ fn generate_compose_override(ctx: &Ctx, read_entries: &[(String, String)], works
         }
         let _ = std::fs::write(&ctx.override_file, body);
     }
+    Ok(())
 }
 
 // ── Dist digest lock ─────────────────────────────────────────────────────
@@ -10380,6 +10407,135 @@ tmpfs /run tmpfs rw,nosuid 0 0
         // "errors=remount-ro" is not a read-only mount.
         let got = mount_candidates_from("/dev/sda2 /data ext4 rw,relatime,errors=remount-ro 0 0\n");
         assert_eq!(got, vec!["/data".to_string()]);
+    }
+}
+
+/// The folder step: what it takes, refuses and writes.
+#[cfg(test)]
+mod folder_step_tests {
+    use crate::onboard::event::{PromptRequest, UiEvent, WizardUi};
+    use crate::onboard::yamlcfg;
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    /// Answers the prompts from a list (then with empty lines) and keeps what
+    /// the person was told.
+    struct AnsweringUi {
+        answers: Mutex<VecDeque<String>>,
+        said: Mutex<Vec<String>>,
+    }
+    impl WizardUi for AnsweringUi {
+        fn emit(&self, ev: UiEvent) {
+            self.said.lock().unwrap().push(format!("{ev:?}"));
+        }
+        fn prompt(&self, _: &PromptRequest) -> String {
+            self.answers.lock().unwrap().pop_front().unwrap_or_default()
+        }
+        fn inherit_stdio(&self) -> bool {
+            false
+        }
+    }
+
+    /// Run `step` on an install of its own that holds `yaml`; the events.
+    fn with_install(tag: &str, yaml: &str, answers: &[&str], interactive: bool, step: impl FnOnce(&mut crate::onboard::Ctx, &Path)) -> Vec<String> {
+        let dir: PathBuf = std::env::temp_dir().join(format!("noo-folder-step-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.join("a$b")).unwrap();
+        std::fs::write(dir.join("noomesh.yaml"), yaml).unwrap();
+        let g = crate::Globals { json: false, verbose: false, gateway_override: None, timeout_secs: None, token: None, quiet: true };
+        let answers = answers.iter().map(|a| a.replace("{dir}", &dir.to_string_lossy())).collect();
+        let ui = AnsweringUi { answers: Mutex::new(answers), said: Mutex::new(Vec::new()) };
+        let mut ctx = crate::onboard::build_ctx_at(&g, &ui, !interactive, false, crate::onboard::Skip::default(), dir.clone());
+        step(&mut ctx, &dir);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+        ui.said.into_inner().unwrap()
+    }
+
+    fn read(path: &Path) -> serde_yaml::Value {
+        serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// Mutation: drop the check at either prompt. A folder that exists but
+    /// does not follow the rule is skipped with the sentence, the good one
+    /// beside it is taken, and the workspace is asked for again.
+    #[test]
+    fn a_refused_answer_is_said_and_the_good_ones_are_written() {
+        let answers = ["y", "{dir}/a$b", "{dir}/docs", "", "{dir}/a$b", "{dir}/docs"];
+        let said = with_install("prompts", "cluster: {}\n", &answers, true, |ctx, dir| {
+            super::configure_user_dirs(ctx);
+            let host = dir.join("docs").to_string_lossy().into_owned();
+            let cfg = read(&dir.join("noomesh.yaml"));
+            let folders = cfg["watched_folders"]["folders"].as_sequence().unwrap();
+            assert_eq!(folders.len(), 1, "{cfg:?}");
+            assert_eq!(folders[0]["host"].as_str(), Some(host.as_str()));
+            assert_eq!(folders[0]["mount"].as_str(), Some("/user-dirs/docs"));
+            assert_eq!(cfg["workspace"]["host"].as_str(), Some(host.as_str()));
+            let over = read(&dir.join("docker-compose.override.yml"));
+            for svc in ["gateway", "trellion"] {
+                let volumes: Vec<&str> = over["services"][svc]["volumes"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+                assert_eq!(volumes, [format!("{host}:/user-dirs/docs:ro"), format!("{host}:/workspace:rw")], "{svc}");
+            }
+        });
+        let refused = said.iter().filter(|s| s.starts_with("Warning") && s.contains("host must not contain '$'")).count();
+        assert_eq!(refused, 2, "{said:?}");
+    }
+
+    /// Mutation: offer the stored workspace without the check. An empty answer
+    /// takes the default, so a refused one is not offered.
+    #[test]
+    fn a_stored_workspace_that_does_not_follow_the_rule_is_not_the_default() {
+        let yaml = "workspace: {enabled: true, host: '/srv/a$b', mount: /workspace}\n";
+        let said = with_install("stored", yaml, &["n", ""], true, |ctx, dir| {
+            super::configure_user_dirs(ctx);
+            assert_eq!(std::fs::read_to_string(dir.join("noomesh.yaml")).unwrap(), yaml);
+        });
+        assert!(said.iter().any(|s| s.contains("workspace in noomesh.yaml is not used: host must not contain '$'")), "{said:?}");
+    }
+
+    /// Mutation: take `NOO_USER_DIRS` or `NOO_WORKSPACE_DIR` unchecked.
+    #[test]
+    fn a_non_interactive_run_says_which_folder_it_did_not_add() {
+        let _env = crate::test_support::env_lock();
+        let said = with_install("env", "cluster: {}\n", &[], false, |ctx, dir| {
+            let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+            std::env::set_var("NOO_USER_DIRS", format!("notes:{}", at("docs")));
+            std::env::set_var("NOO_WORKSPACE_DIR", at("a$b"));
+            super::configure_user_dirs(ctx);
+            std::env::remove_var("NOO_USER_DIRS");
+            std::env::remove_var("NOO_WORKSPACE_DIR");
+            let cfg = read(&dir.join("noomesh.yaml"));
+            let folders = cfg["watched_folders"]["folders"].as_sequence().unwrap();
+            assert_eq!(folders.len(), 1, "{cfg:?}");
+            assert_eq!(folders[0]["host"].as_str(), Some(at("docs").as_str()));
+            assert!(cfg.get("workspace").is_none(), "{cfg:?}");
+        });
+        for why in ["NOO_USER_DIRS: folder not added: host must be an absolute path", "NOO_WORKSPACE_DIR: workspace not set: host must not contain '$'"] {
+            assert!(said.iter().any(|s| s.starts_with("Error") && s.contains(why)), "{why}: {said:?}");
+        }
+    }
+
+    /// Mutation: drop the check in any of the three writers.
+    #[test]
+    fn no_writer_of_the_step_stores_a_refused_entry() {
+        let yaml = "cluster: {}\n";
+        with_install("writers", yaml, &[], false, |ctx, dir| {
+            let good = ("/srv/docs".to_string(), "/user-dirs/docs".to_string());
+            for (host, mount) in [("/srv/a\nb", "/user-dirs/a"), ("docs", "/user-dirs/a"), ("/srv/a", "/app/skills"), ("/srv/a", "/user-dirs/../etc")] {
+                let bad = (host.to_string(), mount.to_string());
+                let both = [good.clone(), bad.clone()];
+                let want = crate::folder_entry::entry_problem(host, mount);
+                assert!(want.is_some(), "{host:?} {mount}");
+                assert_eq!(yamlcfg::update_yaml_user_dirs(ctx, &both).err(), want);
+                assert_eq!(yamlcfg::update_yaml_workspace(ctx, host, mount).err(), want);
+                assert_eq!(super::generate_compose_override(ctx, &both, None).err(), want);
+                assert_eq!(super::generate_compose_override(ctx, &[], Some(bad)).err(), want);
+                assert_eq!(std::fs::read_to_string(dir.join("noomesh.yaml")).unwrap(), yaml);
+                assert!(!dir.join("docker-compose.override.yml").exists());
+            }
+        });
     }
 }
 

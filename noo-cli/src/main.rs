@@ -83,6 +83,8 @@ mod release_gate;
 mod engines;
 mod env_reading;
 mod envfile;
+mod folder_entry;
+mod folder_preflight;
 mod gateway_log;
 #[cfg(test)]
 mod hint_lint;

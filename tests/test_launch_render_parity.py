@@ -30,10 +30,11 @@ so all 18 cases were SKIPPED, not passed, in PR #551's own CI run, and the
 byte-compatibility claim was untested where it mattered.
 
 CURRENT SHAPE: golden files. `tests/fixtures/launch_render/<case>/` holds
-one `noomesh.yaml` plus the python3 block's committed output for each of
+one `noomesh.yaml` plus the committed output for each of
 the three sections (`compose-env.out`, `addons.out`, `override.out`, or
-`override.err` containing the word "fail" when the override block is
-expected to exit nonzero and leave the existing file alone). This test
+`override.err` containing the word "fail" when the yaml does not parse and
+the existing file is left alone). The override has one renderer, `noo`:
+here its goldens are only read back with PyYAML. For the other two this test
 runs ONLY the python3 side against each fixture and compares it to the
 committed golden — it needs no Rust binary, so it runs in every CI job that
 has pytest + PyYAML (there is no skip: a missing PyYAML is itself something
@@ -109,11 +110,8 @@ def _extract_heredoc(text: str, marker: str) -> str:
 
 COMPOSE_ENV_PY = _extract_heredoc((SCRIPTS / "lib-config.sh").read_text(), "PY")
 ADDONS_PY = _extract_heredoc((SCRIPTS / "lib-addons.sh").read_text(), "PYEOF")
-# The override regen (originally inline in noomesh-start.sh) now lives in
-# `regen_compose_override()` in lib-config.sh, so it can be called from a
-# test without sourcing the whole launcher script — see that function's
-# comment and tests/test_launcher_noo_fallback.py.
-OVERRIDE_PY = _extract_heredoc((SCRIPTS / "lib-config.sh").read_text(), "PYOVR")
+# The override has no python block: `noo config launch-render override` is its
+# one renderer, and launch_render.rs's `mod golden` checks its goldens.
 
 
 def _py_compose_env(yaml_path: Path) -> str:
@@ -132,22 +130,6 @@ def _py_addons(cwd: Path) -> str:
     )
     assert out.returncode == 0, out.stderr
     return out.stdout
-
-
-def _py_override(cwd: Path) -> tuple[bool, str]:
-    """Returns (ok, text). ok=False means the python block itself exited
-    nonzero (a YAML syntax error — the block has no try/except of its
-    own), matching the shell's `|| echo … ; keep existing file` handling."""
-    override_path = cwd / "docker-compose.override.yml"
-    if override_path.exists():
-        override_path.unlink()
-    out = subprocess.run(
-        [sys.executable, "-c", OVERRIDE_PY],
-        cwd=cwd, capture_output=True, text=True, timeout=30,
-    )
-    if out.returncode != 0:
-        return False, ""
-    return True, override_path.read_text()
 
 
 def _cases() -> list[Path]:
@@ -206,26 +188,33 @@ def test_addons_matches_golden(case_dir, tmp_repo):
     )
 
 
+def _declared_volumes(doc: dict) -> list[str]:
+    """`host:mount:mode` of every entry of the enabled sections, in order."""
+    volumes = []
+    wf = doc.get("watched_folders") or {}
+    if wf.get("enabled"):
+        for f in wf["folders"]:
+            volumes.append(f"{f['host']}:{f['mount']}:{'rw' if f.get('writable') else 'ro'}")
+    ws = doc.get("workspace") or {}
+    if ws.get("enabled"):
+        volumes.append(f"{ws['host']}:{ws['mount']}:rw")
+    return volumes
+
+
 @pytest.mark.parametrize("case_dir", CASES, ids=lambda p: p.name)
-def test_override_matches_golden(case_dir, tmp_repo):
-    _load_case(case_dir, tmp_repo)
-    ok, out = _py_override(tmp_repo)
-    err_golden = case_dir / "override.err"
-    out_golden = case_dir / "override.out"
-    if err_golden.exists():
-        assert not ok, (
-            f"[{case_dir.name}] expected the override python block to fail "
-            f"(override.err present) but it succeeded with: {out!r}"
-        )
-        assert err_golden.read_text().strip() == "fail"
-    else:
-        assert ok, f"[{case_dir.name}] override python block unexpectedly failed"
-        assert out_golden.exists(), f"{case_dir.name}: missing override.out golden"
-        golden = out_golden.read_text()
-        assert out == golden, (
-            f"[{case_dir.name}] override python output != golden:\n"
-            f"  python: {out!r}\n  golden: {golden!r}"
-        )
+def test_override_golden_reads_back_as_the_declared_mounts(case_dir):
+    """PyYAML reads each golden as exactly the mounts of its noomesh.yaml, on
+    both services."""
+    import yaml
+
+    if (case_dir / "override.err").exists():
+        assert (case_dir / "override.err").read_text().strip() == "fail"
+        with pytest.raises(yaml.YAMLError):
+            yaml.safe_load((case_dir / "noomesh.yaml").read_text())
+        return
+    want = _declared_volumes(yaml.safe_load((case_dir / "noomesh.yaml").read_text()) or {})
+    services = yaml.safe_load((case_dir / "override.out").read_text())["services"]
+    assert services == ({svc: {"volumes": want} for svc in ("gateway", "trellion")} if want else {})
 
 
 def test_addons_truthiness_is_not_vacuous():
@@ -241,8 +230,8 @@ def test_override_with_folders_is_not_vacuous():
     assert case_dir.is_dir(), "watched_folders_readonly_and_writable fixture case is required"
     golden = (case_dir / "override.out").read_text()
     assert "services:" in golden
-    assert "/home/op/docs:/data/docs:ro" in golden
-    assert "/home/op/scratch:/data/scratch:rw" in golden
+    assert "- '/home/op/docs:/user-dirs/docs:ro'\n" in golden
+    assert "- '/home/op/scratch:/user-dirs/scratch:rw'\n" in golden
 
 
 def test_no_compose_env_case_present():

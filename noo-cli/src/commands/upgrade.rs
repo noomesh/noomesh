@@ -256,6 +256,7 @@ pub fn upgrade(g: &Globals, args: &[String]) -> Result<i32, Unhandled> {
     // Before the channel step, which writes `.env`, and in both stages.
     if !check_only {
         crate::env_reading::refuse_if_it_differs(g);
+        crate::folder_preflight::refuse_if_an_entry_is_refused(g);
     }
 
     // Stage 2: we ARE the freshly-installed binary; run the stack/node

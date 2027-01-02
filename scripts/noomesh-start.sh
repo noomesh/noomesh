@@ -135,7 +135,8 @@ fi
 # mounts). Moved into `regen_compose_override` in lib-config.sh (sourced
 # above, and before this point unconditionally) so it can be exercised by
 # a test without sourcing this whole script — see that function's own
-# comment for the mount/precedence/fallback rules.
+# comment for its rules. An entry that does not follow the folder rule stops
+# the start here.
 regen_compose_override
 
 # Auto-include override file if it exists (user directory mounts)

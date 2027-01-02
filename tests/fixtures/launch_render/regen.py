@@ -3,7 +3,7 @@
 
 DO NOT run this to "fix" a failing test. The goldens are the CONTRACT: they
 encode what the python3+PyYAML fallback blocks embedded in
-scripts/lib-config.sh, scripts/lib-addons.sh and scripts/noomesh-start.sh
+scripts/lib-config.sh and scripts/lib-addons.sh
 are supposed to produce, extracted straight from those scripts' own heredoc
 source (the same extraction tests/test_launch_render_parity.py uses to run
 them). Regenerate ONLY when you have deliberately changed one of those
@@ -17,14 +17,11 @@ Usage (from the repo root):
 For each case directory containing a noomesh.yaml, writes:
     compose-env.out   — stdout of the compose_env python block
     addons.out        — stdout of the addons python block
-    override.out      — contents of docker-compose.override.yml after the
-                         override python block runs successfully
-    override.err      — written INSTEAD of override.out, containing just
-                         the word "fail", when the override block exits
-                         nonzero (a YAML syntax error: the python block has
-                         no try/except of its own, so it dies with a
-                         traceback and the caller's `|| echo …` fires,
-                         leaving the existing override file untouched).
+
+Each case also holds override.out (or override.err, the word "fail", for yaml
+that does not parse). `noo config launch-render override` is the one renderer
+of the override, so those are edited by hand: launch_render.rs's `mod golden`
+checks them, and test_launch_render_parity.py reads them back with PyYAML.
 
 One case, yaml_syntax_error, is a genuine YAML *syntax* error. serde_yaml's
 and PyYAML's error text differ (different libraries, different messages),
@@ -65,8 +62,6 @@ def _extract_heredoc(text: str, marker: str) -> str:
 
 COMPOSE_ENV_PY = _extract_heredoc((SCRIPTS / "lib-config.sh").read_text(), "PY")
 ADDONS_PY = _extract_heredoc((SCRIPTS / "lib-addons.sh").read_text(), "PYEOF")
-# regen_compose_override() in lib-config.sh (moved out of noomesh-start.sh).
-OVERRIDE_PY = _extract_heredoc((SCRIPTS / "lib-config.sh").read_text(), "PYOVR")
 
 
 def run_compose_env(yaml_path: Path) -> str:
@@ -87,21 +82,6 @@ def run_addons(cwd: Path) -> str:
     return out.stdout
 
 
-def run_override(cwd: Path) -> tuple[bool, str]:
-    """Returns (ok, text). ok=False means the python block itself failed
-    (matching the shell's `|| echo … ; keep existing file` fallback)."""
-    override_path = cwd / "docker-compose.override.yml"
-    if override_path.exists():
-        override_path.unlink()
-    out = subprocess.run(
-        [sys.executable, "-c", OVERRIDE_PY],
-        cwd=cwd, capture_output=True, text=True, timeout=30,
-    )
-    if out.returncode != 0:
-        return False, ""
-    return True, override_path.read_text()
-
-
 def main() -> int:
     cases = sorted(p for p in FIXTURES.iterdir() if p.is_dir())
     assert cases, f"no case directories under {FIXTURES}"
@@ -118,19 +98,6 @@ def main() -> int:
         else:
             compose_env_out.write_text(run_compose_env(yaml_path))
         (case_dir / "addons.out").write_text(run_addons(case_dir))
-
-        ok, text = run_override(case_dir)
-        err_path = case_dir / "override.err"
-        out_path = case_dir / "override.out"
-        if ok:
-            out_path.write_text(text)
-            err_path.unlink(missing_ok=True)
-        else:
-            err_path.write_text("fail\n")
-            out_path.unlink(missing_ok=True)
-
-        # regen leaves no docker-compose.override.yml behind in the fixture
-        (case_dir / "docker-compose.override.yml").unlink(missing_ok=True)
 
         print(f"regenerated {case_dir.relative_to(FIXTURES)}")
     print(f"{len(cases)} case(s)")

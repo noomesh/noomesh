@@ -118,7 +118,9 @@ noo stack logs gateway -f           # one container's logs
 published ports are free, creates the `noo-cluster` network, regenerates
 `docker-compose.override.yml` from the `watched_folders` and workspace
 sections of `noomesh.yaml`, and — if `noo-ollama` is running — pulls
-`OLLAMA_MODEL`. On a GPU host it appends `gpu-tier1` (≥10 GB VRAM) or
+`OLLAMA_MODEL`. A folder that does not follow
+[the rule for a folder entry](../reference/config.md#the-rule-for-a-folder-entry)
+stops the start with a sentence that names it, before a container changes. On a GPU host it appends `gpu-tier1` (≥10 GB VRAM) or
 `gpu-tier2` (4–10 GB) automatically.
 
 Before any `up`, `start`, `restart --force` and `rebuild` check every
@@ -207,6 +209,16 @@ each named key has one line, without `export`, holding exactly the intended
 value: remove the trailing comment, or put a value that contains ` #` or a
 quote in one pair of quotes. Then run the upgrade again. No flag skips this.
 With `--json` the keys and reasons are in `keys`.
+
+The same forms then look at the install's `noomesh.yaml`, and refuse (exit 1,
+`folder_entry_refused`) while a folder the next start would mount does not follow
+[the rule for a folder entry](../reference/config.md#the-rule-for-a-folder-entry).
+The release pin and the stack have not been changed at that point; when the CLI
+you started has no such check, the new binary it installed makes it, before the
+stack stage. It names each entry with the field and the rule. Correct the `host`
+or `mount` of each named entry in `noomesh.yaml`, under
+`watched_folders.folders` or `workspace`, then run the upgrade again. No flag
+skips this. With `--json` the entries and reasons are in `entries`.
 
 The node phase restarts nodes that share a model class or embedding space
 one at a time, and stages the next only once the previous one serves again

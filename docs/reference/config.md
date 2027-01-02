@@ -592,7 +592,7 @@ actually enable TLS are the `NOO_TLS_*` environment variables written by
 | Key | Default | Purpose |
 |---|---|---|
 | `enabled` | `false` | |
-| `folders[]` | `[]` | a path, or `{host, mount, label, writable}` |
+| `folders[]` | `[]` | `{host, mount, label, writable}`, or a container path that is mounted some other way; see [the rule for a folder entry](#the-rule-for-a-folder-entry) |
 | `drives[]` | `[]` | `{drive_id, folder_id, label, recursive}` (Google Drive) |
 | `patterns` | `*.pdf *.md *.txt *.html *.docx *.pptx *.xlsx *.csv` | |
 | `poll_interval_seconds` | `60` (folders), `300` (drives) | |
@@ -606,10 +606,42 @@ admin person](#settings-only-an-admin-person-writes).
 
 ### `workspace` — writable agent output dir (gateway + workers)
 
-`enabled` (`false`), `host` (host path, informational), `mount` (container
-path, default `/workspace`). Distinct from watched folders: workspace
+`enabled` (`false`), `host` (the host folder the start mounts), `mount`
+(container path, default `/workspace`). Both follow [the rule for a folder
+entry](#the-rule-for-a-folder-entry). Distinct from watched folders: workspace
 content is ingested only on request. These keys are [written only by an admin
 person](#settings-only-an-admin-person-writes).
+
+### The rule for a folder entry
+
+One rule holds for the `host` and `mount` of each `watched_folders.folders`
+entry and of `workspace`:
+
+- both are absolute paths of at most 1024 bytes, with no white space at either
+  end, no control character or line break, no `$`, no `:` and no `..` segment.
+  Spaces, quotes and `#` inside a path are fine. A Windows folder is written as
+  WSL sees it: `C:\Users\me` as `/mnt/c/Users/me`;
+- a `mount` is `/user-dirs/<name>` or `/workspace`, or a folder below one of
+  them. A folder added without a `mount` gets `/user-dirs/` and the last part
+  of its host path.
+
+An entry that does not follow it is refused with a sentence that names the
+field and the rule:
+
+| Where | Answer |
+|---|---|
+| `POST /api/v1/settings/user-dirs` | `400`, nothing written |
+| `PUT /api/config/{section}`, `PUT /api/settings` (`noo config set`) | `422`, nothing written |
+| `noo onboard` | the folder is not added; the wizard asks for the workspace again |
+| `noo stack start` with such an entry in `noomesh.yaml` | the start stops before it changes anything, naming the entry; correct it and start again |
+| `noo upgrade` with such an entry in `noomesh.yaml` | refused (`folder_entry_refused`) before the release pin moves, naming each entry ([upgrade](../operating/operator-manual.md#upgrade)) |
+
+The start reads the entries of an enabled section and writes each mount to
+`docker-compose.override.yml` as a quoted YAML scalar, `'host:mount:mode'`. A
+folder added or removed through `/api/v1/settings/user-dirs` leaves a
+`config_update` audit record (resource `config:watched_folders`) with who did
+it, the `host`, the `mount` and whether it is `writable`. An entry that does not
+follow the rule can be removed there.
 
 ### `tools` — the Python tool registry, plus `allowed_paths`
 

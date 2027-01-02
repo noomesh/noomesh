@@ -70,7 +70,7 @@ class PersonConfigKeys(unittest.TestCase):
         self.assertLessEqual(workspace, listed["workspace"])
 
     def test_every_setting_the_launcher_mounts_from_is_listed(self) -> None:
-        body = between(LAUNCH_RENDER, "pub fn render_override(", "\n}\n")
+        body = between(LAUNCH_RENDER, "fn declared_mounts(", "\n}\n")
         listed = person_keys()
         for var, section in (("wf", "watched_folders"), ("ws", "workspace")):
             read = set(re.findall(rf'\b{var}\.get\("(\w+)"\)', body))

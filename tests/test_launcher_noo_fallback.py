@@ -33,7 +33,9 @@ This file proves both are actually fixed, for all three call sites
 noomesh-start.sh by this same change so it can be called without sourcing
 the whole launcher script), and that every "external call to noo" here
 behaves correctly across the three states that matter: ABSENT, PRESENT
-BUT FAILING (old binary), and PRESENT AND SUCCEEDING.
+BUT FAILING (old binary), and PRESENT AND SUCCEEDING. The override has no
+python3 fallback: `noo` is its one renderer, and a fourth state counts
+there, an entry `noo` refuses, which stops the start.
 
 Test harness note — PATH isolation: rather than assembling a directory of
 symlinks to every coreutil bash happens to invoke (fragile: a script edit
@@ -86,6 +88,8 @@ def _write_fake_noo(path: Path, mode: str) -> None:
 
     fail     — prints an "unknown command" style error and exits 2, the
                shape an older noo without `config launch-render` takes.
+    refuse   — prints one sentence on stderr and exits 65, what `noo`
+               answers for a folder entry that does not follow the rule.
     sentinel — ignores its arguments and prints FAKE_NOO_SENTINEL, proving
                (when the test observes the sentinel) that noo — not the
                python3 fallback — produced the output.
@@ -102,6 +106,10 @@ def _write_fake_noo(path: Path, mode: str) -> None:
               fail)
                 echo "x Unknown command \\`config launch-render\\`" >&2
                 exit 2
+                ;;
+              refuse)
+                echo "noomesh.yaml, workspace: mount must be /user-dirs/<name> or /workspace" >&2
+                exit 65
                 ;;
               sentinel)
                 printf '%s' "$FAKE_NOO_SENTINEL"
@@ -377,29 +385,52 @@ def _override_out(repo: Path) -> str:
     return f.read_text() if f.exists() else "<missing>"
 
 
-def test_override_noo_absent_uses_python_fallback(tmp_path, repo_override):
+def _override_env(tmp_path: Path, mode: str | None) -> dict:
+    """The environment of a start with a fake `noo` in `mode`, or with none."""
     tmp_bin = tmp_path / "bin"
     tmp_bin.mkdir()
-    env = _minimal_env(tmp_bin)
-    _run(OVERRIDE_DRIVER, repo_override, env)
-    out = _override_out(repo_override)
-    assert "/home/op/ws:/workspace:rw" in out, out
-
-
-def test_override_noo_present_but_fails_uses_python_fallback_not_stale(tmp_path, repo_override):
-    tmp_bin = tmp_path / "bin"
-    tmp_bin.mkdir()
+    if mode is None:
+        return _minimal_env(tmp_bin)
     fake = tmp_bin / "fake-noo"
-    _write_fake_noo(fake, "fail")
-    # Seed a STALE override that must be REPLACED (not just "left") by the
-    # python fallback, proving the fallback actually ran rather than the
-    # noo branch quietly declaring success on a failed command.
-    (repo_override / "docker-compose.override.yml").write_text("services: {}\n# stale\n")
-    env = _minimal_env(tmp_bin, {"NOO_CLI_BIN": str(fake), "FAKE_NOO_MODE": "fail"})
-    _run(OVERRIDE_DRIVER, repo_override, env)
+    _write_fake_noo(fake, mode)
+    return _minimal_env(tmp_bin, {"NOO_CLI_BIN": str(fake), "FAKE_NOO_MODE": mode})
+
+
+@pytest.mark.parametrize(
+    ("mode", "said"), [(None, "the noo CLI was not found"), ("fail", "override regen failed (x Unknown command")]
+)
+def test_override_without_a_rendering_noo_leaves_the_file_and_goes_on(tmp_path, repo_override, mode, said):
+    """`noo` is the one renderer: without it the file is as it was, one line
+    says so, and the start goes on."""
+    existing = "services: {}\n# as it was\n"
+    (repo_override / "docker-compose.override.yml").write_text(existing)
+    result = _run(OVERRIDE_DRIVER, repo_override, _override_env(tmp_path, mode))
+    assert result.returncode == 0, result.stderr
+    assert _override_out(repo_override) == existing
+    assert said in result.stderr and "left as-is" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("mode", [None, "fail"])
+def test_override_without_a_rendering_noo_writes_an_empty_file_where_there_is_none(tmp_path, repo_override, mode):
+    """Two services bind-mount the file, so it has to be there."""
+    result = _run(OVERRIDE_DRIVER, repo_override, _override_env(tmp_path, mode))
+    assert result.returncode == 0, result.stderr
     out = _override_out(repo_override)
-    assert "/home/op/ws:/workspace:rw" in out, out
-    assert "# stale" not in out, out
+    assert out.endswith("services: {}\n") and "volumes" not in out, out
+
+
+def test_override_stops_the_start_on_an_entry_noo_refuses(tmp_path, repo_override):
+    """Status 65: noo's sentence is printed, the file is as it was, and under
+    the launcher's `set -e` nothing after the call runs."""
+    existing = "services: {}\n# as it was\n"
+    (repo_override / "docker-compose.override.yml").write_text(existing)
+    driver = f'set -eu\nsource {LIB_CONFIG}\ntrap \'echo "said=[${{NOO_EXIT_SAID:-}}]"\' EXIT\nregen_compose_override\necho went-on\n'
+    result = _run(driver, repo_override, _override_env(tmp_path, "refuse"))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "went-on" not in result.stdout and "said=[1]" in result.stdout, result.stdout
+    assert "ERROR: noomesh.yaml, workspace: mount must be" in result.stderr, result.stderr
+    assert _override_out(repo_override) == existing
+    assert not (repo_override / "docker-compose.override.yml.tmp").exists()
 
 
 def test_override_noo_present_and_succeeds_is_primary(tmp_path, repo_override):
@@ -447,9 +478,8 @@ def test_override_noo_records_the_file_the_script_reads(tmp_path, repo_override)
     assert "/home/op/ws" in recorded_path.read_text()
 
 
-def test_override_noo_and_python_both_fail_leaves_file_byte_identical(tmp_path, repo_override):
-    """Case e: noo fails (or is absent) AND the python3 fallback itself
-    fails (a genuine YAML syntax error) — the existing
+def test_override_of_yaml_that_does_not_parse_leaves_file_byte_identical(tmp_path, repo_override):
+    """Case e: noo fails on a genuine YAML syntax error — the existing
     docker-compose.override.yml must be left completely untouched, not
     truncated or partially written. This is the whole reason the real
     regen writes to a .tmp file and `mv`s it into place only on success."""
@@ -464,7 +494,7 @@ def test_override_noo_and_python_both_fail_leaves_file_byte_identical(tmp_path, 
     env = _minimal_env(tmp_bin, {"NOO_CLI_BIN": str(fake), "FAKE_NOO_MODE": "fail"})
     result = _run(OVERRIDE_DRIVER, repo_override, env)
     out = _override_out(repo_override)
-    assert out == existing, f"override file changed on double-failure:\n{out!r}"
+    assert out == existing, f"override file changed on a failure:\n{out!r}"
     assert "override regen failed" in result.stderr, result.stderr
     # No leftover temp file either.
     assert not (repo_override / "docker-compose.override.yml.tmp").exists()
