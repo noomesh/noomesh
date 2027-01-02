@@ -27,6 +27,14 @@
 //! for: a stand-in for a class with nothing live, or a chat model where no
 //! decision placement answered and `decision` names no model of its own.
 //!
+//! A DECIDER. A placement on an engine whose `constrained_choice` is `native`
+//! is asked before the other placements, on the node agent's `/decide`
+//! ([`ask_native`]), and never on a chat path. Its answer has a confidence and,
+//! when the caller asks for them, a probability per option. When it gives no
+//! usable answer the next candidate is asked, and an answer from a chat model
+//! has neither. A call that asks for probabilities is refused while no decider
+//! serves what it asks for.
+//!
 //! CONTENT RULE. Item text, the rule, option text and a model's reply are in no
 //! log line, no audit row and no error. This module records counts and codes,
 //! and the chat path keeps a failing backend's words out of its own lines for
@@ -61,7 +69,7 @@ use super::raw_chat::{self, Outcome, RawChatError};
 use crate::auth::RequesterCtx;
 use crate::coordinator::classes::{self, Candidate, DecisionPool};
 use crate::coordinator::{self, thinking};
-use crate::decision::{self, Confidence, Failure, Item, ItemResult, Prompt, Refusal, Request, Served, Usage};
+use crate::decision::{self, Answer, Confidence, ConfidenceSource, Failure, Item, ItemResult, Prompt, Refusal, Request, Served, Usage};
 use crate::mcp_tool_access::may_decide;
 use crate::service_keys::{record_external_request, Consumer};
 use crate::state::AppState;
@@ -87,6 +95,11 @@ const ASKS_PER_ITEM: usize = 2;
 /// The bounds of [`first_token_window`].
 const FIRST_TOKEN_LEAST: Duration = Duration::from_secs(1);
 const FIRST_TOKEN_MOST: Duration = Duration::from_secs(10);
+/// A decider's silence counts as a stall from here up, as a chat model's does
+/// (`raw_chat::Timeouts::stall_counts_from`).
+const STALL_COUNTS_FROM: Duration = Duration::from_secs(5);
+/// The most of a decider's reply that is read: an id and a number per option.
+const MAX_NATIVE_REPLY: usize = 64 * 1024;
 /// How long the capabilities answer waits to learn which models there are.
 const CAPABILITY_WAIT: Duration = Duration::from_secs(3);
 /// How long a call that a decision placement can answer waits to learn which
@@ -184,6 +197,11 @@ fn is_placed(c: &Candidate) -> bool {
     c.class_label == classes::DECISION_PLACED
 }
 
+/// A decider: asked with [`ask_native`], never by the chat path.
+fn is_native(c: &Candidate) -> bool {
+    crate::engine::is_native_choice(&c.backend)
+}
+
 fn stands_in(c: &Candidate) -> bool {
     c.rank.starts_with("fallback,")
 }
@@ -257,14 +275,16 @@ async fn chat_class(state: &AppState, asked: &str) -> Ordered {
 ///      its time on a chat model that answers and not on the silence again.
 ///
 /// `placed` is in its own ranking and holds serving placements only, so with
-/// none the chat order stands as it was. A chat class with no candidate does
+/// none the chat order stands as it was. Within 1 and within 3 the deciders go
+/// first and the ranking stands otherwise. A chat class with no candidate does
 /// not refuse a call that a decision placement can answer.
 fn in_order(asked: &str, placed: Vec<Candidate>, chat: Ordered, stalled: &dyn Fn(&Candidate) -> bool) -> Ordered {
     if placed.is_empty() {
         return chat;
     }
     let (class, chat) = chat.unwrap_or_else(|_| (classes::DECISION_ROLE.to_string(), Vec::new()));
-    let (late, ready): (Vec<Candidate>, Vec<Candidate>) = placed.into_iter().partition(stalled);
+    let (late, mut ready): (Vec<Candidate>, Vec<Candidate>) = placed.into_iter().partition(stalled);
+    ready.sort_by_key(|c| !is_native(c));
     let (mut order, others): (Vec<Candidate>, Vec<Candidate>) = ready.into_iter().partition(|c| means_placed(asked, c));
     let (mesh, own): (Vec<Candidate>, Vec<Candidate>) = chat.into_iter().partition(stands_in);
     // One model placed for both roles is asked once.
@@ -321,6 +341,12 @@ impl Lane {
             None => (self.class.as_str(), (is_default_class(&self.asked) && self.class == classes::CHAT_DEFAULT) || by.is_some_and(stands_in)),
         };
         Served { model: model.to_string(), class: class.to_string(), fallback }
+    }
+
+    /// Whether a decider serves what the call asked for: only its answer has a
+    /// probability per option.
+    fn gives_probabilities(&self) -> bool {
+        self.candidates.iter().any(|c| is_native(c) && means_placed(&self.asked, c))
     }
 }
 
@@ -402,16 +428,26 @@ fn failure_of(e: &RawChatError) -> Failure {
 struct Judged {
     result: ItemResult,
     failure: Option<Failure>,
-    /// The answer's `served.fallback`; `None` without an answer.
-    fallback: Option<bool>,
+    /// The answer's `served.fallback` and `confidence_source`; `None` without
+    /// an answer.
+    answered: Option<(bool, ConfidenceSource)>,
     /// The model and engine that replied last.
     by: Option<(String, String)>,
 }
 
 impl Judged {
+    fn done(item: &Item, answer: Answer, confidence: Confidence, who: Served, backend: String) -> Judged {
+        Judged {
+            by: Some((who.model.clone(), backend)),
+            answered: Some((who.fallback, confidence.source())),
+            result: ItemResult::done(item, answer, confidence, who),
+            failure: None,
+        }
+    }
+
     fn failed(item: &Item, failure: Failure, last: Option<(Served, String)>) -> Judged {
         let by = last.as_ref().map(|(s, backend)| (s.model.clone(), backend.clone()));
-        Judged { result: ItemResult::failed(item, failure, last.map(|(s, _)| s)), failure: Some(failure), fallback: None, by }
+        Judged { result: ItemResult::failed(item, failure, last.map(|(s, _)| s)), failure: Some(failure), answered: None, by }
     }
 }
 
@@ -446,13 +482,63 @@ fn behind_the_placed(candidates: &[Candidate], failure: Failure) -> &[Candidate]
     }
 }
 
+/// What an item's failure is when a node agent answered `/decide` with this
+/// status. 404 is an agent without the route.
+fn native_failure(status: u16) -> Failure {
+    match status {
+        413 => Failure::ContextTooSmall,
+        400 | 422 => Failure::BackendRefused,
+        _ => Failure::Backend,
+    }
+}
+
+/// Put one item to the decider `c` through its node agent, and count what it
+/// read. The reply is not checked here ([`Request::check_native`]). A failure
+/// is logged by its kind and status: the agent's words are not read.
+async fn ask_native(call: &Call<'_>, c: &Candidate, item: &Item, window: Duration) -> Result<Value, Failure> {
+    let _open = classes::InFlight::open(&c.url, &c.backend);
+    let url = format!("{}/decide", c.url.trim_end_matches('/'));
+    let client = crate::tls::failover_client();
+    let request = crate::node_link::backend_request_on(&client, reqwest::Method::POST, &url, &c.backend).json(&call.request.native_body(&c.model, item));
+    let exchange = async {
+        let resp = request.send().await.map_err(|_| (Failure::Backend, "unreachable", 0_u16))?;
+        let (ok, status) = (resp.status().is_success(), resp.status().as_u16());
+        if !ok {
+            return Err((native_failure(status), "refused", status));
+        }
+        // The reader's own error can hold a part of the reply.
+        crate::upstream_body::json_2xx_capped(resp, "the decider", MAX_NATIVE_REPLY).await.map_err(|_| (Failure::Backend, "unreadable reply", status))
+    };
+    let reply = match tokio::time::timeout(window, exchange).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err((failure, why, status))) => {
+            tracing::warn!(node = %c.node_id, backend = %c.backend, model = %c.model, why, status, "decision_decider_not_answered");
+            return Err(failure);
+        }
+        Err(_) => {
+            tracing::warn!(node = %c.node_id, backend = %c.backend, model = %c.model, why = "silent", waited_ms = window.as_millis() as u64, "decision_decider_not_answered");
+            if window >= STALL_COUNTS_FROM {
+                classes::note_stall(&c.url, &c.backend);
+            }
+            return Err(Failure::Backend);
+        }
+    };
+    crate::request_trace::note_served(Some(&c.node_id), &c.backend, &c.model);
+    if let Some((p, out)) = crate::usage::usage_from_frame(&reply) {
+        call.prompt_tokens.fetch_add(u64::from(p), Ordering::Relaxed);
+        call.completion_tokens.fetch_add(u64::from(out), Ordering::Relaxed);
+        crate::usage::record(call.state.db.clone(), Some(c.node_id.clone()), c.backend.clone(), c.model.clone(), SOURCE, call.actor.clone(), p, out);
+    }
+    Ok(reply)
+}
+
 /// Ask the lane's models. A reply that is not a listed option is asked of the
 /// next candidate once; the model that gave it is not asked again, since the
 /// same prompt at temperature 0 gives the same reply. A reply to a prompt the
 /// engine cut is no reply: every later candidate may be tried, since one of
 /// them may have the context for it. A decision placement that fails leaves the
-/// item to the chat models ([`behind_the_placed`]). The item's failure is that
-/// of the last model asked.
+/// item to the chat models ([`behind_the_placed`]); a decider does so whatever
+/// its failure. The item's failure is that of the last model asked.
 async fn ask(call: &Call<'_>, item: &Item) -> Judged {
     let waiting = call.state.metrics.decisions.slot_wait();
     let Ok(_slot) = call.gate.open.acquire().await else {
@@ -468,8 +554,33 @@ async fn ask(call: &Call<'_>, item: &Item) -> Judged {
     let mut failure = Failure::Backend;
     let mut outside = 0;
     while !candidates.is_empty() && outside < ASKS_PER_ITEM {
+        if let Some((c, rest)) = candidates.split_first().filter(|(c, _)| is_native(c)) {
+            candidates = rest;
+            // With none to move on to, only the call's own deadline ends the wait.
+            let window = if rest.is_empty() { Duration::MAX } else { first_token_window(call.left()) };
+            let reply = match ask_native(call, c, item, window).await {
+                Ok(reply) => reply,
+                Err(why) => {
+                    failure = why;
+                    continue;
+                }
+            };
+            let who = call.lane.served(&c.model, Some(c));
+            match call.request.check_native(&reply) {
+                Ok((answer, confidence)) => return Judged::done(item, answer, confidence, who, c.backend.clone()),
+                Err(why) => {
+                    failure = why;
+                    outside += 1;
+                    last = Some((who, c.backend.clone()));
+                }
+            }
+            continue;
+        }
+        // The chat path gets the candidates up to the next decider, so it never
+        // sends one a chat request.
+        let chat = &candidates[..candidates.iter().position(is_native).unwrap_or(candidates.len())];
         let window = first_token_window(call.left());
-        let sent = raw_chat::send_with_failover_within(call.state, &call.lane.class, candidates, SOURCE, call.actor.clone(), window, |c: &Candidate| {
+        let sent = raw_chat::send_with_failover_within(call.state, &call.lane.class, chat, SOURCE, call.actor.clone(), window, |c: &Candidate| {
             ("/v1/chat/completions".to_string(), body_for(&call.prompt, item, c))
         })
         .await;
@@ -483,7 +594,7 @@ async fn ask(call: &Call<'_>, item: &Item) -> Judged {
                 // Without the detail: it can hold what a backend said.
                 tracing::warn!(status = e.status.as_u16(), kind = e.kind, reference = %e.reference, "decision_item_not_answered");
                 failure = failure_of(&e);
-                candidates = behind_the_placed(candidates, failure);
+                candidates = &candidates[chat.len() - behind_the_placed(chat, failure).len()..];
                 continue;
             }
         };
@@ -496,14 +607,8 @@ async fn ask(call: &Call<'_>, item: &Item) -> Judged {
         let reply = data.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or_default();
         let checked = if served.truncated.is_some() { Err(Failure::ContextTooSmall) } else { call.request.check_answer(reply) };
         match checked {
-            Ok(answer) => {
-                return Judged {
-                    by: Some((who.model.clone(), served.backend_type)),
-                    fallback: Some(who.fallback),
-                    result: ItemResult::done(item, answer, Confidence::NONE, who),
-                    failure: None,
-                };
-            }
+            // A chat model's answer comes with no probability.
+            Ok(answer) => return Judged::done(item, answer, Confidence::NONE, who, served.backend_type),
             Err(why) => {
                 failure = why;
                 outside += usize::from(why == Failure::InvalidChoice);
@@ -527,15 +632,17 @@ struct Decided {
     by: Option<(String, String)>,
 }
 
-/// The call, whichever lane it came by. Once accepted it is answered: an item
-/// without an answer carries its own failure.
-async fn decide(state: &Arc<AppState>, input: &Value, actor: UsageActor, gate: Option<&Gate>, resolve: &Resolve) -> Result<Decided, Refused> {
-    let started = Instant::now();
-    let request = decision::parse(input)?;
+/// The gate and the models of a call, or why there are none.
+async fn admit<'g>(
+    state: &Arc<AppState>,
+    request: &Request,
+    gate: Option<&'g Gate>,
+    deadline: tokio::time::Instant,
+    resolve: &Resolve,
+) -> Result<(&'g Gate, Lane), Refused> {
     let gate = gate.ok_or_else(|| {
         Refused::new(StatusCode::SERVICE_UNAVAILABLE, "decision_disabled", "decisions are off on this gateway (inference.decision_slots is 0)")
     })?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(request.timeout_secs);
     let found = tokio::time::timeout_at(deadline, resolve(state.clone(), request.model.clone()))
         .await
         .map_err(|_| Refused::new(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no model was ready within the call's time"))?;
@@ -544,6 +651,22 @@ async fn decide(state: &Arc<AppState>, input: &Value, actor: UsageActor, gate: O
         Refused { reference: Some(e.reference.clone()), retry_after: e.retry_after, ..Refused::new(e.status, e.kind, e.public_message()) }
     })?;
     let lane = Lane::of(&request.model, class, candidates).ok_or_else(no_constrained_engine)?;
+    Ok((gate, lane))
+}
+
+/// The call, whichever lane it came by. Once accepted it is answered: an item
+/// without an answer carries its own failure.
+async fn decide(state: &Arc<AppState>, input: &Value, actor: UsageActor, gate: Option<&Gate>, resolve: &Resolve) -> Result<Decided, Refused> {
+    let started = Instant::now();
+    let request = decision::parse(input)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(request.timeout_secs);
+    let admitted = admit(state, &request, gate, deadline, resolve).await;
+    // Whatever else stands in the way: with no decider serving, a request for
+    // probabilities is one this gateway cannot answer.
+    if request.probabilities && !admitted.as_ref().is_ok_and(|(_, lane)| lane.gives_probabilities()) {
+        return Err(Refusal::NO_PROBABILITIES.into());
+    }
+    let (gate, lane) = admitted?;
     let call = Call {
         state: state.as_ref(),
         prompt: request.prompt(),
@@ -561,7 +684,7 @@ async fn decide(state: &Arc<AppState>, input: &Value, actor: UsageActor, gate: O
     let asks: Vec<BoxFuture<'_, Judged>> = request.items.iter().map(|item| Box::pin(judge(&call, item)) as BoxFuture<'_, Judged>).collect();
     let judged: Vec<Judged> = futures::stream::iter(asks).buffered(gate.slots).collect().await;
     for j in &judged {
-        state.metrics.decisions.item(j.failure, j.fallback);
+        state.metrics.decisions.item(j.failure, j.answered);
     }
 
     // By code: two kinds of failure share `backend_error`.
@@ -802,13 +925,13 @@ fn capability_of(slots: usize, lane: Option<&Lane>, named: bool) -> Value {
         "state": state,
         "models": if lane.is_some() { models } else { Vec::new() },
         "fallback": first.map(|s| s.fallback),
-        "method": "chat-structured",
+        "method": if lane.and_then(|l| l.candidates.first()).is_some_and(is_native) { "native" } else { "chat-structured" },
         "max_items": decision::MAX_ITEMS,
         "max_options": decision::MAX_OPTIONS,
         "escalate": false,
         "image": false,
         "questions": false,
-        "probabilities": false
+        "probabilities": lane.is_some_and(Lane::gives_probabilities)
     })
 }
 

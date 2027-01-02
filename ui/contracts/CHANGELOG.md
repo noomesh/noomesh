@@ -1,5 +1,18 @@
 # Contract changes
 
+## 2027-01-02
+
+`GET /api/cluster/engines` lists the engine `decider` (not placeable) and gains
+`constrained_choice_kind` on each engine: `json_schema`, `native` or `none`.
+`constrained_choice` is true for the first two. `schema` stays 1.
+
+On the decision routes an item that a decider answered has a `confidence` from 0
+to 1 and `confidence_source: native`, and, when the call asked with
+`probabilities: true`, `probabilities`: `id` and `p` per listed option. Without
+a decider serving what the call asks for, `probabilities: true` is `400
+not_available`. In the `decision` block of `GET /api/external/capabilities`,
+`method` can be `native` and `probabilities` can be true. Additive.
+
 ## 2026-12-30
 
 `GET /api/cluster/engines` gains `constrained_choice` on each engine: whether

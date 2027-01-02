@@ -139,6 +139,7 @@ var workRoutes = []struct{ method, path string }{
 	{"POST", "/embed"},
 	{"POST", "/rerank"},
 	{"POST", "/v1/rerank"},
+	{"POST", "/decide"},
 	{"GET", "/api/mcp/servers"},
 }
 

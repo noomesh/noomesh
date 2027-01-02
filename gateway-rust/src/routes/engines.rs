@@ -21,7 +21,7 @@ pub(crate) async fn engines_get() -> Json<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Engine, known_engines};
+    use crate::engine::{known_engines, ConstrainedChoice, Engine};
 
     #[tokio::test]
     async fn the_route_serves_every_registry_engine_with_its_descriptor_values() {
@@ -39,8 +39,9 @@ mod tests {
             assert_eq!(row["agent_probed"], d.agent_probed, "{}", d.name);
             assert_eq!(row["exposes_vllm_metrics"], d.exposes_vllm_metrics, "{}", d.name);
             assert_eq!(row["harness_probe_wire"], d.harness_probe_wire, "{}", d.name);
-            assert_eq!(row["constrained_choice"], d.constrained_choice, "{}", d.name);
-            assert_eq!(row.as_object().unwrap().len(), 9, "{}: name plus eight capabilities", d.name);
+            assert_eq!(row["constrained_choice"], d.constrained_choice != ConstrainedChoice::No, "{}", d.name);
+            assert_eq!(row["constrained_choice_kind"], d.constrained_choice.as_str(), "{}", d.name);
+            assert_eq!(row.as_object().unwrap().len(), 10, "{}: name, eight capabilities and how the last is held", d.name);
         }
     }
 

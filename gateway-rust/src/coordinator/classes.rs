@@ -4438,6 +4438,36 @@ mod lane_tests {
         }
     }
 
+    /// A decider is in no chat class whatever role its row and its lane say,
+    /// from an agent that sends lanes and from one that does not. Placed for
+    /// decisions and serving, it is in the decision pool.
+    #[test]
+    fn a_decider_is_never_a_chat_candidate() {
+        for role in ["decision", "chat"] {
+            let rows = [row("n1", "decider", "rh-decider-model", role), row("n1", "ollama", "local-chat:12b", "chat")];
+            let chat = || lane("ollama", "local-chat:12b", "chat", "serving", "");
+            let lanes = json!([lane("decider", "rh-decider-model", role, "serving", ""), chat()]);
+            let running = json!({"decider": "rh-decider-model", "ollama": "local-chat:12b"});
+            for (case, n) in [
+                ("lanes", facts(&rec("n1", "100.64.0.1", lanes, json!({"running_backends": running.clone()})))),
+                ("no lanes", laneless("n1", running.clone(), json!({}), &rows)),
+            ] {
+                let t = build_table(&[n], &rows, &Declarations::default());
+                let models = chat_models(&t);
+                assert!(!models.is_empty() && models.iter().all(|m| *m == "local-chat:12b"), "role {role}, {case}: {models:?}");
+            }
+            // No placement row either: only the engine keeps it out.
+            let t = build_table(&[laneless("n1", running, json!({}), &[])], &[], &Declarations::default());
+            assert!(!chat_models(&t).contains(&"rh-decider-model"), "role {role}, no row");
+        }
+        let place = [row("n1", "decider", "rh-decider-model", "decision")];
+        let on = |state: &str| pool(&[facts(&rec("n1", "100.64.0.1", json!([lane("decider", "rh-decider-model", "decision", state, "")]), json!({})))], &place);
+        let p = on("serving");
+        let c = &p.serving[0];
+        assert_eq!((c.backend.as_str(), c.model.as_str(), c.class_label.as_str()), ("decider", "rh-decider-model", DECISION_PLACED));
+        assert!(on("loading").serving.is_empty(), "a loading one is not asked");
+    }
+
     /// A chat pinned to a node is sent to the node's chat model, not to the
     /// decision model its one ollama reports.
     #[test]

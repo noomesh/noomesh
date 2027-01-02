@@ -106,6 +106,8 @@ type Server struct {
 
 	// proxyTarget overrides docker.ProxyTarget (tests only).
 	proxyTarget func(string) (string, error)
+	// deciderDoor overrides the local decider's address (tests only).
+	deciderDoor string
 	// workloadDoors overrides the docker client for the node-workload relay
 	// (tests only).
 	workloadDoors nodeWorkloadDoors
@@ -365,7 +367,8 @@ func (s *Server) registerRoutes() {
 	// its metrics and enumerate its MCP servers. And nothing legitimate
 	// needed that: every shipped caller of these paths is the GATEWAY
 	// process (routes/inference.rs for chat/models, embedding_client.rs for
-	// /embed, routes/external.rs for /rerank, autonomy_evaluators.rs for
+	// /embed, routes/external.rs for /rerank, routes/decisions.rs for
+	// /decide, autonomy_evaluators.rs for
 	// /gpu, routes/admin.rs for /stats/containers, mcp_bridge.rs for the
 	// MCP routes), and Prometheus scrapes /metrics with the gateway's own
 	// certificate. There is no node→node call in the tree; a node that
@@ -405,6 +408,10 @@ func (s *Server) registerRoutes() {
 	// the reranker on the host. See handleRerankProxy in inference_proxy.go.
 	s.mux.Handle("POST /rerank", ctrlMW(http.HandlerFunc(s.handleRerankProxy)))
 	s.mux.Handle("POST /v1/rerank", ctrlMW(http.HandlerFunc(s.handleRerankProxy)))
+
+	// Decision proxy — one item, a rule and its options for this node's local
+	// decider. See decision_proxy.go.
+	s.mux.Handle("POST /decide", ctrlMW(http.HandlerFunc(s.handleDecisionProxy)))
 
 	// Embed proxy — forwards to this node's local embedding container
 	// in OpenAI /v1/embeddings shape. Lets the gateway mesh-route embeddings

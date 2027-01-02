@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::decision::Failure;
+use crate::decision::{ConfidenceSource, Failure};
 
 /// The `outcome` of a call: accepted and answered (its items may have failed),
 /// refused for what it asked (4xx), not possible now (5xx), or refused because
@@ -25,6 +25,17 @@ const CODES: [&str; 5] = ["done", "invalid_choice", "deadline", "backend_error",
 /// The `lane` that answered an item: the model that was asked for, or another
 /// one in its place (the answer's `served.fallback`).
 const LANES: [&str; 2] = ["decision", "fallback"];
+/// The `source` of an answered item's confidence, as the answer itself says
+/// it (`confidence_source`): `native` for a decider, `none` without a number.
+const SOURCES: [&str; 3] = ["none", "logprob", "native"];
+
+fn source_at(source: ConfidenceSource) -> usize {
+    match source {
+        ConfidenceSource::None => 0,
+        ConfidenceSource::Logprob => 1,
+        ConfidenceSource::Native => 2,
+    }
+}
 
 /// Upper bounds of both histograms, in seconds. A call's time is at most 60 s.
 const BOUNDS: [f64; 11] = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
@@ -94,6 +105,7 @@ pub(crate) struct DecisionMetrics {
     calls: [AtomicU64; 4],
     items: [AtomicU64; 5],
     served: [AtomicU64; 2],
+    sources: [AtomicU64; 3],
     slot_waits: Histogram,
     calls_took: Histogram,
 }
@@ -114,12 +126,14 @@ impl DecisionMetrics {
         }
     }
 
-    /// One item of an accepted call. `fallback` is its answer's
-    /// `served.fallback`, `None` for an item without an answer.
-    pub(crate) fn item(&self, failure: Option<Failure>, fallback: Option<bool>) {
+    /// One item of an accepted call. `answer` is its answer's
+    /// `served.fallback` and `confidence_source`, `None` for an item without
+    /// an answer.
+    pub(crate) fn item(&self, failure: Option<Failure>, answer: Option<(bool, ConfidenceSource)>) {
         self.items[code_at(failure)].fetch_add(1, Ordering::Relaxed);
-        if let Some(fallback) = fallback {
+        if let Some((fallback, source)) = answer {
             self.served[usize::from(fallback)].fetch_add(1, Ordering::Relaxed);
+            self.sources[source_at(source)].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -135,6 +149,7 @@ impl DecisionMetrics {
             ("noo_decision_calls_total", "Decision calls by how they were answered.", "outcome", &OUTCOMES[..], &self.calls[..]),
             ("noo_decision_items_total", "Items of accepted decision calls by the code they ended with.", "code", &CODES[..], &self.items[..]),
             ("noo_decision_items_served_total", "Answered decision items by whether the model asked for answered or another in its place.", "lane", &LANES[..], &self.served[..]),
+            ("noo_decision_items_confidence_total", "Answered decision items by where their confidence comes from.", "source", &SOURCES[..], &self.sources[..]),
         ] {
             out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
             for (value, count) in values.iter().zip(counts) {
@@ -160,6 +175,14 @@ mod tests {
         }
         for (status, outcome) in [(200, "answered"), (400, "refused"), (413, "refused"), (404, "refused"), (500, "unavailable"), (503, "unavailable")] {
             assert_eq!(OUTCOMES[outcome_at(status)], outcome, "{status}");
+        }
+    }
+
+    /// The label is the `confidence_source` the caller sees on the item.
+    #[test]
+    fn a_source_label_is_the_answers_confidence_source() {
+        for s in [ConfidenceSource::None, ConfidenceSource::Logprob, ConfidenceSource::Native] {
+            assert_eq!(serde_json::to_value(s).expect("json"), SOURCES[source_at(s)]);
         }
     }
 

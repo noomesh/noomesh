@@ -194,7 +194,7 @@ class PaiDecide(ToolDef):
     invalid_choice (the model's reply was not a listed option), context_too_small (send a shorter
     item), deadline (`timeout_s` ran out) or backend_error (no model answered). One item failing
     never fails the others: send the failed ones with `retry_safe` true again. `counts` has total,
-    done and failed. `confidence` is null: no probability is given.
+    done and failed. `confidence` (0 to 1) is null unless a decision engine answered.
 
     `served` names the model that answered. `served.fallback` true means another model answered
     than was asked for, usually a general chat model because no decision model is serving. The
