@@ -106,7 +106,9 @@ it refuses and points at `noo onboard --only services` — and drops a
 `stack-rebuild` job into `.noo-host-spool/` for hostd to run; the same
 job shows in the dashboard under Self-Regulation → Host Operations.
 `rebuild-status` prints `stack rebuild <status> at <ts> · rc <n>` and
-the last lines of the log.
+the last lines of the log (`log_tail` with `--json`), or
+[why the log is not read](../operating/runbooks/backup-restore-secrets.md#is-not-read-with-a-file-of-the-spool)
+(`log_not_read`).
 
 ### Put services back on the GPU
 

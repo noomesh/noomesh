@@ -124,10 +124,18 @@ or the rung is skipped; on a controller its writers are the spool's owner, root
 and the helper's own account. Its group may not have write on it either (the CLI
 and the agent write it with mode 0644).
 
-The CLI reads noo-hostd's results, the report and the blocked record only as
+When a roll has no list of images to show, its line says why: `images: not
+cleaned up: …` when nothing was removed (noo-hostd failed, or skipped the
+images); `images: the cleanup ran, and what it removed is not listed here: …`
+when only the report is missing or not read; `images: whether they were cleaned
+up is not known: …` when noo-hostd did not answer in time.
+
+The CLI reads noo-hostd's results, heartbeat and logs, the report and the
+blocked record only as
 regular files with one name, without following a link, that belong to the owner
 of `<root>`, root or the account running `noo`, and that only their owner can
-write. The `image retention` row of `noo cluster verify --controller` warns and
+write ([what it says otherwise](runbooks/backup-restore-secrets.md#is-not-read-with-a-file-of-the-spool)).
+A result counts only for the request it names in `request`. The `image retention` row of `noo cluster verify --controller` warns and
 names the file otherwise; move that file away, and the next roll writes a new one.
 
 On a controller noo-hostd removes images only in the install's own

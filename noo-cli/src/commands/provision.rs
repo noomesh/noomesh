@@ -2978,27 +2978,39 @@ fn refresh_controller_hostd(root: &std::path::Path) {
     if !active {
         return; // no controller-mode hostd on this box — nothing to refresh
     }
-    let hb = root.join(".noo-host-spool").join("hostd.heartbeat.json");
-    let before = std::fs::metadata(&hb).and_then(|m| m.modified()).ok();
+    let spool = root.join(crate::host_spool::DIR);
+    let before = crate::spool_read::heartbeat(&spool).ok().flatten().map(|h| h.at);
     let restarted = std::process::Command::new("systemctl").args(["--user", "restart", "noo-hostd"])
         .status().map(|s| s.success()).unwrap_or(false);
     if !restarted {
         ui::warned("controller-mode hostd did not restart — it keeps running the previous build: systemctl --user restart noo-hostd");
         return;
     }
+    let mut not_read = None;
     for _ in 0..20 {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        let now = std::fs::metadata(&hb).and_then(|m| m.modified()).ok();
-        if now.is_some() && now != before {
-            let version = std::fs::read_to_string(&hb).ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["version"].as_str().map(String::from))
-                .unwrap_or_else(|| "unknown".into());
-            nnote(&format!("controller-mode hostd restarted on the new build ({version})"));
-            return;
-        }
+        not_read = match fresh_hostd_version(&spool, before) {
+            Ok(Some(version)) => {
+                nnote(&format!("controller-mode hostd restarted on the new build ({version})"));
+                return;
+            }
+            Ok(None) => None,
+            Err(why) => Some(why),
+        };
     }
-    ui::warned("controller-mode hostd restarted but wrote no fresh heartbeat in 40s — check: journalctl --user -u noo-hostd");
+    match not_read {
+        Some(why) => ui::warned(&format!("controller-mode hostd restarted, and whether it runs is not known: {why}")),
+        None => ui::warned("controller-mode hostd restarted but wrote no fresh heartbeat in 40s — check: journalctl --user -u noo-hostd"),
+    }
+}
+
+/// The version in the heartbeat in `spool`, once that is another one than the
+/// one written at `before`. `Err` says why the heartbeat is not read.
+fn fresh_hostd_version(spool: &Path, before: Option<std::time::SystemTime>) -> Result<Option<String>, String> {
+    let Some(beat) = crate::spool_read::heartbeat(spool)?.filter(|h| Some(h.at) != before) else { return Ok(None) };
+    let version = serde_json::from_str::<serde_json::Value>(&beat.text).ok()
+        .and_then(|v| v["version"].as_str().map(String::from));
+    Ok(Some(version.unwrap_or_else(|| "unknown".into())))
 }
 
 pub(crate) fn derive_tier_facts(f: &serde_json::Value) -> String {
@@ -7044,7 +7056,27 @@ mod live_tier_tests {
 
 #[cfg(test)]
 mod controller_hostd_tests {
-    use super::applier_applied;
+    use super::{applier_applied, fresh_hostd_version};
+
+    /// A heartbeat counts once it is another than the one from before the
+    /// restart, and one that is not read is said.
+    #[test]
+    fn a_restarted_helper_is_known_by_a_new_heartbeat_that_is_read() {
+        let d = crate::private_tmp::Dir::new("noo-fresh-hostd").unwrap();
+        let beat = d.path().join(crate::spool_read::HEARTBEAT_FILE);
+        assert_eq!(fresh_hostd_version(d.path(), None), Ok(None), "none yet");
+        crate::spool_read::put(&beat, r#"{"version": "1.2.3"}"#);
+        let at = std::fs::metadata(&beat).unwrap().modified().unwrap();
+        assert_eq!(fresh_hostd_version(d.path(), Some(at)), Ok(None), "the one from before");
+        for before in [None, Some(at - std::time::Duration::from_secs(15))] {
+            assert_eq!(fresh_hostd_version(d.path(), before), Ok(Some("1.2.3".to_string())));
+        }
+        let target = d.path().join("target");
+        std::fs::rename(&beat, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &beat).unwrap();
+        let why = fresh_hostd_version(d.path(), None).unwrap_err();
+        assert!(why.starts_with("noo-hostd's heartbeat is not read: ") && why.ends_with("is a link, which is not followed"), "{why}");
+    }
 
     /// What noo-fetch.sh does to the log before posting it, verbatim:
     /// `tail -c 1500 | tr -d '\000' | … | tr '\n\r\t' '   '`.

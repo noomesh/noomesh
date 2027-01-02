@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -152,6 +153,65 @@ func TestALogIsAppendedToOnlyWhenItIsTheHelpersOwn(t *testing.T) {
 				t.Error("opened")
 			}
 		})
+	}
+}
+
+// A pipe at the log's name that nobody reads is refused at once: the open does
+// not wait for a reader.
+func TestALogThatIsAPipeWithoutAReaderIsRefusedAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "hostd.log")
+	if err := unix.Mkfifo(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan error, 1)
+	go func() {
+		f, err := OpenSpoolLog(dir, "hostd.log", ModeWorker)
+		if err == nil {
+			_ = f.Close()
+		}
+		opened <- err
+	}()
+	select {
+	case err := <-opened:
+		if err == nil {
+			t.Error("opened")
+		}
+	case <-time.After(10 * time.Second):
+		// A reader lets the open go on, so that the goroutine ends.
+		if fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
+			<-opened
+			_ = unix.Close(fd)
+		}
+		t.Fatal("the open waits for a reader")
+	}
+}
+
+// A result says which request it answers, whether that ran or was refused, and
+// a result under a request's name runs nothing.
+func TestAResultNamesItsRequestAndIsNoRequestItself(t *testing.T) {
+	e, fr := testEngine(t)
+	ownContainers(fr)
+	var said []string
+	e.Logf = func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }
+	p := putRequest(t, e)
+	e.ScanOnce(context.Background())
+	if r := readResult(t, e.Spool, "c"); !r.OK || r.Request != "c" || len(acted(fr)) != 1 {
+		t.Fatalf("%+v, ran %v", r, fr.joined())
+	}
+	if err := os.Rename(filepath.Join(e.Spool, "c"+resultSuffix), filepath.Join(e.Spool, "d"+cmdSuffix)); err != nil {
+		t.Fatal(err)
+	}
+	fr.calls, said = nil, nil
+	e.ScanOnce(context.Background())
+	if r := readResult(t, e.Spool, "d"); r.OK || r.RC == 0 || r.Request != "d" || r.Stderr != isResultText || len(fr.calls) != 0 {
+		t.Errorf("%+v, ran %v", r, fr.joined())
+	}
+	if !slices.Contains(said, "REJECT d: it is a result, not a request") {
+		t.Errorf("logged %q", said)
+	}
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Errorf("the request is still there: %v", err)
 	}
 }
 

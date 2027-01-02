@@ -2447,7 +2447,8 @@ passed as a shell **argument**, never interpolated into a command line.
 owner of the open file: on a node the spool directory's owner, the `noo-agent`
 account and root; on the controller the spool directory's owner, the gateway
 (uid 65532), root and the account `noo-hostd` runs as. The file must be a
-regular file with one name, not writable by every account. On the controller
+regular file with one name, not writable by every account, and a file that holds
+one of `noo-hostd`'s own results is no request. On the controller
 `restart` and `rebuild` act only on a container of the install's compose project
 or one the node agent started: the name is looked up in Docker's list of those,
 and another name runs nothing.

@@ -1005,7 +1005,7 @@ mod tests {
     fn every_writer_of_a_request_opens_it_the_same_way() {
         for (src, f) in [
             (include_str!("commands/mesh.rs"), "fn write_spool_command("),
-            (include_str!("commands/image_retention.rs"), "fn run_rung(root"),
+            (include_str!("commands/image_retention.rs"), "fn ask_rung("),
         ] {
             let code = crate::test_src::own_code(src);
             let body = crate::test_src::fn_body(&code, f);

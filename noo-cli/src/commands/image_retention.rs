@@ -435,24 +435,60 @@ fn clear_report(report: &Path) -> Result<(), String> {
     }
 }
 
-/// Is this the report of the request `name`? noo-hostd writes the request's
-/// name into its report. One that does not is from a helper of the release
-/// before, which a roll can still have running here, and is taken: any report
-/// from before this request was removed ([`clear_report`]). A later release
-/// can stop taking those.
-fn report_is_of(report: &Value, name: &str) -> bool {
-    report.get("request").is_none_or(|r| r.as_str() == Some(name))
+/// Why a run of the image step has no list of images to show.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NoList {
+    /// The images were not cleaned up (or not looked at, in a preview).
+    NotRun(String),
+    /// hostd did the work, and its report is missing or is not one that is read.
+    NoReport(String),
+    /// hostd did not answer, so nothing is known of the images.
+    NoAnswer(String),
 }
 
-/// Queue hostd's rung 5 alone and wait for its result (bounded). Its result and
-/// its report are read by the rule of [`crate::spool_read`]. A result that the
-/// rule refuses is not hostd's answer, and hostd's own replaces it, so the wait
-/// goes on.
-fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, String> {
+/// What hostd says when it leaves the superseded images alone. Its result is
+/// ok all the same: the disk steps it was asked for are done.
+const SKIPPED: &str = "superseded images: SKIPPED";
+
+/// The roll's line when a run has no list to show.
+fn no_list_line(why: &NoList, live: bool) -> String {
+    match why {
+        NoList::NotRun(e) => format!("images: not cleaned up: {e}"),
+        NoList::NoReport(e) if live => format!("images: the cleanup ran, and what it removed is not listed here: {e}"),
+        NoList::NoReport(e) => format!("images: the preview ran (nothing removed), and what it found is not listed here: {e}"),
+        NoList::NoAnswer(e) => format!("images: whether they were cleaned up is not known: {e}"),
+    }
+}
+
+/// The list of images from a result of hostd's, `report` being what the spool
+/// holds as the report.
+fn list_from(result: &Value, name: &str, report: impl FnOnce() -> Result<Vec<u8>, Unread>) -> Result<Value, NoList> {
+    let said = result["stderr"].as_str();
+    if result["ok"].as_bool() != Some(true) {
+        return Err(NoList::NotRun(format!("hostd: {}", said.unwrap_or("failed"))));
+    }
+    let said = said.unwrap_or("");
+    if said.contains(SKIPPED) {
+        return Err(NoList::NotRun(format!("hostd: {said}")));
+    }
+    let rep = report().map_err(|e| {
+        NoList::NoReport(match e {
+            Unread::Absent => format!("no report from hostd: {said}"),
+            Unread::Refused(why) => format!("the report is not read: {why}; hostd said: {said}"),
+        })
+    })?;
+    let rep: Value = serde_json::from_slice(&rep).map_err(|e| NoList::NoReport(format!("hostd's report is not JSON: {e}; hostd said: {said}")))?;
+    // An earlier report was removed before the request ([`clear_report`]).
+    if !spool_read::answers(&rep, name) {
+        return Err(NoList::NoReport(format!("the report in the spool is another request's; hostd said: {said}")));
+    }
+    Ok(rep)
+}
+
+/// Queue hostd's rung 5 alone; the request's name.
+fn ask_rung(dir: &Path, keep: &Path, live: bool) -> Result<String, String> {
     use std::io::Write as _;
-    let dir = spool_dir(root);
-    let report = keep.with_file_name(REPORT_FILE);
-    clear_report(&report)?;
+    clear_report(&keep.with_file_name(REPORT_FILE))?;
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let name = format!("{nanos}-{:08x}", std::process::id());
     let payload = json!({
@@ -468,33 +504,26 @@ fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, String> {
     let mut f = crate::host_spool::new_request_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     f.write_all(payload.to_string().as_bytes()).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, dir.join(format!("{name}.cmd.json"))).map_err(|e| e.to_string())?;
-    let result = format!("{name}.result.json");
+    Ok(name)
+}
+
+/// Queue hostd's rung 5 alone and wait for its result (bounded). Its result and
+/// its report are read by the rule of [`crate::spool_read`]. A result that the
+/// rule refuses is not hostd's answer, and hostd's own replaces it, so the wait
+/// goes on.
+fn run_rung(root: &Path, keep: &Path, live: bool) -> Result<Value, NoList> {
+    let dir = spool_dir(root);
+    let name = ask_rung(&dir, keep, live).map_err(NoList::NotRun)?;
     let mut not_read = String::new();
     for _ in 0..300 {
-        match spool_read::read(&dir, &result) {
-            Ok(b) => {
-                let r: Value = serde_json::from_slice(&b).map_err(|e| format!("hostd's result is not JSON: {e}"))?;
-                let said = r["stderr"].as_str();
-                if r["ok"].as_bool() != Some(true) {
-                    return Err(format!("hostd: {}", said.unwrap_or("failed")));
-                }
-                let said = said.unwrap_or("");
-                let rep = spool_read::read(&dir, REPORT_FILE).map_err(|e| match e {
-                    Unread::Absent => format!("no report from hostd: {said}"),
-                    Unread::Refused(why) => format!("the report is not read: {why}; hostd said: {said}"),
-                })?;
-                let rep: Value = serde_json::from_slice(&rep).map_err(|e| format!("hostd's report is not JSON: {e}"))?;
-                if !report_is_of(&rep, &name) {
-                    return Err(format!("the report in the spool is another request's; hostd said: {said}"));
-                }
-                return Ok(rep);
-            }
+        match spool_read::result(&dir, &name) {
+            Ok(r) => return list_from(&r, &name, || spool_read::read(&dir, REPORT_FILE)),
             Err(Unread::Absent) => {}
             Err(Unread::Refused(why)) => not_read = format!(" ({why})"),
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    Err(format!("hostd did not answer within 5 minutes{not_read}; nothing is known to have been removed"))
+    Err(NoList::NoAnswer(format!("hostd did not answer within 5 minutes{not_read}")))
 }
 
 /// The step at the end of a successful roll: only after the controller's
@@ -589,7 +618,7 @@ pub(crate) trait PostRollHost {
     fn clear_blocked(&mut self);
     fn write_keep(&mut self) -> Result<PathBuf, String>;
     fn hostd_up(&mut self) -> bool;
-    fn run_rung(&mut self, keep: &Path, live: bool) -> Result<Value, String>;
+    fn run_rung(&mut self, keep: &Path, live: bool) -> Result<Value, NoList>;
     fn mark_previewed(&mut self, tag: &str);
     fn say(&mut self, line: &str);
 }
@@ -637,7 +666,7 @@ pub(crate) fn post_roll_on(h: &mut impl PostRollHost, set: Option<&str>, preview
                 }
             }
         }
-        Err(e) => h.say(&format!("images: not cleaned up: {e}")),
+        Err(why) => h.say(&no_list_line(&why, live)),
     }
 }
 
@@ -677,7 +706,7 @@ impl PostRollHost for LivePostRoll<'_> {
     fn hostd_up(&mut self) -> bool {
         hostd_up()
     }
-    fn run_rung(&mut self, keep: &Path, live: bool) -> Result<Value, String> {
+    fn run_rung(&mut self, keep: &Path, live: bool) -> Result<Value, NoList> {
         run_rung(self.root, keep, live)
     }
     fn mark_previewed(&mut self, tag: &str) {
@@ -1006,7 +1035,7 @@ mod tests {
         blocked: Vec<Vec<String>>,
         cleared: u32,
         keep_err: Option<String>,
-        rung_err: Option<String>,
+        rung_err: Option<NoList>,
     }
 
     impl PostRollHost for FakeHost {
@@ -1036,7 +1065,7 @@ mod tests {
         fn hostd_up(&mut self) -> bool {
             !self.hostd_down
         }
-        fn run_rung(&mut self, _keep: &Path, live: bool) -> Result<Value, String> {
+        fn run_rung(&mut self, _keep: &Path, live: bool) -> Result<Value, NoList> {
             self.rungs.push(live);
             if let Some(e) = &self.rung_err {
                 return Err(e.clone());
@@ -1272,6 +1301,14 @@ mod tests {
         true
     }
 
+    /// Why there is no report, of a run whose work was done.
+    fn no_report(got: Result<Value, NoList>) -> String {
+        match got {
+            Err(NoList::NoReport(e)) => e,
+            other => panic!("want a run without a report, got {other:?}"),
+        }
+    }
+
     /// The report a run returns is the one that run wrote. With an earlier
     /// one in the spool and none written now, the run has no report and says
     /// what hostd said; a link at the report's name goes, its target stays.
@@ -1300,7 +1337,7 @@ mod tests {
                 match now {
                     Some(_) => assert_eq!(got.unwrap()["written_at"], "now"),
                     None => {
-                        let e = got.unwrap_err();
+                        let e = no_report(got);
                         assert!(e.starts_with("no report from hostd") && e.ends_with("the per-image report was not written: x"), "{e}");
                     }
                 }
@@ -1310,7 +1347,7 @@ mod tests {
     }
 
     /// [`run_rung`] in a fresh spool, with `hostd` playing the helper there.
-    fn rung_with(hostd: impl FnOnce(&Path) -> bool + Send) -> Result<Value, String> {
+    fn rung_with(hostd: impl FnOnce(&Path) -> bool + Send) -> Result<Value, NoList> {
         let d = crate::private_tmp::Dir::new("noo-rung").unwrap();
         let spool = spool_dir(d.path());
         std::fs::create_dir_all(&spool).unwrap();
@@ -1330,7 +1367,7 @@ mod tests {
             assert!(rung_with(|s| answer_one(s, Some(mine), "")).is_ok(), "{mine}");
         }
         for other in [r#"{"request": "1-0000000a", "images": []}"#, r#"{"request": null, "images": []}"#] {
-            let e = rung_with(|s| answer_one(s, Some(other), "kept 3")).unwrap_err();
+            let e = no_report(rung_with(|s| answer_one(s, Some(other), "kept 3")));
             assert_eq!(e, "the report in the spool is another request's; hostd said: kept 3", "{other}");
         }
     }
@@ -1342,15 +1379,14 @@ mod tests {
         let d = crate::private_tmp::Dir::new("noo-linked-report").unwrap();
         let target = d.path().join("target");
         spool_read::put(&target, r#"{"images": []}"#);
-        let e = rung_with(|s| {
+        let e = no_report(rung_with(|s| {
             // After the run has cleared the name, which it does before it asks.
             if asked(s).is_none() {
                 return false;
             }
             std::os::unix::fs::symlink(&target, s.join(REPORT_FILE)).unwrap();
             answer_one(s, None, "kept 3")
-        })
-        .unwrap_err();
+        }));
         assert!(e.starts_with("the report is not read: ") && e.contains("is a link") && e.ends_with("hostd said: kept 3"), "{e}");
     }
 
@@ -1371,14 +1407,73 @@ mod tests {
         assert!(got.is_ok(), "{got:?}");
     }
 
+    /// Nor is a result that names another request.
+    #[test]
+    fn a_result_of_another_request_is_not_the_answer() {
+        let got = rung_with(|s| {
+            let Some(name) = asked(s) else { return false };
+            spool_read::put(&s.join(format!("{name}.result.json")), r#"{"request": "1-0000000a", "ok": false, "stderr": "other"}"#);
+            // Longer than one look of the wait.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            answer_one(s, Some(r#"{"request": "REQUEST", "images": []}"#), "")
+        });
+        assert!(got.is_ok(), "{got:?}");
+    }
+
+    /// "Not cleaned up" is for images that were not: hostd failed, or left them
+    /// alone, whatever the spool holds as the report. A report that is missing
+    /// or refused after hostd did the work is said as that.
+    #[test]
+    fn work_that_was_not_done_and_a_report_that_is_missing_are_told_apart() {
+        let none = || Err(Unread::Absent);
+        let empty = || Ok(br#"{"images": []}"#.to_vec());
+        let failed = json!({"ok": false, "stderr": "docker: no daemon"});
+        assert_eq!(list_from(&failed, "1-a", empty), Err(NoList::NotRun("hostd: docker: no daemon".into())));
+        let skipped = json!({"ok": true, "stderr": "rung5 superseded images: SKIPPED — no keep file"});
+        for got in [list_from(&skipped, "1-a", none), list_from(&skipped, "1-a", empty)] {
+            assert_eq!(got, Err(NoList::NotRun("hostd: rung5 superseded images: SKIPPED — no keep file".into())));
+        }
+        let done = json!({"ok": true, "stderr": "removed 3"});
+        assert_eq!(no_report(list_from(&done, "1-a", none)), "no report from hostd: removed 3");
+        assert_eq!(no_report(list_from(&done, "1-a", || Err(Unread::Refused("x is a link".into())))), "the report is not read: x is a link; hostd said: removed 3");
+        let e = no_report(list_from(&done, "1-a", || Ok(b"not json".to_vec())));
+        assert!(e.starts_with("hostd's report is not JSON: ") && e.ends_with("hostd said: removed 3"), "{e}");
+        assert!(list_from(&done, "1-a", empty).is_ok());
+    }
+
+    /// The words hostd skips with, as it writes them.
+    #[test]
+    fn hostd_says_skipped_in_the_words_this_step_looks_for() {
+        let p = crate::test_support::repo_file("node-agent-go/internal/hostd/image_retention.go");
+        let go = std::fs::read_to_string(p).unwrap();
+        assert!(go.contains(&format!("\"rung5 {SKIPPED}")), "image_retention.go no longer says `{SKIPPED}`");
+    }
+
+    /// Each way a run ends without a list has its own line.
+    #[test]
+    fn the_line_says_not_cleaned_up_only_of_images_that_were_not() {
+        for (why, live, line) in [
+            (NoList::NotRun("x".into()), true, "images: not cleaned up: x"),
+            (NoList::NotRun("x".into()), false, "images: not cleaned up: x"),
+            (NoList::NoReport("x".into()), true, "images: the cleanup ran, and what it removed is not listed here: x"),
+            (NoList::NoReport("x".into()), false, "images: the preview ran (nothing removed), and what it found is not listed here: x"),
+            (NoList::NoAnswer("x".into()), true, "images: whether they were cleaned up is not known: x"),
+        ] {
+            let mut h = passed(&[]);
+            h.rung_err = Some(why);
+            post_roll_on(&mut h, Some(if live { "live" } else { "preview" }), true, "v1");
+            assert_eq!(h.said, vec![line.to_string()]);
+        }
+    }
+
     /// An earlier report that cannot be removed queues nothing.
     #[test]
     fn a_report_that_cannot_be_cleared_queues_no_request() {
         let d = crate::private_tmp::Dir::new("noo-kept-report").unwrap();
         let spool = spool_dir(d.path());
         std::fs::create_dir_all(spool.join(REPORT_FILE)).unwrap();
-        let e = run_rung(d.path(), &keep_path(d.path()), true).unwrap_err();
-        assert!(e.starts_with("an earlier report cannot be removed"), "{e}");
+        let got = run_rung(d.path(), &keep_path(d.path()), true);
+        assert!(matches!(&got, Err(NoList::NotRun(e)) if e.starts_with("an earlier report cannot be removed")), "{got:?}");
         assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 1, "a request was queued");
     }
 
@@ -1388,10 +1483,10 @@ mod tests {
     fn a_run_with_no_report_does_not_spend_the_preview() {
         let mut h = passed(&[]);
         h.rung = Some(some_superseded());
-        h.rung_err = Some("no report from hostd".into());
+        h.rung_err = Some(NoList::NoReport("no report from hostd".into()));
         post_roll_on(&mut h, None, false, "v1");
         assert_eq!((h.rungs.clone(), h.marked.len()), (vec![false], 0));
-        assert_eq!(h.said, vec!["images: not cleaned up: no report from hostd".to_string()]);
+        assert_eq!(h.said.len(), 1, "{:?}", h.said);
     }
 
     #[test]

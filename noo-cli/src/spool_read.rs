@@ -2,8 +2,9 @@
 // Copyright 2026 PersonifAI LLC
 
 //! Reading what noo-hostd, or this CLI itself, put in the controller's host
-//! spool (`<root>/.noo-host-spool`): a request's result, the image report, the
-//! record of a roll whose gate blocked.
+//! spool (`<root>/.noo-host-spool`): a request's result, the helper's
+//! heartbeat and its logs, the image report, the record of a roll whose gate
+//! blocked. A node's spool (`<agent state dir>/spool`) is read the same way.
 //!
 //! The gateway's group writes in that directory too, for its requests, so a
 //! name there does not say who wrote the file. A file is read only when
@@ -19,14 +20,21 @@
 //! All of it is read from the open file, not from its name.
 
 use std::ffi::CString;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
+use std::time::SystemTime;
+
+use serde_json::Value;
 
 /// The most one of these files may hold. A report has a few hundred bytes for
 /// each image on the host.
 const MAX_BYTES: u64 = 16 << 20;
+/// How much of the end of a log is read. A log has no limit of its own.
+const LOG_BYTES: u64 = 1 << 20;
+/// Where noo-hostd says that it runs (`HeartbeatFile` in noo-hostd).
+pub(crate) const HEARTBEAT_FILE: &str = "hostd.heartbeat.json";
 
 /// Why a file of the spool gave nothing.
 #[derive(Debug, PartialEq, Eq)]
@@ -43,11 +51,97 @@ pub(crate) fn read(spool: &Path, name: &str) -> Result<Vec<u8>, Unread> {
 }
 
 fn read_at_most(spool: &Path, name: &str, max: u64) -> Result<Vec<u8>, Unread> {
-    let unread = |e: std::io::Error| match e.kind() {
+    content(open(spool, name)?, spool, name, max)
+}
+
+/// All of the open file `f`, which is `name` in `spool`.
+fn content(f: std::fs::File, spool: &Path, name: &str, max: u64) -> Result<Vec<u8>, Unread> {
+    let mut b = Vec::new();
+    // One byte more than the limit, so that a longer file is seen as one.
+    f.take(max + 1).read_to_end(&mut b).map_err(|e| unread(spool, name, e))?;
+    if b.len() as u64 > max {
+        return Err(refused(spool, name, &format!("is larger than {max} bytes")));
+    }
+    Ok(b)
+}
+
+/// The heartbeat of the noo-hostd that serves a spool.
+#[derive(Debug)]
+pub(crate) struct Heartbeat {
+    pub text: String,
+    /// When it was written.
+    pub at: SystemTime,
+}
+
+/// The heartbeat in `spool`, `None` when there is none. `Err` is a sentence
+/// that says which file is not read, and why.
+pub(crate) fn heartbeat(spool: &Path) -> Result<Option<Heartbeat>, String> {
+    let beat = || -> Result<Heartbeat, Unread> {
+        let f = open(spool, HEARTBEAT_FILE)?;
+        let at = f.metadata().and_then(|m| m.modified()).map_err(|e| unread(spool, HEARTBEAT_FILE, e))?;
+        let b = content(f, spool, HEARTBEAT_FILE, MAX_BYTES)?;
+        Ok(Heartbeat { text: String::from_utf8_lossy(&b).into_owned(), at })
+    };
+    match beat() {
+        Ok(h) => Ok(Some(h)),
+        Err(Unread::Absent) => Ok(None),
+        Err(Unread::Refused(why)) => Err(format!("noo-hostd's heartbeat is not read: {why}")),
+    }
+}
+
+/// noo-hostd's result of the request `name`. One that names another request
+/// ([`answers`]) is refused, as is one that is not JSON.
+pub(crate) fn result(spool: &Path, name: &str) -> Result<Value, Unread> {
+    let file = format!("{name}.result.json");
+    let v: Value = serde_json::from_slice(&read(spool, &file)?).map_err(|e| refused(spool, &file, &format!("is not JSON: {e}")))?;
+    if !answers(&v, name) {
+        return Err(refused(spool, &file, "is the result of another request"));
+    }
+    Ok(v)
+}
+
+/// Is `v`, a result or a report, the answer to the request `name`? noo-hostd
+/// writes the request's name into both. One without a name is from a helper of
+/// an earlier release, which a roll can still have running here, and is taken.
+/// A later release can stop taking those.
+pub(crate) fn answers(v: &Value, name: &str) -> bool {
+    v.get("request").is_none_or(|r| r.as_str() == Some(name))
+}
+
+/// The last lines of the log `name`, from at most its last [`LOG_BYTES`].
+pub(crate) fn log_tail(spool: &Path, name: &str) -> Result<String, Unread> {
+    log_tail_of(spool, name, LOG_BYTES)
+}
+
+fn log_tail_of(spool: &Path, name: &str, max: u64) -> Result<String, Unread> {
+    let mut f = open(spool, name)?;
+    let skip = f.metadata().map_err(|e| unread(spool, name, e))?.len().saturating_sub(max);
+    f.seek(SeekFrom::Start(skip)).map_err(|e| unread(spool, name, e))?;
+    let mut b = Vec::new();
+    f.take(max).read_to_end(&mut b).map_err(|e| unread(spool, name, e))?;
+    let text = String::from_utf8_lossy(&b);
+    // A start inside the file is most likely inside a line, which is left out.
+    Ok(match text.split_once('\n') {
+        Some((_, rest)) if skip > 0 => rest.to_string(),
+        _ => text.into_owned(),
+    })
+}
+
+fn unread(spool: &Path, name: &str, e: std::io::Error) -> Unread {
+    match e.kind() {
         std::io::ErrorKind::NotFound => Unread::Absent,
         _ => Unread::Refused(format!("{}: {e}", spool.join(name).display())),
-    };
-    let refused = |why: String| Unread::Refused(format!("{} {why}", spool.join(name).display()));
+    }
+}
+
+fn refused(spool: &Path, name: &str, why: &str) -> Unread {
+    Unread::Refused(format!("{} {why}", spool.join(name).display()))
+}
+
+/// The open file `name` in `spool`, when it is one this CLI reads.
+pub(crate) fn open(spool: &Path, name: &str) -> Result<std::fs::File, Unread> {
+    let unread = |e: std::io::Error| unread(spool, name, e);
+    let refused = |why: String| refused(spool, name, &why);
     let dir = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -68,13 +162,7 @@ fn read_at_most(spool: &Path, name: &str, max: u64) -> Result<Vec<u8>, Unread> {
         return Err(refused("is not a regular file".into()));
     }
     judge(md.uid(), md.nlink(), md.mode(), &writers(spool).map_err(unread)?).map_err(refused)?;
-    let mut b = Vec::new();
-    // One byte more than the limit, so that a longer file is seen as one.
-    f.take(max + 1).read_to_end(&mut b).map_err(unread)?;
-    if b.len() as u64 > max {
-        return Err(refused(format!("is larger than {max} bytes")));
-    }
-    Ok(b)
+    Ok(f)
 }
 
 /// The accounts whose files are read from `spool`.
@@ -192,6 +280,50 @@ mod tests {
         for uid in [65532, 54321] {
             assert!(judge(uid, 1, 0o100644, &all).unwrap_err().starts_with(&format!("belongs to uid {uid}")));
         }
+    }
+
+    #[test]
+    fn a_heartbeat_is_read_with_its_time_and_a_refused_one_is_said() {
+        let d = crate::private_tmp::Dir::new("noo-spool-read").unwrap();
+        assert!(heartbeat(d.path()).unwrap().is_none(), "none yet");
+        let p = d.path().join(HEARTBEAT_FILE);
+        put(&p, r#"{"version": "1"}"#);
+        let h = heartbeat(d.path()).unwrap().unwrap();
+        assert_eq!((h.text.as_str(), h.at), (r#"{"version": "1"}"#, std::fs::metadata(&p).unwrap().modified().unwrap()));
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let why = heartbeat(d.path()).unwrap_err();
+        assert!(why.starts_with("noo-hostd's heartbeat is not read: ") && why.contains(HEARTBEAT_FILE) && why.contains("(mode 0664)"), "{why}");
+    }
+
+    #[test]
+    fn a_result_is_the_answer_to_its_own_request_only() {
+        let d = crate::private_tmp::Dir::new("noo-spool-read").unwrap();
+        let p = d.path().join("2-b.result.json");
+        // The second is from a helper of an earlier release.
+        for mine in [r#"{"request": "2-b", "ok": true}"#, r#"{"ok": true}"#] {
+            put(&p, mine);
+            assert_eq!(result(d.path(), "2-b").unwrap()["ok"], true, "{mine}");
+        }
+        for other in [r#"{"request": "1-a", "ok": true}"#, r#"{"request": null, "ok": true}"#] {
+            put(&p, other);
+            let Err(Unread::Refused(why)) = result(d.path(), "2-b") else { panic!("taken: {other}") };
+            assert!(why.ends_with("2-b.result.json is the result of another request"), "{why}");
+        }
+        put(&p, "not json");
+        assert!(matches!(result(d.path(), "2-b"), Err(Unread::Refused(why)) if why.contains("is not JSON")));
+        assert_eq!(result(d.path(), "3-c"), Err(Unread::Absent));
+    }
+
+    #[test]
+    fn a_logs_end_is_read_from_a_whole_line_on_and_by_the_same_rule() {
+        let d = crate::private_tmp::Dir::new("noo-spool-read").unwrap();
+        let p = d.path().join("a.log");
+        put(&p, "one\ntwo\nthree\n");
+        assert_eq!(log_tail(d.path(), "a.log").unwrap(), "one\ntwo\nthree\n");
+        assert_eq!(log_tail_of(d.path(), "a.log", 8).unwrap(), "three\n");
+        symlink(&p, d.path().join("b.log")).unwrap();
+        let Err(Unread::Refused(why)) = log_tail(d.path(), "b.log") else { panic!("read through a link") };
+        assert!(why.ends_with("b.log is a link, which is not followed"), "{why}");
     }
 
     #[test]

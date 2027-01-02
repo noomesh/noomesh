@@ -915,7 +915,7 @@ fn verified_payloads(
 fn install_hostd(hostd_bytes: &[u8]) -> bool {
     let hostd = Path::new(HOSTD_BIN);
     let prev = PathBuf::from(format!("{HOSTD_BIN}.prev"));
-    let hb = PathBuf::from(format!("{AGENT_STATE_DIR}/spool/hostd.heartbeat.json"));
+    let spool = Path::new(AGENT_STATE_DIR).join("spool");
     let prev_bytes = {
         let _r = privs::root();
         if let Err(e) = hostd.parent().map_or(Ok(()), root_dir_trustworthy) {
@@ -937,15 +937,17 @@ fn install_hostd(hostd_bytes: &[u8]) -> bool {
     let install = || run(Command::new(HOSTD_BIN).args(["install", "--mode", "worker"])).0 == 0;
     // Polled lowered: the spool is the user's directory, so root does not
     // read in it (H2 third review, L5).
+    let mut not_read = String::new();
     let fresh = install() && (0..20).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        std::fs::metadata(&hb).and_then(|m| m.modified()).is_ok_and(|m| m >= start)
-            && std::fs::read_to_string(&hb).is_ok_and(|b| b.contains("harness-start"))
+        let up = hostd_came_up(&spool, start);
+        not_read = up.as_ref().err().map(|why| format!(" ({why})")).unwrap_or_default();
+        up == Ok(true)
     });
     if fresh {
         crate::ui::done("noo node fetch: privileged helper (noo-hostd) installed and heartbeating");
     } else {
-        crate::ui::warned("noo node fetch: new noo-hostd did not come up advertising harness-start — restoring previous");
+        crate::ui::warned(&format!("noo node fetch: new noo-hostd did not come up advertising harness-start{not_read} — restoring previous"));
         if let Some(p) = &prev_bytes {
             if root_install(p, hostd, 0o755).is_ok() {
                 let _ = install();
@@ -953,6 +955,12 @@ fn install_hostd(hostd_bytes: &[u8]) -> bool {
         }
     }
     fresh
+}
+
+/// Is there a heartbeat in `spool` from `start` or later that lists
+/// harness-start? `Err` says why the heartbeat is not read.
+fn hostd_came_up(spool: &Path, start: std::time::SystemTime) -> Result<bool, String> {
+    Ok(crate::spool_read::heartbeat(spool)?.is_some_and(|h| h.at >= start && h.text.contains("harness-start")))
 }
 
 /// Give the agent its working directories (`claim_agent_dirs`) as root.
@@ -4779,6 +4787,26 @@ mod user_writes_tests {
         let go = include_str!("../../../node-agent-go/internal/backendrt/heldstate.go");
         assert!(go.contains("heldStateDir  = \"held\""), "the agent's seed dir and this list name the same dir");
         assert!(go.contains("func heldPath(dir string) string       { return filepath.Join(dir, heldStateDir, heldStateFile) }"));
+    }
+
+    /// The new helper is up when its heartbeat is from after the install, lists
+    /// the operation, and is one this CLI reads.
+    #[test]
+    fn the_new_helper_is_up_by_a_heartbeat_that_is_new_and_read() {
+        let d = scratch("hostd-up");
+        let beat = d.join(crate::spool_read::HEARTBEAT_FILE);
+        let long_ago = std::time::UNIX_EPOCH;
+        assert_eq!(hostd_came_up(&d, long_ago), Ok(false), "none yet");
+        crate::spool_read::put(&beat, r#"{"ops": ["journal-follow"]}"#);
+        assert_eq!(hostd_came_up(&d, long_ago), Ok(false), "without the operation");
+        crate::spool_read::put(&beat, r#"{"ops": ["harness-start"]}"#);
+        assert_eq!(hostd_came_up(&d, long_ago), Ok(true));
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(hostd_came_up(&d, later), Ok(false), "from before the install");
+        std::fs::rename(&beat, d.join("target")).unwrap();
+        std::os::unix::fs::symlink(d.join("target"), &beat).unwrap();
+        assert!(hostd_came_up(&d, long_ago).is_err_and(|why| why.ends_with("is a link, which is not followed")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The same refusals without root (the state dir's chown is the only
